@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"strings"
 	"time"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/genesis"
+	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/protocol"
 )
 
@@ -55,15 +57,38 @@ func (s commitSource) read(ctx context.Context, height uint64) (protocol.Head, [
 	return entry.Head, entry.Record, nil
 }
 
+func (s commitSource) installed(ctx context.Context) func(uint64) (protocol.Head, error) {
+	return func(h uint64) (protocol.Head, error) {
+		head, _, err := s.read(ctx, h)
+		return head, err
+	}
+}
+
+func (s commitSource) verifyGenesis(ctx context.Context, img *genesis.Image) error {
+	anchor, _, err := s.read(ctx, 0)
+	if err != nil {
+		return err
+	}
+	g := img.Commitments
+	if anchor.E != img.Execution.Number || anchor.BlockID != g.GenesisBlockID || anchor.ConsensusRoot != g.ConsensusStateRoot || anchor.ExecutionRoot != g.ExecutionStateRoot || anchor.ExecutionHash != g.ExecutionBlockHash || anchor.Time != img.Execution.Timestamp {
+		return errors.New("source genesis mismatch")
+	}
+	return nil
+}
+
 func (s commitSource) next(ctx context.Context, height uint64) ([]byte, error) {
+	_, raw, err := s.wait(ctx, height)
+	return raw, err
+}
+func (s commitSource) wait(ctx context.Context, height uint64) (protocol.Head, []byte, error) {
 	for {
-		_, raw, err := s.read(ctx, height)
-		if !errors.Is(err, errNotAvailable) {
-			return raw, err
+		head, raw, err := s.read(ctx, height)
+		if !temporarilyUnavailable(err) {
+			return head, raw, err
 		}
 		select {
 		case <-ctx.Done():
-			return nil, context.Cause(ctx)
+			return protocol.Head{}, nil, context.Cause(ctx)
 		case <-time.After(time.Second):
 		}
 	}
@@ -76,12 +101,12 @@ func followCommand(db, source *string) *cobra.Command {
 	addr := cmd.Flags().String("listen", "127.0.0.1:8080", "Prepared API listener")
 	duration := cmd.Flags().Duration("duration", time.Minute, "maximum collecting time")
 	cmd.RunE = func(cmd *cobra.Command, _ []string) error {
-		return follow(cmd.Context(), *db, *source, *node, *route, *addr, *duration)
+		return follow(cmd.Context(), *db, *source, *node, *route, *addr, *duration, cmd.OutOrStdout())
 	}
 	return cmd
 }
 
-func follow(parent context.Context, dir, source, node, route, addr string, duration time.Duration) error {
+func follow(parent context.Context, dir, source, node, route, addr string, duration time.Duration, output io.Writer) error {
 	ctx, cancel := context.WithCancelCause(parent)
 	defer cancel(nil)
 	if dir == "" || node == "" {
@@ -92,48 +117,84 @@ func follow(parent context.Context, dir, source, node, route, addr string, durat
 		return err
 	}
 	src := commitSource{node, protocol.BlockIDDomain(img.ConsensusProfile().BlockDomain)}
-	anchor, _, err := src.read(ctx, 0)
-	if err != nil {
-		return err
-	}
-	g := img.Commitments
-	if anchor.E != img.Execution.Number || anchor.BlockID != g.GenesisBlockID || anchor.ConsensusRoot != g.ConsensusStateRoot || anchor.ExecutionRoot != g.ExecutionStateRoot || anchor.ExecutionHash != g.ExecutionBlockHash || anchor.Time != img.Execution.Timestamp {
-		return errors.New("source genesis mismatch")
-	}
 	a, err := da.OpenArchive(dir, false)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = a.Close() }()
-	installed := func(h uint64) (protocol.Head, error) { v, _, err := src.read(ctx, h); return v, err }
+	configured, err := jsonfile.Read[struct{ Network, Instance common.Hash }](route)
+	if err != nil {
+		return err
+	}
+	if configured.Network != img.ConsensusProfile().Instance || configured.Instance == (common.Hash{}) {
+		return errors.New("unexpected settlement deployment")
+	}
+	if _, err = a.BoundTo(configured.Network, configured.Instance); err != nil {
+		return err
+	}
 	routeHead := func(ctx context.Context) (common.Hash, protocol.Head, error) {
-		return settlementRoute(ctx, route, source, img.ConsensusProfile().Instance, a, installed)
-	}
-	profile, accepted, err := routeHead(ctx)
-	if err != nil {
-		return err
-	}
-	head, err := a.CoveredHead(accepted, profile, src.domain, installed)
-	if err != nil {
-		return err
+		return settlementRoute(ctx, route, source, img.ConsensusProfile().Instance, a, src.installed(ctx))
 	}
 	done := make(chan struct{})
-	go func() { defer close(done); cancel(serve(ctx, a, addr)) }()
+	go func() { defer close(done); cancel(serve(ctx, a, addr, output)) }()
 	defer func() { cancel(nil); <-done }()
+	if err = src.awaitUpstream(ctx, a, func(check context.Context) error { return src.verifyGenesis(check, img) }); err != nil {
+		return err
+	}
 	for ctx.Err() == nil {
+		var profile common.Hash
+		var accepted, head protocol.Head
+		if err := src.awaitUpstream(ctx, a, func(check context.Context) error {
+			var err error
+			profile, accepted, err = routeHead(check)
+			if err == nil {
+				head, err = a.CoveredHead(accepted, profile, src.domain, src.installed(check))
+			}
+			return err
+		}); err != nil {
+			return err
+		}
 		if err := collectWhileCurrent(ctx, a, src, duration, head, profile, accepted, routeHead); err != nil {
-			return err
-		}
-		profile, accepted, err = routeHead(ctx)
-		if err != nil {
-			return err
-		}
-		head, err = a.CoveredHead(accepted, profile, src.domain, installed)
-		if err != nil {
 			return err
 		}
 	}
 	return context.Cause(ctx)
+}
+
+func (s commitSource) awaitUpstream(ctx context.Context, a *da.Archive, probe func(context.Context) error) error {
+	for ctx.Err() == nil {
+		deadline, err := a.SealExpiredCollection(ctx, s.domain)
+		if err != nil {
+			return err
+		}
+		ready, err := probeCollection(ctx, deadline, probe)
+		if err != nil || ready {
+			return err
+		}
+	}
+	return context.Cause(ctx)
+}
+
+// Bound upstream reads and the retry wait by the persisted local sealing deadline.
+func probeCollection(ctx context.Context, deadline time.Time, probe func(context.Context) error) (bool, error) {
+	check := ctx
+	if !deadline.IsZero() {
+		var cancel context.CancelFunc
+		check, cancel = context.WithDeadline(ctx, deadline)
+		defer cancel()
+	}
+	err := probe(check)
+	if temporarilyUnavailable(err) {
+		select {
+		case <-check.Done():
+		case <-time.After(time.Second):
+		}
+		return false, context.Cause(ctx)
+	}
+	if errors.Is(check.Err(), context.DeadlineExceeded) && (err == nil || errors.Is(err, context.DeadlineExceeded)) {
+		return false, context.Cause(ctx)
+	}
+	return err == nil, err
 }
 
 func collectWhileCurrent(ctx context.Context, a *da.Archive, src commitSource, duration time.Duration, head protocol.Head, profile common.Hash, accepted protocol.Head, routeHead func(context.Context) (common.Hash, protocol.Head, error)) error {
@@ -142,27 +203,9 @@ func collectWhileCurrent(ctx context.Context, a *da.Archive, src commitSource, d
 	collecting, stop := context.WithCancelCause(ctx)
 	changed := errors.New("settlement parent changed")
 	watched := make(chan struct{})
-	go func() {
-		defer close(watched)
-		poll := time.NewTicker(5 * time.Second)
-		defer poll.Stop()
-		for {
-			select {
-			case <-collecting.Done():
-				return
-			case <-poll.C:
-				newProfile, next, e := routeHead(collecting)
-				if e != nil {
-					stop(e)
-					return
-				}
-				if newProfile != profile || next != accepted {
-					stop(changed)
-					return
-				}
-			}
-		}
-	}()
+	poll := time.NewTicker(5 * time.Second)
+	defer poll.Stop()
+	go watchParent(collecting, stop, watched, changed, profile, accepted, routeHead, poll.C)
 	_, err := a.Collect(collecting, head, profile, src.domain, da.CollectionPolicy{Through: math.MaxUint64, MaxWait: duration, Compress: true}, src.next)
 	stop(nil)
 	<-watched
@@ -174,4 +217,27 @@ func collectWhileCurrent(ctx context.Context, a *da.Archive, src commitSource, d
 		return cause
 	}
 	return err
+}
+
+func watchParent(collecting context.Context, stop context.CancelCauseFunc, watched chan struct{}, changed error, profile common.Hash, accepted protocol.Head, routeHead func(context.Context) (common.Hash, protocol.Head, error), ticks <-chan time.Time) {
+	defer close(watched)
+	for {
+		select {
+		case <-collecting.Done():
+			return
+		case <-ticks:
+			newProfile, next, e := routeHead(collecting)
+			if temporarilyUnavailable(e) {
+				continue
+			}
+			if e != nil {
+				stop(e)
+				return
+			}
+			if newProfile != profile || next != accepted {
+				stop(changed)
+				return
+			}
+		}
+	}
 }

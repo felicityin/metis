@@ -50,7 +50,7 @@ func included(t *testing.T, addr common.Address, worker txmanager.Backend) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m, err := txmanager.Open(t.TempDir(), txmanager.Domain{Genesis: genesis.Hash(), ChainID: chain, Sender: addr}, client.(txmanager.Chain), worker, func(_ context.Context, _ txmanager.View, _ txmanager.Intent, requested *types.Transaction) (*txmanager.DAQuote, error) {
+	m, err := txmanager.Open(t.TempDir(), txmanager.Domain{Genesis: genesis.Hash(), ChainID: chain, Sender: addr}, client.(txmanager.Chain), worker, func(_ context.Context, _ txmanager.View, _ txmanager.Intent, requested *types.Transaction) (*txmanager.SpendingApproval, error) {
 		if requested.Hash() != tx.Hash() {
 			return nil, errors.New("unexpected test transaction")
 		}

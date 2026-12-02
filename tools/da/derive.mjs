@@ -46,6 +46,28 @@ const {
 });
 if (!datadir && !options.anchor)
   throw Error("usage: derive.mjs ROUTE GENESIS_SOURCE DATADIR [VERIFIABLE_HISTORY]");
+// EX_TEMPFAIL is consumed by the Go collector only for transport outages.
+if (options.anchor)
+  process.on("uncaughtException", (error) => {
+    let temporary = false;
+    for (let cause = error; cause; cause = cause.cause) {
+      if (
+        [429, 502, 503, 504].includes(cause.status) ||
+        [
+          "ECONNREFUSED",
+          "ECONNRESET",
+          "ETIMEDOUT",
+          "EAI_AGAIN",
+          "UND_ERR_SOCKET",
+          "UND_ERR_CONNECT_TIMEOUT",
+        ].includes(cause.code) ||
+        cause.name === "TimeoutError"
+      )
+        temporary = true;
+    }
+    console.error(error);
+    process.exitCode = temporary ? 75 : 1;
+  });
 const {
   execution,
   beacon,
@@ -78,7 +100,10 @@ async function cl(path) {
     headers: { accept: "application/json" },
     signal: AbortSignal.timeout(30000),
   });
-  if (!res.ok) throw Error("Beacon HTTP " + res.status + " for " + path);
+  if (!res.ok)
+    throw Object.assign(Error("Beacon HTTP " + res.status + " for " + path), {
+      status: res.status,
+    });
   return res.json();
 }
 const genesis = (await cl("/eth/v1/beacon/genesis")).data;

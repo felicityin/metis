@@ -97,15 +97,27 @@ type publisherRPC struct {
 	nonce             hexutil.Uint64
 }
 
+func (publisherRPC) Call(map[string]json.RawMessage, json.RawMessage) hexutil.Bytes {
+	return common.Hash{}.Bytes()
+}
+func (publisherRPC) GetLogs(map[string]json.RawMessage) []types.Log { return []types.Log{} }
 func (p publisherRPC) GetTransactionReceipt(_ common.Hash) (json.RawMessage, error) {
 	if !p.reverted {
 		return json.RawMessage("null"), nil
 	}
 	return json.Marshal(types.Receipt{Status: types.ReceiptStatusFailed, Logs: []*types.Log{}, BlockNumber: big.NewInt(10)})
 }
-func (p publisherRPC) GetTransactionCount(common.Address, string) hexutil.Uint64 { return p.nonce }
-func (publisherRPC) MaxPriorityFeePerGas() hexutil.Uint64                        { return 1 }
-func (publisherRPC) BlobBaseFee() hexutil.Uint64                                 { return 1 }
+func (p publisherRPC) GetTransactionCount(_ common.Address, ref rpc.BlockNumberOrHash) (hexutil.Uint64, error) {
+	if ref.BlockNumber != nil && *ref.BlockNumber == rpc.PendingBlockNumber {
+		return p.nonce, nil
+	}
+	if ref.BlockHash == nil || *ref.BlockHash != p.GetBlockByNumber("latest", false).Hash() {
+		return 0, errors.New("nonce reconciliation must use the publication state block")
+	}
+	return p.nonce, nil
+}
+func (publisherRPC) MaxPriorityFeePerGas() hexutil.Uint64 { return 1 }
+func (publisherRPC) BlobBaseFee() hexutil.Uint64          { return 1 }
 func (publisherRPC) GetBlockByNumber(string, bool) *types.Header {
 	return &types.Header{Number: big.NewInt(10), Difficulty: new(big.Int), BaseFee: big.NewInt(1)}
 }
@@ -117,6 +129,7 @@ func (p publisherRPC) EstimateGas(map[string]json.RawMessage) (hexutil.Uint64, e
 }
 
 func TestRepublishFromJournal(t *testing.T) {
+	t.Chdir("../..")
 	for _, tc := range []struct {
 		name     string
 		upstream publisherRPC
@@ -160,7 +173,7 @@ func TestRepublishFromJournal(t *testing.T) {
 				t.Fatal(err)
 			}
 			sender := crypto.PubkeyToAddress(key.PublicKey)
-			prior, state, err := pending(ctx, store, task, client, sender, common.Hash{}, 0, &observation)
+			prior, state, err := pending(ctx, store, task, client, sender, to, common.Hash{}, 0, &observation)
 			if err != nil || state != tc.state {
 				t.Fatalf("journal reconciliation: state %d, error %v", state, err)
 			}
@@ -226,4 +239,187 @@ func TestPublicationStatusRetainsReorgObservations(t *testing.T) {
 	if !reflect.DeepEqual(got, o) {
 		t.Fatalf("audit output differs from journal: %s", out.Bytes())
 	}
+}
+
+type versionReceiptRPC struct {
+	publisherRPC
+	receipts   map[common.Hash]*types.Receipt
+	broadcasts int
+	external   *types.Transaction
+	logs       []types.Log
+}
+
+func (p *versionReceiptRPC) SendRawTransaction(hexutil.Bytes) (common.Hash, error) {
+	p.broadcasts++
+	return common.Hash{}, errors.New("broadcast response lost")
+}
+func (p *versionReceiptRPC) GetTransactionByHash(hash common.Hash) (json.RawMessage, error) {
+	if p.external != nil && p.external.Hash() == hash {
+		return json.Marshal(p.external)
+	}
+	return json.RawMessage("null"), nil
+}
+func (p *versionReceiptRPC) GetLogs(map[string]json.RawMessage) []types.Log { return p.logs }
+func (p *versionReceiptRPC) GetTransactionReceipt(h common.Hash) (json.RawMessage, error) {
+	return json.Marshal(p.receipts[h])
+}
+func (p *versionReceiptRPC) Call(call struct{ Input hexutil.Bytes }, _ json.RawMessage) hexutil.Bytes {
+	if len(call.Input) > 4 {
+		if len(p.logs) > 0 {
+			return common.BigToHash(big.NewInt(1)).Bytes()
+		}
+		return common.Hash{}.Bytes()
+	}
+	return common.Hash{17}.Bytes()
+}
+
+func (*versionReceiptRPC) ChainId() hexutil.Uint64 { return 777 }
+func TestWinningPublicationVersionAfterRestart(t *testing.T) {
+	t.Chdir("../..")
+	id := common.Hash{7}
+	task := []byte(id.Hex() + "/0")
+	dir := t.TempDir()
+	backend := &versionReceiptRPC{receipts: make(map[common.Hash]*types.Receipt)}
+	backend.nonce = 2
+	server := rpc.NewServer()
+	defer server.Stop()
+	if err := server.RegisterName("eth", backend); err != nil {
+		t.Fatal(err)
+	}
+	client := ethclient.NewClient(rpc.DialInProc(server))
+	defer client.Close()
+	key, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	to := common.Address{3}
+	sender := crypto.PubkeyToAddress(key.PublicKey)
+	chain := big.NewInt(777)
+	sidecar := types.NewBlobTxSidecar(types.BlobSidecarVersion0, []kzg4844.Blob{{}}, []kzg4844.Commitment{{}}, []kzg4844.Proof{{}})
+	var versions []*types.Transaction
+	keyFile := filepath.Join(t.TempDir(), "publisher.key")
+	if err = crypto.SaveECDSA(keyFile, key); err != nil {
+		t.Fatal(err)
+	}
+	endpoint := httptest.NewServer(server)
+	defer endpoint.Close()
+	header := backend.GetBlockByNumber("latest", false)
+	journal := filepath.Join(dir, header.Hash().Hex(), to.Hex(), sender.Hex())
+	store, err := storage.OpenSignerJournal(journal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	observation := publicationObservation{BatchID: id, Publisher: sender}
+	for _, price := range []uint64{2, 5} {
+		tx, err := types.SignNewTx(key, types.LatestSignerForChainID(chain), &types.BlobTx{ChainID: uint256.MustFromBig(chain), Nonce: 1, GasTipCap: uint256.NewInt(1), GasFeeCap: uint256.NewInt(price), Gas: 60000, To: to, Value: new(uint256.Int), BlobFeeCap: uint256.NewInt(price), BlobHashes: sidecar.BlobHashes(), Sidecar: sidecar})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = saveTransaction(store, task, tx, &observation); err != nil {
+			t.Fatal(err)
+		}
+		versions = append(versions, tx)
+	}
+	if err = submit(t.Context(), client, versions[1], id, 0, store, &observation); err == nil || !strings.Contains(err.Error(), "broadcast response lost") {
+		t.Fatal("unknown broadcast response", err)
+	}
+	if err = store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store, err = storage.OpenSignerJournal(journal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = store.Close() }()
+	restored := publicationObservation{BatchID: id, Publisher: sender}
+	if err = restored.load(store); err != nil {
+		t.Fatal(err)
+	}
+	contract, err := registryABI()
+	if err != nil {
+		t.Fatal(err)
+	}
+	event := contract.Events["DAPublished"]
+	hashes := sidecar.BlobHashes()
+	pub, err := publicationID(event, common.Hash{17}, id, 0, hashes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := event.Inputs.NonIndexed().Pack(uint32(0), hashes)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, winner := range versions {
+		clear(backend.receipts)
+		receipt := &types.Receipt{Status: types.ReceiptStatusSuccessful, TxHash: winner.Hash(), BlockHash: header.Hash(), BlockNumber: header.Number, Logs: []*types.Log{{Address: to, Topics: []common.Hash{event.ID, id, pub}, Data: data}}}
+		backend.receipts[winner.Hash()] = receipt
+		got, state, err := pending(t.Context(), store, task, client, sender, to, id, 0, &restored)
+		if err != nil || state != included || got.Hash() != winner.Hash() {
+			t.Fatal("unrecognized canonical winner", state, err)
+		}
+		// A recovered winning version must finish at the public entry point. This RPC
+		// counts broadcasts and the Prepared source is offline.
+		if err = store.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err = publish(t.Context(), id.Hex(), "", endpoint.URL, to.Hex(), keyFile, dir, 0); err != nil || backend.broadcasts != 1 {
+			t.Fatal(err)
+		}
+		store, err = storage.OpenSignerJournal(journal)
+		if err != nil {
+			t.Fatal(err)
+		}
+		receipt.BlockHash = common.Hash{9}
+		_, state, err = pending(t.Context(), store, task, client, sender, to, id, 0, &restored)
+		if err != nil || state != nonceConsumed || restored.Included != nil {
+			t.Fatal("orphaned inclusion retained", state, err)
+		}
+	}
+	clear(backend.receipts)
+	otherKey, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	external, err := types.SignNewTx(otherKey, types.LatestSignerForChainID(chain), &types.BlobTx{ChainID: uint256.MustFromBig(chain), Nonce: 4, Gas: 60000, GasFeeCap: uint256.NewInt(3), GasTipCap: uint256.NewInt(1), To: to, Value: new(uint256.Int), BlobFeeCap: uint256.NewInt(3), BlobHashes: sidecar.BlobHashes()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	backend.external = external
+	entry := types.Log{Address: to, Topics: []common.Hash{event.ID, id, pub}, Data: data, TxHash: external.Hash(), BlockHash: header.Hash()}
+	backend.logs = []types.Log{entry}
+	backend.receipts[external.Hash()] = &types.Receipt{Status: types.ReceiptStatusSuccessful, TxHash: external.Hash(), BlockHash: header.Hash(), BlockNumber: header.Number, Logs: []*types.Log{&entry}}
+	actual, state, err := pending(t.Context(), store, task, client, sender, to, id, 0, &restored)
+	if err != nil || state != included || actual.Hash() != external.Hash() {
+		t.Fatal("missed registration from competing publisher", state, err)
+	}
+	// A sender that only observed the peer's inclusion owns no signed task.
+	observerDir := t.TempDir()
+	observerPath := filepath.Join(observerDir, header.Hash().Hex(), to.Hex(), sender.Hex())
+	observed, err := storage.OpenSignerJournal(observerPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer := publicationObservation{BatchID: id, Publisher: sender, BlobHashes: hashes}
+	peer.reconcile(backend.receipts[external.Hash()])
+	if err = peer.save(observed); err != nil {
+		t.Fatal(err)
+	}
+	if err = observed.Close(); err != nil {
+		t.Fatal(err)
+	}
+	backend.logs = nil
+	clear(backend.receipts)
+	if err = publish(t.Context(), id.Hex(), "", endpoint.URL, to.Hex(), keyFile, observerDir, 0); err == nil || !strings.Contains(err.Error(), "requires a Prepared URL") {
+		t.Fatal("did not reopen the orphaned external publication", err)
+	}
+	var status bytes.Buffer
+	if err = writeObservations(observerPath, id, json.NewEncoder(&status)); err != nil {
+		t.Fatal(err)
+	}
+	var orphan publicationObservation
+	if err = json.Unmarshal(status.Bytes(), &orphan); err != nil || orphan.Included != nil || len(orphan.PastInclusions) != 1 || orphan.PastInclusions[0].TxHash != external.Hash() || orphan.PastInclusions[0].NoLongerObservedAt == nil || backend.broadcasts != 1 {
+		t.Fatal("offline status retained orphan or retried broadcast", status.String(), err)
+	}
+
 }

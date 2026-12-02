@@ -21,12 +21,20 @@ const args = [
   "--key",
   join(work, "publisher.key"),
 ];
-const publish = (source) =>
-  execFileSync(process.env.METIS_DA_BIN ?? "build/metis-da", [...args, "--prepared", source], {
-    encoding: "utf8",
-  }).trim();
+const publish = (source, key = args.at(-1)) =>
+  execFileSync(
+    process.env.METIS_DA_BIN ?? "build/metis-da",
+    [...args.slice(0, -1), key, "--prepared", source],
+    {
+      encoding: "utf8",
+    },
+  ).trim();
 const snapshot = await reader.request({ method: "evm_snapshot" });
 const hash = publish(url);
+// A fresh authorized sender observes the same frozen shard without spending a nonce.
+const relayKey = join(work, "relay.key");
+assert.equal(publish(url, relayKey), hash);
+assert.equal(publish("http://127.0.0.1:0", relayKey), hash);
 const old = await reader.getTransactionReceipt({ hash });
 const publication = old.logs.at(-1).topics[2];
 const registered = () =>
@@ -35,6 +43,8 @@ assert.equal(await registered(), true);
 assert.equal(await reader.request({ method: "evm_revert", params: [snapshot] }), true);
 assert.equal(await registered(), false);
 assert.equal(await reader.request({ method: "eth_getTransactionReceipt", params: [hash] }), null);
+// Reconcile the peer's orphan even though it has no signed sidecar to replay.
+assert.throws(() => publish("", relayKey), /requires a Prepared URL/);
 const retryBranch = await reader.request({ method: "evm_snapshot" });
 await reader.request({ method: "evm_mine" });
 assert.equal(publish("http://127.0.0.1:0"), hash);
@@ -80,6 +90,17 @@ const status = execFileSync(
 const observed = status.find(
   (o) => o.Index === 0 && o.Publisher.toLowerCase() === originalTx.from.toLowerCase(),
 );
+const relay = status.find(
+  (o) => o.Index === 0 && o.Publisher.toLowerCase() !== originalTx.from.toLowerCase(),
+);
+assert.equal(relay.Included, null);
+assert.equal(relay.PastInclusions.length, 1);
+assert.equal(relay.PastInclusions[0].TxHash, hash);
+assert.equal(relay.PastInclusions[0].BlockHash, old.blockHash);
+assert.ok(Date.parse(relay.PastInclusions[0].NoLongerObservedAt) > 0);
+assert.equal(relay.FirstBroadcastAttempt, null);
+assert.equal(relay.FirstBroadcastObserved, null);
+assert.equal(relay.SignedVersions, undefined);
 assert.ok(observed);
 assert.ok(Date.parse(observed.PreparedAt) > 0);
 assert.equal(observed.FirstBroadcastAttempt.TxHash, hash);

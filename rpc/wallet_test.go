@@ -17,6 +17,7 @@ import (
 	"github.com/ethereum/go-ethereum/eth/ethconfig"
 	"github.com/ethereum/go-ethereum/eth/tracers"
 	"github.com/ethereum/go-ethereum/ethclient"
+	"github.com/ethereum/go-ethereum/ethclient/gethclient"
 	"github.com/ethereum/go-ethereum/node"
 	"github.com/ethereum/go-ethereum/p2p"
 	"github.com/ethereum/go-ethereum/rpc"
@@ -64,6 +65,35 @@ func TestWalletEstimateAgainstGeth(t *testing.T) {
 	if err != nil || h.Hash() != n.Head().ExecutionHash {
 		t.Fatalf("geth differential parent: %v, %v", h, err)
 	}
+	t.Run("proof parameters", func(t *testing.T) {
+		keys := make([]string, 1025)
+		for i := range keys {
+			keys[i] = "0x0"
+		}
+		for _, tc := range []struct {
+			name  string
+			keys  []string
+			valid bool
+		}{
+			{"invalid hex", []string{"0xgg"}, false}, {"overlong slot", []string{strings.Repeat("ab", 33)}, false},
+			{"key limit", keys[:1024], true}, {"above limit", keys, false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				result, err := gethclient.New(wallet.Client()).GetProof(t.Context(), common.Address{}, tc.keys, nil)
+				want, refErr := gethclient.New(ref.Client()).GetProof(t.Context(), common.Address{}, tc.keys, nil)
+				if tc.valid {
+					if err != nil || refErr != nil || len(result.StorageProof) != len(tc.keys) || !reflect.DeepEqual(result, want) {
+						t.Fatal("key limit", err)
+					}
+					return
+				}
+				var e, reference rpc.Error
+				if !errors.As(err, &e) || e.ErrorCode() != -32602 || !errors.As(refErr, &reference) || reference.ErrorCode() != e.ErrorCode() {
+					t.Fatal("expected invalid params", err)
+				}
+			})
+		}
+	})
 	to := common.HexToAddress("0x10001")
 	from := common.HexToAddress("0x6813Eb9362372EEF6200f3b1dbC3f819671cBA69")
 	native, err := image.BidState()

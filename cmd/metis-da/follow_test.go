@@ -1,0 +1,274 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/ethereum/go-ethereum/common"
+
+	"github.com/metisl2/metis/da"
+	"github.com/metisl2/metis/internal/jsonfile"
+	"github.com/metisl2/metis/protocol"
+)
+
+func TestFollowTemporaryOutage(t *testing.T) {
+	t.Chdir("../..")
+	var calls atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			w.WriteHeader(503)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(struct{ Head protocol.Head }{})
+	}))
+	defer server.Close()
+	if _, err := (commitSource{url: server.URL}).next(t.Context(), 0); err != nil || calls.Load() != 2 {
+		t.Fatal("temporary source lost", err, calls.Load())
+	}
+	raw, err := os.ReadFile("spec/testvectors/normal.ssz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, err := protocol.DecodeRecord(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v, err := jsonfile.Read[struct {
+		BlockDomain common.Hash
+		Manifest    da.BatchManifest
+	}]("spec/testvectors/da/segment/manifest.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	domain := protocol.BlockIDDomain(v.BlockDomain)
+	root, err := protocol.HashTreeRoot(&rec.Header)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := rec.Header
+	head := protocol.Head{H: 1, E: h.ExecutionHeight, Time: h.Time, BlockID: common.Hash(protocol.DeriveBlockID(protocol.HeaderRoot(root), domain)), ConsensusRoot: h.ConsensusRoot, ExecutionHash: h.ExecutionHash, ExecutionRoot: h.ExecutionRoot}
+	var contradiction atomic.Bool
+	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/committed/1" {
+			w.WriteHeader(503)
+			return
+		}
+		entry := struct {
+			Head   protocol.Head
+			Record []byte
+		}{head, raw}
+		if contradiction.Load() {
+			entry.Head.E++
+		}
+		_ = json.NewEncoder(w).Encode(entry)
+	}))
+	defer source.Close()
+	a, err := da.OpenArchive(t.TempDir(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = a.Close() }()
+	src := commitSource{source.URL, domain}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	// With no accepted record the collection must not impose a sealing deadline.
+	emptyCtx, stopEmpty := context.WithCancel(t.Context())
+	_, err = a.Collect(emptyCtx, rec.Open.Parent, v.Manifest.SettlementProfileID, domain, da.CollectionPolicy{Through: 2, MaxWait: time.Millisecond}, func(request context.Context, _ uint64) ([]byte, error) {
+		if _, exists := request.Deadline(); exists {
+			t.Fatal("empty batch started its timer")
+		}
+		stopEmpty()
+		return nil, context.Canceled
+	})
+	stopEmpty()
+	if !errors.Is(err, context.Canceled) {
+		t.Fatal("unexpected empty completion", err)
+	}
+	page, err := a.List(0)
+	if err != nil || len(page.IDs) != 0 {
+		t.Fatal("empty batch published", page, err)
+	}
+	p, err := a.Collect(ctx, rec.Open.Parent, v.Manifest.SettlementProfileID, domain, da.CollectionPolicy{Through: 2, MaxWait: 50 * time.Millisecond}, src.next)
+	if err != nil || p.Manifest.EndHeight != 1 || p.FinalizationStartedAt.Before(p.CollectionStartedAt.Add(50*time.Millisecond)) {
+		t.Fatal("missed independent deadline", p.Manifest.EndHeight, err)
+	}
+	contradiction.Store(true)
+	if _, err := src.next(ctx, 1); err == nil || temporarilyUnavailable(err) {
+		t.Fatal("invalid installed record should stop", err)
+	}
+}
+
+func TestRoutePollingRecoversAtOriginalParent(t *testing.T) {
+	profile, accepted := common.Hash{1}, protocol.Head{H: 3}
+	changed := errors.New("changed")
+	for _, fatal := range []bool{false, true} {
+		ctx, stop := context.WithCancelCause(t.Context())
+		watched, ticks := make(chan struct{}), make(chan time.Time, 3)
+		for range 3 {
+			ticks <- time.Time{}
+		}
+		attempt := 0
+		bad := errors.New("invalid route identity")
+		go watchParent(ctx, stop, watched, changed, profile, accepted, func(context.Context) (common.Hash, protocol.Head, error) {
+			attempt++
+			switch attempt {
+			case 1:
+				return common.Hash{}, protocol.Head{}, errNotAvailable
+			case 2:
+				return profile, accepted, nil
+			default:
+				if fatal {
+					return common.Hash{}, protocol.Head{}, bad
+				}
+				return profile, protocol.Head{H: 4}, nil
+			}
+		}, ticks)
+		<-watched
+		expected := changed
+		if fatal {
+			expected = bad
+		}
+		if !errors.Is(context.Cause(ctx), expected) || attempt != 3 {
+			t.Fatal(context.Cause(ctx), attempt)
+		}
+		stop(nil)
+	}
+}
+
+func TestFollowServesPreparedDuringStartupOutage(t *testing.T) {
+	t.Chdir("../..")
+	dir := t.TempDir()
+	store, err := da.OpenArchive(dir, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile("spec/testvectors/normal.ssz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, err := protocol.DecodeRecord(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v, err := jsonfile.Read[struct {
+		BlockDomain common.Hash
+		Manifest    da.BatchManifest
+	}]("spec/testvectors/da/segment/manifest.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	network, err := jsonfile.Read[struct{ Instance common.Hash }]("spec/genesis/manifest.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	instance := common.Hash{4}
+	if err = store.Bind(network.Instance, instance); err != nil {
+		t.Fatal(err)
+	}
+	prepared, err := store.Collect(t.Context(), rec.Open.Parent, v.Manifest.SettlementProfileID, protocol.BlockIDDomain(v.BlockDomain), da.CollectionPolicy{Through: 1, MaxWait: time.Minute}, func(context.Context, uint64) ([]byte, error) { return raw, nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A second, interrupted collection has accepted H1 but has no Prepared artifact.
+	otherProfile := common.Hash{5}
+	stopCollector := errors.New("collector interrupted")
+	_, err = store.Collect(t.Context(), rec.Open.Parent, otherProfile, protocol.BlockIDDomain(v.BlockDomain), da.CollectionPolicy{Through: 2, MaxWait: time.Second}, func(_ context.Context, h uint64) ([]byte, error) {
+		if h == 1 {
+			return raw, nil
+		}
+		return nil, stopCollector
+	})
+	if !errors.Is(err, stopCollector) {
+		t.Fatal(err)
+	}
+	if err = store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	src := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusServiceUnavailable) }))
+	defer src.Close()
+	genesis := "spec/genesis"
+	route := filepath.Join(t.TempDir(), "route.json")
+	writeRoute := func(id common.Hash) {
+		raw, err := json.Marshal(struct{ Network, Instance common.Hash }{network.Instance, id})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = os.WriteFile(route, raw, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeRoute(common.Hash{99})
+	var listener strings.Builder
+	if err = follow(t.Context(), dir, genesis, src.URL, route, "127.0.0.1:0", time.Minute, &listener); err == nil || !strings.Contains(err.Error(), "another deployment") || listener.Len() != 0 {
+		t.Fatal("served an archive belonging to another deployment", err)
+	}
+	writeRoute(instance)
+	cmd := followCommand(&dir, &genesis)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	r, w := io.Pipe()
+	defer func() { _ = r.Close() }()
+	cmd.SilenceUsage, cmd.SilenceErrors = true, true
+	cmd.SetOut(w)
+	cmd.SetArgs([]string{"--node", src.URL, "--route", route, "--listen", "127.0.0.1:0"})
+	done := make(chan error, 1)
+	go func() { e := cmd.ExecuteContext(ctx); _ = w.CloseWithError(e); done <- e }()
+	line, err := bufio.NewReader(r).ReadString('\n')
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := prepared.Manifest.ID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := get(ctx, "http://"+strings.TrimSpace(line)+"/batches/"+id.Hex(), da.MaxBatchBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got da.Prepared
+	if err = json.Unmarshal(data, &got); err != nil || got.Manifest.LastBlockID != prepared.Manifest.LastBlockID {
+		t.Fatal("lost frozen batch", err)
+	}
+	// Discover the newly sealed object through the public inventory.
+	read, stop := context.WithTimeout(ctx, time.Minute)
+	defer stop()
+	api := "http://" + strings.TrimSpace(line) + "/batches"
+	for {
+		body, err := get(read, api, da.MaxBatchBytes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var page da.PreparedPage
+		if err := json.Unmarshal(body, &page); err != nil {
+			t.Fatal(err)
+		}
+		if len(page.IDs) == 2 {
+			body, err = get(read, api+"/"+page.IDs[1].Hex(), da.MaxBatchBytes)
+			var resumed da.Prepared
+			if err != nil || json.Unmarshal(body, &resumed) != nil || resumed.Manifest.SettlementProfileID != otherProfile || resumed.Manifest.EndHeight != 1 || resumed.Manifest.LastBlockID != prepared.Manifest.LastBlockID {
+				t.Fatal("wrong interrupted collection sealed", resumed.Manifest, err)
+			}
+			break
+		}
+		select {
+		case <-read.Done():
+			t.Fatal("interrupted collection missed its deadline", read.Err())
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	cancel()
+	if err = <-done; !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+}

@@ -39,8 +39,13 @@ contract L1Settlement is Ownable2StepUpgradeable {
     bytes32 public settlementInstance;
     /// @notice Profile governing the settlement statement.
     bytes32 public settlementProfile;
-    /// @notice Source protocol profile required in a newly registered manifest.
-    bytes32 public sourceProfile;
+
+    struct SourceProfileRange {
+        uint64 start;
+        bytes32 profile;
+    }
+    /// @notice Genesis-approved source profile schedule, ordered by first consensus height.
+    SourceProfileRange[] public sourceProfiles;
     /// @notice Whether an address may register and publish DA blobs.
     mapping(address => bool) public authorizedDAPublishers;
     /// @notice Number of manifest blobs for a registered batch. Zero denotes an unregistered batch.
@@ -143,17 +148,19 @@ contract L1Settlement is Ownable2StepUpgradeable {
     /// @param network_ Metis network instance ID.
     /// @param instance_ Settlement instance ID.
     /// @param settlementProfile_ Settlement proof profile ID.
-    /// @param sourceProfile_ Required source protocol profile ID.
+    /// @param profiles Ordered source profile activation heights, starting at H1.
     /// @param anchor Genesis consensus and execution commitments.
     function initialize(
         address owner_,
         bytes32 network_,
         bytes32 instance_,
         bytes32 settlementProfile_,
-        bytes32 sourceProfile_,
+        SourceProfileRange[] calldata profiles,
         GenesisAnchor calldata anchor
     ) external initializer {
-        if (network_ == 0 || instance_ == 0 || settlementProfile_ == 0 || sourceProfile_ == 0) revert InvalidManifest();
+        if (
+            network_ == 0 || instance_ == 0 || settlementProfile_ == 0 || profiles.length == 0 || profiles[0].start != 1
+        ) revert InvalidManifest();
         if (
             anchor.consensusBlockID == 0 || anchor.consensusStateRoot == 0 || anchor.executionBlockHash == 0
                 || anchor.executionStateRoot == 0
@@ -163,7 +170,20 @@ contract L1Settlement is Ownable2StepUpgradeable {
         network = network_;
         settlementInstance = instance_;
         settlementProfile = settlementProfile_;
-        sourceProfile = sourceProfile_;
+        for (uint256 i; i < profiles.length; ++i) {
+            if (profiles[i].profile == 0 || (i > 0 && profiles[i].start <= profiles[i - 1].start)) {
+                revert InvalidManifest();
+            }
+            sourceProfiles.push(profiles[i]);
+        }
+    }
+
+    function matchesSourceRange(BatchManifest memory m) private view returns (bool) {
+        for (uint256 i = sourceProfiles.length; i > 0; --i) {
+            SourceProfileRange storage r = sourceProfiles[i - 1];
+            if (m.endHeight >= r.start) return m.startHeight >= r.start && m.sourceProtocolProfileId == r.profile;
+        }
+        return false;
     }
 
     /// @notice Always reverts. Transfer ownership through the two-step process.
@@ -197,9 +217,8 @@ contract L1Settlement is Ownable2StepUpgradeable {
             if (total == 0) {
                 if (
                     m.networkInstanceId != network || m.settlementProfileId != settlementProfile
-                        || m.sourceProtocolProfileId != sourceProfile || m.daCodecVersion != CODEC_VERSION
-                        || m.startHeight == 0 || m.endHeight < m.startHeight || m.encodedLength == 0
-                        || m.encodedLength > MAX_BATCH_BYTES
+                        || !matchesSourceRange(m) || m.daCodecVersion != CODEC_VERSION || m.startHeight == 0
+                        || m.endHeight < m.startHeight || m.encodedLength == 0 || m.encodedLength > MAX_BATCH_BYTES
                         || m.blobVersionedHashes.length != 1 + (uint256(m.encodedLength) - 1) / BLOB_CAPACITY
                 ) revert InvalidManifest();
                 for (uint256 i; i < m.blobVersionedHashes.length; ++i) {

@@ -12,6 +12,7 @@ import (
 	ethereum "github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/ethclient"
+	"github.com/ethereum/go-ethereum/rpc"
 
 	"github.com/metisl2/metis/internal/jsonfile"
 )
@@ -50,7 +51,7 @@ func (r Reference) Confirm(ctx context.Context, a Anchor) error {
 		return fmt.Errorf("%w: missing Beacon header", ErrReferencePending)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("reference Beacon header: HTTP %d", resp.StatusCode)
+		return fmt.Errorf("reference Beacon header: %w", rpc.HTTPError{StatusCode: resp.StatusCode, Status: resp.Status})
 	}
 	var view struct {
 		Finalized  bool

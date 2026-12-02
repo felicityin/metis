@@ -114,13 +114,13 @@ func executorDelivery(t *testing.T, work, url string, n *metisnode.Node, img *ge
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg := scheduler.Configuration{
+	cfg := scheduler.Configuration{MaxRetrySeconds: 60, ReserveDirectory: filepath.Join(work, "reserve-incidents"), DailyBudgetWei: big.NewInt(2e18), MinBalanceWei: new(big.Int),
 		RPC: url, Journal: filepath.Join(work, prefix+"nonce"), DispatcherArtifact: "contracts/out/L2BridgeDispatcher.sol/L2BridgeDispatcher.json",
 		Domain: txmanager.Domain{GenesisHeight: manifest.ExecutionGenesisHeight, Genesis: img.Execution.ToBlock().Hash(), ChainID: img.Execution.Config.ChainID, Sender: sender, FirstNonce: first},
 		Source: domain, Dispatcher: dispatcher, FeeLedger: addresses.SystemAddresses.L2FeeLedger, DispatcherCodeHash: crypto.Keccak256Hash(code), ProtocolProfile: profile,
 		KeystoreDirectory: keys, PasswordFile: password, Indexed: &scheduler.IndexConfig{Network: filepath.Join(work, "source"), Contracts: "contracts/out", EthereumRPC: reference.ExecutionURL, BeaconURL: reference.BeaconURL, Directory: indexDir, Queue: filepath.Join(work, "executor-schedule"), ScanLimit: 8, RetrySeconds: 1},
 	}
-	permit := scheduler.Permission{AcceptUnboundedDA: true, Indexed: true, Authorization: common.HexToHash("0x01"), Expires: time.Now().Add(time.Hour), MaxNetworkFeeWei: big.NewInt(1e18), FeeCapWei: big.NewInt(2000000000), TipCapWei: big.NewInt(1), GasLimit: 8000000}
+	permit := scheduler.Permission{CumulativeBudgetWei: big.NewInt(2e18), AcceptUnboundedDA: true, Indexed: true, Authorization: common.HexToHash("0x01"), Expires: time.Now().Add(time.Hour), MaxNetworkFeeWei: big.NewInt(1e18), FeeCapWei: big.NewInt(2000000000), TipCapWei: big.NewInt(1), GasLimit: 8000000}
 	save := func(file string, data []byte) {
 		t.Helper()
 		if err = os.WriteFile(filepath.Join(work, file), data, 0600); err != nil {

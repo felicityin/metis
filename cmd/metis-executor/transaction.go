@@ -46,6 +46,7 @@ const poolTransactionLimit = 128 << 10
 const signatureEncodingGrowth = 2*common.HashLength + 1
 
 type worker struct {
+	manager                          *txmanager.Manager
 	monitor                          *executionMonitor
 	cfg                              scheduler.Configuration
 	client                           *ethclient.Client
@@ -79,6 +80,9 @@ func (w *worker) readPermit() (scheduler.Permission, error) {
 	if p.Authorization == (common.Hash{}) || !time.Now().Before(p.Expires) || p.MaxNetworkFeeWei == nil || p.MaxNetworkFeeWei.Sign() < 0 || p.FeeCapWei == nil || p.FeeCapWei.Sign() <= 0 || p.TipCapWei == nil || p.TipCapWei.Sign() < 0 || p.TipCapWei.Cmp(p.FeeCapWei) > 0 || p.GasLimit == 0 {
 		return p, errors.New("expired or invalid operator spending permission")
 	}
+	if p.CumulativeBudgetWei == nil || p.CumulativeBudgetWei.Sign() < 0 || w.cfg.DailyBudgetWei == nil || w.cfg.DailyBudgetWei.Sign() < 0 || w.cfg.MinBalanceWei == nil || w.cfg.MinBalanceWei.Sign() < 0 {
+		return p, errors.New("account and authorization spending limits required")
+	}
 	if p.MaxNetworkFeeWei.Sign() == 0 {
 		return p, errors.New("working account spending budget exhausted")
 	}
@@ -100,10 +104,17 @@ func (w *worker) readWord(ctx context.Context, addr common.Address, signature st
 var errWaiting = errors.New("message is waiting")
 
 func (w *worker) authorize(ctx context.Context, view txmanager.View, intent txmanager.Intent, tx *types.Transaction) error {
+	if w.manager != nil {
+		err := w.manager.CheckSpend(ctx, view, intent, tx)
+		if errors.Is(err, txmanager.ErrBudget) {
+			return fmt.Errorf("%w: %w", errWaiting, err)
+		}
+		return err
+	}
 	_, err := w.spendingQuote(ctx, view, intent, tx)
 	return err
 }
-func (w *worker) spendingQuote(ctx context.Context, view txmanager.View, intent txmanager.Intent, tx *types.Transaction) (*txmanager.DAQuote, error) {
+func (w *worker) spendingQuote(ctx context.Context, view txmanager.View, intent txmanager.Intent, tx *types.Transaction) (*txmanager.SpendingApproval, error) {
 	p, err := w.readPermit()
 	if err != nil {
 		return nil, err
@@ -120,7 +131,7 @@ func (w *worker) spendingQuote(ctx context.Context, view txmanager.View, intent 
 		return nil, errors.New("execution view advanced; replan at the current head")
 	}
 	if intent.Purpose == txmanager.CancelPurpose {
-		if p.Cancel == nil || p.Indexed || len(p.Tasks) != 0 || p.Cancel.Intent != intent.Cancels || p.Cancel.Nonce != tx.Nonce() || *tx.To() != w.cfg.Domain.Sender || len(tx.Data()) != 0 {
+		if !permittedCancel(p, intent, tx, w.cfg.Domain.Sender) {
 			return nil, errors.New("no independent cancellation permission")
 		}
 		return w.checkBudget(ctx, head, p, tx)
@@ -142,6 +153,9 @@ func (w *worker) spendingQuote(ctx context.Context, view txmanager.View, intent 
 		if err = w.messageReady(ctx, view, msg); err != nil {
 			return nil, err
 		}
+	}
+	if err = w.checkReserves(ctx, view, messages); err != nil {
+		return nil, err
 	}
 	return w.checkBudget(ctx, head, p, tx)
 }
@@ -229,7 +243,7 @@ func (w *worker) messageReady(ctx context.Context, view txmanager.View, msg sche
 		if msg.GenericTarget != (common.Address{}) {
 			return fmt.Errorf("%w: delivery paused", errWaiting)
 		}
-		retired, err := w.retiredBefore(ctx, view.Block.Number, msg)
+		retired, err := w.retiredBefore(ctx, view.Block.Hash(), msg)
 		if err != nil {
 			return err
 		}
@@ -255,7 +269,7 @@ func (w *worker) messageReady(ctx context.Context, view txmanager.View, msg sche
 	return nil
 }
 
-func (w *worker) checkBudget(ctx context.Context, head protocol.Head, p scheduler.Permission, tx *types.Transaction) (*txmanager.DAQuote, error) {
+func (w *worker) checkBudget(ctx context.Context, head protocol.Head, p scheduler.Permission, tx *types.Transaction) (*txmanager.SpendingApproval, error) {
 	if tx.Size()+signatureEncodingGrowth > poolTransactionLimit {
 		return nil, fmt.Errorf("%w: transaction exceeds public pool byte limit", errWaiting)
 	}
@@ -266,6 +280,9 @@ func (w *worker) checkBudget(ctx context.Context, head protocol.Head, p schedule
 	var estimate metisrpc.FeeEstimate
 	err = w.client.Client().CallContext(ctx, &estimate, "metis_estimateTransactionFees", w.cfg.Domain.Sender, hexutil.Bytes(raw))
 	if err != nil {
+		if retryableIO(err) {
+			return nil, err
+		}
 		return nil, fmt.Errorf("%w: prospective NORMAL simulation: %w", errWaiting, err)
 	}
 	if estimate.DAFee == nil || estimate.Total == nil || estimate.Required == nil || estimate.Parent != head.BlockID || estimate.Profile != w.cfg.ProtocolProfile {
@@ -304,25 +321,27 @@ func (w *worker) checkBudget(ctx context.Context, head protocol.Head, p schedule
 	if required.Cmp(p.MaxNetworkFeeWei) > 0 || balance.Cmp(required) < 0 {
 		return nil, fmt.Errorf("%w: network fee budget or balance insufficient", errWaiting)
 	}
-	return &txmanager.DAQuote{Parent: head.BlockID, Profile: estimate.Profile, HeightContext: estimate.HeightContext, EstimatedNetworkFeeWei: estimate.Total.ToInt(), Units: uint64(estimate.DAGasUsed), PriceWei: uint64(estimate.DAGasPrice), EstimateWei: estimated, ReserveWei: new(big.Int).Add(estimated, margin)}, nil
+	return &txmanager.SpendingApproval{Balance: balance, Daily: w.cfg.DailyBudgetWei, MinimumBalance: w.cfg.MinBalanceWei, Cumulative: p.CumulativeBudgetWei, DA: &txmanager.DAQuote{Parent: head.BlockID, Profile: estimate.Profile, HeightContext: estimate.HeightContext, EstimatedNetworkFeeWei: estimate.Total.ToInt(), Units: uint64(estimate.DAGasUsed), PriceWei: uint64(estimate.DAGasPrice), EstimateWei: estimated, ReserveWei: new(big.Int).Add(estimated, margin)}}, nil
 }
 
-// The dispatcher's permanent retirement branch takes precedence over pause.
-func (w *worker) retiredBefore(ctx context.Context, to *big.Int, msg scheduler.Message) (bool, error) {
-	query := ethereum.FilterQuery{FromBlock: new(big.Int).SetUint64(w.cfg.Domain.GenesisHeight), ToBlock: to, Addresses: []common.Address{w.cfg.Dispatcher}, Topics: [][]common.Hash{{crypto.Keccak256Hash([]byte("AssetReceivingRetired(bytes32,(bytes32,bytes32,bytes32,uint32,bytes32,uint8,uint64))"))}}}
-	logs, err := w.client.FilterLogs(ctx, query)
+// The approved dispatcher stores retired[domain][asset][version] as an
+// identity followed by the exclusive source nonce. Read at the installed hash.
+func (w *worker) retiredBefore(ctx context.Context, block common.Hash, msg scheduler.Message) (bool, error) {
+	const retiredMappingSlot = 3
+	slot := common.BigToHash(big.NewInt(retiredMappingSlot))
+	for _, k := range []common.Hash{msg.SourceDomain, msg.Asset.AssetId, common.BigToHash(new(big.Int).SetUint64(uint64(msg.Asset.MappingVersion)))} {
+		slot = crypto.Keccak256Hash(k[:], slot[:])
+	}
+	cutoffSlot := common.BigToHash(new(big.Int).Add(slot.Big(), big.NewInt(1)))
+	raw, err := w.client.StorageAtHash(ctx, w.cfg.Dispatcher, cutoffSlot, block)
 	if err != nil {
 		return false, err
 	}
-	for _, log := range logs {
-		if len(log.Data) != 7*common.HashLength {
-			return false, errors.New("invalid asset retirement event")
-		}
-		if common.Hash(log.Data[:32]) == msg.SourceDomain && common.Hash(log.Data[32:64]) == msg.OutboxID && common.Hash(log.Data[64:96]) == msg.Asset.AssetId && new(big.Int).SetBytes(log.Data[96:128]).Cmp(new(big.Int).SetUint64(uint64(msg.Asset.MappingVersion))) == 0 && new(big.Int).SetBytes(log.Data[192:]).Cmp(new(big.Int).SetUint64(msg.SourceNonce)) > 0 {
-			return true, nil
-		}
+	cutoff := new(big.Int).SetBytes(raw)
+	if !cutoff.IsUint64() {
+		return false, errors.New("invalid retirement cutoff")
 	}
-	return false, nil
+	return msg.SourceNonce < cutoff.Uint64(), nil
 }
 
 // Receipt reconciliation and authorized replay of persisted bytes remain
@@ -409,6 +428,7 @@ func (w *worker) run(ctx context.Context, report *uint64, replace, cancel bool) 
 		return err
 	}
 	defer func() { _ = manager.Close() }()
+	w.manager = manager
 	err = w.transactions(ctx, manager, report, replace, cancel)
 	if w.monitor != nil {
 		exposure, riskErr := manager.AccountExposure()
@@ -480,7 +500,7 @@ func (w *worker) prepared(ctx context.Context, manager *txmanager.Manager, view 
 		tx := types.NewTx(&types.DynamicFeeTx{ChainID: cfg.Domain.ChainID, Nonce: next, Gas: p.GasLimit, GasFeeCap: p.FeeCapWei, GasTipCap: p.TipCapWei, To: &cfg.Dispatcher, Data: j.task.Call.Data})
 		intent := txmanager.Intent{Purpose: purpose, Profile: cfg.ProtocolProfile, Authorization: p.Authorization, Messages: messageIDs(j.messages)}
 		hash, err := manager.Submit(ctx, view, intent, tx, replace)
-		if errors.Is(err, errWaiting) || errors.Is(err, txmanager.ErrBusy) {
+		if errors.Is(err, errWaiting) || errors.Is(err, txmanager.ErrBudget) || errors.Is(err, txmanager.ErrBusy) {
 			fmt.Fprintf(os.Stderr, "%s: %v\n", j.messages[0].ID, err)
 			continue
 		}
@@ -712,6 +732,14 @@ func transactionCommand() *cobra.Command {
 	return cmd
 }
 func repeatTransactions(cmd *cobra.Command, cfg, permit string, replace, cancel bool, interval time.Duration) error {
+	settings, readErr := jsonfile.Read[scheduler.Configuration](cfg)
+	if readErr != nil {
+		return readErr
+	}
+	if interval > time.Duration(settings.MaxRetrySeconds)*time.Second {
+		return errors.New("MaxRetrySeconds must cover the execution scan interval")
+	}
+	var failures uint8
 	for {
 		err := runTransactions(cmd.Context(), cfg, permit, nil, replace, cancel)
 		if interval == 0 || errors.Is(err, txmanager.ErrUnknownNonce) || errors.Is(err, txmanager.ErrReorg) {
@@ -723,7 +751,7 @@ func repeatTransactions(cmd *cobra.Command, cfg, permit string, replace, cancel 
 		select {
 		case <-cmd.Context().Done():
 			return cmd.Context().Err()
-		case <-time.After(interval):
+		case <-time.After(executionDelay(err, interval, settings.MaxRetrySeconds, &failures)):
 		}
 	}
 }
@@ -739,4 +767,8 @@ func (c metisFeeChain) DACharge(ctx context.Context, hash, block common.Hash, ex
 		return nil, errors.New("canonical Metis fee receipt mismatch")
 	}
 	return r.DAFee.ToInt(), nil
+}
+
+func permittedCancel(p scheduler.Permission, intent txmanager.Intent, tx *types.Transaction, sender common.Address) bool {
+	return p.Cancel != nil && !p.Indexed && len(p.Tasks) == 0 && p.Cancel.Intent == intent.Cancels && p.Cancel.Nonce == tx.Nonce() && *tx.To() == sender && len(tx.Data()) == 0
 }

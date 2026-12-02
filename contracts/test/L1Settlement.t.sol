@@ -40,6 +40,8 @@ contract L1SettlementTest is Test {
     }
 
     function deploySettlement(bytes32 outboxDomain, bytes32 successor, uint64 activationE) private {
+        L1Settlement.SourceProfileRange[] memory profiles = new L1Settlement.SourceProfileRange[](1);
+        profiles[0] = L1Settlement.SourceProfileRange(1, PROFILE);
         registry = L1Settlement(
             address(
                 new TransparentUpgradeableProxy(
@@ -60,7 +62,7 @@ contract L1SettlementTest is Test {
                             NETWORK,
                             INSTANCE,
                             PROFILE,
-                            PROFILE,
+                            profiles,
                             L1Settlement.GenesisAnchor(NETWORK, PROFILE, INSTANCE, PROFILE)
                         )
                     )
@@ -309,6 +311,93 @@ contract L1SettlementTest is Test {
         Opening[] o;
         uint32[] lengths;
         SettlementPublicValues v;
+    }
+
+    function testDeferredProfileHistory() public {
+        string memory json = vm.readFile("../spec/testvectors/da/deferred-profiles.json");
+        Range[] memory ranges = new Range[](3);
+        L1Settlement.SourceProfileRange[] memory schedule = new L1Settlement.SourceProfileRange[](3);
+        for (uint256 i; i < ranges.length; ++i) {
+            string memory prefix = string.concat(".Ranges[", vm.toString(i), "]");
+            ranges[i].m = abi.decode(vm.parseJsonBytes(json, string.concat(prefix, ".Manifest")), (BatchManifest));
+            string memory profile = string.concat(".Profiles[", vm.toString(i), "]");
+            schedule[i] = L1Settlement.SourceProfileRange(
+                uint64(vm.parseUint(vm.parseJsonString(json, string.concat(profile, ".start")))),
+                vm.parseJsonBytes32(json, string.concat(profile, ".profile"))
+            );
+            Range memory r = ranges[i];
+            r.o = new Opening[](1);
+            r.o[0] = Opening(
+                vm.parseJsonBytes32(json, string.concat(prefix, ".Opening.Z")),
+                vm.parseJsonBytes32(json, string.concat(prefix, ".Opening.Y")),
+                vm.parseJsonBytes(json, string.concat(prefix, ".Opening.Commitment")),
+                vm.parseJsonBytes(json, string.concat(prefix, ".Opening.Proof"))
+            );
+            r.lengths = new uint32[](1);
+            r.lengths[0] = 1;
+            r.v.network = r.m.networkInstanceId;
+            r.v.instance = INSTANCE;
+            r.v.profile = PROFILE;
+            r.v.batch = batchId(r.m);
+            r.v.replay = r.m.replayCommitment;
+            r.v.openings = this.checkOpenings(r.m.blobVersionedHashes, r.o);
+            r.v.historyCheckpointID = PROFILE;
+            r.v.post.consensusHeight = uint64(vm.parseJsonUint(json, string.concat(prefix, ".Post.H")));
+            r.v.post.consensusBlockID = vm.parseJsonBytes32(json, string.concat(prefix, ".Post.BlockID"));
+            r.v.post.consensusStateRoot = vm.parseJsonBytes32(json, string.concat(prefix, ".Post.ConsensusRoot"));
+            r.v.post.executionHeight = uint64(vm.parseJsonUint(json, string.concat(prefix, ".Post.E")));
+            r.v.post.executionBlockHash = vm.parseJsonBytes32(json, string.concat(prefix, ".Post.ExecutionHash"));
+            r.v.post.executionStateRoot = vm.parseJsonBytes32(json, string.concat(prefix, ".Post.ExecutionRoot"));
+        }
+        L1Settlement.GenesisAnchor memory g = L1Settlement.GenesisAnchor(
+            vm.parseJsonBytes32(json, ".Genesis.GenesisBlockID"),
+            vm.parseJsonBytes32(json, ".Genesis.ConsensusStateRoot"),
+            vm.parseJsonBytes32(json, ".Genesis.ExecutionBlockHash"),
+            vm.parseJsonBytes32(json, ".Genesis.ExecutionStateRoot")
+        );
+        HistoryRegistry history = registry.historyRegistry();
+        DevelopmentProofFixtures fixture = DevelopmentProofFixtures(address(registry.rangeVerifier()));
+        registry = L1Settlement(
+            address(
+                new TransparentUpgradeableProxy(
+                    address(new L1Settlement(history, fixture, 0, 0, 0)),
+                    address(this),
+                    abi.encodeCall(
+                        L1Settlement.initialize,
+                        (address(this), ranges[0].m.networkInstanceId, INSTANCE, PROFILE, schedule, g)
+                    )
+                )
+            )
+        );
+        registry.setDAPublisher(address(this), true);
+        registry.setProver(address(this), true);
+        vm.mockCall(address(history), abi.encodeCall(history.registered, (PROFILE)), abi.encode(true));
+        for (uint256 i; i < ranges.length; ++i) {
+            Range memory r = ranges[i];
+            vm.blobhashes(r.m.blobVersionedHashes);
+            if (i == 0) {
+                r.m.endHeight = 2;
+                vm.expectRevert(L1Settlement.InvalidManifest.selector);
+                registry.publishDA(batchId(r.m), 0, 1, abi.encode(r.m));
+                r.m.endHeight = 1;
+                r.m.sourceProtocolProfileId = schedule[1].profile;
+                vm.expectRevert(L1Settlement.InvalidManifest.selector);
+                registry.publishDA(batchId(r.m), 0, 1, abi.encode(r.m));
+                r.m.sourceProtocolProfileId = schedule[0].profile;
+            }
+            registry.publishDA(r.v.batch, 0, 1, abi.encode(r.m));
+            r.v.parent = i == 0 ? registry.currentAnchor() : ranges[i - 1].v.post;
+            fixture.pin(abi.encode(r.v), hex"01");
+        }
+        Range memory later = ranges[2];
+        vm.expectRevert(L1Settlement.InvalidRange.selector);
+        registry.acceptRange(later.m, later.lengths, later.o, later.v, hex"01");
+        for (uint256 i; i < ranges.length; ++i) {
+            Range memory r = ranges[i];
+            registry.acceptRange(r.m, r.lengths, r.o, r.v, hex"01");
+            assertEq(abi.encode(registry.currentAnchor()), abi.encode(r.v.post));
+        }
+        assertEq(registry.latestAcceptedHeight(), 5);
     }
 
     function rangeFixture() private returns (Range memory r) {

@@ -35,3 +35,8 @@ func ExecutorRegistryAddress() common.Address { return development.SystemAddress
 func RequestHubAddress() common.Address { return development.SystemAddresses.L2RequestHub }
 
 func OriginAddress() common.Address { return development.SystemAddresses.L1Origin }
+
+// AssetReserveAddresses returns the pinned Metis mapping registry and native custody account.
+func AssetReserveAddresses() (registry, reserve common.Address) {
+	return development.SystemAddresses.L2AssetAdapterRegistry, development.SystemAddresses.L2NativeReserve
+}

@@ -8,7 +8,9 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -544,5 +546,95 @@ func TestCompetingAcceptedPrefixAndReorg(t *testing.T) {
 	again, err := a.Blob(whole.ID, 0)
 	if err != nil || again != original {
 		t.Fatal("original frozen carrier changed", err)
+	}
+}
+
+func TestCompressedHistorySoftEstimate(t *testing.T) {
+	f, err := os.Open("../spec/testvectors/normal-history.tar.gz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = f.Close() }()
+	g, err := gzip.NewReader(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = g.Close() }()
+	tr := tar.NewReader(g)
+	entries := map[string][]byte{}
+	for {
+		h, e := tr.Next()
+		if errors.Is(e, io.EOF) {
+			break
+		}
+		if e != nil {
+			t.Fatal(e)
+		}
+		b, e := io.ReadAll(tr)
+		if e != nil {
+			t.Fatal(e)
+		}
+		entries[h.Name] = b
+	}
+	var b batchStream
+	for i := 1; i <= 100; i++ {
+		v := entries[fmt.Sprintf("%d.ssz", i)]
+		if len(v) == 0 {
+			t.Fatal(i)
+		}
+		_, e := b.append(v, true)
+		if e != nil {
+			t.Fatal(e)
+		}
+		if len(b.stream) > 0 {
+			t.Fatalf("premature reset at H%d", i)
+		}
+	}
+	var sample segmentEncoder
+	for _, raw := range b.records[:74] {
+		if err := sample.append(raw, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	frame, err := sample.seal(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("H1-H74 calibration: %d input bytes, %d encoded bytes", sample.raw.Len(), len(frame)-segmentHeaderSize)
+	if err := b.seal(); err != nil {
+		t.Fatal(err)
+	}
+	if len(b.stream) >= BlobCapacity*7/8 || b.total <= BlobCapacity*7/8 {
+		t.Fatalf("invalid calibration input: raw %d sealed %d", b.total, len(b.stream))
+	}
+}
+
+func TestLowCompressionBlobBoundary(t *testing.T) {
+	// Give the encoder enough entropy to exercise actual emitted blocks and NONE fallback.
+	rng := rand.NewChaCha8([32]byte{42})
+	raw := make([]byte, 128<<10)
+	_, _ = rng.Read(raw)
+	// Exactly one emitted block leaves the empty last block header and checksum on Close.
+	var frame segmentEncoder
+	if err := frame.append(raw[4:], true); err != nil {
+		t.Fatal(err)
+	}
+	emitted := frame.compressed.Len()
+	if err := frame.writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if emitted == 0 || frame.compressed.Len()-emitted != 7 {
+		t.Fatal("streaming frame close overhead", frame.compressed.Len()-emitted)
+	}
+	var b batchStream
+	full, err := b.append(raw, true)
+	if err != nil || full || len(b.stream) != singleRecordPrefix+len(raw) || binary.LittleEndian.Uint16(b.stream) != codecNone {
+		t.Fatalf("first segment: %d bytes, full=%t, %v", len(b.stream), full, err)
+	}
+	tail := make([]byte, 2*BlobCapacity-len(b.stream)-singleRecordPrefix)
+	_, _ = rng.Read(tail)
+	full, err = b.append(tail, true)
+	if err != nil || !full || len(b.stream) != 2*BlobCapacity || binary.LittleEndian.Uint16(b.stream[singleRecordPrefix+len(raw):]) != codecNone {
+		t.Fatalf("second segment: %d bytes, full=%t, %v", len(b.stream), full, err)
 	}
 }

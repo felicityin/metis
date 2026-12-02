@@ -11,6 +11,9 @@ import (
 )
 
 type Configuration struct {
+	MaxRetrySeconds                            uint32
+	ReserveDirectory                           string
+	DailyBudgetWei, MinBalanceWei              *big.Int
 	RPC, Journal, DispatcherArtifact           string
 	Domain                                     txmanager.Domain
 	Source                                     bridge.SourceDomain
@@ -30,6 +33,7 @@ type Cancellation struct {
 }
 
 type Permission struct {
+	CumulativeBudgetWei                     *big.Int
 	AcceptUnboundedDA                       bool
 	DAReserveMarginWei                      *big.Int
 	Cancel                                  *Cancellation

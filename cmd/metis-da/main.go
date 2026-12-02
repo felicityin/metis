@@ -30,7 +30,7 @@ import (
 	"github.com/metisl2/metis/protocol"
 )
 
-func serve(ctx context.Context, a *da.Archive, addr string) error {
+func serve(ctx context.Context, a *da.Archive, addr string, output io.Writer) error {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /batches", func(w http.ResponseWriter, r *http.Request) {
 		var after uint64
@@ -82,7 +82,7 @@ func serve(ctx context.Context, a *da.Archive, addr string) error {
 	if err != nil {
 		return err
 	}
-	if _, err = fmt.Fprintln(os.Stdout, ln.Addr()); err != nil {
+	if _, err = fmt.Fprintln(output, ln.Addr()); err != nil {
 		_ = ln.Close()
 		return err
 	}
@@ -115,7 +115,7 @@ func main() {
 			return err
 		}
 		defer func() { _ = a.Close() }()
-		return serve(cmd.Context(), a, *addr)
+		return serve(cmd.Context(), a, *addr, cmd.OutOrStdout())
 	}
 	imp := &cobra.Command{Use: "import DIRECTORY", Args: cobra.ExactArgs(1), Short: "Verify and install a retrieved manifest.json and ordered N.blob files"}
 	history := imp.Flags().String("history", "", "independent directory of optional H.history.json evidence")
@@ -293,6 +293,12 @@ func settlementRoute(ctx context.Context, route, source string, network common.H
 		}
 	}
 	var head protocol.Head
+	if err != nil && ctx.Err() != nil {
+		return common.Hash{}, head, context.Cause(ctx)
+	}
+	if exit, ok := errors.AsType[*exec.ExitError](err); ok && exit.ExitCode() == 75 {
+		return common.Hash{}, head, fmt.Errorf("%w: settlement route", errNotAvailable)
+	}
 	if err != nil {
 		return common.Hash{}, head, err
 	}

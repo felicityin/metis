@@ -7,6 +7,7 @@ import {StateProof} from "./StateProof.sol";
 
 /// @notice Historical L1Settlement layout used for bootstrap under an applied L1Origin.
 library AcceptedStorage {
+    // The genesis source-profile schedule uses slot 8 with out-of-line elements.
     uint256 internal constant NETWORK_SLOT = 5;
     uint256 internal constant INSTANCE_SLOT = 6;
     uint256 internal constant PROFILE_SLOT = 7;

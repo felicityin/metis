@@ -69,7 +69,7 @@ func genesisCommand() *cobra.Command {
 	_ = publish.MarkFlagRequired("output")
 	root.AddCommand(publish)
 	for _, op := range []struct{ name, short string }{
-		{"build", "Build Genesis commitments"}, {"code-hashes", "Export runtime code hashes from this Genesis"}, {"records", "Export Genesis records"},
+		{"build", "Build Genesis commitments"}, {"code-hashes", "Export runtime code hashes from this Genesis"}, {"records", "Export Genesis records"}, {"source-profiles", "Export approved settlement source profile ranges"},
 		{"authenticate", "Authenticate the Genesis L1 anchor"}, {"init", "Install approved Genesis databases"},
 		{"verify", "Verify installed Genesis databases"},
 	} {
@@ -134,6 +134,8 @@ func (in *genesisInputs) execute(cmd *cobra.Command, _ []string) error {
 		return err
 	}
 	switch cmd.Name() {
+	case "source-profiles":
+		return json.NewEncoder(cmd.OutOrStdout()).Encode(image.SourceProfiles())
 	case "code-hashes":
 		hashes := map[string]string{}
 		for address, hash := range image.CodeHashes() {

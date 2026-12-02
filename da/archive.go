@@ -325,25 +325,30 @@ func (a *Archive) verifyFrozen(p Prepared, domain protocol.BlockIDDomain) error 
 	return nil
 }
 
+const deploymentKey = "deployment"
+
+// BoundTo checks the archive's authenticated deployment before serving it offline.
+func (a *Archive) BoundTo(network, instance common.Hash) (bool, error) {
+	found, err := a.db.Has([]byte(deploymentKey))
+	if err != nil || !found {
+		return false, err
+	}
+	stored, err := a.db.Get([]byte(deploymentKey))
+	if err != nil {
+		return false, err
+	}
+	if !bytes.Equal(stored, append(bytes.Clone(network[:]), instance[:]...)) {
+		return false, errors.New("archive belongs to another deployment")
+	}
+	return true, nil
+}
+
 // Bind keeps the selected task chain in exactly one Ethereum deployment domain.
 func (a *Archive) Bind(network, instance common.Hash) error {
-	value := append(bytes.Clone(network[:]), instance[:]...)
-	key := []byte("deployment")
-	found, err := a.db.Has(key)
-	if err != nil {
+	if found, err := a.BoundTo(network, instance); err != nil || found {
 		return err
 	}
-	if found {
-		stored, err := a.db.Get(key)
-		if err != nil {
-			return err
-		}
-		if !bytes.Equal(stored, value) {
-			return errors.New("archive belongs to another deployment")
-		}
-		return nil
-	}
-	if err = a.db.Put(key, value); err != nil {
+	if err := a.db.Put([]byte(deploymentKey), append(bytes.Clone(network[:]), instance[:]...)); err != nil {
 		return err
 	}
 	return a.db.SyncKeyValue()

@@ -11,6 +11,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/ethclient"
+	"github.com/ethereum/go-ethereum/rpc"
 )
 
 // History authenticates the new finalized endpoint and connects it to a known
@@ -124,7 +125,7 @@ func (r Reference) beacon(ctx context.Context, path string, out any) error {
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("beacon %s: HTTP %d", path, resp.StatusCode)
+		return fmt.Errorf("beacon %s: %w", path, rpc.HTTPError{StatusCode: resp.StatusCode, Status: resp.Status})
 	}
 	return json.NewDecoder(resp.Body).Decode(out)
 }

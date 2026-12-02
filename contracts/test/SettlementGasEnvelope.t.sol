@@ -69,6 +69,8 @@ contract SettlementGasEnvelopeTest is Test {
         verifier = new DevelopmentProofFixtures();
         L1Settlement implementation =
             new L1Settlement(history, verifier, INITIAL, scheduled ? NEXT : bytes32(0), scheduled ? ACTIVATION : 0);
+        L1Settlement.SourceProfileRange[] memory profiles = new L1Settlement.SourceProfileRange[](1);
+        profiles[0] = L1Settlement.SourceProfileRange(1, PROFILE);
         registry = L1Settlement(
             address(
                 new TransparentUpgradeableProxy(
@@ -81,7 +83,7 @@ contract SettlementGasEnvelopeTest is Test {
                             NETWORK,
                             INSTANCE,
                             PROFILE,
-                            PROFILE,
+                            profiles,
                             L1Settlement.GenesisAnchor(NETWORK, PROFILE, INSTANCE, PROFILE)
                         )
                     )

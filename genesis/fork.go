@@ -81,3 +81,21 @@ func profileIDs(executionProfile common.Hash, upgrades [2]uint64, h uint64) (com
 	code := development.HubCodeHashes[stage]
 	return crypto.Keccak256Hash(development.ProtocolProfileID[:], code[:]), crypto.Keccak256Hash(executionProfile[:], code[:])
 }
+
+// SourceProfileRange is the first publishable height of one approved native profile.
+type SourceProfileRange struct {
+	Start   uint64      `json:"start,string"`
+	Profile common.Hash `json:"profile"`
+}
+
+func (i *Image) SourceProfiles() []SourceProfileRange {
+	first, _ := i.ProfilesAt(1)
+	ranges := []SourceProfileRange{{1, first}}
+	for _, h := range i.manifest.HubUpgrades {
+		if h > 1 {
+			profile, _ := i.ProfilesAt(h)
+			ranges = append(ranges, SourceProfileRange{h, profile})
+		}
+	}
+	return ranges
+}

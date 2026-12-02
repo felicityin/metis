@@ -4,11 +4,15 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"math/big"
+	stdhttp "net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -181,7 +185,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg := scheduler.Configuration{
+	cfg := scheduler.Configuration{MaxRetrySeconds: 60, ReserveDirectory: t.TempDir(), DailyBudgetWei: big.NewInt(2e18), MinBalanceWei: new(big.Int),
 		RPC: http.URL, Journal: t.TempDir(), DispatcherArtifact: filepath.Join(contracts, "L2BridgeDispatcher.sol", "L2BridgeDispatcher.json"),
 		Domain:     txmanager.Domain{GenesisHeight: genesisHead.E, Genesis: genesisHead.ExecutionHash, ChainID: img.Execution.Config.ChainID, Sender: acct.Address, FirstNonce: archived.Nonce()},
 		Source:     bridge.SourceDomain{SourceChainId: img.SourceAuthority().Chain.ChainID, SourceNetworkInstanceId: img.SourceAuthority().Genesis, TargetChainId: img.Execution.Config.ChainID, TargetNetworkInstanceId: manifest.Instance, OutboxInstanceId: manifest.GenericBridge.L1OutboxInstance, MessageVersion: 1, CommitmentVersion: 1, Direction: bridge.EthereumToMetis},
@@ -272,7 +276,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 		principal, recipient, token = asset.Amount, asset.Recipient, info.Token
 		prior = balance(node.Head().ExecutionHash)
 	}
-	p := scheduler.Permission{AcceptUnboundedDA: true, Authorization: common.HexToHash("0x01"), Expires: time.Now().Add(time.Hour), MaxNetworkFeeWei: big.NewInt(1e18), FeeCapWei: archived.GasFeeCap(), TipCapWei: archived.GasTipCap(), GasLimit: archived.Gas(), Tasks: []scheduler.Task{{AssetServiceGas: envelope.SourceFee.ServiceGasUnits, Call: scheduler.Prepared{To: cfg.Dispatcher, Data: archived.Data()}}}}
+	p := scheduler.Permission{CumulativeBudgetWei: big.NewInt(2e18), AcceptUnboundedDA: true, Authorization: common.HexToHash("0x01"), Expires: time.Now().Add(time.Hour), MaxNetworkFeeWei: big.NewInt(1e18), FeeCapWei: archived.GasFeeCap(), TipCapWei: archived.GasTipCap(), GasLimit: archived.Gas(), Tasks: []scheduler.Task{{AssetServiceGas: envelope.SourceFee.ServiceGasUnits, Call: scheduler.Prepared{To: cfg.Dispatcher, Data: archived.Data()}}}}
 	write := func(file string, v any) string {
 		t.Helper()
 		f := filepath.Join(t.TempDir(), file)
@@ -290,6 +294,72 @@ func TestSignedBridgeArchive(t *testing.T) {
 	limited := p
 	limited.MaxNetworkFeeWei = new(big.Int).Mul(archived.GasFeeCap(), new(big.Int).SetUint64(archived.Gas()))
 	cfgFileForPolicy := write("config.json", cfg)
+	if token == addresses.SystemAddresses.L2NativeReserve {
+		// Inject a reserve read fault at the exact parent while preserving real
+		// mapping, dispatcher, authorized calldata, CommonHead and pool behavior.
+		var short atomic.Bool
+		short.Store(true)
+		faulty := httptest.NewServer(stdhttp.HandlerFunc(func(out stdhttp.ResponseWriter, req *stdhttp.Request) {
+			body, err := io.ReadAll(req.Body)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			var call struct {
+				Method string
+				ID     json.RawMessage
+				Params []json.RawMessage
+			}
+			if err = json.Unmarshal(body, &call); err != nil {
+				t.Error(err)
+				return
+			}
+			var target common.Address
+			if short.Load() && call.Method == "eth_getBalance" && len(call.Params) > 0 && json.Unmarshal(call.Params[0], &target) == nil && target == token {
+				out.Header().Set("Content-Type", "application/json")
+				_, _ = fmt.Fprintf(out, `{"jsonrpc":"2.0","id":%s,"result":"0x0"}`, call.ID)
+				return
+			}
+			req.Body = io.NopCloser(bytes.NewReader(body))
+			server.ServeHTTP(out, req)
+		}))
+		defer faulty.Close()
+		faultCfg := cfg
+		faultCfg.RPC = faulty.URL
+		faultFile := write("reserve-config.json", faultCfg)
+		permitFile := write("reserve-permit.json", p)
+		if err = runTransactions(ctx, faultFile, permitFile, nil, false, false); err != nil {
+			t.Fatal(err)
+		}
+		msg, _, err := scheduler.DecodeMessage(cfg.Source, raw, envelope.SourceFee.ServiceGasUnits)
+		if err != nil {
+			t.Fatal(err)
+		}
+		recover := func() error {
+			cmd := reserveCommand()
+			cmd.SetArgs([]string{"recover", fmt.Sprintf("%x", incidentKey(msg)), "--config", faultFile})
+			return cmd.ExecuteContext(ctx)
+		}
+		if err = recover(); err == nil || !strings.Contains(err.Error(), "reserve still insufficient") {
+			t.Fatal("premature reserve recovery", err)
+		}
+		short.Store(false)
+		if err = runTransactions(ctx, faultFile, permitFile, nil, false, false); err != nil {
+			t.Fatal(err)
+		}
+		if pool.PooledTransaction(archived.Hash()) != nil {
+			t.Fatal("replenishment automatically cleared incident")
+		}
+		if err = recover(); err != nil {
+			t.Fatal(err)
+		}
+		limitedPermit := p
+		limitedPermit.CumulativeBudgetWei = big.NewInt(1)
+		if err = runTransactions(ctx, faultFile, write("cumulative.json", limitedPermit), nil, false, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+
 	strict := p
 	strict.AcceptUnboundedDA = false
 	if err = runTransactions(ctx, cfgFileForPolicy, write("strict.json", strict), nil, false, false); err == nil || !strings.Contains(err.Error(), "explicit acceptance") {

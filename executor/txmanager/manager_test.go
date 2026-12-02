@@ -90,7 +90,7 @@ func TestJournalOnGeth(t *testing.T) {
 	chain := &lostResponse{Chain: client.(Chain), lose: true}
 	worker := &observedSigner{backend: signer.Transaction{Key: signing.Keystore{Store: ks, Account: account}}}
 	revoked := false
-	policy := func(context.Context, View, Intent, *types.Transaction) (*DAQuote, error) {
+	policy := func(context.Context, View, Intent, *types.Transaction) (*SpendingApproval, error) {
 		if revoked {
 			return nil, errors.New("revoked")
 		}
@@ -118,7 +118,7 @@ func TestJournalOnGeth(t *testing.T) {
 	}
 	// Permission can lapse between initial assessment and the signer call.
 	checks := 0
-	m.authorize = func(context.Context, View, Intent, *types.Transaction) (*DAQuote, error) {
+	m.authorize = func(context.Context, View, Intent, *types.Transaction) (*SpendingApproval, error) {
 		checks++
 		if checks == 2 {
 			return nil, errors.New("permission expired")
@@ -280,7 +280,7 @@ func TestJournalOnGeth(t *testing.T) {
 		t.Fatal(err)
 	}
 	m.backend = worker
-	m.authorize = func(_ context.Context, _ View, i Intent, _ *types.Transaction) (*DAQuote, error) {
+	m.authorize = func(_ context.Context, _ View, i Intent, _ *types.Transaction) (*SpendingApproval, error) {
 		if i.Purpose != CancelPurpose || i.Authorization != cancelApproval {
 			return nil, errors.New("original authorization revoked")
 		}

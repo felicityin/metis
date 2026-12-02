@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -30,6 +31,8 @@ type inclusionObservation struct {
 }
 
 type publicationObservation struct {
+	BlobHashes             []common.Hash `json:",omitempty"`
+	SignedVersions         []common.Hash `json:",omitempty"`
 	BatchID                common.Hash
 	Index                  uint32
 	BatchBlobCount         int
@@ -73,6 +76,14 @@ func (o *publicationObservation) save(db ethdb.KeyValueStore) error {
 	return db.SyncKeyValue()
 }
 
+func (o *publicationObservation) reportIncluded(store ethdb.KeyValueStore) error {
+	if err := o.save(store); err != nil {
+		return err
+	}
+	_, err := fmt.Fprintln(os.Stdout, o.Included.TxHash)
+	return err
+}
+
 func (o *publicationObservation) reconcile(receipt *types.Receipt) {
 	now := time.Now().UTC()
 	o.LastCheckedAt = now
@@ -85,7 +96,7 @@ func (o *publicationObservation) reconcile(receipt *types.Receipt) {
 		o.Included = nil
 	}
 	if receipt != nil {
-		if o.FirstBroadcastObserved == nil {
+		if o.FirstBroadcastObserved == nil && (slices.Contains(o.SignedVersions, receipt.TxHash) || o.FirstBroadcastAttempt != nil && o.FirstBroadcastAttempt.TxHash == receipt.TxHash) {
 			o.FirstBroadcastObserved = &broadcastObservation{receipt.TxHash, now}
 		}
 		o.Included = &inclusionObservation{broadcastObservation: broadcastObservation{receipt.TxHash, now},

@@ -24,6 +24,7 @@ type batchStream struct {
 	stream                                 []byte
 	segment                                segmentEncoder
 	total                                  int
+	sealedRaw, sealedEncoded               int
 	previous, instance, profile, execution common.Hash
 }
 type collection struct {
@@ -50,22 +51,30 @@ func (a *Archive) Collect(ctx context.Context, parent protocol.Head, settlement 
 		return p, err
 	}
 	active := collection{Parent: parent, Settlement: settlement, End: parent.H, Compress: policy.Compress}
-	active, err := a.resume(active)
+	previous, err := a.pendingCollection()
 	if err != nil {
 		return Prepared{}, err
 	}
-	batch := batchStream{previous: parent.BlockID}
+	if previous.Parent == parent && previous.Settlement == settlement && !previous.First.IsZero() {
+		active = previous
+	}
+	return a.collectActive(ctx, active, domain, policy, load)
+}
+
+func (a *Archive) collectActive(ctx context.Context, active collection, domain protocol.BlockIDDomain, policy CollectionPolicy, load func(context.Context, uint64) ([]byte, error)) (Prepared, error) {
+	batch := batchStream{previous: active.Parent.BlockID}
 	if err := batch.collect(ctx, a, &active, domain, policy, load); err != nil {
 		return Prepared{}, err
 	}
 	finalizing := time.Now()
 	if batch.segment.count > 0 {
+		var err error
 		batch.stream, err = batch.segment.seal(batch.stream)
 		if err != nil {
 			return Prepared{}, err
 		}
 	}
-	m, err := replayManifest(batch.records, settlement, domain)
+	m, err := replayManifest(batch.records, active.Settlement, domain)
 	if err != nil {
 		return Prepared{}, err
 	}
@@ -104,26 +113,37 @@ func (a *Archive) reusable(ctx context.Context, parent protocol.Head, settlement
 	return p, true, err
 }
 
-func (a *Archive) resume(active collection) (collection, error) {
+func (a *Archive) pendingCollection() (collection, error) {
+	var pending collection
 	ok, err := a.db.Has([]byte(activeKey))
-	if err != nil {
-		return active, err
+	if err != nil || !ok {
+		return pending, err
 	}
-	if ok {
-		b, err := a.db.Get([]byte(activeKey))
-		if err != nil {
-			return active, err
-		}
-		var previous collection
-		if err = json.Unmarshal(b, &previous); err != nil {
-			return active, err
-		}
-		if previous.Parent == active.Parent && previous.Settlement == active.Settlement {
-			active = previous
-		}
+	raw, err := a.db.Get([]byte(activeKey))
+	if err == nil {
+		err = json.Unmarshal(raw, &pending)
 	}
-	return active, nil
+	return pending, err
 }
+
+// SealExpiredCollection seals expired durable input locally. An outstanding deadline
+// bounds source and settlement checks before the collector can accept new input.
+func (a *Archive) SealExpiredCollection(ctx context.Context, domain protocol.BlockIDDomain) (time.Time, error) {
+	a.writer.Lock()
+	defer a.writer.Unlock()
+	pending, err := a.pendingCollection()
+	if err != nil || pending.First.IsZero() {
+		return time.Time{}, err
+	}
+	now := time.Now()
+	if !now.Before(pending.First) && now.Before(pending.Deadline) {
+		return pending.Deadline, nil
+	}
+	// Through is the last durably accepted record; collection never calls a loader.
+	_, err = a.collectActive(ctx, pending, domain, CollectionPolicy{Through: pending.End}, nil)
+	return time.Time{}, err
+}
+
 func (active collection) read(ctx context.Context, a *Archive, h uint64, load func(context.Context, uint64) ([]byte, error)) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -145,7 +165,7 @@ func (active collection) read(ctx context.Context, a *Archive, h uint64, load fu
 		raw, err = load(request, h)
 		expired := errors.Is(request.Err(), context.DeadlineExceeded)
 		cancel()
-		if expired && ctx.Err() == nil && !active.First.IsZero() {
+		if expired && ctx.Err() == nil && (err == nil || errors.Is(err, context.DeadlineExceeded)) {
 			return nil, nil
 		}
 	}
@@ -224,6 +244,8 @@ func (b *batchStream) seal() error {
 	if err != nil {
 		return err
 	}
+	b.sealedRaw += b.segment.raw.Len()
+	b.sealedEncoded += len(stream) - len(b.stream) - segmentHeaderSize
 	b.stream = stream
 	b.segment = segmentEncoder{}
 	return nil
@@ -237,7 +259,32 @@ func (b *batchStream) append(raw []byte, compress bool) (bool, error) {
 	b.records = append(b.records, raw)
 	const maxTailWaste = BlobCapacity / 8
 	nextBoundary := (len(b.stream)/BlobCapacity + 1) * BlobCapacity
-	if len(b.stream)+segmentHeaderSize+b.segment.raw.Len() < nextBoundary-maxTailWaste {
+	estimate := b.segment.raw.Len()
+	if compress {
+		// The single-threaded streaming encoder emits complete Zstd blocks.
+		// The signed NORMAL history cold-start sample compresses to about half.
+		const blockBytes = 128 << 10
+		const frameOverhead = 7    // last block header and content checksum
+		const frameHeaderBytes = 6 // streaming magic, descriptor and window byte
+		pending := estimate % blockBytes
+		emitted := b.segment.compressed.Len()
+		ratioRaw, ratioEncoded := b.sealedRaw, b.sealedEncoded
+		if emitted == 0 {
+			pending = estimate
+		} else {
+			ratioRaw += estimate - pending
+			ratioEncoded += emitted
+		}
+		if ratioRaw == 0 {
+			ratioRaw, ratioEncoded = 2, 1
+		}
+		overhead := frameOverhead
+		if emitted == 0 {
+			overhead += frameHeaderBytes
+		}
+		estimate = min(estimate, emitted+int(int64(pending)*int64(ratioEncoded)/int64(ratioRaw))+overhead)
+	}
+	if len(b.stream)+segmentHeaderSize+estimate < nextBoundary-maxTailWaste {
 		return false, nil
 	}
 	if err := b.seal(); err != nil {

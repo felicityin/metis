@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"math"
 	"math/big"
 	"path/filepath"
 	"time"
@@ -21,8 +22,9 @@ import (
 type Queue struct{ db *pebble.DB }
 
 type Due struct {
-	Nonce uint64
-	At    uint64
+	Failures uint8
+	Nonce    uint64
+	At       uint64
 	// TransactionNonce remains set until authoritative inclusion is reconciled.
 	TransactionNonce *uint64
 }
@@ -115,11 +117,16 @@ func (q *Queue) Ready(domain common.Hash, now time.Time, limit uint64) ([]Due, e
 			break
 		}
 		d := Due{Nonce: binary.BigEndian.Uint64(k[len(prefix)+8:]), At: at}
-		if len(iter.Value()) != 0 {
-			if len(iter.Value()) != 8 {
+		value := iter.Value()
+		if len(value) == 1 || len(value) == 9 {
+			d.Failures = value[0]
+			value = value[1:]
+		}
+		if len(value) > 0 {
+			if len(value) != 8 {
 				return nil, errors.New("invalid in-flight nonce")
 			}
-			n := binary.BigEndian.Uint64(iter.Value())
+			n := binary.BigEndian.Uint64(value)
 			d.TransactionNonce = &n
 		}
 		rows = append(rows, d)
@@ -173,6 +180,31 @@ type Settlement struct {
 // Update removes only the serviced due row. Included no-ops and reverts can
 // have actual network costs while their message remains scheduled for retry.
 func (q *Queue) Update(domain common.Hash, old Due, at *time.Time, txNonce *uint64, settled *Settlement) error {
+	return q.update(domain, old, at, txNonce, settled, 0)
+}
+
+// NextFailureCount saturates the persistent one-byte retry count.
+func NextFailureCount(count uint8) uint8 {
+	return min(count, math.MaxUint8-1) + 1
+}
+
+func (q *Queue) Retry(domain common.Hash, old Due, at time.Time) error {
+	// A submission may already have replaced this row with an in-flight reservation.
+	value, closer, err := q.db.Get(dueKey(domain, old))
+	if errors.Is(err, pebble.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if len(value) == 8 || len(value) == 9 {
+		nonce := binary.BigEndian.Uint64(value[len(value)-8:])
+		old.TransactionNonce = &nonce
+	}
+	_ = closer.Close()
+	return q.update(domain, old, &at, old.TransactionNonce, nil, NextFailureCount(old.Failures))
+}
+func (q *Queue) update(domain common.Hash, old Due, at *time.Time, txNonce *uint64, settled *Settlement, failures uint8) error {
 	b := q.db.NewBatch()
 	defer func() { _ = b.Close() }()
 	if err := b.Delete(dueKey(domain, old), nil); err != nil {
@@ -190,9 +222,9 @@ func (q *Queue) Update(domain common.Hash, old Due, at *time.Time, txNonce *uint
 	}
 	if at != nil {
 		d := Due{Nonce: old.Nonce, At: millis(*at)}
-		var encoded []byte
+		encoded := []byte{failures}
 		if txNonce != nil {
-			encoded = binary.BigEndian.AppendUint64(nil, *txNonce)
+			encoded = binary.BigEndian.AppendUint64(encoded, *txNonce)
 		}
 		if err := b.Set(dueKey(domain, d), encoded, nil); err != nil {
 			return err
@@ -219,6 +251,20 @@ type Reservation struct {
 }
 
 func (q *Queue) Reserve(items []Reservation, next time.Time, nonce uint64) error {
+	var failures uint8
+	for _, item := range items {
+		failures = max(failures, item.Due.Failures)
+	}
+	return q.writeReservation(items, next, nonce, failures)
+}
+func (q *Queue) RetryBatch(nonce uint64, next time.Time) error {
+	items, err := q.ReservedBatch(nonce)
+	if err != nil || len(items) == 0 {
+		return err
+	}
+	return q.writeReservation(items, next, nonce, NextFailureCount(items[0].Due.Failures))
+}
+func (q *Queue) writeReservation(items []Reservation, next time.Time, nonce uint64, failures uint8) error {
 	b := q.db.NewBatch()
 	defer func() { _ = b.Close() }()
 	for i, entry := range items {
@@ -226,10 +272,11 @@ func (q *Queue) Reserve(items []Reservation, next time.Time, nonce uint64) error
 		if err := b.Delete(dueKey(domain, item), nil); err != nil {
 			return err
 		}
+		item.Failures = failures
 		item.At = millis(next)
 		item.TransactionNonce = &nonce
 		items[i].Due = item
-		if err := b.Set(dueKey(domain, item), binary.BigEndian.AppendUint64(nil, nonce), nil); err != nil {
+		if err := b.Set(dueKey(domain, item), binary.BigEndian.AppendUint64([]byte{failures}, nonce), nil); err != nil {
 			return err
 		}
 	}

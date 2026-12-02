@@ -236,3 +236,63 @@ fn accepted_fulu_range_matches_native_blob_and_solidity_record() -> anyhow::Resu
     assert_eq!(values.accepted_id(), hash("acceptedID")?);
     Ok(())
 }
+
+#[test]
+fn deferred_profiles_bind_five_signed_records() -> anyhow::Result<()> {
+    use alloy_primitives::B256;
+    use alloy_sol_types::SolValue;
+    use metis_da_blob::manifest::{BatchManifest, ReplayAccumulator};
+    use metis_protocol::{BlockIDDomain, Hash};
+    use serde_json::Value;
+
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../spec/testvectors");
+    let archive = std::process::Command::new("gzip")
+        .arg("-dc")
+        .arg(dir.join("requests/TestDeferredHubUpgrades.json.gz"))
+        .output()?;
+    anyhow::ensure!(
+        archive.status.success(),
+        "could not read signed upgrade history"
+    );
+    let history: Value = serde_json::from_slice(&archive.stdout)?;
+    let fixture: Value =
+        serde_json::from_slice(&std::fs::read(dir.join("da/deferred-profiles.json"))?)?;
+    let profile: Value = serde_json::from_str(include_str!("../../../genesis/profile.json"))?;
+    let domain = BlockIDDomain(Hash(
+        profile["BlockIDDomain"]
+            .as_str()
+            .unwrap()
+            .parse::<B256>()?
+            .0,
+    ));
+    let mut parent: B256 = history["Genesis"]["GenesisBlockID"]
+        .as_str()
+        .unwrap()
+        .parse()?;
+    let ranges = fixture["Ranges"].as_array().unwrap();
+    assert_eq!(ranges.len(), 3);
+    for (range, (first, last)) in ranges.iter().zip([(1, 1), (2, 2), (3, 5)]) {
+        let manifest =
+            BatchManifest::abi_decode_validate(&hex::decode(range["Manifest"].as_str().unwrap())?)?;
+        assert_eq!(
+            (
+                manifest.startHeight,
+                manifest.endHeight,
+                manifest.parentBlockId
+            ),
+            (first, last, parent)
+        );
+        let mut replay = ReplayAccumulator::new(&manifest, domain)?;
+        for h in first..=last {
+            let record = hex::decode(
+                history["Steps"][(h - 1) as usize]["Record"]
+                    .as_str()
+                    .unwrap(),
+            )?;
+            replay.push(&record)?;
+        }
+        assert_eq!(replay.finish()?, manifest.replayCommitment);
+        parent = manifest.lastBlockId;
+    }
+    Ok(())
+}

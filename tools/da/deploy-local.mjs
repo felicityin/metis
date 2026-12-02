@@ -1,9 +1,11 @@
 // Deploy the publication route on the isolated, funded Fulu development chain.
 import { bridgeSourceDomain } from "@metisl2/sdk/bridge";
 import { parseProtocolJSON, stringifyProtocolJSON } from "./protocol-json.mjs";
+import { verifySettlementLayout } from "./accepted-layout.mjs";
 import { beaconPreset } from "../l1/preset.mjs";
 import assert from "node:assert/strict";
 import { readFileSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
 import { join } from "node:path";
 import {
   bytesToHex,
@@ -23,7 +25,13 @@ import { mnemonicToAccount } from "viem/accounts";
 const [work, manifestPath = join(work, "source/manifest.json")] = process.argv.slice(2);
 const json = (p) => JSON.parse(readFileSync(p));
 const { bn1, el0, el1 } = json(join(work, "sources.json"));
-const profile = json("genesis/profile.json");
+const sourceProfiles = JSON.parse(
+  execFileSync(
+    "go",
+    ["run", "./cmd/metis-node", "genesis", "source-profiles", "--network", join(work, "source")],
+    { encoding: "utf8" },
+  ),
+);
 const manifest = parseProtocolJSON(readFileSync(manifestPath));
 const network = manifest.Instance;
 const commitments = json(join(work, "source", "commitments.json"));
@@ -52,6 +60,7 @@ const wallet = createWalletClient({ account, chain, transport: http(el0) });
 const artifact = (name) => json("contracts/out/" + name + ".sol/" + name + ".json");
 const settlement = artifact("L1Settlement"),
   proxy = artifact("TransparentUpgradeableProxy");
+verifySettlementLayout(settlement.storageLayout);
 const genesisHash = (await reader.getBlock({ blockNumber: 0n })).hash;
 const bridge = manifest.GenericBridge;
 const domain = (instance) =>
@@ -116,7 +125,7 @@ const instance = keccak256(
 const data = encodeFunctionData({
   abi: settlement.abi,
   functionName: "initialize",
-  args: [account.address, network, instance, settlementProfile, profile.ProtocolProfileID, anchor],
+  args: [account.address, network, instance, settlementProfile, sourceProfiles, anchor],
 });
 const { contractAddress: address, blockNumber } = await mined(
   await wallet.deployContract({

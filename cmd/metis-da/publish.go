@@ -9,16 +9,17 @@ import (
 	"fmt"
 	"io"
 	"math/big"
+	"net"
 	"net/http"
-	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	ethereum "github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/accounts/abi"
-	"github.com/ethereum/go-ethereum/accounts/abi/bind/v2"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/txpool/blobpool"
 	"github.com/ethereum/go-ethereum/core/types"
@@ -39,6 +40,11 @@ var errNotAvailable = errors.New("requested object is unavailable")
 
 var errObjectTooLarge = errors.New("read exceeds object limit")
 
+func temporarilyUnavailable(err error) bool {
+	var n *net.OpError
+	return errors.Is(err, errNotAvailable) || errors.As(err, &n) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) || errors.Is(err, syscall.ECONNRESET)
+}
+
 func get(ctx context.Context, url string, maxBytes int) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
 	if err != nil {
@@ -49,7 +55,7 @@ func get(ctx context.Context, url string, maxBytes int) ([]byte, error) {
 		return nil, err
 	}
 	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode == http.StatusNotFound {
+	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable || resp.StatusCode == http.StatusBadGateway || resp.StatusCode == http.StatusGatewayTimeout {
 		return nil, errNotAvailable
 	}
 	if resp.StatusCode != http.StatusOK {
@@ -139,42 +145,59 @@ const (
 	included
 )
 
-func pending(ctx context.Context, store ethdb.KeyValueReader, task []byte, client *ethclient.Client, sender common.Address, id common.Hash, index uint32, observation *publicationObservation) (*types.Transaction, publicationState, error) {
+func pending(ctx context.Context, store ethdb.KeyValueReader, task []byte, client *ethclient.Client, sender, to common.Address, id common.Hash, index uint32, observation *publicationObservation) (*types.Transaction, publicationState, error) {
 	found, err := store.Has(task)
-	if err != nil || !found {
-		return nil, newPublication, err
-	}
-	raw, err := store.Get(task)
 	if err != nil {
 		return nil, newPublication, err
 	}
-	tx := new(types.Transaction)
-	if err = tx.UnmarshalBinary(raw); err != nil {
-		return nil, newPublication, err
-	}
-	receipt, err := client.TransactionReceipt(ctx, tx.Hash())
-	if err == nil {
-		if receipt.Status == types.ReceiptStatusSuccessful {
-			ok, err := registeredReceipt(ctx, client, receipt, tx, id, index)
-			if err != nil {
-				return nil, newPublication, err
-			}
-			if ok {
-				observation.reconcile(receipt)
-				return tx, included, nil
-			}
+	if !found {
+		if len(observation.BlobHashes) == 0 {
+			return nil, newPublication, nil
 		}
-		observation.reconcile(nil)
-		return tx, nonceConsumed, nil
+		receipt, winner, err := (frozenPosition{to, id, index, observation.BlobHashes}).findRegistration(ctx, client, nil)
+		if err != nil {
+			return nil, newPublication, err
+		}
+		observation.reconcile(receipt)
+		if receipt != nil {
+			return winner, included, nil
+		}
+		return nil, newPublication, nil
 	}
-	if !errors.Is(err, ethereum.NotFound) {
-		return nil, newPublication, err
-	}
-	nonce, err := client.NonceAt(ctx, sender, nil)
+	tx, err := signedPublication(store, task)
 	if err != nil {
 		return nil, newPublication, err
 	}
-	observation.reconcile(nil)
+	return reconcilePublication(ctx, store, client, sender, id, index, observation, tx)
+}
+
+func reconcilePublication(ctx context.Context, store ethdb.KeyValueReader, client *ethclient.Client, sender common.Address, id common.Hash, index uint32, observation *publicationObservation, tx *types.Transaction) (*types.Transaction, publicationState, error) {
+	winner, receipt, err := signedRegistration(ctx, store, client, tx, id, index, observation.SignedVersions)
+	if err != nil {
+		return nil, newPublication, err
+	}
+	if receipt != nil {
+		observation.reconcile(receipt)
+		return winner, included, nil
+	}
+	// Use the same chain state to decide whether both the nonce is consumed
+	// and its intended position is missing, including across a head rollback.
+	head, err := client.HeaderByNumber(ctx, nil)
+	if err != nil {
+		return nil, newPublication, err
+	}
+	receipt, actual, err := (frozenPosition{*tx.To(), id, index, tx.BlobHashes()}).findRegistration(ctx, client, head)
+	if err != nil {
+		return nil, newPublication, err
+	}
+	observation.reconcile(receipt)
+	if receipt != nil {
+		return actual, included, nil
+	}
+	nonce, err := client.NonceAtHash(ctx, sender, head.Hash())
+	if err != nil {
+		return nil, newPublication, err
+	}
 	if nonce > tx.Nonce() {
 		return tx, nonceConsumed, nil
 	}
@@ -255,27 +278,29 @@ func publish(parent context.Context, batchID, url, endpoint, target, keyfile, jo
 		return err
 	}
 	defer func() { _ = store.Close() }()
-	task := []byte(fmt.Sprintf("%s/%d", id, index))
+	task := fmt.Appendf(nil, "%s/%d", id, index)
 	observation := publicationObservation{BatchID: id, Index: index, Publisher: sender}
 	if err := observation.load(store); err != nil {
 		return err
 	}
-	tx, state, err := pending(ctx, store, task, client, sender, id, index, &observation)
+	tx, state, err := pending(ctx, store, task, client, sender, to, id, index, &observation)
 	if err != nil {
 		return err
 	}
-	if state != newPublication {
+	if state == included {
+		return observation.reportIncluded(store)
+	}
+	if !observation.LastCheckedAt.IsZero() {
 		if err = observation.save(store); err != nil {
 			return err
 		}
 	}
-	if state == included {
-		_, err = fmt.Fprintln(os.Stdout, tx.Hash())
-		return err
-	}
 	next, err := prepareTransaction(ctx, client, key, chain, to, url, id, index, tx, state, &observation)
 	if err != nil {
 		return err
+	}
+	if observation.Included != nil {
+		return observation.reportIncluded(store)
 	}
 	if tx == nil || tx.Hash() != next.Hash() {
 		if err = saveTransaction(store, task, next, &observation); err != nil {
@@ -304,23 +329,26 @@ func submit(ctx context.Context, client *ethclient.Client, tx *types.Transaction
 			return err
 		}
 	}
-	receipt, err := bind.WaitMined(ctx, client, tx.Hash())
-	if err != nil {
-		return err
+	// A different signed version at the same nonce may win after this broadcast.
+	tick := time.NewTicker(time.Second)
+	defer tick.Stop()
+	for {
+		_, state, err := reconcilePublication(ctx, store, client, observation.Publisher, id, index, observation, tx)
+		if err != nil {
+			return err
+		}
+		switch state {
+		case included:
+			return observation.reportIncluded(store)
+		case nonceConsumed:
+			return errors.New("nonce consumed without registering the requested publication")
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-tick.C:
+		}
 	}
-	ok, err := registeredReceipt(ctx, client, receipt, tx, id, index)
-	if err != nil {
-		return err
-	}
-	if receipt.Status != types.ReceiptStatusSuccessful || !ok {
-		return errors.New("transaction did not register the requested publication")
-	}
-	observation.reconcile(receipt)
-	if err = observation.save(store); err != nil {
-		return err
-	}
-	_, err = fmt.Fprintln(os.Stdout, tx.Hash())
-	return err
 }
 
 func saveTransaction(store ethdb.KeyValueStore, task []byte, tx *types.Transaction, observation *publicationObservation) error {
@@ -330,6 +358,33 @@ func saveTransaction(store ethdb.KeyValueStore, task []byte, tx *types.Transacti
 	}
 	batch := store.NewBatch()
 	defer batch.Close()
+	// The task holds the newest sidecar. Move it to its hash key only when
+	// a replacement supersedes it, keeping one durable copy per signed version.
+	exists, err := store.Has(task)
+	if err != nil {
+		return err
+	}
+	if exists {
+		previous, err := store.Get(task)
+		if err != nil {
+			return err
+		}
+		var old types.Transaction
+		if err = old.UnmarshalBinary(previous); err != nil {
+			return err
+		}
+		if old.Hash() != tx.Hash() {
+			if err = batch.Put(old.Hash().Bytes(), previous); err != nil {
+				return err
+			}
+		}
+		if len(observation.SignedVersions) == 0 {
+			observation.SignedVersions = append(observation.SignedVersions, old.Hash())
+		}
+	}
+	if !slices.Contains(observation.SignedVersions, tx.Hash()) {
+		observation.SignedVersions = append(observation.SignedVersions, tx.Hash())
+	}
 	if err = observation.put(batch); err != nil {
 		return err
 	}
@@ -350,13 +405,20 @@ var registryABI = sync.OnceValues(func() (abi.ABI, error) {
 	return abi.JSON(bytes.NewReader(artifact.ABI))
 })
 
-func registeredReceipt(ctx context.Context, client *ethclient.Client, receipt *types.Receipt, tx *types.Transaction, id common.Hash, index uint32) (bool, error) {
+type frozenPosition struct {
+	registry common.Address
+	batch    common.Hash
+	index    uint32
+	hashes   []common.Hash
+}
+
+func (p frozenPosition) registeredReceipt(ctx context.Context, client *ethclient.Client, receipt *types.Receipt) (bool, error) {
 	contract, err := registryABI()
 	if err != nil {
 		return false, err
 	}
 	event := contract.Events["DAPublished"]
-	data, err := event.Inputs.NonIndexed().Pack(index, tx.BlobHashes())
+	data, err := event.Inputs.NonIndexed().Pack(p.index, p.hashes)
 	if err != nil {
 		return false, err
 	}
@@ -364,19 +426,19 @@ func registeredReceipt(ctx context.Context, client *ethclient.Client, receipt *t
 	if err != nil {
 		return false, err
 	}
-	instance, err := client.CallContractAtHash(ctx, ethereum.CallMsg{To: tx.To(), Data: query}, receipt.BlockHash)
+	instance, err := client.CallContractAtHash(ctx, ethereum.CallMsg{To: &p.registry, Data: query}, receipt.BlockHash)
 	if err != nil {
 		return false, err
 	}
 	if len(instance) != common.HashLength {
 		return false, nil
 	}
-	pub, err := publicationID(event, common.BytesToHash(instance), id, index, tx.BlobHashes())
+	pub, err := publicationID(event, common.BytesToHash(instance), p.batch, p.index, p.hashes)
 	if err != nil {
 		return false, err
 	}
 	for _, log := range receipt.Logs {
-		if log.Address == *tx.To() && len(log.Topics) == 3 && log.Topics[0] == event.ID && log.Topics[1] == id && log.Topics[2] == pub && bytes.Equal(log.Data, data) {
+		if log.Address == p.registry && len(log.Topics) == 3 && log.Topics[0] == event.ID && log.Topics[1] == p.batch && log.Topics[2] == pub && bytes.Equal(log.Data, data) {
 			return true, nil
 		}
 	}
@@ -404,16 +466,19 @@ func prepareTransaction(ctx context.Context, client *ethclient.Client, key *ecds
 	if url == "" {
 		return nil, errors.New("new publication requires a Prepared URL")
 	}
-	code, err := client.CodeAt(ctx, to, nil)
-	if err != nil {
-		return nil, err
-	}
-	if len(code) == 0 {
-		return nil, errors.New("settlement deployment unavailable")
-	}
 	sidecar, data, err := readPublication(ctx, url, id, index, observation)
 	if err != nil {
 		return nil, err
+	}
+	position := frozenPosition{to, id, index, sidecar.BlobHashes()}
+	receipt, winner, err := position.findRegistration(ctx, client, nil)
+	if err != nil {
+		return nil, err
+	}
+	observation.BlobHashes = position.hashes
+	observation.reconcile(receipt)
+	if winner != nil {
+		return winner, nil
 	}
 	return signPublication(ctx, client, key, to, data, sidecar, chain, nil)
 }
@@ -426,4 +491,150 @@ func publicationID(event abi.Event, instance, id common.Hash, index uint32, hash
 		return common.Hash{}, err
 	}
 	return crypto.Keccak256Hash(raw), nil
+}
+
+func signedPublication(store ethdb.KeyValueReader, key []byte) (*types.Transaction, error) {
+	raw, err := store.Get(key)
+	if err != nil {
+		return nil, err
+	}
+	tx := new(types.Transaction)
+	if err = tx.UnmarshalBinary(raw); err != nil {
+		return nil, err
+	}
+	return tx, nil
+}
+
+func canonicalReceipt(ctx context.Context, client *ethclient.Client, hash common.Hash) (*types.Receipt, error) {
+	receipt, err := client.TransactionReceipt(ctx, hash)
+	if errors.Is(err, ethereum.NotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if receipt.Status != types.ReceiptStatusSuccessful {
+		return nil, nil
+	}
+	header, err := client.HeaderByNumber(ctx, receipt.BlockNumber)
+	if err != nil {
+		return nil, err
+	}
+	if header.Hash() != receipt.BlockHash {
+		return nil, nil
+	}
+	return receipt, nil
+}
+func (p frozenPosition) findRegistration(ctx context.Context, client *ethclient.Client, head *types.Header) (*types.Receipt, *types.Transaction, error) {
+	// A different authorized publisher (or an older local journal) can
+	// already have registered this exact frozen position.
+	contract, err := registryABI()
+	if err != nil {
+		return nil, nil, err
+	}
+	event := contract.Events["DAPublished"]
+	pub, number, registered, err := p.publicationAtHead(ctx, client, contract, head)
+	if err != nil || !registered {
+		return nil, nil, err
+	}
+	data, err := event.Inputs.NonIndexed().Pack(p.index, p.hashes)
+	if err != nil {
+		return nil, nil, err
+	}
+	logs, err := client.FilterLogs(ctx, ethereum.FilterQuery{Addresses: []common.Address{p.registry}, ToBlock: number, Topics: [][]common.Hash{{event.ID}, {p.batch}, {pub}}})
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, entry := range logs {
+		if entry.Removed || !bytes.Equal(entry.Data, data) {
+			continue
+		}
+		receipt, err := canonicalReceipt(ctx, client, entry.TxHash)
+		if err != nil {
+			return nil, nil, err
+		}
+		if receipt == nil || receipt.BlockHash != entry.BlockHash {
+			continue
+		}
+		ok, err := p.registeredReceipt(ctx, client, receipt)
+		if err != nil {
+			return nil, nil, err
+		}
+		if ok {
+			actual, _, err := client.TransactionByHash(ctx, entry.TxHash)
+			return receipt, actual, err
+		}
+	}
+	return nil, nil, errors.New("registered publication has no canonical carrier receipt")
+}
+
+func signedRegistration(ctx context.Context, store ethdb.KeyValueReader, client *ethclient.Client, tx *types.Transaction, id common.Hash, index uint32, versions []common.Hash) (*types.Transaction, *types.Receipt, error) {
+	if len(versions) == 0 {
+		versions = []common.Hash{tx.Hash()}
+	}
+	for _, hash := range slices.Backward(versions) {
+		receipt, err := canonicalReceipt(ctx, client, hash)
+		if err != nil {
+			return nil, nil, err
+		}
+		if receipt == nil {
+			continue
+		}
+		ok, err := (frozenPosition{*tx.To(), id, index, tx.BlobHashes()}).registeredReceipt(ctx, client, receipt)
+		if err != nil {
+			return nil, nil, err
+		}
+		if !ok {
+			continue
+		}
+		version := tx
+		if hash != tx.Hash() {
+			version, err = signedPublication(store, hash.Bytes())
+			if err != nil {
+				return nil, nil, err
+			}
+		}
+		return version, receipt, nil
+	}
+	return nil, nil, nil
+}
+
+func (p frozenPosition) publicationAtHead(ctx context.Context, client *ethclient.Client, contract abi.ABI, head *types.Header) (common.Hash, *big.Int, bool, error) {
+	// Bound the normal missing-position case to current state reads. Search for
+	// carrier logs only when the registry confirms this exact publication exists.
+	if head == nil {
+		var err error
+		head, err = client.HeaderByNumber(ctx, nil)
+		if err != nil {
+			return common.Hash{}, nil, false, err
+		}
+	}
+	query, err := contract.Pack("settlementInstance")
+	if err != nil {
+		return common.Hash{}, nil, false, err
+	}
+	instance, err := client.CallContractAtHash(ctx, ethereum.CallMsg{To: &p.registry, Data: query}, head.Hash())
+	if err != nil {
+		return common.Hash{}, nil, false, err
+	}
+	if len(instance) != common.HashLength {
+		return common.Hash{}, nil, false, errors.New("invalid settlement instance")
+	}
+	pub, err := publicationID(contract.Events["DAPublished"], common.BytesToHash(instance), p.batch, p.index, p.hashes)
+	if err != nil {
+		return common.Hash{}, nil, false, err
+	}
+	query, err = contract.Pack("publications", pub)
+	if err != nil {
+		return common.Hash{}, nil, false, err
+	}
+	raw, err := client.CallContractAtHash(ctx, ethereum.CallMsg{To: &p.registry, Data: query}, head.Hash())
+	if err != nil {
+		return common.Hash{}, nil, false, err
+	}
+	values, err := contract.Unpack("publications", raw)
+	if err != nil {
+		return common.Hash{}, nil, false, err
+	}
+	return pub, head.Number, values[0].(bool), nil
 }

@@ -131,22 +131,31 @@ func (m *Manager) AccountExposure() (PendingExposure, error) {
 	if err != nil {
 		return out, err
 	}
+	err = m.eachPending(next, func(_ uint64, r Record) {
+		risk := r.PendingExposure()
+		out.UnboundedDA = out.UnboundedDA || risk.UnboundedDA
+		out.UnknownSignatures += risk.UnknownSignatures
+		out.MaxSignedFieldsWei.Add(out.MaxSignedFieldsWei, risk.MaxSignedFieldsWei)
+		out.OperatingTotalWei.Add(out.OperatingTotalWei, risk.OperatingTotalWei)
+	})
+	return out, err
+}
+
+func (m *Manager) eachPending(next uint64, visit func(uint64, Record)) error {
 	it, err := m.db.NewIter(&pebble.IterOptions{LowerBound: nonceKey(next), UpperBound: []byte("nonce0")})
 	if err != nil {
-		return out, err
+		return err
 	}
 	defer func() { _ = it.Close() }()
 	for it.First(); it.Valid(); it.Next() {
 		nonce := binary.BigEndian.Uint64(it.Key()[len(nonceRecordPrefix):])
 		r, err := decodeRecord(nonce, it.Value())
 		if err != nil {
-			return out, err
+			return err
 		}
-		risk := r.PendingExposure()
-		out.UnboundedDA = out.UnboundedDA || risk.UnboundedDA
-		out.UnknownSignatures += risk.UnknownSignatures
-		out.MaxSignedFieldsWei.Add(out.MaxSignedFieldsWei, risk.MaxSignedFieldsWei)
-		out.OperatingTotalWei.Add(out.OperatingTotalWei, risk.OperatingTotalWei)
+		if r.Included == nil {
+			visit(nonce, r)
+		}
 	}
-	return out, it.Error()
+	return it.Error()
 }

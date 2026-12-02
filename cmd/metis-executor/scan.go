@@ -60,7 +60,7 @@ type scanRound struct {
 
 func (w *worker) scan(ctx context.Context, m *txmanager.Manager, view txmanager.View, nonce uint64, frozen error, replace bool, now time.Time) error {
 	cfg := w.cfg.Indexed
-	if cfg.ScanLimit == 0 || cfg.RetrySeconds == 0 || cfg.Directory == "" || cfg.Queue == "" {
+	if cfg.ScanLimit == 0 || w.cfg.MaxRetrySeconds < cfg.RetrySeconds || cfg.RetrySeconds == 0 || cfg.Directory == "" || cfg.Queue == "" {
 		return errors.New("invalid index or scheduling bounds")
 	}
 	x, err := indexer.Open(cfg.Directory)
@@ -101,11 +101,27 @@ func (w *worker) scan(ctx context.Context, m *txmanager.Manager, view txmanager.
 }
 
 func (round *scanRound) schedule(ctx context.Context, jobs []candidate) error {
-	if sent, err := round.tryBatch(ctx, jobs); err != nil || sent {
+	if sent, err := round.tryBatch(ctx, jobs); sent || (err != nil && !retryableIO(err)) {
 		return err
 	}
+	return round.scheduleSingles(ctx, jobs, round.process)
+}
+
+func (round *scanRound) scheduleSingles(ctx context.Context, jobs []candidate, process func(context.Context, candidate) (bool, error)) error {
 	for _, job := range jobs {
-		sent, err := round.process(ctx, job)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		sent, err := process(ctx, job)
+		if retryableIO(err) && !errors.Is(ctx.Err(), context.Canceled) {
+			if e := round.retryIO(job); e != nil {
+				return e
+			}
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			continue
+		}
 		if err != nil {
 			return err
 		}
@@ -113,7 +129,7 @@ func (round *scanRound) schedule(ctx context.Context, jobs []candidate) error {
 			break
 		}
 	}
-	return nil
+	return ctx.Err()
 }
 
 func (round *scanRound) resolveOrigin(ctx context.Context) error {
@@ -313,6 +329,9 @@ func (round *scanRound) rootAuthority(ctx context.Context, root bridge.RootIdent
 			_, opening, err = x.HistoricalEthereumOpening(ctx, round.source, round.image, number, domain, epoch)
 		}
 		if err != nil {
+			if retryableIO(err) {
+				return originProof{}, err
+			}
 			return originProof{}, fmt.Errorf("%w: historical root evidence: %w", errWaiting, err)
 		}
 		proof.OriginIdentity = id
@@ -431,7 +450,7 @@ func (round *scanRound) process(ctx context.Context, job candidate) (bool, error
 	}
 
 	data, err := round.calldata(ctx, job, [][]byte{raw}, []common.Hash{commit.Leaf})
-	if errors.Is(err, errWaiting) {
+	if errors.Is(err, errWaiting) && !retryableIO(err) {
 		fmt.Fprintf(os.Stderr, "source nonce=%d: %v\n", item.Nonce, err)
 		return false, q.Update(domain, item, &retry, item.TransactionNonce, nil)
 	}
@@ -449,7 +468,7 @@ func (round *scanRound) process(ctx context.Context, job candidate) (bool, error
 }
 
 func (round *scanRound) submitMessage(ctx context.Context, item scheduler.Due, source bridge.SourceDomain, domain common.Hash, env bridge.Envelope, commit bridge.Commitments, p scheduler.Permission, tx *types.Transaction) (bool, error) {
-	w, view, q, retry, nonce, m, replace, now := round.worker, round.view, round.queue, round.retry, round.nonce, round.manager, round.replace, round.now
+	w, view, q, retry, nonce := round.worker, round.view, round.queue, round.retry, round.nonce
 	msg, err := scheduler.Decode(w.method, source, w.cfg.Dispatcher, scheduler.Prepared{To: w.cfg.Dispatcher, Data: tx.Data()}, env.SourceFee.ServiceGasUnits)
 	if err != nil || msg.ID != commit.MessageID {
 		return false, errors.New("constructed transaction does not execute the indexed message")
@@ -457,7 +476,7 @@ func (round *scanRound) submitMessage(ctx context.Context, item scheduler.Due, s
 	w.indexedMessages, w.indexedData = []scheduler.Message{msg}, tx.Data()
 	intent := txmanager.Intent{Purpose: purpose, Profile: w.cfg.ProtocolProfile, Authorization: p.Authorization, Messages: []common.Hash{msg.ID}}
 	if err = w.authorize(ctx, view, intent, tx); err != nil {
-		if !errors.Is(err, errWaiting) {
+		if !errors.Is(err, errWaiting) || retryableIO(err) {
 			return false, err
 		}
 		if err = q.Update(domain, item, &retry, item.TransactionNonce, nil); err != nil {
@@ -465,14 +484,8 @@ func (round *scanRound) submitMessage(ctx context.Context, item scheduler.Due, s
 		}
 		return false, nil
 	}
-	revisit := now
-	if item.TransactionNonce != nil {
-		revisit = retry
-	}
-	if err = q.Update(domain, item, &revisit, &nonce, nil); err != nil {
-		return false, err
-	}
-	hash, err := m.Submit(ctx, view, intent, tx, replace)
+	marks := []scheduler.Reservation{{Domain: domain, Due: item}}
+	hash, err := round.submitReserved(ctx, marks, intent, tx)
 	if err != nil && !errors.Is(err, errWaiting) {
 		return false, err
 	}
@@ -482,23 +495,23 @@ func (round *scanRound) submitMessage(ctx context.Context, item scheduler.Due, s
 	if err != nil {
 		return false, fmt.Errorf("reserved execution awaits a fresh check: %w", err)
 	}
-	return true, nil
+	return hash != (common.Hash{}), nil
 }
 
 func (round *scanRound) reconcileDue(ctx context.Context, jobs []candidate) ([]candidate, error) {
 	pending := jobs[:0]
 	for _, job := range jobs {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if job.item.TransactionNonce != nil {
-			domain := job.root.SourceDomain
-			raw, err := round.index.Envelope(domain, job.item.Nonce)
-			if err != nil {
-				return nil, err
+			done, err := round.reconcileReserved(ctx, &job)
+			if retryableIO(err) && !errors.Is(ctx.Err(), context.Canceled) {
+				if e := round.retryIO(job); e != nil {
+					return nil, e
+				}
+				continue
 			}
-			env, commit, err := bridge.DecodeAppended(job.source, raw)
-			if err != nil {
-				return nil, err
-			}
-			done, err := round.reconcileMessage(ctx, &job.item, domain, env, commit)
 			if err != nil {
 				return nil, err
 			}
@@ -508,5 +521,18 @@ func (round *scanRound) reconcileDue(ctx context.Context, jobs []candidate) ([]c
 		}
 		pending = append(pending, job)
 	}
-	return pending, nil
+	return pending, ctx.Err()
+}
+
+func (round *scanRound) reconcileReserved(ctx context.Context, job *candidate) (bool, error) {
+	domain := job.root.SourceDomain
+	raw, err := round.index.Envelope(domain, job.item.Nonce)
+	if err != nil {
+		return false, err
+	}
+	env, commit, err := bridge.DecodeAppended(job.source, raw)
+	if err != nil {
+		return false, err
+	}
+	return round.reconcileMessage(ctx, &job.item, domain, env, commit)
 }

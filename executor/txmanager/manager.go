@@ -69,7 +69,7 @@ type Backend interface {
 
 // Authorize rechecks active operator rights, destination/selector, frozen
 // message membership, limits and balance before each signature and broadcast.
-type Authorize func(context.Context, View, Intent, *types.Transaction) (*DAQuote, error)
+type Authorize func(context.Context, View, Intent, *types.Transaction) (*SpendingApproval, error)
 
 type Version struct {
 	SigningAttempts   uint64 `json:",omitempty"`
@@ -86,11 +86,11 @@ type Version struct {
 }
 
 type Inclusion struct {
-	ActualDAWei, DAOverReserveWei *big.Int `json:",omitempty"`
-	Authorization                 common.Hash
-	Hash, Block                   common.Hash
-	Height, Status, GasUsed       uint64
-	ExecutionFee                  *big.Int
+	ActualDAWei, DAOverReserveWei      *big.Int `json:",omitempty"`
+	Authorization                      common.Hash
+	Hash, Block                        common.Hash
+	Height, Status, GasUsed, BlockTime uint64
+	ExecutionFee                       *big.Int
 }
 
 type Record struct {
@@ -187,23 +187,35 @@ func (m *Manager) save(n uint64, r Record, next *uint64) error {
 		return err
 	}
 	if next != nil {
-		if r.Included != nil && r.Included.DAOverReserveWei != nil && r.Included.DAOverReserveWei.Sign() > 0 {
-			i := r.Included
-			if err = b.Set(binary.BigEndian.AppendUint64(overageKey(i.Authorization), n), i.Hash[:], nil); err != nil {
+		if *next == n {
+			if err = m.rollbackSpend(b, n); err != nil {
 				return err
 			}
-		} else if *next == n {
-			for _, v := range r.Versions {
-				if err = b.Delete(binary.BigEndian.AppendUint64(overageKey(v.Authorization), n), nil); err != nil {
-					return err
-				}
-			}
+		}
+		if err = updateOverage(b, n, r, *next == n); err != nil {
+			return err
 		}
 		if err = b.Set([]byte("next"), binary.BigEndian.AppendUint64(nil, *next), nil); err != nil {
 			return err
 		}
 	}
 	return b.Commit(pebble.Sync)
+}
+
+func updateOverage(b *pebble.Batch, n uint64, r Record, rewind bool) error {
+	if r.Included != nil && r.Included.DAOverReserveWei != nil && r.Included.DAOverReserveWei.Sign() > 0 {
+		i := r.Included
+		if err := b.Set(binary.BigEndian.AppendUint64(overageKey(i.Authorization), n), i.Hash[:], nil); err != nil {
+			return err
+		}
+	} else if rewind {
+		for _, v := range r.Versions {
+			if err := b.Delete(binary.BigEndian.AppendUint64(overageKey(v.Authorization), n), nil); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func (m *Manager) canonical(ctx context.Context, view View) error {
@@ -376,7 +388,7 @@ func (m *Manager) findInclusion(ctx context.Context, view View, versions []Versi
 		if block.Hash() != receipt.BlockHash {
 			continue
 		}
-		i := &Inclusion{Authorization: version.Authorization, Hash: receipt.TxHash, Block: receipt.BlockHash, Height: receipt.BlockNumber.Uint64(), Status: receipt.Status, GasUsed: receipt.GasUsed, ExecutionFee: new(big.Int).Mul(receipt.EffectiveGasPrice, new(big.Int).SetUint64(receipt.GasUsed))}
+		i := &Inclusion{BlockTime: block.Time, Authorization: version.Authorization, Hash: receipt.TxHash, Block: receipt.BlockHash, Height: receipt.BlockNumber.Uint64(), Status: receipt.Status, GasUsed: receipt.GasUsed, ExecutionFee: new(big.Int).Mul(receipt.EffectiveGasPrice, new(big.Int).SetUint64(receipt.GasUsed))}
 		return i, m.chargeInclusion(ctx, version, i)
 	}
 	return nil, nil
@@ -484,7 +496,7 @@ func (m *Manager) submit(ctx context.Context, view View, intent Intent, tx *type
 	if intent.Purpose == "" || intent.Authorization == (common.Hash{}) || intent.Profile == (common.Hash{}) || len(intent.Messages) == 0 {
 		return common.Hash{}, errors.New("incomplete transaction intent")
 	}
-	risk, err := m.authorizedReservation(ctx, view, intent, tx)
+	risk, err := m.authorizedReservation(ctx, view, intent, tx, nil)
 	if err != nil {
 		return common.Hash{}, err
 	}
@@ -616,15 +628,11 @@ func (m *Manager) sign(ctx context.Context, view View, n uint64, rec *Record, ve
 // A new quote cannot silently increase the operational reserve on an already
 // frozen signature. A newly authorized replacement has its own reservation.
 func (m *Manager) recheck(ctx context.Context, view View, intent Intent, tx *types.Transaction, v *Version) error {
-	q, err := m.authorize(ctx, view, intent, tx)
+	current, err := m.authorizedReservation(ctx, view, intent, tx, v.Reservation.OperatingTotalWei)
 	if err != nil {
 		return err
 	}
-	current, err := reservation(tx, q)
-	if err != nil {
-		return err
-	}
-	if v.Reservation.DAExposure != current.DAExposure || (q != nil && v.Reservation.DA.ReserveWei.Cmp(q.EstimateWei) < 0) {
+	if v.Reservation.DAExposure != current.DAExposure || (current.DA != nil && v.Reservation.DA.ReserveWei.Cmp(current.DA.EstimateWei) < 0) {
 		return errors.New("frozen fee reservation insufficient for active signing or broadcast")
 	}
 	return nil
@@ -644,7 +652,7 @@ func (m *Manager) nextNonce() (uint64, error) {
 	return next, nil
 }
 
-func (m *Manager) authorizedReservation(ctx context.Context, view View, intent Intent, tx *types.Transaction) (*Reservation, error) {
+func (m *Manager) authorizedReservation(ctx context.Context, view View, intent Intent, tx *types.Transaction, frozen *big.Int) (*Reservation, error) {
 	if err := m.checkSpending(intent.Authorization); err != nil {
 		return nil, err
 	}
@@ -652,5 +660,19 @@ func (m *Manager) authorizedReservation(ctx context.Context, view View, intent I
 	if err != nil {
 		return nil, err
 	}
-	return reservation(tx, q)
+	if q == nil {
+		return reservation(tx, nil)
+	}
+	risk, err := reservation(tx, q.DA)
+	if err != nil {
+		return nil, err
+	}
+	total := risk.OperatingTotalWei
+	if frozen != nil && frozen.Cmp(total) > 0 {
+		total = frozen
+	}
+	if err = m.authorizeSpend(ctx, view, intent.Authorization, tx.Nonce(), total, q); err != nil {
+		return nil, err
+	}
+	return risk, nil
 }

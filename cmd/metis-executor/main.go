@@ -20,7 +20,7 @@ import (
 
 func main() {
 	root := &cobra.Command{Use: "metis-executor"}
-	root.AddCommand(metisIndexCommand(), ethereumIndexCommand(), proofCommand(), refundCandidateCommand(), statusCommand(), rebuildCommand(), publishCommand(), transactionCommand(), serveCommand(), registrationCommand())
+	root.AddCommand(reserveCommand(), metisIndexCommand(), ethereumIndexCommand(), proofCommand(), refundCandidateCommand(), statusCommand(), rebuildCommand(), publishCommand(), transactionCommand(), serveCommand(), registrationCommand())
 	cli.Execute(root)
 }
 

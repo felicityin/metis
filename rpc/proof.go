@@ -2,7 +2,6 @@ package rpc
 
 import (
 	"context"
-	"errors"
 	"strings"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -46,12 +45,12 @@ func (a *ethAPI) GetProof(ctx context.Context, address common.Address, keys []st
 	// Same request limit as the pinned geth eth_getProof implementation.
 	const maxStorageKeys = 1024
 	if len(keys) > maxStorageKeys {
-		return nil, errors.New("too many storage keys")
+		return nil, invalidParams("too many storage keys")
 	}
 	slots := make([]storageSlot, len(keys))
 	for i, key := range keys {
 		if err := slots[i].UnmarshalText([]byte(key)); err != nil {
-			return nil, err
+			return nil, invalidParams(err.Error())
 		}
 	}
 	h, db, err := rpcState(a.read().ExecutionChain(), blockOrLatest(ref))

@@ -132,3 +132,62 @@ func TestDAExposureAndReceiptAcrossVersions(t *testing.T) {
 		})
 	}
 }
+
+// Actual canonical fees and pending liabilities are deliberately distinct.
+// One older version can win across midnight and later be removed by a reorg.
+func TestSpendingLimitsAcrossReconciliation(t *testing.T) {
+	chain := feeCut{header: &types.Header{Number: big.NewInt(6), Time: secondsPerUTCDay - 1}}
+	dir := t.TempDir()
+	domain := Domain{ChainID: big.NewInt(44), Genesis: common.Hash{2}, Sender: common.Address{3}}
+	open := func() *Manager {
+		m, err := Open(dir, domain, chain, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+	m := open()
+	defer func() { _ = m.Close() }()
+	id, other := common.Hash{1}, common.Hash{2}
+	pending := func(auth common.Hash, total int64) Version {
+		return Version{Authorization: auth, SigningAttempts: 1, Reservation: &Reservation{OperatingTotalWei: big.NewInt(total)}}
+	}
+	r := Record{Versions: []Version{pending(id, 40), pending(other, 60), pending(id, 50)}}
+	if err := m.save(0, r, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Close(); err != nil {
+		t.Fatal(err)
+	}
+	m = open()
+	check := func(name string, nonce uint64, auth common.Hash, day, limit, balance, floor, candidate int64, pass bool) {
+		t.Helper()
+		p := &SpendingApproval{Balance: big.NewInt(balance), Daily: big.NewInt(day), Cumulative: big.NewInt(limit), MinimumBalance: big.NewInt(floor)}
+		err := m.authorizeSpend(t.Context(), View{chain.header}, auth, nonce, big.NewInt(candidate), p)
+		if pass && err != nil || !pass && !errors.Is(err, ErrBudget) {
+			t.Fatalf("%s: %v", name, err)
+		}
+	}
+	check("competing versions at same nonce", 0, id, 60, 50, 70, 10, 45, true)
+	check("unknown signature and new nonce", 1, id, 89, 90, 100, 10, 30, false)
+	check("authorization total", 1, id, 90, 79, 100, 10, 30, false)
+	check("minimum retained at equality", 1, id, 90, 80, 100, 10, 30, true)
+	check("minimum retained one wei short", 1, id, 90, 80, 99, 10, 30, false)
+	r.Included = &Inclusion{Authorization: id, BlockTime: chain.header.Time, ExecutionFee: big.NewInt(12), ActualDAWei: big.NewInt(3)}
+	next := uint64(1)
+	if err := m.save(0, r, &next); err != nil {
+		t.Fatal(err)
+	}
+	check("actual receipt replaces all versions", 1, id, 44, 45, 100, 0, 30, false)
+	chain.header.Time++
+	check("next UTC day", 1, id, 30, 45, 100, 0, 30, true)
+	check("authorization survives midnight", 1, id, 30, 44, 100, 0, 30, false)
+	check("new authorization", 1, other, 30, 30, 100, 0, 30, true)
+	next = 0
+	r.Included = nil
+	if err := m.save(0, r, &next); err != nil {
+		t.Fatal(err)
+	}
+	check("reorg restores unresolved competitors", 1, id, 90, 80, 100, 10, 30, true)
+	check("reorg restores liability", 1, id, 89, 80, 100, 10, 30, false)
+}

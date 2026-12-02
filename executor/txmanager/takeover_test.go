@@ -41,7 +41,7 @@ func (s *interruptedSigner) SignTx(ctx context.Context, tx *types.Transaction, r
 	return nil, errors.New("lost successful signing response")
 }
 
-func takeoverPolicy(context.Context, View, Intent, *types.Transaction) (*DAQuote, error) {
+func takeoverPolicy(context.Context, View, Intent, *types.Transaction) (*SpendingApproval, error) {
 	return nil, nil
 }
 

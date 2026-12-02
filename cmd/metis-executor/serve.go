@@ -20,6 +20,7 @@ import (
 
 	"github.com/metisl2/metis/executor/indexer"
 	"github.com/metisl2/metis/executor/publication"
+	"github.com/metisl2/metis/executor/scheduler"
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/jsonfile"
 )
@@ -198,6 +199,14 @@ func proofCycle(ctx context.Context, c proofConfig, index *indexer.Index, ledger
 }
 
 func executionLoop(ctx context.Context, config, permission string, interval, workTimeout time.Duration, once bool) error {
+	settings, err := jsonfile.Read[scheduler.Configuration](config)
+	if err != nil {
+		return err
+	}
+	if !once && interval > time.Duration(settings.MaxRetrySeconds)*time.Second {
+		return errors.New("MaxRetrySeconds must cover the execution scan interval")
+	}
+	var failures uint8
 	for ctx.Err() == nil {
 		jobCtx, cancel := context.WithTimeout(ctx, workTimeout)
 		err := runTransactions(jobCtx, config, permission, nil, false, false)
@@ -211,7 +220,7 @@ func executionLoop(ctx context.Context, config, permission string, interval, wor
 		select {
 		case <-ctx.Done():
 			return err
-		case <-time.After(interval):
+		case <-time.After(executionDelay(err, interval, settings.MaxRetrySeconds, &failures)):
 		}
 	}
 	return nil
