@@ -15,7 +15,7 @@ const descriptorType = parseAbiParameters(
 const feeType = parseAbiParameters(
   "(uint64 feeVersion, uint256 amountWei, uint64 canonicalMessageBytes, uint64 serviceGasUnits)",
 )[0];
-const actionType = parseAbiParameters("(address target, bytes data, uint64 targetGasLimit)");
+export const actionType = parseAbiParameters("(address target, bytes data, uint64 targetGasLimit)");
 const hashType = { type: "bytes32" } as const;
 const bytesType = { type: "bytes" } as const;
 const addressType = { type: "address" } as const;
@@ -23,7 +23,7 @@ const nonceType = { type: "uint64" } as const;
 const kindType = { type: "uint8" } as const;
 const assetKind = 1;
 const genericKind = 2;
-const assetType = parseAbiParameters(
+export const assetType = parseAbiParameters(
   "(bytes32 assetId, uint32 mappingVersion, uint8 direction, uint256 amount, address recipient, address refundRecipient)",
 );
 const envelopeType = [

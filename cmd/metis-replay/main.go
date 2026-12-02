@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"path/filepath"
 
 	"github.com/spf13/cobra"
 
@@ -17,7 +18,7 @@ import (
 	"github.com/metisl2/metis/protocol"
 )
 
-func run(ctx context.Context, history, dir, expectedHead, sourceDir string, count uint64) error {
+func run(ctx context.Context, history, dir, expectedHead, sourceDir string, count uint64, resume bool) error {
 	if count == 0 || history == "" || dir == "" {
 		return errors.New("history, datadir and positive count required")
 	}
@@ -25,7 +26,11 @@ func run(ctx context.Context, history, dir, expectedHead, sourceDir string, coun
 	if err != nil {
 		return err
 	}
-	if err = img.Install(dir); err != nil {
+	if _, err = os.Stat(filepath.Join(dir, "genesis")); !resume || errors.Is(err, os.ErrNotExist) {
+		if err = img.Install(dir); err != nil {
+			return err
+		}
+	} else if err != nil {
 		return err
 	}
 	n, err := metisnode.OpenNode(dir, img)
@@ -33,6 +38,9 @@ func run(ctx context.Context, history, dir, expectedHead, sourceDir string, coun
 		return err
 	}
 	defer func() { _ = n.Close() }()
+	if count < n.Head().H {
+		return errors.New("selected height precedes installed head")
+	}
 	if err = n.ReplayDirectory(ctx, history, count, nil); err != nil {
 		return err
 	}
@@ -50,13 +58,14 @@ func run(ctx context.Context, history, dir, expectedHead, sourceDir string, coun
 func main() {
 	cmd := &cobra.Command{Use: "metis-replay", Short: "Replay signed history against approved Genesis commitments", Args: cobra.NoArgs}
 	flags := cmd.Flags()
+	resume := flags.Bool("resume", false, "continue installed verified history")
 	history := flags.String("history", "", "directory of numbered .ssz records and .witness.rlp files")
-	dir := flags.String("datadir", "", "new database directory")
+	dir := flags.String("datadir", "", "database directory for the independently installed history")
 	count := flags.Uint64("count", 100, "number of consecutive heights to verify")
 	expected := flags.String("expected-head", "", "independently selected final head")
 	source := flags.String("network", "", "approved Genesis network directory")
 	cmd.RunE = func(cmd *cobra.Command, _ []string) error {
-		return run(cmd.Context(), *history, *dir, *expected, *source, *count)
+		return run(cmd.Context(), *history, *dir, *expected, *source, *count, *resume)
 	}
 	cli.Execute(cmd)
 }

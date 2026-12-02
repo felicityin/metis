@@ -18,7 +18,7 @@ import {
   zeroHash,
   type Hash,
 } from "viem";
-import { rootIdentityType } from "./bridge.ts";
+import { bridgeMessageID, rootIdentityType } from "./bridge.ts";
 import { StaticReader } from "./static-reader.ts";
 import {
   discoverStaticBatch,
@@ -117,7 +117,22 @@ test("static wallet discovery and execution", async (t) => {
       () => staticExecution(origin, client, { ...config, genesisHash: zeroHash }, wanted, v.first),
       /target chain/,
     );
-    const selected = await discoverStaticExecution(origin, client, config, wanted);
+    const expectedMessageID = bridgeMessageID(v.objects[dir + "/messages/0"]);
+    await assert.rejects(
+      () =>
+        staticExecution(
+          origin,
+          client,
+          config,
+          { ...wanted, expectedMessageID: zeroHash },
+          v.first,
+        ),
+      /source receipt/,
+    );
+    const selected = await discoverStaticExecution(origin, client, config, {
+      ...wanted,
+      expectedMessageID,
+    });
     assert.equal(selected.rootRef, v.first);
     assert.equal(selected.transactions.length, 1);
     objects.set(

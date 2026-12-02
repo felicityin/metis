@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"time"
 
@@ -48,6 +49,9 @@ func (a *Archive) Collect(ctx context.Context, parent protocol.Head, settlement 
 	a.writer.Lock()
 	defer a.writer.Unlock()
 	if p, ok, err := a.reusable(ctx, parent, settlement, domain, load); err != nil || ok {
+		if err == nil && p.Manifest.EndHeight > policy.Through {
+			return Prepared{}, fmt.Errorf("frozen batch ends at %d, exceeds requested end height %d", p.Manifest.EndHeight, policy.Through)
+		}
 		return p, err
 	}
 	active := collection{Parent: parent, Settlement: settlement, End: parent.H, Compress: policy.Compress}
@@ -56,6 +60,9 @@ func (a *Archive) Collect(ctx context.Context, parent protocol.Head, settlement 
 		return Prepared{}, err
 	}
 	if previous.Parent == parent && previous.Settlement == settlement && !previous.First.IsZero() {
+		if previous.End > policy.Through {
+			return Prepared{}, fmt.Errorf("durable collection ends at %d, exceeds requested end height %d", previous.End, policy.Through)
+		}
 		active = previous
 	}
 	return a.collectActive(ctx, active, domain, policy, load)

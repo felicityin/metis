@@ -162,11 +162,25 @@ func signerFinalizedSource(sourceDir string, img *genesis.Image) (l1source.Archi
 }
 
 func (s *service) openSigner(ctx context.Context, dir, sourceDir string, img *genesis.Image) (*rolesigner.Signer, error) {
-	source, err := signerFinalizedSource(sourceDir, img)
+	cfg, err := jsonfile.Read[operatorConfig](filepath.Join(dir, operatorConfigFile))
 	if err != nil {
 		return nil, err
 	}
-	cfg, err := jsonfile.Read[operatorConfig](filepath.Join(dir, operatorConfigFile))
+	var source rolesigner.FinalizedSource
+	if cfg.L1References == "" {
+		source, err = signerFinalizedSource(sourceDir, img)
+	} else {
+		var validator, sequencer l1source.Reference
+		references := cfg.L1References
+		if !filepath.IsAbs(references) {
+			references = filepath.Join(dir, references)
+		}
+		validator, sequencer, err = l1source.ReadReferences(references)
+		source = sequencer
+		if s.index == 0 {
+			source = validator
+		}
+	}
 	if err != nil {
 		return nil, err
 	}

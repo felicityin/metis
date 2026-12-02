@@ -1,0 +1,359 @@
+import { useEffect, useState } from "react";
+import { ArrowRight, Check, ChevronDown, Repeat2 } from "lucide-react";
+import { formatEther, getAddress, isHex, parseUnits, type Address, type Hash } from "viem";
+import { prepareAssetSend, prepareGenericSend, type Direction } from "@metisl2/sdk/wallet";
+import { deploymentKey, type Pair } from "./config";
+import { inspectAsset, targetCaller, verifyRoute, type Route } from "./network";
+import { Review, Row, type Step } from "./Review";
+import { Generic } from "./Generic";
+import { Button } from "./ui/button";
+import type { Injected } from "./wallet";
+import { description, type HistoryItem, type Translate } from "./shared";
+
+function parseAmount(input: string, decimals: number) {
+  if (!/^\d+(\.\d+)?$/.test(input) || (input.split(".")[1]?.length ?? 0) > decimals)
+    throw Error("Invalid amount or token precision");
+  const value = parseUnits(input, decimals);
+  if (value <= 0n) throw Error("Amount must be positive");
+  return value;
+}
+export function Transfer({
+  pair,
+  r,
+  direction,
+  flip,
+  kind,
+  t,
+  wallet,
+  account,
+  connect,
+  sent,
+}: {
+  pair: Pair;
+  r: Route;
+  direction: Direction;
+  flip: () => void;
+  kind: "asset" | "generic";
+  t: Translate;
+  wallet?: Injected;
+  account?: Address;
+  connect: () => void;
+  sent: (item: HistoryItem) => void;
+}) {
+  const draftPrefix = ["metis.bridge.draft", deploymentKey(pair), direction, kind, ""].join("/");
+  const key = draftPrefix + (account ?? "");
+  const [draft, setDraft] = useState((): Record<string, string> => {
+    const entered = JSON.parse(sessionStorage.getItem(draftPrefix) ?? "{}");
+    if (!account) return entered;
+    const saved = JSON.parse(localStorage.getItem(key) ?? "{}");
+    // Retain the exact allowance step across reconnects. Otherwise adopt what the user just entered.
+    return !saved.approval && Object.keys(entered).length ? entered : saved;
+  });
+  function field(name: string, value: string) {
+    setDraft((d) => ({ ...d, [name]: value }));
+    if (name !== "approval") setApproved(false);
+  }
+  useEffect(() => {
+    if (account) {
+      localStorage.setItem(key, JSON.stringify(draft));
+      sessionStorage.removeItem(draftPrefix);
+    } else sessionStorage.setItem(draftPrefix, JSON.stringify(draft));
+  }, [draft, key, account, draftPrefix]);
+  const amount = draft.amount ?? "",
+    recipient = draft.recipient ?? "",
+    data = draft.data ?? "0x";
+  const asset =
+    pair.assets.find((a) => a.assetId + "." + a.version === draft.asset) ?? pair.assets[0];
+  const [review, setReview] = useState(false),
+    [error, setError] = useState("");
+  const [approved, setApproved] = useState(false);
+  const [check, setCheck] = useState<{ decimals: number; commitment: Hash }>();
+  const [loading, setLoading] = useState(true);
+  const [refresh, setRefresh] = useState(0);
+  useEffect(() => {
+    let current = true;
+    setCheck(undefined);
+    setError("");
+    setLoading(true);
+    (async () => {
+      await verifyRoute(r);
+      if (kind === "asset") {
+        if (!asset) throw Error(t("No configured assets", "尚未配置资产"));
+        const value = await inspectAsset(pair, r, asset);
+        if (current) setCheck(value);
+      }
+    })()
+      .catch((e) => {
+        if (current) setError(description(e, t));
+      })
+      .finally(() => {
+        if (current) setLoading(false);
+      });
+    return () => {
+      current = false;
+    };
+  }, [asset, pair, r, kind, refresh]);
+  useEffect(() => {
+    if (!draft.approval) return;
+    let current = true;
+    r.source
+      .waitForTransactionReceipt({ hash: draft.approval as Hash, timeout: 120000 })
+      .then((receipt) => {
+        if (!current) return;
+        if (receipt.status !== "success") setError(t("Approval reverted", "授权交易已回滚"));
+        else setApproved(true);
+        field("approval", "");
+      })
+      .catch((e) => {
+        if (current) setError(description(e, t));
+      });
+    return () => {
+      current = false;
+    };
+  }, [draft.approval, r, refresh]);
+  async function build(): Promise<Step> {
+    if (!account) throw Error(t("Connect a wallet", "请连接钱包"));
+    await verifyRoute(r);
+    let step: Step, domain: Hash;
+    if (kind === "asset") {
+      const mapping = await inspectAsset(pair, r, asset);
+      const value = parseAmount(amount, mapping.decimals);
+      const payee = getAddress(recipient || account);
+      const result = await prepareAssetSend(r.source, {
+        direction,
+        outbox: r.from.outbox,
+        registry: r.from.registry,
+        escrow: pair.escrow,
+        account,
+        assetId: asset.assetId,
+        mappingVersion: asset.version,
+        amount: value,
+        recipient: payee,
+        refundRecipient: account,
+      });
+      if (result.mappingCommitment !== mapping.commitment)
+        throw Error("Mapping commitment changed");
+      domain = result.domain;
+      step = {
+        action: result.approval ? "approve" : "send",
+        transaction: result.approval ?? result.transaction,
+        approvalFor: result.approval ? result.transaction : undefined,
+        summary: (
+          <>
+            <Row label={t("Action", "操作")}>
+              {result.approval
+                ? t("Approve exact amount", "授权本次金额")
+                : r.inbound
+                  ? t("Deposit", "充值")
+                  : t("Withdraw", "提现")}
+            </Row>
+            <Row label={t("Principal", "本金")}>
+              {amount} {asset.symbol}
+            </Row>
+            {result.approval && (
+              <Row label={t("Allowance spender", "授权对象")}>{result.spender}</Row>
+            )}
+            <Row label={t("Recipient", "收款人")}>{payee}</Row>
+            <Row label={t("Refund address", "退款地址")}>{account}</Row>
+            <Row label={t("Bridge service fee", "桥服务费")}>
+              {formatEther(result.fee)} {r.symbol}
+            </Row>
+          </>
+        ),
+      };
+    } else {
+      const target = getAddress(draft.target ?? "");
+      if (!isHex(data) || data.length % 2 || !/^\d+$/.test(draft.gas ?? ""))
+        throw Error(t("Check calldata and target gas", "请核对调用数据与目标 gas"));
+      const result = await prepareGenericSend(r.source, {
+        outbox: r.from.outbox,
+        target,
+        data,
+        targetGasLimit: BigInt(draft.gas),
+      });
+      domain = result.domain;
+      const caller = await targetCaller(r, domain, account);
+      step = {
+        action: "send",
+        transaction: result.transaction,
+        summary: (
+          <>
+            <Row label={t("Target contract", "目标合约")}>{target}</Row>
+            <Row label={t("Destination caller", "目标链调用者")}>{caller}</Row>
+            <Row label={t("Target call value", "目标调用金额")}>0</Row>
+            <Row label={t("Target gas limit", "目标 gas 上限")}>{draft.gas}</Row>
+            <Row label="Calldata">
+              <code>{data}</code>
+            </Row>
+            <Row label={t("Bridge service fee", "桥服务费")}>
+              {formatEther(result.fee)} {r.symbol}
+            </Row>
+          </>
+        ),
+      };
+    }
+    if (!r.from.instances.some((i) => i.domain === domain)) throw Error("Unapproved source domain");
+    if (!r.inbound) {
+      step.summary = (
+        <>
+          {step.summary}
+          <Row label={t("Ethereum execution fee", "Ethereum 执行费")}>
+            {t(
+              "Paid separately in ETH. Quoted when the proof is ready.",
+              "证明就绪后单独报价，以 ETH 支付。",
+            )}
+          </Row>
+        </>
+      );
+    }
+    return step;
+  }
+  return (
+    <section className="card transfer">
+      <div className="card-head">
+        <h2>
+          {kind === "asset" ? t("Transfer assets", "资产转账") : t("Contract message", "合约消息")}
+        </h2>
+        <div className="seg">
+          {["e2m", "m2e"].map((d) => (
+            <button
+              key={d}
+              aria-pressed={d === direction}
+              onClick={() => {
+                if (d !== direction) flip();
+              }}
+            >
+              {d === "e2m" ? t("Deposit", "充值") : t("Withdraw", "提现")}
+            </button>
+          ))}
+        </div>
+      </div>
+      <div className="network-strip">
+        <div>
+          <small>{t("From", "转出网络")}</small>
+          <b>
+            <i className={"coin " + (r.inbound ? "eth" : "metis")}>{r.inbound ? "Ξ" : "M"}</i>
+            {r.from.name}
+          </b>
+        </div>
+        <button className="swap" onClick={flip} aria-label={t("Reverse direction", "交换方向")}>
+          <Repeat2 size={17} />
+        </button>
+        <div>
+          <small>{t("To", "转入网络")}</small>
+          <b>
+            <i className={"coin " + (r.inbound ? "metis" : "eth")}>{r.inbound ? "M" : "Ξ"}</i>
+            {r.to.name}
+          </b>
+        </div>
+      </div>
+      {kind === "asset" ? (
+        <>
+          <label className="amount-label">
+            {t("Amount", "金额")}
+            <span className="amount-box">
+              <input
+                inputMode="decimal"
+                aria-label={t("Amount", "金额")}
+                value={amount}
+                onChange={(e) => field("amount", e.target.value)}
+                placeholder="0.00"
+              />
+              <span className="asset-select">
+                <select
+                  aria-label={t("Asset", "资产")}
+                  value={asset ? asset.assetId + "." + asset.version : ""}
+                  onChange={(e) => field("asset", e.target.value)}
+                >
+                  {pair.assets.map((a) => (
+                    <option key={a.assetId + "." + a.version} value={a.assetId + "." + a.version}>
+                      {a.symbol}
+                    </option>
+                  ))}
+                </select>
+                <ChevronDown size={14} />
+              </span>
+            </span>
+          </label>
+          <label>
+            {t("Destination recipient", "目标链收款人")}
+            <input
+              autoComplete="off"
+              spellCheck={false}
+              placeholder={account ?? t("Connected wallet address", "已连接钱包地址")}
+              value={recipient}
+              onChange={(e) => field("recipient", e.target.value)}
+            />
+          </label>
+        </>
+      ) : (
+        <Generic
+          t={t}
+          targetNet={r.to}
+          target={draft.target ?? ""}
+          setTarget={(v) => field("target", v)}
+          data={data}
+          setData={(v) => field("data", v)}
+          gas={draft.gas ?? ""}
+          setGas={(v) => field("gas", v)}
+        />
+      )}
+      {!r.inbound && (
+        <p className="hint">
+          {t(
+            "You pay ETH gas to execute this withdrawal on Ethereum.",
+            "在 Ethereum 上执行提现时须支付 ETH gas。",
+          )}
+        </p>
+      )}
+      {error && (
+        <p role="alert" className="error">
+          {error} <button onClick={() => setRefresh((n) => n + 1)}>{t("Retry", "重试")}</button>
+        </p>
+      )}
+      {approved && (
+        <p className="notice">
+          <Check size={16} />
+          {t(
+            "Allowance confirmed. Review the transfer to continue.",
+            "授权已确认，请核对转账并继续。",
+          )}
+        </p>
+      )}
+      <Button
+        className="primary"
+        disabled={
+          !!account && (loading || !!draft.approval || (kind === "asset" && (!check || !amount)))
+        }
+        onClick={() => (account ? setReview(true) : connect())}
+      >
+        {draft.approval
+          ? t("Waiting for approval receipt…", "等待授权回执…")
+          : !account
+            ? t("Connect wallet", "连接钱包")
+            : t("Review transaction", "核对交易")}
+        <ArrowRight />
+      </Button>
+      {review && account && wallet && (
+        <Review
+          t={t}
+          account={account}
+          provider={wallet.provider}
+          client={r.source}
+          net={r.from}
+          symbol={r.symbol}
+          prepare={build}
+          close={() => setReview(false)}
+          submitted={(hash, action) => {
+            setReview(false);
+            if (action === "approve") {
+              const next = { ...draft, approval: hash };
+              localStorage.setItem(key, JSON.stringify(next));
+              setDraft(next);
+            } else sent({ deployment: deploymentKey(pair), direction, hash });
+          }}
+        />
+      )}
+    </section>
+  );
+}

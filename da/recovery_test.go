@@ -239,10 +239,29 @@ func TestPreparedCoverageAndBlockedSource(t *testing.T) {
 	profile := v.Manifest.SettlementProfileID
 	installed := func(h uint64) (protocol.Head, error) { return heads[h], nil }
 	load := func(_ context.Context, h uint64) ([]byte, error) { return raw[h], nil }
+	interrupted := errors.New("interrupted after H2")
+	_, err = a.Collect(t.Context(), heads[0], profile, domain, CollectionPolicy{3, time.Minute, true}, func(_ context.Context, h uint64) ([]byte, error) {
+		if h == 3 {
+			return nil, interrupted
+		}
+		return raw[h], nil
+	})
+	if !errors.Is(err, interrupted) {
+		t.Fatal(err)
+	}
+	rejectShorterRequest := func() {
+		t.Helper()
+		_, err := a.Collect(t.Context(), heads[0], profile, domain, CollectionPolicy{1, time.Minute, true}, load)
+		if err == nil || !strings.Contains(err.Error(), "exceeds requested end height 1") {
+			t.Fatalf("range through H2 returned for H1: %v", err)
+		}
+	}
+	rejectShorterRequest()
 	first, err := a.Collect(t.Context(), heads[0], profile, domain, CollectionPolicy{2, time.Minute, true}, load)
 	if err != nil {
 		t.Fatal(err)
 	}
+	rejectShorterRequest()
 	// The origin stalls after H3. Only the deadline can wake this load.
 	_, err = a.Collect(t.Context(), heads[2], profile, domain, CollectionPolicy{4, 100 * time.Millisecond, true}, func(ctx context.Context, h uint64) ([]byte, error) {
 		if h == 3 {

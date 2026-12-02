@@ -26,6 +26,11 @@ if [[ ! -f "$work/wallet-imported" ]]; then
     --keys-dir=/work/network/validators/keystores --account-password-file=/work/network/validators/keystores/password.txt
   touch "$work/wallet-imported"
 fi
+if [[ -n ${METIS_BEACON_RESUME:-} ]]; then
+  export METIS_RESUME_ROOT
+  METIS_RESUME_ROOT=$(jq -er .root "$METIS_BEACON_RESUME")
+  compose+=(-f tools/devnet/bridge-beacon.yaml)
+fi
 "${compose[@]}" up -d el0 el1 bn0
 bn0=$(endpoint bn0 3500)
 wait_beacon "$bn0"
@@ -39,9 +44,17 @@ else
 fi
 BOOTNODE="/ip4/$peer_ip/tcp/13000/p2p/$peer_id"
 export BOOTNODE
-"${compose[@]}" up -d bn1 validator
+if [[ -n ${METIS_BEACON_RESUME:-} ]]; then
+  "${compose[@]}" up -d bn1
+else
+  "${compose[@]}" up -d bn1 validator
+fi
 bn1=$(endpoint bn1 3500)
 wait_beacon "$bn1"
+if [[ -n ${METIS_BEACON_RESUME:-} ]]; then
+  for bn in "$bn0" "$bn1"; do bash tools/devnet/bridge-beacon.sh restore "$work" "$bn"; done
+  "${compose[@]}" up -d validator
+fi
 for bn in "$bn0" "$bn1"; do
   curl -fsS "$bn/eth/v1/config/spec" | jq -e --arg preset "$preset" '.data.PRESET_BASE == $preset' >/dev/null
 done

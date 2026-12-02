@@ -18,6 +18,7 @@ import {
 import {
   bridgeEnvelope,
   bridgeLeaf,
+  bridgeMessageID,
   bridgeRootIdentityID,
   rootIdentityType,
   type RootIdentity,
@@ -60,7 +61,7 @@ const finalityCodec = parseAbiParameters("bytes32 checkpoint,bytes publicValues,
 const recordCodec = parseAbiParameters(
   "bytes32 batchID,bytes32 settlementProfileID,(uint64 consensusHeight,bytes32 consensusBlockID,bytes32 consensusStateRoot,uint64 executionHeight,bytes32 executionBlockHash,bytes32 executionStateRoot,(bool present,bytes32 identity,bytes32 root,uint64 count) outbox) postAnchor",
 );
-const settlementRecord = [
+export const settlementRecord = [
   {
     type: "function",
     name: "readAcceptedRecord",
@@ -159,7 +160,13 @@ export type StaticExecutionRoute = {
   genesisHash: Hash;
 };
 type Tx = { to: Address; data: Hex; value: bigint };
-export type MessageRange = { tree: Hash; epoch: bigint; nonce: bigint; width?: bigint };
+export type MessageRange = {
+  tree: Hash;
+  epoch: bigint;
+  nonce: bigint;
+  width?: bigint;
+  expectedMessageID?: Hash;
+};
 
 class CatalogRootMismatch extends Error {}
 
@@ -204,6 +211,8 @@ export async function staticExecution(
     throw Error("requested message outside authenticated root identity");
   const width = wanted.width ?? 1n;
   if (width < 1n || width > r.epochCount - index) throw Error("range outside authenticated epoch");
+  if (wanted.expectedMessageID !== undefined && width !== 1n)
+    throw Error("receipt must identify a single message");
   const canonicals: Hex[] = [];
   let remaining = 2 * 1024 * 1024;
   for (let offset = 0n; offset < width; offset++) {
@@ -214,6 +223,11 @@ export async function staticExecution(
     const [sourceDomain, sourceNonce] = bridgeEnvelope(canonical);
     if (sourceDomain !== r.sourceDomain || sourceNonce !== wanted.nonce + offset)
       throw Error("Envelope differs from requested source position");
+    if (
+      wanted.expectedMessageID !== undefined &&
+      bridgeMessageID(canonical) !== wanted.expectedMessageID
+    )
+      throw Error("published message differs from source receipt");
     remaining -= (canonical.length - 2) / 2;
     canonicals.push(canonical);
   }

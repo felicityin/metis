@@ -1,0 +1,90 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+work=build/bridge-devnet
+port=25110
+site=http://127.0.0.1:$port
+project=metis-bridge-devnet-live
+export COMPOSE_PROJECT_NAME="$project" METIS_L1_DATA="$PWD/$work" METIS_L1_SOURCES="$PWD/$work/sources.json"
+export METIS_REFERENCE_STATE_SCHEME=hash METIS_REFERENCE_GCMODE=archive
+export AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test AWS_DEFAULT_REGION=us-east-1
+unset AWS_SESSION_TOKEN AWS_PROFILE
+worker(){ node tools/devnet/bridge-process.mjs "$1" "$work" "${@:2}"; }
+net(){ node tools/devnet/bridge-network.mjs "$work" "$@"; }
+case "${1:-}" in
+  fund) [[ -n ${2:-} ]] || { echo 'Pass ADDRESS=0x…' >&2; exit 2; }; net fund "$2"; exit ;;
+  status)
+    if [[ ! -s "$work/bridge.json" ]]; then echo "Bridge has not been deployed"; exit; fi
+    if ! curl -fsS --max-time 2 "http://127.0.0.1:$(jq -r .AdminPort "$work/sequencer-a/network.json")/ready" >/dev/null 2>&1; then echo "Metis node stopped"; exit; fi
+    net status "${2:-}"
+    if [[ -f "$work/routes-ready" ]]; then echo "Bridge $site"; fi
+    exit ;;
+  down)
+    [[ -d "$work" ]] || exit 0
+    for name in site publish executor project observe; do worker stop "$name"; done
+    if [[ -d "$work/validator" ]]; then node tools/devnet/network.mjs stop --dir "$work"; fi
+    for name in origin mirror; do
+      if docker container inspect "$project-$name" >/dev/null 2>&1; then docker stop -t 45 "$project-$name" >/dev/null; fi
+    done
+    if [[ -f "$work/routes-ready" ]]; then
+      bash tools/devnet/bridge-beacon.sh capture "$work"
+    fi
+    docker compose -p "$project" -f tools/l1/compose.yaml stop
+    exit ;;
+  up) ;;
+  *) echo 'usage: bridge.sh up|status|fund ADDRESS|down' >&2; exit 2 ;;
+esac
+mkdir -p "$work" "$work/site" "$work/window"
+if [[ ! -f "$work/network/consensus/genesis.ssz" ]]; then
+  generator=${ETHGEN:-.local/bin/v0.0.3/ethgen}
+  if [[ ! -x "$generator" && -z ${ETHGEN:-} ]]; then
+    mkdir -p .local/bin/v0.0.3; GOBIN="$PWD/.local/bin/v0.0.3" go install github.com/islishude/eth-genesis-generator/cmd/ethgen@v0.0.3
+  fi
+  "$generator" init --preset-base minimal --out "$work" --chain-id 754157 --validator-count 64 --fork fulu --fork-epoch gloas=16 --execution-contracts system,utils --consensus-param SLOT_DURATION_MS=2000 --prefund 0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266=100000000000000000000
+  "$generator" generate --config "$work/genesis.yaml" --out "$work/network"
+  (umask 077; openssl rand -hex 32 > "$work/jwt")
+fi
+if [[ -s "$work/beacon-resume.json" ]] && [[ $(docker inspect -f '{{.State.Running}}' "$project-validator-1" 2>/dev/null || true) != true ]]; then
+  export METIS_BEACON_RESUME="$PWD/$work/beacon-resume.json"
+  bash tools/l1/up.sh
+elif [[ ! -s "$work/sources.json" ]] || ! curl -fsS --max-time 2 "$(jq -r .bn0 "$work/sources.json")/eth/v1/beacon/genesis" >/dev/null; then
+  bash tools/l1/up.sh
+fi
+if [[ ! -s "$work/bridge.json" ]]; then
+  bash tools/l1/capture.sh "$work"
+  bash tools/bridge/deploy.sh "$work" metis
+fi
+# Compose may allocate new host ports after a stop. Settlement identity stays pinned to Genesis.
+jq --slurpfile s "$work/sources.json" '.execution=$s[0].el1 | .beacon=$s[0].bn1' "$work/route.json" > "$work/route.tmp"
+mv "$work/route.tmp" "$work/route.json"
+for cmd in metis-replay metis-l1-sync metis-executor; do go build -o "$work/$cmd" "./cmd/$cmd"; done
+net init
+for name in observe project; do worker start "$name" bash tools/devnet/bridge-maintain.sh "$work" "$name"; done
+if [[ ! -f "$work/routes-ready" ]]; then bash tools/devnet/bridge-maintain.sh "$work" setup; fi
+stores=()
+for name in origin mirror; do
+  container="$project-$name"
+  index=${#stores[@]}
+  if [[ -s "$work/stores.json" ]]; then endpoint=$(jq -er ".[$index]" "$work/stores.json")
+  else endpoint="http://127.0.0.1:$((port+1+index))"; fi
+  if docker container inspect "$container" >/dev/null 2>&1; then docker start "$container" >/dev/null
+  else mkdir -p "$work/store-$name"; docker run -d --name "$container" --user "$(id -u):$(id -g)" -p "127.0.0.1:${endpoint##*:}:4566" -e SERVICES=s3 -e RUSTACK_SNAPSHOT_DIR=/snapshot -v "$PWD/$work/store-$name:/snapshot" ghcr.io/islishude/rustack:v0.0.1 --snapshot bridge >/dev/null; fi
+  [[ "http://$(docker port "$container" 4566/tcp)" == "$endpoint" ]] || { echo "Unexpected port for persisted $name object store" >&2; exit 1; }
+  curl -fsS --retry 20 --retry-all-errors --retry-delay 1 "$endpoint/_health/ready" >/dev/null
+  aws_cli=(aws --endpoint-url "$endpoint" s3api)
+  if ! "${aws_cli[@]}" head-bucket --bucket metis-bridge >/dev/null 2>&1; then "${aws_cli[@]}" create-bucket --bucket metis-bridge >/dev/null; fi
+  "${aws_cli[@]}" put-bucket-policy --bucket metis-bridge --policy '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::metis-bridge/*"}]}'
+  stores+=("$endpoint")
+done
+jq -n --args '$ARGS.positional' "${stores[@]}" > "$work/stores.json"
+if [[ ! -s "$work/faucet.json" ]]; then net faucet; fi
+net executor
+for name in executor publish; do worker start "$name" bash tools/devnet/bridge-maintain.sh "$work" "$name"; done
+rpc="http://127.0.0.1:$(jq -er .AdminPort "$work/sequencer-a/network.json")"
+jq --arg l1 "$(jq -er .el1 "$work/sources.json")" --arg l2 "$rpc" '.l1RPC=$l1 | .l2RPC=$l2' "$work/wallet-route.json" > "$work/wallet-route.tmp"
+mv "$work/wallet-route.tmp" "$work/wallet-route.json"
+BRIDGE_PUBLIC_L1_RPC="$site/rpc/l1" BRIDGE_PUBLIC_L2_RPC="$site/rpc/l2" BRIDGE_PUBLIC_MIRROR="$site/proofs" node tools/bridge/site-config.mjs "$work" "$(jq -er .el1 "$work/sources.json")" "$rpc" "${stores[0]}/metis-bridge" > "$work/site/config.tmp"
+mv "$work/site/config.tmp" "$work/site/bridge-config.json"
+worker start site node tools/devnet/bridge-site.mjs "$work" "$port"
+curl -fsS --retry 5 --retry-all-errors --retry-delay 1 "$site/bridge-config.json" | cmp - "$work/site/bridge-config.json"
+echo "Bridge $site"

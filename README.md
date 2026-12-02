@@ -20,5 +20,5 @@ The status output lists one Validator, two Sequencers, and two Relays. Stop the 
 - [Devnet, Transactions, and Archiving](docs/guides/devnet.md)
 - [Full and Archive Nodes, Snapshots, and Pruning](docs/guides/full-and-archive.md)
 - [Replay DA and Settlement](docs/guides/da-settlement.md)
-- [Bidirectional Bridge and Executor](docs/guides/bridge-executor.md)
+- [Browser Bridge, Dual-Chain Devnet and Executor](docs/guides/bridge-executor.md)
 - [Protocol and Implementation Audit by Responsibility](docs/design/README.md) / [Development Plan](docs/plans.md) / [Release Plan](docs/release.md) / [Legacy Cutover Plan](docs/legacy-cutover.md)

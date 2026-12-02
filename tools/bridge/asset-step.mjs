@@ -45,6 +45,7 @@ export async function assetStep({
   load,
   save,
   sign,
+  signed,
   txL1,
   opening,
   calldata,
@@ -74,6 +75,14 @@ export async function assetStep({
     eth
       ? l1.getBalance({ address: who, blockTag: "latest" })
       : read(l1, "DevelopmentERC20", l1Token, "balanceOf", [who]);
+  const browserRefund = (direction, sourceHash, id) =>
+    JSON.parse(
+      execFileSync(
+        "node",
+        ["bridge-spa/e2e/refund-wallet.ts", file("."), direction, sourceHash, id],
+        { encoding: "utf8", stdio: ["ignore", "pipe", "inherit"] },
+      ),
+    );
   const asset = digest("bytes32,bytes32,uint8,address", [
     tag("ASSET_ID"),
     route.genesisHash,
@@ -145,7 +154,9 @@ export async function assetStep({
     });
     return;
   }
-  const { adapter, token } = load(file("asset-addresses.json"));
+  const addresses = load(file("asset-addresses.json"));
+  const adapter = addresses.adapter,
+    token = eth ? a.L2ETH : metis ? a.L2NativeReserve : addresses.token;
   const readL2Token = (who) =>
     metis
       ? l2.getBalance({ address: who, blockTag: "latest" })
@@ -268,7 +279,7 @@ export async function assetStep({
         );
       }
     }
-  } else if (action === "asset-send-l1") {
+  } else if (action === "asset-send-l1" || action === "asset-enable-l1") {
     const { height, id, record } = await accepted("asset-enabled");
     for (const version of versions) {
       const key = assetSlot("ASSET_RECEIVE_PREPARED", source, asset, version);
@@ -312,6 +323,7 @@ export async function assetStep({
         entry(p, key).proof,
       ]);
     }
+    if (action === "asset-enable-l1") return;
     const before = await readL1Token(address);
     const initialEscrow = await readL1Token(cfg.l1Escrow);
     const initialReserve = await l2.getBalance({ address: a.L2NativeReserve });
@@ -556,7 +568,10 @@ export async function assetStep({
     );
     assert.equal(refund.status, "eligible");
     assert.equal(refund.recipient.toLowerCase(), entitlement.refundRecipient.toLowerCase());
-    await txL1(refund);
+    if (existsSync(file("browser-refunds"))) {
+      const payment = browserRefund("e2m", msg.transactionHash, entitlement.messageID);
+      assert.equal((await l1.waitForTransactionReceipt({ hash: payment.hash })).status, "success");
+    } else await txL1(refund);
     assert.equal(
       cli("prepare-refund", "e2m", entitlement.messageID, String(height), id).status,
       "paid",
@@ -630,7 +645,15 @@ export async function assetStep({
     const refund = cli("prepare-refund", "m2e", entitlement.messageID, originID, refundIndex());
     assert.equal(refund.status, "eligible");
     assert.equal(refund.recipient.toLowerCase(), entitlement.refundRecipient.toLowerCase());
-    await sign(3, refund.to, refund.data);
+    if (existsSync(file("browser-refunds"))) {
+      const payment = browserRefund("m2e", msg.transactionHash, entitlement.messageID);
+      const raw = await l2.request({
+        method: "eth_getRawTransactionByHash",
+        params: [payment.hash],
+      });
+      assert(raw && keccak256(raw) === payment.hash);
+      signed.push(raw);
+    } else await sign(3, refund.to, refund.data);
     const accruals = await events(l2, "L2FeeLedger", a.L2FeeLedger, "ExecutorFeeAccrued");
     assert.equal(accruals.length, 2);
     const workers = await Promise.all(

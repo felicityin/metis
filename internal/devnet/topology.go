@@ -113,6 +113,7 @@ func InitNetwork(root string, base int, public bool) error {
 const operatorConfigFile = "operator.json"
 
 type operatorConfig struct {
+	L1References      string `json:",omitempty"`
 	PublicKey         hexutil.Bytes
 	KMSKeyARN         string `json:",omitempty"`
 	KeystoreDirectory string `json:",omitempty"`

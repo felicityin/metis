@@ -1,5 +1,43 @@
 # Bidirectional Bridge and Executor
 
+## Use the bridge in a browser
+
+Run the local site and its two chains from the repository root. The first start builds the approved Genesis, funds the bridge and activates its routes. Allow the setup to finish before connecting a wallet.
+
+```sh
+make bootstrap-js bootstrap-contracts
+make bridge-devnet-up
+make bridge-devnet-status
+make bridge-devnet-fund ADDRESS=0xYourWalletAddress
+```
+
+Open the site URL printed by the startup command. Connect an injected Ethereum wallet and select a deployment. The funding command transfers local Ethereum gas, Metis gas and development tokens to the specified address. The ETH and ERC20 deposits create their spendable representations on Metis. Stop the services with `make bridge-devnet-down`. Starting the same deployment again reuses its chain data, executor journals and proof stores.
+
+- **Deposit.** Choose an asset, amount and destination recipient. For tokens, review the exact allowance for the L1 Escrow, wait for its receipt, then review the send. The registered executor delivers the message on Metis.
+- **Withdraw.** Select Withdraw, switch to Metis and confirm the source transaction. Token allowances on this side go to the Outbox. Open the transaction under Activity. When a verified proof is available, switch to Ethereum. If prompted, authenticate finality, wait for its receipt, then execute. Keep ETH on Ethereum for both operations.
+- **Contract messages.** Open Messages, choose a direction, and enter the target contract, calldata and gas limit. The ABI form accepts a pasted JSON ABI or the configured explorer's verified ABI for the target chain and address. Supply tuples and arrays as ordered JSON arrays and quote large integers inside JSON. Review the destination Caller and the zero call value. The target Dispatcher records either success or permanent call failure.
+- **Recovery and refunds.** The app records the source transaction hash when the wallet submits it. Import that hash in Activity on any device using the same deployment and direction. Choose the individual message if the receipt contains more than one. For a retired asset route, the app checks for a refund entitlement against authenticated destination state. Once eligible, anyone can submit the source-chain refund, which pays the recipient fixed at send time. For assets sent by this app, that address is the original sender.
+
+The review dialog separates principal, service fee, execution fee budget and the Metis DA estimate. Changing account, amount, recipient or deployment requires a fresh review. A successful source receipt means the bridge accepted the message. Message details use the destination Dispatcher outcome to report delivery and the source Dispatcher paid bit to report a refund.
+
+To locate an individual message, run `make bridge-devnet-status MESSAGE_ID=0x…` using its full ID from Activity. The output includes the source receipt, nonce, destination outcome and next stage. For deposits it checks the installed L1 origin and executor delivery. For withdrawals it compares the source execution block to the accepted settlement height and opens the published proof to distinguish authentication from execution. The command also recognizes a retired route's refund entitlement and payment.
+
+The local Ethereum minimal preset uses 128-second sync committee periods. If the entire network is offline across several periods, validators may produce no signed committee updates for the gap. The L1 observer then reports `missing committee update` and cannot authenticate newer history from its stored checkpoint. Preserve that deployment and its wallet records. A fresh local deployment has its own Genesis and separate assets. Keeping the Ethereum validators online preserves continuity for longer interruptions of the bridge workers.
+
+## Host the static site
+
+```sh
+pnpm install --frozen-lockfile
+pnpm --filter @metisl2/bridge-spa build
+node tools/bridge/site-config.mjs "$WORK" "$L1_RPC" "$L2_RPC" "$MIRROR" eth metis asset > build/bridge-spa/bridge-config.json
+```
+
+Serve the contents of `build/bridge-spa/` with a static HTTP server. The generator reads approved fresh deployment artifacts, checks both RPC genesis block hashes and emits only public configuration. List the asset kinds active on that deployment. To serve several deployments, concatenate their entries in the top-level `pairs` array. Each entry declares both chains and bridge instances, Outbox domains and epoch capacities, asset ID/version pairs, the approved settlement/finality route and the public proof origin. Use the generated file as the schema example; the executable schema is in [config.ts](../../bridge-spa/src/config.ts).
+
+Set `BRIDGE_PUBLIC_L1_RPC`, `BRIDGE_PUBLIC_L2_RPC` and `BRIDGE_PUBLIC_MIRROR` to override the browser-facing endpoints independently of the RPCs used for generating the configuration. Use same-origin paths or endpoints that permit the site origin. Direct the Metis RPC to a node that supports transaction submission and `metis_estimateTransactionFees`. Optional `l1.explorerApi` and `l2.explorerApi` URLs accept a `contract/getabi` query. Deployments requiring a private API key can expose a same-origin relay that inserts the key on the server.
+
+The configuration and the configured chain read endpoints are supplied by the site operator. The proof mirror supplies data for the SDK to verify against the approved route and on-chain commitments. Local development uses the controlled settlement verifier. Browser history is scoped to the deployment and the source direction.
+
 ## Execute M→E Messages from a Static Mirror
 
 The wallet reads the Ethereum RPC endpoint, chain ID, Genesis execution block hash, Dispatcher, Finality, HistoryRegistry, and Settlement addresses, and the network, instance, and Settlement Profile identities from approved deployment configuration. The devnet saves this configuration as `static-wallet.json`. The tree identity is derived from the source domain, Outbox instance, commitment version, and Epoch capacity. For execution spanning instances, the wallet configuration must also include the approved predecessor and successor source domains and the execution height of the cutover.

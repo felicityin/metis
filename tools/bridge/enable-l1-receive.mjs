@@ -4,11 +4,11 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createPublicClient, createWalletClient, defineChain, http } from "viem";
 import { mnemonicToAccount } from "viem/accounts";
-const [work] = process.argv.slice(2);
+const [work, range = "fulu"] = process.argv.slice(2);
 const load = (path) => JSON.parse(readFileSync(path));
 const { el0 } = load(join(work, "sources.json"));
 const suite = load(join(work, "bridge.json"));
-const { acceptedID, height } = load(join(work, "fulu.accepted.json"));
+const { acceptedID, height } = load(join(work, range + ".accepted.json"));
 const abi = (name) => load("contracts/out/" + name + ".sol/" + name + ".json").abi;
 const chain = defineChain({
   id: 754157,
@@ -23,25 +23,36 @@ const receiver = { address: suite.l1Dispatcher, abi: abi("L1BridgeDispatcher") }
 const domain = suite.outboxInstances.m2e[0].domain;
 const prepared = () =>
   client.readContract({ ...receiver, functionName: "receivePrepared", args: [domain] });
-assert.equal(await prepared(), false);
-assert.equal(
-  await client.readContract({
-    address: suite.finality,
-    abi: abi("L1AcceptedFinalityVerifier"),
-    functionName: "isAcceptedFinalized",
-    args: [acceptedID],
-  }),
-  true,
-);
-const hash = await wallet.writeContract({
+if (!(await prepared())) {
+  assert.equal(
+    await client.readContract({
+      address: suite.finality,
+      abi: abi("L1AcceptedFinalityVerifier"),
+      functionName: "isAcceptedFinalized",
+      args: [acceptedID],
+    }),
+    true,
+  );
+  const hash = await wallet.writeContract({
+    ...receiver,
+    functionName: "enableReceiving",
+    args: [domain, BigInt(height), acceptedID],
+  });
+  const receipt = await client.waitForTransactionReceipt({ hash, pollingInterval: 500 });
+  assert.equal(receipt.status, "success");
+  assert.equal(await prepared(), true);
+}
+const events = await client.getContractEvents({
   ...receiver,
-  functionName: "enableReceiving",
-  args: [domain, BigInt(height), acceptedID],
+  eventName: "ReceivePrepared",
+  args: { sourceDomain: domain, acceptedID },
+  fromBlock: BigInt(suite.l1HubFromBlock ?? 0),
+  toBlock: "latest",
+  strict: true,
 });
-const receipt = await client.waitForTransactionReceipt({ hash, pollingInterval: 500 });
-assert.equal(receipt.status, "success");
-assert.equal(await prepared(), true);
+assert.equal(events.length, 1, "missing activation for the selected Accepted record");
+const { transactionHash: transaction, blockHash: block } = events[0];
 writeFileSync(
   join(work, "l1-receive.json"),
-  JSON.stringify({ height, acceptedID, domain, transaction: hash, block: receipt.blockHash }),
+  JSON.stringify({ height, acceptedID, domain, transaction, block }),
 );

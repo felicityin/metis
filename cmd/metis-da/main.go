@@ -99,10 +99,11 @@ func main() {
 	prepare := &cobra.Command{Use: "prepare", Args: cobra.NoArgs}
 	through := prepare.Flags().Uint64("through", 0, "last installed height to prepare")
 	settlement := prepare.Flags().String("route", "", "approved Ethereum deployment and reference CL/EL endpoints")
+	next := prepare.Flags().Bool("next", false, "prepare only the first batch after the current Accepted anchor")
 	plain := prepare.Flags().Bool("none", false, "encode uncompressed NONE segments")
 	duration := prepare.Flags().Duration("duration", time.Minute, "maximum collecting time per batch")
 	prepare.RunE = func(cmd *cobra.Command, args []string) error {
-		return prepareInstalled(cmd.Context(), *db, *dir, *source, *settlement, *through, *duration, !*plain)
+		return prepareInstalled(cmd.Context(), *db, *dir, *source, *settlement, *through, *duration, !*plain, *next)
 	}
 	server := &cobra.Command{Use: "serve", Args: cobra.NoArgs}
 	addr := server.Flags().String("listen", "127.0.0.1:8080", "Prepared read API address")
@@ -144,7 +145,7 @@ func main() {
 	cli.Execute(root)
 }
 
-func prepareInstalled(ctx context.Context, db, dir, source, settlement string, through uint64, duration time.Duration, compress bool) error {
+func prepareInstalled(ctx context.Context, db, dir, source, settlement string, through uint64, duration time.Duration, compress, next bool) error {
 	if db == "" || dir == "" || through == 0 {
 		return errors.New("archive, datadir and through required")
 	}
@@ -167,9 +168,12 @@ func prepareInstalled(ctx context.Context, db, dir, source, settlement string, t
 	if err != nil {
 		return err
 	}
-	parent, err := a.CoveredHead(anchor, profile, domain, n.Records().InstalledHeadAt)
-	if err != nil {
-		return err
+	parent := anchor
+	if !next {
+		parent, err = a.CoveredHead(anchor, profile, domain, n.Records().InstalledHeadAt)
+		if err != nil {
+			return err
+		}
 	}
 	if through > n.Head().H {
 		return errors.New("requested range is not committed")
@@ -185,6 +189,9 @@ func prepareInstalled(ctx context.Context, db, dir, source, settlement string, t
 		}
 		if err = json.NewEncoder(os.Stdout).Encode(p); err != nil {
 			return err
+		}
+		if next {
+			break
 		}
 	}
 	return nil

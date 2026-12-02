@@ -10,7 +10,7 @@ make bootstrap && make check
 
 Bootstrap needs network access to update Rust stable, including rustfmt and Clippy, install the latest golangci-lint with the current Go toolchain, and restore project dependencies from the lockfiles. The JavaScript and Devnet jobs select pnpm and Node.js from the root `package.json`. CI resolves the latest stable Go, Rust, and Foundry releases. Replay uses the latest stable Node.js. System contracts use Solidity 0.8.39 and the Amsterdam configuration to reproduce Genesis bytecode.
 
-Run `pnpm install --frozen-lockfile` from the repository root to restore dependencies. The TypeScript SDK, devnet integration tests, repository tools, and test vector scripts each declare their own dependencies and share the root lockfile.
+Run `pnpm install --frozen-lockfile` from the repository root to restore dependencies. The TypeScript SDK, browser bridge, devnet integration tests, repository tools, and test vector scripts each declare their own dependencies and share the root lockfile.
 
 | Command | Purpose |
 | --- | --- |
@@ -41,7 +41,7 @@ Run `make bootstrap && make check` to reproduce the gate locally. To reproduce a
 | Solidity | `make contracts-build lint-contracts test-contracts check-blob-solidity` |
 | Go | `make build-go lint-go test-go` |
 | Rust | `make build-rust lint-rust test-rust` |
-| JavaScript | `make lint-js test-js` |
+| JavaScript | `make lint-js test-js test-bridge-browser` (on Linux, install browser system dependencies with `pnpm --dir bridge-spa exec playwright install-deps chromium`) |
 | Replay | `make check-replay` |
 | Devnet | `make integration-check` |
 

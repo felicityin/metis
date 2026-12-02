@@ -46,16 +46,16 @@ func runProofService(ctx context.Context, c proofConfig, interval time.Duration,
 		return err
 	}
 	defer func() { _ = index.Close() }()
+	var monitor proofMonitor
 	stores, ledger, err := c.Stores.open(ctx, c.Database)
 	if err != nil {
-		return err
+		return errors.Join(err, monitor.write(c, index, err))
 	}
 	defer func() { _ = ledger.Close() }()
 	if err = os.MkdirAll(c.Inbox, 0700); err != nil {
 		return err
 	}
 
-	var monitor proofMonitor
 	for {
 		err = proofCycle(ctx, c, index, ledger, image, stores, &monitor)
 		err = errors.Join(err, monitor.write(c, index, err))

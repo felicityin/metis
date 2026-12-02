@@ -5,7 +5,7 @@ import { assetStep } from "./asset-step.mjs";
 import { cacheVector } from "./cache-vector.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   createPublicClient,
@@ -74,8 +74,24 @@ const sign = async (id, to, data, value = 0n) => {
   );
   signers.set(id, nonce + 1);
 };
+// Persistent bootstrap may be interrupted between Ethereum inclusion and saving the next L2 transaction.
+let operation = 0;
 const txL1 = async ({ to, data, value }) => {
-  const hash = await wallet.sendTransaction({ to, data, value: BigInt(value ?? 0) });
+  const request = { to, data, value: BigInt(value ?? 0) };
+  let hash;
+  if (process.env.METIS_BRIDGE_CEREMONY) {
+    const path = file(process.env.METIS_BRIDGE_CEREMONY + "." + operation++ + ".tx");
+    if (!existsSync(path)) {
+      const raw = await wallet.signTransaction(await wallet.prepareTransactionRequest(request));
+      writeFileSync(path + ".tmp", raw, { mode: 0o600 });
+      renameSync(path + ".tmp", path);
+    }
+    const serializedTransaction = readFileSync(path, "utf8");
+    hash = keccak256(serializedTransaction);
+    if (!(await l1.getTransaction({ hash }).catch(() => null))) {
+      await wallet.sendRawTransaction({ serializedTransaction });
+    }
+  } else hash = await wallet.sendTransaction(request);
   const r = await l1.waitForTransactionReceipt({ hash, pollingInterval: 500 });
   assert.equal(r.status, "success");
   return r;
@@ -141,6 +157,7 @@ if (action.startsWith("asset-")) {
     load,
     save,
     sign,
+    signed,
     txL1,
     opening,
     calldata,
@@ -152,8 +169,10 @@ if (action.startsWith("asset-")) {
     entry,
     cli,
   });
-} else if (action === "activate") {
-  const { acceptedID, height } = load(file("fulu.accepted.json"));
+} else if (action === "activate" || action === "activate-routes") {
+  const { acceptedID, height } = load(
+    file(action === "activate" ? "fulu.accepted.json" : "asset-bootstrap.accepted.json"),
+  );
   const [record, id] = await read(l1, "L1Settlement", cfg.settlement, "readAcceptedRecord", [
     BigInt(height),
   ]);
@@ -188,11 +207,16 @@ if (action.startsWith("asset-")) {
       { deployment: proxyProof(d, di), prepared: entry(d, ready).proof },
     ]),
   );
-  const targetData = maxData("GenericCallerFactory", "callerAddress", [domain, m.LiquidRecipient]);
-  const send = cli("prepare-send", "m2e", cfg.l1Factory, targetData, gas);
-  await sign(3, send.to, send.data, BigInt(send.value));
-  for (const address of [m.Operator, m.ExecutorOwner])
-    await sign(3, address, "0x", 80000000000000000n);
+  if (action === "activate") {
+    const targetData = maxData("GenericCallerFactory", "callerAddress", [
+      domain,
+      m.LiquidRecipient,
+    ]);
+    const send = cli("prepare-send", "m2e", cfg.l1Factory, targetData, gas);
+    await sign(3, send.to, send.data, BigInt(send.value));
+    for (const address of [m.Operator, m.ExecutorOwner])
+      await sign(3, address, "0x", 80000000000000000n);
+  }
 } else if (action === "deliver-l1") {
   const { acceptedID, height } = load(file("enabled.accepted.json"));
   execFileSync("bash", ["tools/bridge/static-delivery.sh", work, l2RPC], {

@@ -4,6 +4,11 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 mkdir -p build
 work=$(mktemp -d build/settlement.XXXXXX)
+if [[ ${1:-} == browser-refunds ]]; then
+  pnpm --filter @metisl2/bridge-spa build
+  touch "$work/browser-refunds"
+  set -- eth
+fi
 export METIS_L1_SOURCES="$PWD/$work/sources.json"
 export COMPOSE_PROJECT_NAME="metis-$(basename "$work" | tr '[:upper:].' '[:lower:]-')"
 trap 'if [[ $? == 0 ]]; then docker compose -p "$COMPOSE_PROJECT_NAME" -f tools/l1/compose.yaml down --volumes; else echo "Retained failed gate in $work" >&2; fi' EXIT

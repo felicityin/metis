@@ -17,7 +17,34 @@ import (
 	"github.com/metisl2/metis/executor/indexer"
 	"github.com/metisl2/metis/executor/publication"
 	"github.com/metisl2/metis/internal/jsonfile"
+	"github.com/metisl2/metis/internal/testarchive"
 )
+
+func TestProofMonitorReportsChangedStoreBinding(t *testing.T) {
+	dir := t.TempDir()
+	testarchive.Extract(t, "../../spec/testvectors/source-history.tar.gz", dir, "manifest.json", "authority.json", "evidence.json", "commitments.json")
+	c := proofConfig{
+		Database: filepath.Join(dir, "index"), Inbox: filepath.Join(dir, "inbox"),
+		Network: dir, Contracts: "../../contracts/out", RPC: "http://localhost",
+		Stores: replicas{Region: "us-east-1", Endpoints: [2]string{"http://origin", "http://mirror"}, Buckets: [2]string{"proofs", "proofs"}},
+	}
+	_, ledger, err := c.Stores.open(t.Context(), c.Database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = ledger.Close(); err != nil {
+		t.Fatal(err)
+	}
+	c.Stores.Endpoints[0] = "http://different-origin"
+	err = runProofService(t.Context(), c, time.Second, true)
+	if err == nil || !strings.Contains(err.Error(), "publication ledger belongs to different stores") {
+		t.Fatalf("changed store binding: %v", err)
+	}
+	status, err := jsonfile.Read[proofMonitor](c.Database + ".status.json")
+	if err != nil || status.LastError != "publication ledger belongs to different stores" {
+		t.Fatalf("missing store binding failure in status: %q, %v", status.LastError, err)
+	}
+}
 
 func TestProofMonitorPublishesWholeCycles(t *testing.T) {
 	c := proofConfig{Database: filepath.Join(t.TempDir(), "index")}

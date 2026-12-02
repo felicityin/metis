@@ -95,6 +95,10 @@ jobs:
           path: contracts/out/
       - run: make bootstrap-js
       - run: make --assume-old=contracts-build lint-js test-js
+      - name: Browser bridge
+        run: |
+          pnpm --dir bridge-spa exec playwright install-deps chromium
+          make test-bridge-browser
       - name: Check dependency files
         run: git diff --exit-code HEAD -- go.mod go.sum Cargo.lock pnpm-lock.yaml contracts/soldeer.lock
 

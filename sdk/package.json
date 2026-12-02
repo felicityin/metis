@@ -3,6 +3,8 @@
   "private": true,
   "type": "module",
   "exports": {
+    "./wallet": "./wallet.ts",
+    "./refund": "./refund.ts",
     "./bridge": "./bridge.ts",
     "./claim": "./claim.ts",
     "./imt": "./imt.ts",

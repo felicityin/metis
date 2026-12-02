@@ -3,13 +3,15 @@ import { beaconPreset } from "../l1/preset.mjs";
 import { parseProtocolJSON, stringifyProtocolJSON } from "./protocol-json.mjs";
 import { publicationCover } from "./publication-cover.mjs";
 import { verifyRangeHistory } from "./range-history.mjs";
+import { saveTask } from "../genesis/registration-task.mjs";
 import assert from "node:assert/strict";
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   createPublicClient,
   createWalletClient,
   defineChain,
+  decodeFunctionData,
   encodeAbiParameters,
   http,
   keccak256,
@@ -17,7 +19,7 @@ import {
   stringToHex,
 } from "viem";
 import { mnemonicToAccount } from "viem/accounts";
-const [work, name, fork = name] = process.argv.slice(2);
+const [work, name, fork = name, resume] = process.argv.slice(2);
 const json = (p) => parseProtocolJSON(readFileSync(p));
 const load = (p) => json(join(work, p));
 const { el0 } = json(process.env.METIS_L1_SOURCES ?? join(work, "sources.json"));
@@ -49,7 +51,9 @@ const anchor = (h, outbox) => ({
 });
 const read = (functionName, args = []) =>
   reader.readContract({ ...settlement, functionName, args });
-const registration = load("window/settlement-" + fork + ".json");
+const registration = load(
+  resume === "--resume" ? name + ".checkpoint.json" : "window/settlement-" + fork + ".json",
+);
 await verifyRangeHistory(work, name, load(name + ".inputs.json").Facts, registration);
 const checkpoint = registration.id;
 const positions = Openings.map(({ Z, Y }, i) => [i, m.blobVersionedHashes[i], Z, Y]);
@@ -70,7 +74,18 @@ const values = {
   parent: anchor(Parent, ParentOutbox),
   post: anchor(Post, PostOutbox),
 };
-assert.deepEqual(await read("currentAnchor"), values.parent);
+const previous =
+  resume === "--resume"
+    ? await reader.getContractEvents({
+        ...settlement,
+        eventName: "RangeAccepted",
+        args: { batch: Prepared.ID },
+        fromBlock: BigInt(route.fromBlock),
+        strict: true,
+      })
+    : [];
+assert(previous.length <= 1);
+if (!previous.length) assert.deepEqual(await read("currentAnchor"), values.parent);
 const types = settlement.abi.find((v) => v.name === "acceptRange").inputs;
 const publicValues = encodeAbiParameters([types[3]], [values]);
 const proof = keccak256(publicValues);
@@ -89,10 +104,11 @@ async function send(contract, signer, functionName, args) {
   assert.equal(receipt.status, "success");
   return receipt;
 }
-await send({ address: route.rangeVerifier, abi: abi("DevelopmentProofFixtures") }, 0, "pin", [
-  publicValues,
-  proof,
-]);
+if (!previous.length)
+  await send({ address: route.rangeVerifier, abi: abi("DevelopmentProofFixtures") }, 0, "pin", [
+    publicValues,
+    proof,
+  ]);
 const openings = Openings.map(({ Z, Y, Commitment, Proof }) => ({
   z: Z,
   y: Y,
@@ -109,13 +125,21 @@ const publications = await reader.getContractEvents({
 });
 const cover = publicationCover(m.blobVersionedHashes, publications);
 assert.ok(cover, "incomplete canonical publication coverage");
-const receipt = await send(settlement, 1, "acceptRange", [
-  m,
-  cover.map((event) => event.args.versionedHashes.length),
-  openings,
-  values,
-  proof,
-]);
+const receipt = previous.length
+  ? await reader.getTransactionReceipt({ hash: previous[0].transactionHash })
+  : await send(settlement, 1, "acceptRange", [
+      m,
+      cover.map((event) => event.args.versionedHashes.length),
+      openings,
+      values,
+      proof,
+    ]);
+if (previous.length) {
+  const included = await reader.getTransaction({ hash: receipt.transactionHash });
+  const call = decodeFunctionData({ abi: settlement.abi, data: included.input });
+  assert.equal(call.functionName, "acceptRange");
+  assert.equal(encodeAbiParameters([types[3]], [call.args[3]]), publicValues);
+}
 const [record, id] = await read("readAcceptedRecord", [m.endHeight]);
 assert.deepEqual(record.postAnchor, values.post);
 const acceptedID = keccak256(
@@ -140,9 +164,9 @@ assert.equal(
   slot >= BigInt(beaconPreset(authority.preset).slotsPerEpoch) * BigInt(authority.gloasEpoch),
   fork === "gloas",
 );
-writeFileSync(
+saveTask(
   join(work, name + ".accepted.json"),
-  stringifyProtocolJSON({
+  {
     acceptedID,
     publicValues,
     publications: cover.map(({ args, blockHash, transactionHash }) => ({
@@ -161,5 +185,6 @@ writeFileSync(
     publicationCount: cover.length,
     slot: String(slot),
     height: m.endHeight,
-  }),
+  },
+  stringifyProtocolJSON,
 );

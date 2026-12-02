@@ -1,0 +1,621 @@
+import { expect, test } from "@playwright/test";
+import { readFileSync } from "node:fs";
+import {
+  encodeAbiParameters,
+  encodeEventTopics,
+  parseAbiParameters,
+  toFunctionSelector,
+  toHex,
+} from "viem";
+import { messageAppended } from "@metisl2/sdk/wallet";
+
+const addr = (i: number) => toHex(i, { size: 20 });
+const h = (i: number) => toHex(i, { size: 32 });
+const vectors = ["asset", "generic"].map(
+  (name) =>
+    JSON.parse(
+      readFileSync(
+        new URL("../../spec/testvectors/bridge/" + name + ".json", import.meta.url),
+        "utf8",
+      ),
+    )[0],
+);
+const instance = { id: h(5), domain: vectors[0].sourceDomain, capacity: 128 };
+const network = (id: number, name: string) => ({
+  chainId: id,
+  name,
+  rpc: "/rpc/" + id,
+  genesisHash: h(id),
+  outbox: addr(1),
+  dispatcher: addr(2),
+  registry: addr(3),
+  factory: addr(4),
+  fromBlock: 0,
+  instances: [instance],
+});
+const config = {
+  name: "Local pair",
+  escrow: addr(5),
+  l1Origin: addr(6),
+  l1: network(1, "Ethereum"),
+  l2: network(3, "Metis"),
+  mirror: "/mirror",
+  assets: [],
+  proof: {
+    network: h(4),
+    instance: h(5),
+    settlementProfile: h(6),
+    registry: addr(7),
+    settlement: addr(8),
+    finality: addr(9),
+  },
+};
+test("built app recovers both messages, isolates deployments and supports injected wallets on mobile", async ({
+  page,
+}) => {
+  const errors: string[] = [];
+  page.on("pageerror", (e) => errors.push(e.message));
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.route("**/bridge-config.json", (route) =>
+    route.fulfill({
+      json: {
+        pairs: [
+          {
+            ...config,
+            assets: [
+              {
+                assetId: vectors[0].message.assetId,
+                version: vectors[0].message.mappingVersion,
+                symbol: "TST",
+              },
+            ],
+          },
+          { ...config, name: "Another pair", proof: { ...config.proof, instance: h(99) } },
+        ],
+      },
+    }),
+  );
+  const txHash = h(72);
+  let delivered = false;
+  let unavailable = false;
+  await page.route("**/rpc/*", (route) => {
+    const { id, method, params } = route.request().postDataJSON();
+    if (unavailable && method === "eth_call")
+      return route.fulfill({
+        json: { jsonrpc: "2.0", id, error: { code: -32000, message: "RPC unavailable" } },
+      });
+    const chain = Number(new URL(route.request().url()).pathname.split("/").pop());
+    const logs = vectors.map((v, i) => ({
+      address: addr(1),
+      blockHash: h(71),
+      transactionHash: txHash,
+      blockNumber: "0x1",
+      transactionIndex: "0x0",
+      logIndex: toHex(i),
+      removed: false,
+      topics: encodeEventTopics({
+        abi: [messageAppended],
+        args: {
+          messageID: v.messageID,
+          sourceDomain: v.sourceDomain,
+          sourceNonce: BigInt(v.message.sourceNonce),
+        },
+      }),
+      data: encodeAbiParameters(parseAbiParameters("bytes"), [v.canonical]),
+    }));
+    const results: Record<string, unknown> = {
+      eth_chainId: toHex(chain),
+      eth_getBlockByNumber: { number: "0x0", hash: h(chain), transactions: [] },
+      eth_getTransactionReceipt: {
+        status: "0x1",
+        logs,
+        transactionHash: txHash,
+        blockNumber: "0x1",
+        blockHash: h(71),
+        transactionIndex: "0x0",
+        cumulativeGasUsed: "0x1",
+        gasUsed: "0x1",
+        logsBloom: "0x",
+        type: "0x2",
+        effectiveGasPrice: "0x1",
+        from: addr(10),
+        to: addr(1),
+      },
+      eth_getCode: "0x",
+      eth_call:
+        params?.[0]?.data === toFunctionSelector("deliveryPaused()") ||
+        (!delivered && params?.[0]?.data?.endsWith(vectors[1].messageID.slice(2)))
+          ? h(0)
+          : h(1),
+    };
+    return route.fulfill({ json: { jsonrpc: "2.0", id, result: results[method] } });
+  });
+  await page.addInitScript(
+    ({ account, second }) => {
+      const listeners = new Map<string, Function>();
+      let rejected = false;
+      const provider = {
+        on: (k: string, v: Function) => listeners.set(k, v),
+        removeListener: (k: string) => listeners.delete(k),
+        request: async ({ method }: { method: string }) => {
+          if (method === "eth_requestAccounts" && !rejected) {
+            rejected = true;
+            throw Error("User rejected connection");
+          }
+          return [account, second];
+        },
+      };
+      window.addEventListener("eip6963:requestProvider", () =>
+        window.dispatchEvent(
+          new CustomEvent("eip6963:announceProvider", {
+            detail: { info: { name: "Test wallet", uuid: "local" }, provider },
+          }),
+        ),
+      );
+    },
+    { account: addr(15), second: addr(16) },
+  );
+  await page.goto("/");
+  await page.getByLabel("Amount", { exact: true }).fill("1.25");
+  await page.getByLabel("Destination recipient").fill(addr(29));
+  await page.getByRole("button", { name: "Connect wallet" }).first().click();
+  await page.getByRole("button", { name: "Test wallet" }).click();
+  await expect(page.getByRole("alert").last()).toContainText("rejected");
+  await page.getByRole("button", { name: "Test wallet" }).click();
+  await expect(page.getByLabel("Amount", { exact: true })).toHaveValue("1.25");
+  await expect(page.getByLabel("Destination recipient")).toHaveValue(addr(29));
+  await page.locator(".wallet-btn").click();
+  await page.getByLabel("Active account").selectOption({ index: 1 });
+  await expect(page.locator(".wallet-btn")).toContainText("00010");
+  await expect(page.getByLabel("Amount", { exact: true })).toHaveValue("");
+  await expect(page.getByLabel("Destination recipient")).toHaveValue("");
+  await page.getByRole("button", { name: "Activity", exact: true }).click();
+  await page.getByLabel("Source transaction hash").fill(txHash);
+  await page.getByRole("button", { name: "Import", exact: true }).click();
+  await expect(page.getByText("Delivered successfully")).toBeVisible();
+  await expect(
+    page.getByText(vectors[0].message.amount + " base units", { exact: true }),
+  ).toBeVisible();
+  await page.getByLabel("Select message").selectOption(vectors[1].messageID);
+  await expect(page.getByText(vectors[1].messageID, { exact: true })).toBeVisible();
+  await expect(page.getByText("Waiting for executable target code")).toBeVisible();
+  unavailable = true;
+  await page.getByRole("button", { name: "Refresh" }).click();
+  await expect(page.getByText("Status temporarily unavailable")).toBeVisible();
+  await expect(page.getByText(vectors[1].messageID, { exact: true })).toBeVisible();
+  unavailable = false;
+  delivered = true;
+  await page.reload();
+  await expect(page.getByText(vectors[1].messageID, { exact: true })).toBeVisible();
+  await expect(page.getByText("Delivered successfully")).toBeVisible();
+  await page.getByRole("button", { name: "Switch to Chinese" }).click();
+  await expect(page.getByRole("heading", { name: "消息详情" })).toBeVisible();
+  await page.getByLabel("部署", { exact: true }).selectOption({ label: "Another pair" });
+  await expect(page.getByText("本机发出的交易会显示在此。", { exact: false })).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
+  expect(errors).toEqual([]);
+});
+
+test("re-quotes Generic on changed tariff, verifies wallet genesis, then saves the submitted hash before mining", async ({
+  page,
+}) => {
+  const txHash = h(111),
+    account = addr(11);
+  let feeVersion = 1,
+    receiptReady = false;
+  const instanceMessage = vectors[1];
+  await page.route("**/bridge-config.json", (route) =>
+    route.fulfill({ json: { pairs: [config] } }),
+  );
+  await page.route("**/rpc/*", (route) => {
+    const { id, method, params } = route.request().postDataJSON();
+    const chain = Number(new URL(route.request().url()).pathname.split("/").pop());
+    let result: unknown;
+    switch (method) {
+      case "eth_chainId":
+        result = toHex(chain);
+        break;
+      case "eth_getBlockByNumber":
+        result = { number: "0x0", hash: h(chain), transactions: [], baseFeePerGas: "0x1" };
+        break;
+      case "eth_maxPriorityFeePerGas":
+        result = "0x1";
+        break;
+      case "eth_estimateGas":
+        result = "0x12345";
+        break;
+      case "eth_getTransactionCount":
+        result = "0x0";
+        break;
+      case "eth_call":
+        if (params[0].data.startsWith(toFunctionSelector("quoteGenericFee(address,bytes,uint64)")))
+          result = encodeAbiParameters(parseAbiParameters("bytes32,uint256,uint64,uint64,uint64"), [
+            instance.domain,
+            42n,
+            BigInt(feeVersion),
+            544n,
+            90000n,
+          ]);
+        else if (params[0].data.startsWith(toFunctionSelector("callerAddress(bytes32,address)")))
+          result = h(10);
+        else if (params[0].data.startsWith(toFunctionSelector("outcomes(bytes32)"))) result = h(2);
+        else result = "0x";
+        break;
+      case "eth_getTransactionReceipt":
+        result = receiptReady
+          ? {
+              status: "0x1",
+              transactionHash: txHash,
+              blockNumber: "0x2",
+              blockHash: h(71),
+              logs: [
+                {
+                  address: addr(1),
+                  blockHash: h(71),
+                  transactionHash: txHash,
+                  blockNumber: "0x2",
+                  transactionIndex: "0x0",
+                  logIndex: "0x0",
+                  removed: false,
+                  topics: encodeEventTopics({
+                    abi: [messageAppended],
+                    args: {
+                      messageID: instanceMessage.messageID,
+                      sourceDomain: instance.domain,
+                      sourceNonce: BigInt(instanceMessage.message.sourceNonce),
+                    },
+                  }),
+                  data: encodeAbiParameters(parseAbiParameters("bytes"), [
+                    instanceMessage.canonical,
+                  ]),
+                },
+              ],
+              transactionIndex: "0x0",
+              cumulativeGasUsed: "0x1",
+              gasUsed: "0x1",
+              logsBloom: "0x",
+              type: "0x2",
+              effectiveGasPrice: "0x1",
+              from: account,
+              to: addr(1),
+            }
+          : null;
+        break;
+      default:
+        throw Error("unexpected " + method);
+    }
+    return route.fulfill({ json: { id, jsonrpc: "2.0", result } });
+  });
+  await page.addInitScript(
+    ({ account, txHash, genesis }) => {
+      let chain = "0x3";
+      const provider = {
+        request: async ({
+          method,
+          params,
+        }: {
+          method: string;
+          params?: Record<string, string>[];
+        }) => {
+          switch (method) {
+            case "eth_requestAccounts":
+            case "eth_accounts":
+              return [account];
+            case "eth_chainId":
+              return chain;
+            case "wallet_switchEthereumChain":
+              chain = params![0].chainId;
+              sessionStorage.setItem("switched", chain);
+              return null;
+            case "eth_getBlockByNumber":
+              return {
+                number: "0x0",
+                hash: sessionStorage.getItem("bad-genesis") ?? genesis,
+                transactions: [],
+              };
+            case "eth_sendTransaction":
+              if (!sessionStorage.getItem("rejected-signature")) {
+                sessionStorage.setItem("rejected-signature", "1");
+                throw Object.assign(Error("User rejected signature"), { code: 4001 });
+              }
+              sessionStorage.setItem("sent", JSON.stringify(params![0]));
+              return txHash;
+            default:
+              throw Error(method);
+          }
+        },
+      };
+      window.addEventListener("eip6963:requestProvider", () =>
+        window.dispatchEvent(
+          new CustomEvent("eip6963:announceProvider", {
+            detail: { info: { name: "Signing wallet", uuid: "wallet" }, provider },
+          }),
+        ),
+      );
+    },
+    { account, txHash, genesis: h(1) },
+  );
+  await page.goto("/");
+  await page.getByRole("button", { name: "Messages", exact: true }).click();
+  await page.locator("header").getByRole("button", { name: "Connect wallet" }).click();
+  await page.getByRole("button", { name: "Signing wallet" }).click();
+  await page.getByLabel("Target contract").fill(addr(19));
+  await page.getByLabel("Calldata", { exact: true }).fill("0xaabbcc");
+  await page.getByLabel("Target gas limit").fill("90000");
+  await page.getByRole("button", { name: "Review transaction" }).click();
+  const confirm = page.getByRole("button", { name: "Confirm in wallet" });
+  await expect(confirm).toBeVisible();
+  feeVersion = 2;
+  await confirm.click();
+  await expect(page.getByRole("alert")).toContainText("Quote changed");
+  expect(await page.evaluate(() => sessionStorage.getItem("sent"))).toBeNull();
+  await page.evaluate(() => sessionStorage.setItem("bad-genesis", "0x" + "00".repeat(32)));
+  await confirm.click();
+  await expect(page.getByRole("alert")).toContainText("network changed");
+  expect(await page.evaluate(() => sessionStorage.getItem("sent"))).toBeNull();
+  await page.evaluate(() => sessionStorage.removeItem("bad-genesis"));
+  await confirm.click();
+  await expect(page.getByRole("alert")).toContainText("rejected");
+  expect(await page.evaluate(() => sessionStorage.getItem("sent"))).toBeNull();
+  await confirm.click();
+  await expect(page.getByText("Awaiting source receipt")).toBeVisible();
+  expect(await page.evaluate(() => sessionStorage.getItem("switched"))).toBe("0x1");
+  const sent = await page.evaluate(() => JSON.parse(sessionStorage.getItem("sent")!));
+  expect(sent.to.toLowerCase()).toBe(addr(1));
+  expect(sent.value).toBe("0x2a");
+  expect(sent.data.slice(10 + 4 * 64, 10 + 5 * 64)).toBe(toHex(2, { size: 32 }).slice(2));
+  receiptReady = true;
+  await page.reload();
+  await expect(page.getByText("Target call failed permanently")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Refund principal" })).toHaveCount(0);
+});
+
+test("ABI lookup uses the destination chain and a late response cannot replace manually entered calldata", async ({
+  page,
+}) => {
+  const abi = [{ type: "function", name: "decimals", inputs: [], outputs: [{ type: "uint8" }] }];
+  await page.route("**/bridge-config.json", (route) =>
+    route.fulfill({
+      json: { pairs: [{ ...config, l2: { ...config.l2, explorerApi: "/explorer" } }] },
+    }),
+  );
+  await page.route("**/rpc/*", (route) => {
+    const { id, method } = route.request().postDataJSON(),
+      chain = Number(route.request().url().split("/").pop());
+    return route.fulfill({
+      json: {
+        id,
+        jsonrpc: "2.0",
+        result: method === "eth_chainId" ? toHex(chain) : { hash: h(chain), transactions: [] },
+      },
+    });
+  });
+  let proceed!: () => void;
+  const delayed = new Promise<void>((r) => {
+    proceed = r;
+  });
+  let requests = 0;
+  await page.route("**/explorer?*", async (route) => {
+    const params = new URL(route.request().url()).searchParams;
+    expect(params.get("chainid")).toBe("3");
+    expect(params.get("address")).toBe(addr(17));
+    expect(params.get("action")).toBe("getabi");
+    if (++requests === 2) await delayed;
+    await route.fulfill({ json: { status: "1", result: JSON.stringify(abi) } });
+  });
+  await page.goto("/");
+  await page.getByRole("button", { name: "Messages", exact: true }).click();
+  await page.getByLabel("Target contract").fill(addr(17));
+  await page.getByRole("button", { name: "ABI", exact: true }).click();
+  await page.getByRole("button", { name: "Fetch verified ABI" }).click();
+  await expect(page.getByRole("combobox", { name: /Function/ })).toHaveValue("0");
+  await page.getByRole("button", { name: "Hex", exact: true }).click();
+  await expect(page.getByLabel("Calldata")).toHaveValue("0x313ce567");
+  await page.getByRole("button", { name: "ABI", exact: true }).click();
+  await page.getByRole("button", { name: "Fetch verified ABI" }).click();
+  await page.getByRole("button", { name: "Hex", exact: true }).click();
+  await page.getByLabel("Calldata").fill("0xabcd");
+  const response = page.waitForResponse((res) => res.url().includes("/explorer?"));
+  proceed();
+  await response;
+  await expect(page.getByLabel("Calldata")).toHaveValue("0xabcd");
+  await page.getByLabel("Target contract").fill(addr(18));
+  await page.getByRole("button", { name: "ABI", exact: true }).click();
+  await expect(page.getByLabel("Contract ABI (JSON)")).toHaveValue("");
+  await expect(page.getByRole("combobox", { name: /Function/ })).toHaveCount(0);
+});
+
+test("refund confirmation simulates the reviewed opening after a newer Accepted appears", async ({
+  page,
+}) => {
+  const v = vectors[0],
+    source = h(72),
+    account = addr(12);
+  const postType = "(uint64,bytes32,bytes32,uint64,bytes32,bytes32,(bool,bytes32,bytes32,uint64))";
+  const post = [40n, h(0), h(0), 29n, h(29), h(30), [false, h(0), h(0), 0n]] as const;
+  const entitlementType = "(bytes32,bytes32,bytes32,uint32,uint256,address,bytes32,bytes32)";
+  const entitlement = [
+    v.sourceDomain,
+    v.messageID,
+    v.message.assetId,
+    v.message.mappingVersion,
+    BigInt(v.message.amount),
+    v.message.refundRecipient,
+    h(15),
+    h(16),
+  ] as const;
+  const log = {
+    address: addr(1),
+    blockNumber: "0x1",
+    blockHash: h(13),
+    transactionHash: source,
+    logIndex: "0x0",
+    transactionIndex: "0x0",
+    removed: false,
+    topics: encodeEventTopics({
+      abi: [messageAppended],
+      args: {
+        messageID: v.messageID,
+        sourceDomain: v.sourceDomain,
+        sourceNonce: BigInt(v.message.sourceNonce),
+      },
+    }),
+    data: encodeAbiParameters(parseAbiParameters("bytes"), [v.canonical]),
+  };
+  const receipt = {
+    status: "0x1",
+    logs: [log],
+    transactionHash: source,
+    blockHash: log.blockHash,
+    blockNumber: log.blockNumber,
+    transactionIndex: "0x0",
+    from: account,
+    to: addr(1),
+    type: "0x2",
+    cumulativeGasUsed: "0x1",
+    gasUsed: "0x1",
+    effectiveGasPrice: "0x1",
+    logsBloom: "0x",
+  };
+  let accepted = h(50);
+  const simulations: string[] = [];
+  await page.route("**/bridge-config.json", (route) =>
+    route.fulfill({ json: { pairs: [config] } }),
+  );
+  await page.route("**/rpc/*", async (route) => {
+    const { method, params, id } = route.request().postDataJSON();
+    const chain = Number(route.request().url().split("/").pop());
+    let result;
+    switch (method) {
+      case "eth_chainId":
+        result = toHex(chain);
+        break;
+      case "eth_getTransactionByHash":
+        result = null;
+        break;
+      case "eth_getTransactionReceipt":
+        result = params[0] === source ? receipt : { ...receipt, transactionHash: params[0], logs: [] };
+        break;
+      case "eth_blockNumber":
+        result = "0x2a";
+        break;
+      case "eth_getBlockByNumber":
+        result = {
+          number: "0x2a",
+          hash: params[0] === "0x0" ? h(chain) : h(42),
+          transactions: [],
+          baseFeePerGas: "0x1",
+        };
+        break;
+      case "eth_getBlockByHash":
+        result = { number: "0x1d", hash: h(29), stateRoot: h(30), transactions: [] };
+        break;
+      case "eth_getLogs": {
+        const filter = params[0];
+        if (filter.address === config.proof.settlement)
+          result = [
+            {
+              ...log,
+              address: filter.address,
+              topics: [filter.topics[0], accepted, h(42)],
+              data: encodeAbiParameters(
+                parseAbiParameters("uint64,uint64," + postType + "," + postType),
+                [38n, 40n, post, post],
+              ),
+            },
+          ];
+        else if (chain === config.l2.chainId)
+          result = [
+            {
+              ...log,
+              address: config.l2.dispatcher,
+              topics: [filter.topics[0], v.messageID],
+              data: encodeAbiParameters(parseAbiParameters(entitlementType), [entitlement]),
+            },
+          ];
+        else result = [log];
+        break;
+      }
+      case "eth_getProof":
+        result = {
+          address: params[0],
+          accountProof: ["0x12"],
+          nonce: "0x0",
+          balance: "0x0",
+          storageHash: h(30),
+          codeHash: h(31),
+          storageProof: params[1].map((key: string) => ({ key, value: "0x1", proof: ["0x34"] })),
+        };
+        break;
+      case "eth_maxPriorityFeePerGas":
+      case "eth_getTransactionCount":
+        result = "0x1";
+        break;
+      case "eth_estimateGas":
+        result = "0x12345";
+        break;
+      case "eth_call": {
+        const data = params[0].data as string;
+        if (data.startsWith(toFunctionSelector("outcomes(bytes32)"))) result = h(3);
+        else if (data.startsWith(toFunctionSelector("refundPaid(bytes32)"))) result = h(0);
+        else if (data.startsWith(toFunctionSelector("isAcceptedFinalized(bytes32)"))) result = h(1);
+        else if (data.startsWith(toFunctionSelector("readAcceptedRecord(uint64)")))
+          result = encodeAbiParameters(
+            parseAbiParameters("(bytes32,bytes32," + postType + "),bytes32"),
+            [[h(0), h(0), post], accepted],
+          );
+        else {
+          simulations.push(data);
+          result = "0x";
+        }
+        break;
+      }
+      default:
+        throw Error("unexpected RPC method " + method);
+    }
+    return route.fulfill({ json: { jsonrpc: "2.0", id, result } });
+  });
+  await page.addInitScript(
+    ({ account, genesis, tx }) => {
+      const provider = {
+        request: async ({ method, params }: { method: string; params?: { data: string }[] }) => {
+          if (method === "eth_accounts" || method === "eth_requestAccounts") return [account];
+          if (method === "eth_chainId") return "0x1";
+          if (method === "eth_getBlockByNumber")
+            return { number: "0x0", hash: genesis, transactions: [] };
+          if (method === "eth_sendTransaction") {
+            sessionStorage.setItem("signedRefund", params![0].data);
+            return tx;
+          }
+          throw Error(method);
+        },
+      };
+      window.addEventListener("eip6963:requestProvider", () =>
+        window.dispatchEvent(
+          new CustomEvent("eip6963:announceProvider", {
+            detail: { info: { uuid: "refund", name: "Refund wallet" }, provider },
+          }),
+        ),
+      );
+    },
+    { account, genesis: h(1), tx: h(73) },
+  );
+  await page.goto("/");
+  await page.locator("header").getByRole("button", { name: "Connect wallet" }).click();
+  await page.getByRole("button", { name: "Refund wallet" }).click();
+  await page.getByRole("button", { name: "Activity", exact: true }).click();
+  await page.getByLabel("Source transaction hash").fill(source);
+  await page.getByRole("button", { name: "Import", exact: true }).click();
+  await page.getByRole("button", { name: "Refund principal" }).click();
+  const confirm = page.getByRole("button", { name: "Confirm in wallet" });
+  await expect(confirm).toBeEnabled();
+  const reviewed = simulations.at(-1);
+  expect(reviewed).toContain(accepted.slice(2));
+  accepted = h(51);
+  simulations.length = 0;
+  await confirm.click();
+  await expect
+    .poll(() => page.evaluate(() => sessionStorage.getItem("signedRefund")))
+    .toBe(reviewed);
+  expect(simulations).toContain(reviewed);
+});

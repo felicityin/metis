@@ -103,6 +103,7 @@ export async function start(
   name,
   source = join(root, "source"),
   bootstrap = existsSync(join(source, "2.ssz")) ? 2 : 0,
+  readyTimeoutMs = 30_000,
 ) {
   const directory = join(root, name);
   const { AdminPort } = JSON.parse(readFileSync(join(directory, "network.json"), "utf8"));
@@ -136,7 +137,7 @@ export async function start(
       closeSync(log);
     }
   }
-  const deadline = performance.now() + 30_000;
+  const deadline = performance.now() + readyTimeoutMs;
   while (performance.now() < deadline) {
     if (livePid(directory) !== pid) {
       rmSync(pidPath, { force: true });
@@ -213,6 +214,21 @@ export async function api(root, name, path, data) {
   return response.json();
 }
 
+export function writeArchiveRecord(directory, height, block) {
+  for (const [field, suffix] of Object.entries({
+    Record: "ssz",
+    Witness: "witness.rlp",
+    Source: "history.json",
+    Header: "header.rlp",
+    BAL: "bal.rlp",
+  })) {
+    if (!block[field]) continue;
+    const bytes = Buffer.from(block[field], "base64");
+    if (bytes.toString("base64") !== block[field]) throw Error("invalid base64 in " + field);
+    writeFileSync(join(directory, height + "." + suffix), bytes);
+  }
+}
+
 export async function exportHistory(root, name, height, target, source = join(root, "source")) {
   mkdirSync(dirname(target), { recursive: true });
   if (existsSync(target)) throw Error("export destination already exists: " + target);
@@ -228,18 +244,7 @@ export async function exportHistory(root, name, height, target, source = join(ro
       const block = await api(root, name, "/archive/" + h);
       if (block.GenesisBlockID !== GenesisBlockID)
         throw Error("archive node Genesis differs from selected network");
-      for (const [field, suffix] of Object.entries({
-        Record: "ssz",
-        Witness: "witness.rlp",
-        Source: "history.json",
-        Header: "header.rlp",
-        BAL: "bal.rlp",
-      })) {
-        if (!block[field]) continue;
-        const bytes = Buffer.from(block[field], "base64");
-        if (bytes.toString("base64") !== block[field]) throw Error("invalid base64 in " + field);
-        writeFileSync(join(stage, h + "." + suffix), bytes);
-      }
+      writeArchiveRecord(stage, h, block);
       head = block.Head;
     }
     writeFileSync(join(stage, "head.json"), JSON.stringify(head) + "\n");

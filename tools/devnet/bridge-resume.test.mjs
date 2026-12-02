@@ -1,0 +1,162 @@
+// An activation receipt and a wallet's finalized storage opening remain usable after the chain advances.
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { json } from "node:stream/consumers";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { isDeepStrictEqual, promisify } from "node:util";
+import { encodeEventTopics, parseAbi, toHex } from "viem";
+import { createBridgeSite } from "./bridge-site.mjs";
+
+async function listen(t, server) {
+  await new Promise((ready) => server.listen(0, "127.0.0.1", ready));
+  t.after(() => server[Symbol.asyncDispose]());
+  return "http://127.0.0.1:" + server.address().port;
+}
+
+test("serve the historical opening from the archive Ethereum node", async (t) => {
+  const work = mkdtempSync(join(tmpdir(), "bridge-rpc-"));
+  t.after(() => rmSync(work, { recursive: true, force: true }));
+  const request = {
+    jsonrpc: "2.0",
+    id: 1,
+    method: "eth_getProof",
+    params: [
+      toHex(2, { size: 20 }),
+      [],
+      { blockHash: toHex(3, { size: 32 }), requireCanonical: true },
+    ],
+  };
+  const response = { jsonrpc: "2.0", id: 1, result: { accountProof: ["0x1234"] } };
+  const archive = await listen(
+    t,
+    createServer(async (req, res) => {
+      const query = await json(req);
+      if (req.url === "/archive" && isDeepStrictEqual(query, request)) {
+        res.end(JSON.stringify(response));
+      } else res.writeHead(404).end();
+    }),
+  );
+  writeFileSync(
+    join(work, "sources.json"),
+    JSON.stringify({ el0: archive + "/pruned", el1: archive + "/archive" }),
+  );
+  mkdirSync(join(work, "sequencer-a"));
+  writeFileSync(join(work, "sequencer-a/network.json"), JSON.stringify({ AdminPort: 1 }));
+  writeFileSync(join(work, "stores.json"), JSON.stringify([archive]));
+  const site = await listen(t, createBridgeSite(work));
+  const result = await fetch(site + "/rpc/l1", { method: "POST", body: JSON.stringify(request) });
+  assert.equal(result.status, 200);
+  assert.deepEqual(await result.json(), response);
+});
+
+test("recover the exact activation receipt after inclusion without submitting again", async (t) => {
+  const work = mkdtempSync(join(tmpdir(), "bridge-activation-"));
+  t.after(() => rmSync(work, { recursive: true, force: true }));
+  const domain = toHex(1, { size: 32 }),
+    acceptedID = toHex(2, { size: 32 }),
+    transaction = toHex(3, { size: 32 }),
+    block = toHex(4, { size: 32 });
+  const receiver = toHex(5, { size: 20 });
+  const topics = encodeEventTopics({
+    abi: parseAbi([
+      "event ReceivePrepared(bytes32 indexed sourceDomain, bytes32 indexed acceptedID)",
+    ]),
+    eventName: "ReceivePrepared",
+    args: { sourceDomain: domain, acceptedID },
+  });
+  const methods = [];
+  const eth = await listen(
+    t,
+    createServer(async (req, res) => {
+      const { method, id, params } = await json(req);
+      methods.push(method);
+      const result =
+        method === "eth_call"
+          ? toHex(1, { size: 32 })
+          : method === "eth_getLogs" &&
+              params[0].address === receiver &&
+              isDeepStrictEqual(params[0].topics, topics)
+            ? [
+                {
+                  address: receiver,
+                  topics,
+                  data: "0x",
+                  blockHash: block,
+                  transactionHash: transaction,
+                  logIndex: "0x0",
+                  blockNumber: "0x10",
+                  transactionIndex: "0x0",
+                  removed: false,
+                },
+              ]
+            : [];
+      res.end(JSON.stringify({ jsonrpc: "2.0", id, result }));
+    }),
+  );
+  for (const [name, value] of Object.entries({
+    "bridge.json": {
+      l1Dispatcher: receiver,
+      l1HubFromBlock: "7",
+      outboxInstances: { m2e: [{ domain }] },
+    },
+    "asset-bootstrap.accepted.json": { height: 24, acceptedID },
+    "sources.json": { el0: eth },
+  }))
+    writeFileSync(join(work, name), JSON.stringify(value));
+  await promisify(execFile)(
+    process.execPath,
+    ["tools/bridge/enable-l1-receive.mjs", work, "asset-bootstrap"],
+    { cwd: fileURLToPath(new URL("../..", import.meta.url)) },
+  );
+  assert.deepEqual(JSON.parse(readFileSync(join(work, "l1-receive.json"))), {
+    height: 24,
+    acceptedID,
+    domain,
+    transaction,
+    block,
+  });
+  assert.deepEqual(methods, ["eth_call", "eth_getLogs"]);
+});
+
+test("resume a settlement with accepted parts after interruption before finality inputs", async (t) => {
+  const work = mkdtempSync(join(tmpdir(), "bridge-round-"));
+  t.after(() => rmSync(work, { recursive: true, force: true }));
+  mkdirSync(join(work, "sequencer-a"));
+  writeFileSync(join(work, "sequencer-a/network.json"), JSON.stringify({ AdminPort: 1 }));
+  const pending = { height: 7, execution: 7, count: 1, publish: true, refund: false };
+  const accepted = { height: 7, slot: "12", acceptedID: toHex(2, { size: 32 }) };
+  const inputs = { Post: { E: 7 } };
+  for (const [name, value] of Object.entries({
+    "pending-settlement": pending,
+    "user-7.accepted": accepted,
+    "user-7-part-0.accepted": accepted,
+    "user-7-part-0.inputs": inputs,
+  }))
+    writeFileSync(join(work, name + ".json"), JSON.stringify(value));
+
+  // The replay and Ethereum submissions already succeeded. Reject any second acceptance attempt.
+  writeFileSync(join(work, "metis-replay"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+  writeFileSync(
+    join(work, "node"),
+    `#!/bin/sh
+case "$1" in
+  */bridge-network.mjs) test "$3" = export ;;
+  */accepted-evidence.mjs) cmp "$2/$4.inputs.json" "$2/$4-part-0.inputs.json" ;;
+  */register-checkpoint.mjs) exit 0 ;;
+  *) exit 1 ;;
+esac
+`,
+    { mode: 0o700 },
+  );
+  await promisify(execFile)("bash", ["tools/devnet/bridge-maintain.sh", work, "publish"], {
+    cwd: fileURLToPath(new URL("../..", import.meta.url)),
+    env: { ...process.env, BRIDGE_SINGLE_ROUND: "1", PATH: work + ":" + process.env.PATH },
+  });
+  assert.deepEqual(JSON.parse(readFileSync(join(work, "user-7.inputs.json"))), inputs);
+  assert.deepEqual(JSON.parse(readFileSync(join(work, "last-settlement.json"))), pending);
+});

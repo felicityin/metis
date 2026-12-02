@@ -1,5 +1,6 @@
 packages:
   - sdk
+  - bridge-spa
   - integration
   - tools
   - spec/testvectors/scripts

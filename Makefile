@@ -3,7 +3,7 @@ LINT := .local/bin/golangci-lint
 .PHONY: bootstrap bootstrap-go bootstrap-rust bootstrap-js bootstrap-contracts
 .PHONY: build build-go build-rust contracts-build
 .PHONY: lint lint-go lint-rust lint-js lint-contracts
-.PHONY: test test-go test-rust test-js test-contracts
+.PHONY: test test-go test-rust test-js test-contracts test-bridge-browser
 .PHONY: check check-blob check-blob-go check-blob-rust check-blob-solidity check-replay
 .PHONY: metis-node-build devnet-fixture-build core-devnet-up core-devnet-down integration-check
 
@@ -52,7 +52,7 @@ lint-js:
 lint-contracts:
 	cd contracts && forge fmt --check
 
-test: test-js integration-check test-go test-rust test-contracts
+test: test-js test-bridge-browser integration-check test-go test-rust test-contracts
 
 test-go: contracts-build
 	go test ./...
@@ -62,6 +62,11 @@ test-rust:
 
 test-js: contracts-build
 	pnpm -r --filter '!@metisl2/integration' run test
+
+test-bridge-browser:
+	pnpm --dir bridge-spa build
+	pnpm --dir bridge-spa exec playwright install chromium
+	pnpm --dir bridge-spa browser-test
 
 test-contracts: contracts-build
 	cd contracts && forge test
@@ -110,3 +115,17 @@ integration-check: devnet-fixture-build
 	node integration/devnet/background-check.mjs
 	node integration/devnet/funds-check.mjs
 	node integration/devnet/wallet-check.mjs
+
+.PHONY: bridge-devnet-up bridge-devnet-down bridge-devnet-status bridge-devnet-fund
+bridge-devnet-up: metis-node-build
+	pnpm --filter @metisl2/bridge-spa build
+	bash tools/devnet/bridge.sh up
+
+bridge-devnet-down:
+	bash tools/devnet/bridge.sh down
+
+bridge-devnet-status:
+	bash tools/devnet/bridge.sh status "$(MESSAGE_ID)"
+
+bridge-devnet-fund:
+	bash tools/devnet/bridge.sh fund "$(ADDRESS)"
