@@ -1,0 +1,115 @@
+package checkpoint
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/types"
+
+	"github.com/metisl2/metis/internal/jsonfile"
+	"github.com/metisl2/metis/l1source"
+)
+
+// Use a genuine registered checkpoint and EIP-1186 witnesses from the gate.
+func TestAcceptedEvidenceIdentity(t *testing.T) {
+	dir := os.Getenv("METIS_ACCEPTED_ARCHIVE")
+	if dir == "" {
+		t.Skip("requires accepted evidence archive")
+	}
+	route, err := jsonfile.Read[AcceptedRoute](filepath.Join(dir, "route.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	results, err := filepath.Glob(filepath.Join(dir, "accepted-finality", "*.result.json"))
+	if err != nil || len(results) == 0 {
+		t.Fatal("no accepted evidence", err)
+	}
+	for _, p := range results {
+		r, err := jsonfile.Read[struct{ AcceptedID, Checkpoint common.Hash }](p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		prefix := filepath.Join(dir, "accepted-finality")
+		registration, err := jsonfile.Read[Registration](filepath.Join(prefix, r.Checkpoint.Hex()+".registration.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		auth, err := jsonfile.Read[l1source.Authority](filepath.Join(dir, "source", "authority.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		anchor, err := registration.Anchor(r.Checkpoint, auth.GloasEpoch, auth.Preset)
+		if err != nil {
+			t.Fatal(err)
+		}
+		file := filepath.Join(prefix, r.AcceptedID.Hex()+"."+r.Checkpoint.Hex()+".evidence.json")
+		for _, tc := range []struct {
+			name string
+			edit func(*AcceptedRoute, *AcceptedEvidence, *common.Hash, *Anchor)
+		}{
+			{"valid", nil},
+			{"instance", func(r *AcceptedRoute, _ *AcceptedEvidence, _ *common.Hash, _ *Anchor) { r.Instance[0] ^= 1 }},
+			{"implementation", func(r *AcceptedRoute, _ *AcceptedEvidence, _ *common.Hash, _ *Anchor) { r.Implementation[0] ^= 1 }},
+			{"code", func(r *AcceptedRoute, _ *AcceptedEvidence, _ *common.Hash, _ *Anchor) {
+				r.ImplementationCodeHash[0] ^= 1
+			}},
+			{"proxy", func(r *AcceptedRoute, _ *AcceptedEvidence, _ *common.Hash, _ *Anchor) { r.ProxyCodeHash[0] ^= 1 }},
+			{"slot", func(_ *AcceptedRoute, e *AcceptedEvidence, _ *common.Hash, _ *Anchor) { e.Height++ }},
+			{"layout word missing", func(_ *AcceptedRoute, e *AcceptedEvidence, _ *common.Hash, _ *Anchor) {
+				e.Proxy.StorageProof = e.Proxy.StorageProof[:len(e.Proxy.StorageProof)-1]
+			}},
+			{"accepted id", func(_ *AcceptedRoute, _ *AcceptedEvidence, id *common.Hash, _ *Anchor) { id[0] ^= 1 }},
+			{"checkpoint", func(_ *AcceptedRoute, _ *AcceptedEvidence, _ *common.Hash, a *Anchor) { a.StateRoot[0] ^= 1 }},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				e, err := jsonfile.Read[AcceptedEvidence](file)
+				if err != nil {
+					t.Fatal(err)
+				}
+				approved, id, a := route, r.AcceptedID, anchor
+				if tc.edit != nil {
+					tc.edit(&approved, &e, &id, &a)
+				}
+				head, err := a.VerifyAccepted(approved, id, e)
+				if tc.edit == nil {
+					if err != nil || head.H != e.Height {
+						t.Fatalf("valid record: %+v, %v", head, err)
+					}
+				} else if err == nil {
+					t.Fatal("accepted invalid evidence")
+				}
+			})
+		}
+	}
+}
+
+func TestReorgSettlementCursor(t *testing.T) {
+	dir := os.Getenv("METIS_SETTLEMENT_REORG")
+	if dir == "" {
+		t.Skip("requires captured Fulu branches")
+	}
+	route, err := jsonfile.Read[AcceptedRoute](filepath.Join(dir, "route.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for label, height := range map[string]uint64{"orphan": 2, "winning": 0} {
+		header, err := jsonfile.Read[types.Header](filepath.Join(dir, label+".el.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		proof, err := jsonfile.Read[AccountOpening](filepath.Join(dir, label+".proof.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		root, err := verifyAccount(header.Root, route.Address, route.ProxyCodeHash, proof)
+		if err != nil {
+			t.Fatal(err)
+		}
+		words, err := proof.verifyStorage(root)
+		if value, ok := words[word(4)]; err != nil || !ok || value != word(height) {
+			t.Fatalf("%s: wrong Settlement cursor at %s: %v", label, header.Hash(), err)
+		}
+	}
+}

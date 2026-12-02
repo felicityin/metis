@@ -1,0 +1,152 @@
+package publication
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/cockroachdb/pebble/v2"
+	"github.com/ethereum/go-ethereum/common"
+)
+
+func TestFrozenPublicationRecovery(t *testing.T) {
+	dir := t.TempDir()
+	open := func() *pebble.DB {
+		db, err := pebble.Open(dir, &pebble.Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return db
+	}
+	db := open()
+	task := func(n byte) Task {
+		return Task{Manifest: Manifest{RootRef: common.Hash{n}, RootIdentity: common.Hash{n}, Count: uint64(n)}, Stage: "objects"}
+	}
+	start := time.Unix(1, 0)
+	offer := func(n byte, elapsed time.Duration) {
+		if err := Observe(db, task(n), start.Add(elapsed), time.Minute); err != nil {
+			t.Fatal(err)
+		}
+	}
+	offer(1, 0)
+	offer(2, 55*time.Second)
+	_ = db.Close()
+	db = open()
+	defer func() { _ = db.Close() }()
+	var attempted []byte
+	fail := true
+	run := func(ctx context.Context, t Task) error {
+		n := t.Manifest.RootRef[0]
+		attempted = append(attempted, n)
+		if fail && n == 2 {
+			return errors.New("unavailable replica")
+		}
+		return nil
+	}
+	if err := Drain(t.Context(), db, start.Add(time.Minute-time.Nanosecond), run); err != nil || len(attempted) != 0 {
+		t.Fatal(attempted, err)
+	}
+	offer(3, time.Minute)
+	if err := Drain(t.Context(), db, start.Add(time.Minute), run); err == nil || len(attempted) != 1 || attempted[0] != 2 {
+		t.Fatal(attempted, err)
+	}
+	other := task(4)
+	other.Manifest.Tree = common.Hash{5}
+	other.FinalEpoch = true
+	if err := Observe(db, other, start, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if err := Drain(t.Context(), db, start.Add(time.Minute), run); err == nil {
+		t.Fatal("lost failed task")
+	}
+	if _, ok, err := taskValue[Task](db, completedKey(other)); err != nil || !ok {
+		t.Fatal("independent final epoch blocked", err)
+	}
+	fail = false
+	if err := Drain(t.Context(), db, start.Add(2*time.Minute), run); err != nil {
+		t.Fatal(err)
+	}
+	offer(2, 3*time.Minute)
+	n := len(attempted)
+	if err := Drain(t.Context(), db, start.Add(4*time.Minute), run); err != nil || len(attempted) != n {
+		t.Fatal("replayed completed task", err)
+	}
+}
+
+func TestCollectPreservesAlternateEvidence(t *testing.T) {
+	db, err := pebble.Open(t.TempDir(), &pebble.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	now := time.Unix(5, 0)
+	m := Manifest{Count: 1, RootIdentity: common.Hash{7}}
+	for _, ref := range []byte{1, 2} {
+		m.RootRef = common.Hash{ref}
+		if err := Observe(db, Task{Manifest: m, Stage: "evidence"}, now, time.Minute); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seen := map[common.Hash]bool{}
+	if err := Drain(t.Context(), db, now.Add(time.Minute), func(_ context.Context, task Task) error { seen[task.Manifest.RootRef] = true; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if !seen[common.Hash{1}] || !seen[common.Hash{2}] {
+		t.Fatal(seen)
+	}
+}
+
+func TestOneShotPublicationFreezesBeforeFirstWrite(t *testing.T) {
+	db, err := pebble.Open(t.TempDir(), &pebble.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	task := Task{Manifest: Manifest{RootRef: common.Hash{4}, Count: 5}, Height: 9, Stage: "frozen"}
+	stop := errors.New("process exited after sending PUT")
+	err = RunTask(t.Context(), db, task, func(_ context.Context, got Task) error {
+		frozen, ok, err := taskValue[Task](db, jobKey(task))
+		if err != nil || !ok || frozen != got {
+			t.Fatal(frozen, ok, err)
+		}
+		return stop
+	})
+	if !errors.Is(err, stop) {
+		t.Fatal(err)
+	}
+	if err = Drain(t.Context(), db, time.Now(), func(_ context.Context, got Task) error {
+		if got != task {
+			t.Fatal(got)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := taskValue[Task](db, completedKey(task)); err != nil || !ok {
+		t.Fatal(err)
+	}
+}
+
+func TestOneShotRetirementConsumesCollectedCandidate(t *testing.T) {
+	db, err := pebble.Open(t.TempDir(), &pebble.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	now := time.Unix(1, 0)
+	task := Task{Manifest: Manifest{RootRef: common.Hash{4}, Count: 5}, Height: 9, Stage: "frozen"}
+	if err = Observe(db, task, now, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	retired := &superseded{Fact: Retirement{RootRef: task.Manifest.RootRef}}
+	if err = RunTask(t.Context(), db, task, func(context.Context, Task) error { return retired }); !errors.Is(err, retired) {
+		t.Fatal(err)
+	}
+	if err = Drain(t.Context(), db, now.Add(time.Minute), func(context.Context, Task) error {
+		t.Fatal("retired one-shot task was revived from collection")
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}

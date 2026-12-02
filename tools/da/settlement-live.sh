@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# Accept on both sides of the scheduled Ethereum fork on the same deployment.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+mkdir -p build
+work=$(mktemp -d build/settlement.XXXXXX)
+export METIS_L1_SOURCES="$PWD/$work/sources.json"
+export COMPOSE_PROJECT_NAME="metis-$(basename "$work" | tr '[:upper:].' '[:lower:]-')"
+trap 'if [[ $? == 0 ]]; then docker compose -p "$COMPOSE_PROJECT_NAME" -f tools/l1/compose.yaml down --volumes; else echo "Retained failed gate in $work" >&2; fi' EXIT
+generator=${ETHGEN:-.local/bin/v0.0.3/ethgen}
+if [[ ! -x "$generator" && -z ${ETHGEN:-} ]]; then
+  mkdir -p .local/bin/v0.0.3
+  GOBIN="$PWD/.local/bin/v0.0.3" go install github.com/islishude/eth-genesis-generator/cmd/ethgen@v0.0.3
+fi
+# Leave time for the funded deployment and the first settlement before Gloas.
+fork_epoch=8
+if [[ ${L1_PRESET:-minimal} == minimal ]]; then fork_epoch=16; fi
+if [[ ${1:-} == bridge ]]; then
+  # Allow both activation proofs and both ordinary deliveries to finalize before the fork.
+  fork_epoch=10
+  if [[ ${L1_PRESET:-minimal} == minimal ]]; then fork_epoch=40; fi
+fi
+"$generator" init --preset-base "${L1_PRESET:-minimal}" --out "$work" --chain-id 754157 --validator-count 64 --fork fulu --fork-epoch "gloas=$fork_epoch" \
+  --execution-contracts system,utils --consensus-param SLOT_DURATION_MS=2000 \
+  --prefund 0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266=100000000000000000000
+"$generator" generate --config "$work/genesis.yaml" --out "$work/network"
+(umask 077; openssl rand -hex 32 > "$work/jwt")
+METIS_REFERENCE_STATE_SCHEME=hash METIS_REFERENCE_GCMODE=archive METIS_L1_DATA="$work" bash tools/l1/up.sh
+bash tools/l1/capture.sh "$work"
+if [[ ${1:-} =~ ^(bridge|asset|eth|metis)$ ]]; then
+  bash tools/bridge/deploy.sh "$work" "$1"
+  bash tools/bridge/lifecycle.sh "$work" "$1"
+  exit
+fi
+node tools/da/deploy-local.mjs "$work"
+mkdir "$work/history"
+if [[ ${1:-} == maximum-recovery ]]; then
+  bash tools/da/settlement-maximum-recovery.sh "$work"
+  exit
+fi
+if [[ ${1:-} == capacity ]]; then
+  METIS_GENESIS_SOURCE_DIR="$PWD/$work/source" METIS_CAPACITY_HISTORY="$PWD/$work/history" go test -count=1 -v ./node -run '^TestSettlementBlobCapacity$'
+  height=$(find "$work/history" -name '*.ssz' | wc -l | tr -d ' ')
+  go run ./cmd/metis-replay --network "$work/source" --datadir "$work/producer" --history "$work/history" --count "$height" > "$work/head.json"
+  node tools/genesis/register-checkpoint.mjs "$work" settlement-gloas
+  bash tools/da/prepare-range.sh "$work" gloas "$height" --none
+  jq -se 'length==1 and (.[0].Manifest.blobVersionedHashes|length)==133' "$work/gloas.batch.json" >/dev/null
+  METIS_GENESIS_SOURCE_DIR="$PWD/$work/source" METIS_CAPACITY_RUN="$PWD/$work" go test -count=1 ./node -run '^TestNormalDuringSettlementBacklog$'
+  bash tools/da/prepare-range.sh "$work" tail "$(jq -er .H "$work/backlog-head.json")"
+  node tools/da/accept-local.mjs "$work" gloas
+  node tools/da/accept-local.mjs "$work" tail gloas
+  jq -e --slurpfile first "$work/gloas.accepted.json" --slurpfile head "$work/backlog-head.json" '.height==$head[0].H and .nonce==$first[0].nonce+1' "$work/tail.accepted.json" >/dev/null
+  go run ./cmd/metis-replay --network "$work/source" --datadir "$work/independent" --history "$work/history" --count "$(jq -er .H "$work/backlog-head.json")" --expected-head "$work/backlog-head.json"
+  METIS_CAPACITY_RUN="$PWD/$work" cargo test --locked -p metis-execution-stf --test normal capacity_batch
+  # Wait for justified coverage of the final Blob transaction before independent recovery.
+  deadline=$((SECONDS+240))
+  until METIS_DA_BIN="$PWD/$work/metis-da" node tools/da/derive.mjs "$work/route.json" "$work/source" "$work/da-recovered" "$work/history" > "$work/da-recovered.json" &&
+    jq -e --slurpfile head "$work/backlog-head.json" '.strictDASafe==$head[0] and .unavailable==[]' "$work/da-recovered.json" >/dev/null; do
+    (( SECONDS < deadline )) || exit 1
+    sleep 2
+  done
+  exit
+fi
+METIS_L1_SOURCES="$PWD/$work/sources.json" METIS_GENESIS_SOURCE_DIR="$PWD/$work/source" METIS_MIXED_HISTORY="$PWD/$work/history" go test -count=1 -run '^TestMixedHistory$' ./node
+go run ./cmd/metis-replay --network "$work/source" --datadir "$work/producer" --history "$work/history" --count 5 > "$work/head.json"
+bash tools/da/settlement-ranges.sh "$work"
+if [[ ${1:-} == snapshot ]]; then bash tools/da/snapshot-check.sh "$work"; fi

@@ -1,0 +1,193 @@
+package rpc_test
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/hexutil"
+	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/rpc"
+
+	"github.com/metisl2/metis/internal/testarchive"
+	"github.com/metisl2/metis/internal/testgenesis"
+	metisnode "github.com/metisl2/metis/node"
+	"github.com/metisl2/metis/protocol"
+	metisrpc "github.com/metisl2/metis/rpc"
+	"github.com/metisl2/metis/txpool"
+)
+
+func TestRecoveredSettlementRPC(t *testing.T) {
+	dir := os.Getenv("METIS_RECOVERED_SETTLEMENT")
+	if dir == "" {
+		t.Skip("requires recovered settlement archive")
+	}
+	n, err := metisnode.OpenNode(filepath.Join(dir, "recovered"), testgenesis.Approved(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = n.Close() }()
+	producer, err := metisnode.OpenNode(filepath.Join(dir, "producer"), testgenesis.Approved(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = producer.Close() }()
+	for h := uint64(1); h <= producer.Head().H; h++ {
+		want, err := producer.Records().InstalledHeadAt(h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := n.Records().InstalledHeadAt(h)
+		if err != nil || got != want {
+			t.Fatalf("recovered joint commit at %d differs: %+v, %v", h, got, err)
+		}
+	}
+	p, err := txpool.New(n.InstalledView, common.Address{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+	s, err := metisrpc.NewServer(n.InstalledView, p, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Stop()
+	client := rpc.DialInProc(s)
+	defer client.Close()
+	var view metisrpc.SettlementHeads
+	if err = client.CallContext(t.Context(), &view, "metis_getSettlementHeads"); err != nil {
+		t.Fatal(err)
+	}
+	head := n.Head()
+	if view.Local != head || view.Finalized == nil || view.Accepted == nil || view.StrictDASafe == nil || view.Finalized.BlockID != head.BlockID || view.Accepted.BlockID != head.BlockID || view.StrictDASafe.BlockID != head.BlockID || view.FinalizedID != view.AcceptedID {
+		t.Fatalf("incorrect settlement view %+v", view)
+	}
+	for _, tag := range []string{"safe", "finalized"} {
+		var vaults metisrpc.FeeVaults
+		if err := client.CallContext(t.Context(), &vaults, "metis_getFeeVaults", tag); err != nil || vaults.BlockHash != head.ExecutionHash || !vaults.StrictDASafe || !vaults.Accepted || !vaults.Finalized {
+			t.Fatalf("%s vault settlement coverage %+v: %v", tag, vaults, err)
+		}
+		var block struct{ Hash common.Hash }
+		if err = client.CallContext(t.Context(), &block, "eth_getBlockByNumber", tag, false); err != nil || block.Hash != head.ExecutionHash {
+			t.Fatalf("%s block %v: %v", tag, block, err)
+		}
+		var history struct {
+			OldestBlock hexutil.Uint64
+			BaseFee     []*hexutil.Big `json:"baseFeePerGas"`
+		}
+		if err := client.CallContext(t.Context(), &history, "eth_feeHistory", "0x1", tag, []float64{}); err != nil {
+			t.Fatal(err)
+		}
+		if uint64(history.OldestBlock) != head.E || len(history.BaseFee) != 2 || history.BaseFee[0].ToInt().Cmp(n.CurrentHeader().BaseFee) != 0 {
+			t.Fatalf("%s fee history disagrees with settled execution header: %+v", tag, history)
+		}
+		var logs, want []*types.Log
+		if err = client.CallContext(t.Context(), &logs, "eth_getLogs", map[string]string{"fromBlock": tag, "toBlock": tag}); err != nil {
+			t.Fatal(err)
+		}
+		if err = client.CallContext(t.Context(), &want, "eth_getLogs", map[string]string{"blockHash": head.ExecutionHash.Hex()}); err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(logs, want) {
+			t.Fatalf("%s logs disagree with execution identity", tag)
+		}
+	}
+}
+
+func TestSettlementExecutionTags(t *testing.T) {
+	image := testgenesis.Approved(t)
+	dir := t.TempDir()
+	if err := image.Install(dir); err != nil {
+		t.Fatal(err)
+	}
+	node, err := metisnode.OpenNode(dir, image)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = node.Close() }()
+	history := t.TempDir()
+	testarchive.Extract(t, "../spec/testvectors/consensus-history.tar.gz", history)
+	heads := []*protocol.Head{nil}
+	for i := 1; i <= 4; i++ {
+		raw, err := os.ReadFile(filepath.Join(history, strconv.Itoa(i)+".ssz"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := node.Import(t.Context(), raw); err != nil {
+			t.Fatal(err)
+		}
+		h := node.Head()
+		heads = append(heads, &h)
+	}
+	heads = append(heads, &protocol.Head{H: 5})
+	pool, err := txpool.New(node.InstalledView, common.Address{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = pool.Close() }()
+	server, err := metisrpc.NewServer(node.InstalledView, pool, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Stop()
+	client := rpc.DialInProc(server)
+	defer client.Close()
+	for _, tc := range []struct {
+		da, final, safe, wantFinal int
+		source                     string
+	}{
+		{0, 0, 0, 0, ""}, {1, 0, 1, 0, "officialDA"}, {0, 2, 2, 2, "finalizedSettlement"},
+		{3, 1, 3, 1, "officialDA"}, {1, 3, 3, 3, "finalizedSettlement"}, {2, 2, 2, 2, "finalizedSettlement"},
+		{4, 1, 4, 1, "officialDA"}, {1, 4, 4, 4, "finalizedSettlement"},
+		{5, 1, 1, 1, "finalizedSettlement"}, {2, 5, 2, 0, "officialDA"},
+	} {
+		t.Run(fmt.Sprintf("DA%d_Final%d", tc.da, tc.final), func(t *testing.T) {
+			v := protocol.SettlementView{Network: image.ConsensusProfile().Instance, Genesis: image.Commitments.GenesisBlockID, Instance: common.Hash{1}, SafeView: common.Hash{2}, CanonicalView: common.Hash{3}, StrictDASafe: heads[tc.da], Finalized: heads[tc.final]}
+			if tc.da == 5 {
+				v.OfficialDARecovery = &protocol.DARecovery{SafeView: v.SafeView, Height: 5, Next: protocol.DABlocker{Height: 6}}
+			}
+			if tc.final != 0 {
+				v.FinalizedID = common.Hash{4}
+			}
+			raw, err := json.Marshal(v)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = os.WriteFile(filepath.Join(dir, "settlement-heads.json"), raw, 0600); err != nil {
+				t.Fatal(err)
+			}
+			var result metisrpc.SettlementHeads
+			if err := client.Call(&result, "metis_getSettlementHeads"); err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(result.OfficialDARecovery, v.OfficialDARecovery) {
+				t.Fatalf("observer progress changed during installed anchor selection: %+v", result.OfficialDARecovery)
+			}
+			for _, x := range []struct {
+				name   string
+				tag    *metisrpc.ExecutionTag
+				want   int
+				source string
+			}{{"safe", result.ExecutionTags.Safe, tc.safe, tc.source}, {"finalized", result.ExecutionTags.Finalized, tc.wantFinal, ""}} {
+				var block metisrpc.ExecutionTag
+				err := client.Call(&block, "eth_getBlockByNumber", x.name, false)
+				if x.want == 0 {
+					if x.tag != nil || err == nil || !strings.Contains(err.Error(), "execution anchor not reached") {
+						t.Fatalf("%s: %+v, %v", x.name, x.tag, err)
+					}
+					continue
+				}
+				h := heads[x.want]
+				if err != nil || x.tag == nil || x.tag.Source != x.source || uint64(x.tag.Number) != h.E || x.tag.Hash != h.ExecutionHash || block.Number != x.tag.Number || block.Hash != x.tag.Hash {
+					t.Fatalf("%s: %+v, block %+v, want %+v (%s), %v", x.name, x.tag, block, h, x.source, err)
+				}
+			}
+		})
+	}
+}

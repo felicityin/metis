@@ -1,0 +1,279 @@
+package consensus
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/crypto"
+
+	"github.com/metisl2/metis/internal/testsigner"
+	"github.com/metisl2/metis/l1source"
+	"github.com/metisl2/metis/protocol"
+	rolesigner "github.com/metisl2/metis/signer"
+)
+
+func TestDirectDecodeOrder(t *testing.T) {
+	s := validatorSigner(t, t.TempDir(), 1)
+	defer func() { _ = s.Close() }()
+	clock := testClock(5)
+	o := protocol.Open{Height: 1, Attempt: 1, OpenTime: 1, BidDeadline: 5}
+	intake := bidIntake{s: s, o: o, clock: &clock, seen: make(map[protocol.SignedBid]bool), tail: make(chan struct{})}
+	close(intake.tail)
+	first := protocol.SignedBid{Bid: protocol.Bid{Amount: 4, SequencerIndex: 1}}
+	second := first
+	second.Signature[0] = 1
+	firstReading, secondReading := make(chan struct{}), make(chan struct{})
+	results := make(chan error, 2)
+	go func() {
+		results <- intake.receive(1, func() (protocol.SignedBid, error) { close(firstReading); <-secondReading; return first, nil })
+	}()
+	<-firstReading
+	go func() {
+		results <- intake.receive(1, func() (protocol.SignedBid, error) { clock = 6; close(secondReading); return second, nil })
+	}()
+	for range 2 {
+		if err := <-results; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := intake.receive(1, func() (protocol.SignedBid, error) {
+		return protocol.SignedBid{Bid: protocol.Bid{Amount: 5, SequencerIndex: 1}}, nil
+	}); err == nil {
+		t.Fatal("late bid entered closed intake")
+	}
+	entries, err := s.BidReceipts(o)
+	if err != nil || len(entries) != 2 || entries[0] != first || entries[1] != second {
+		t.Fatalf("receipt sequence: %v %v", entries, err)
+	}
+	if winners := freezeBids(entries, func(protocol.SignedBid) bool { return true }); len(winners) != 1 || winners[0] != first {
+		t.Fatal("later equal bid replaced first receipt")
+	}
+}
+
+type retryReveal struct {
+	DirectOffer
+	clock   *testClock
+	raw     []byte
+	retryAt uint64
+}
+
+func (d retryReveal) Reveal(_ context.Context, delivery DirectDelivery) (*protocol.CircuitWindow, error) {
+	read := func() ([]byte, error) { return d.raw, nil }
+	if err := delivery.Receive(read); err != nil {
+		return nil, err
+	}
+	*d.clock = testClock(d.retryAt)
+	return nil, delivery.Receive(read)
+}
+
+func TestDirectRevealLostACK(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name             string
+		firstAt, retryAt uint64
+	}{
+		{"within-window", 10, 11}, {"after-deadline", 10, 13}, {"late-retransmission", 13, 14}, {"rollback-after-late-receipt", 13, 11},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := validatorSigner(t, t.TempDir(), 1)
+			defer func() { _ = s.Close() }()
+			raw := []byte("selected input")
+			r := protocol.Record{Open: protocol.Open{Height: 1}, Selection: protocol.Selection{SignedTime: 10, RevealDeadline: 12},
+				Descriptor: protocol.DescribeObject(protocol.CandidateObject, protocol.NativeSSZ, raw)}
+			clock := testClock(tc.firstAt)
+			winner := Offer{Direct: retryReveal{clock: &clock, raw: raw, retryAt: tc.retryAt}}
+			got, err := new(Auction).receiveDirect(t.Context(), &clock, s, &winner, &r, nil, 10)
+			if err != nil || got.durable != (tc.firstAt <= 12) || got.at != tc.firstAt {
+				t.Fatalf("first timely receipt lost: %+v, %v", got, err)
+			}
+			at, saved, err := s.ReceivedDelivery(1, 0)
+			if !got.durable {
+				if err != nil || saved != nil {
+					t.Fatal("late duplicate produced timely judgment", err)
+				}
+				preparedAt, prepared, err := s.PreparedDelivery(r.Open.Height)
+				if err != nil || preparedAt != tc.firstAt || !bytes.Equal(prepared, raw) {
+					t.Fatal("first complete receipt lost", err)
+				}
+				return
+			}
+			if err != nil || at != tc.firstAt || !bytes.Equal(saved, raw) {
+				t.Fatalf("durable receipt: %d, %x, %v", at, saved, err)
+			}
+		})
+	}
+}
+
+type observedWindow struct {
+	DirectOffer
+	clock       *testClock
+	end         uint64
+	err         error
+	interrupted bool
+}
+
+func (d observedWindow) Reveal(_ context.Context, delivery DirectDelivery) (*protocol.CircuitWindow, error) {
+	if d.err != nil {
+		return nil, d.err
+	}
+	if d.interrupted {
+		if err := delivery.RecordExchange(nil, true); err != nil {
+			return nil, err
+		}
+	}
+	*d.clock = testClock(d.end)
+	const second = uint64(time.Second)
+	start := delivery.Record.Selection.SignedTime
+	return &protocol.CircuitWindow{Gateway: []byte("gateway"), Winner: []byte("winner"), SentNanos: start * second, ReadyNanos: start * second, ClosedNanos: d.end * second, ElapsedNanos: (d.end - start) * second, Probes: 20}, nil
+}
+
+func TestDirectCircuitFailoverCannotAttestAbsence(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name        string
+		interrupted bool
+	}{
+		{"continuous stream", false},
+		{"reconnected stream", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := validatorSigner(t, t.TempDir(), 1)
+			defer func() { _ = s.Close() }()
+			clock := testClock(10)
+			r := protocol.Record{Open: protocol.Open{Height: 1}, Selection: protocol.Selection{SignedTime: 10, RevealDeadline: 12}}
+			d := observedWindow{clock: &clock, end: 13, interrupted: tc.interrupted}
+			got, err := new(Auction).receiveDirect(t.Context(), &clock, s, &Offer{Direct: d}, &r, nil, 10)
+			if (err != nil) != tc.interrupted || got.fullService == tc.interrupted {
+				t.Fatalf("full service %v, interrupted %v, err %v", got.fullService, tc.interrupted, err)
+			}
+		})
+	}
+}
+
+func TestInterruptedCircuitCannotCloseSameRound(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	s := validatorSigner(t, dir, 1)
+	r := protocol.Record{Open: protocol.Open{Height: 1}, Selection: protocol.Selection{SignedTime: 10, RevealDeadline: 12}}
+	clock := testClock(10)
+	dropped := errors.New("circuit interrupted")
+	d := observedWindow{clock: &clock, end: 13, err: dropped}
+	receive := func() (deliveryReceipt, error) {
+		return new(Auction).receiveDirect(t.Context(), &clock, s, &Offer{Direct: d}, &r, nil, 10)
+	}
+	if _, err := receive(); !errors.Is(err, dropped) {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s = validatorSigner(t, dir, 1)
+	defer func() { _ = s.Close() }()
+	d.err = nil
+	if _, err := receive(); err == nil {
+		t.Fatal("reconnected stream established absence for interrupted window")
+	}
+	if _, raw, err := s.ReceivedDelivery(1, 0); err != nil || raw != nil {
+		t.Fatal("unexpected judgment", err)
+	}
+}
+
+func TestDeliveryTimingBoundaries(t *testing.T) {
+	const second = uint64(time.Second)
+	const halfSecond = second / 2
+	valid := protocol.CircuitWindow{
+		Gateway: []byte("gateway"), Winner: []byte("winner"), SentNanos: 10 * second,
+		ReadyNanos: 10*second + halfSecond, ClosedNanos: 14 * second, ElapsedNanos: 2 * second,
+		MaxGapNanos: halfSecond, Probes: 10,
+	}
+	for _, tc := range []struct {
+		name   string
+		change func(*protocol.CircuitWindow)
+		want   bool
+	}{
+		{"exact notice lead and maximum gap", func(*protocol.CircuitWindow) {}, true},
+		{"short notice lead", func(w *protocol.CircuitWindow) { w.ReadyNanos++ }, false},
+		{"inclusive cutoff", func(w *protocol.CircuitWindow) { w.ClosedNanos-- }, false},
+		{"before authorization", func(w *protocol.CircuitWindow) { w.SentNanos, w.ReadyNanos = 9*second, 10*second-1 }, false},
+		{"elapsed too short despite wall time", func(w *protocol.CircuitWindow) { w.ElapsedNanos-- }, false},
+		{"excessive gap", func(w *protocol.CircuitWindow) { w.MaxGapNanos++ }, false},
+		{"rollback", func(w *protocol.CircuitWindow) { w.ClockRollback = true }, false},
+		{"no completed probe", func(w *protocol.CircuitWindow) { w.Probes = 0 }, false},
+		{"future close", func(w *protocol.CircuitWindow) { w.ClosedNanos += second }, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			window := valid
+			tc.change(&window)
+			if got := coversDeliveryWindow(&window, 10, 11, 13, 14); got != tc.want {
+				t.Fatalf("covered %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestBidReceiptOrder(t *testing.T) {
+	t.Parallel()
+
+	bid := func(index, amount uint64) protocol.SignedBid {
+		return protocol.SignedBid{Bid: protocol.Bid{SequencerIndex: index, Amount: amount}}
+	}
+	first, raise, lower, invalid := bid(1, 10), bid(1, 12), bid(1, 11), bid(1, 13)
+	samePrice := raise
+	samePrice.Bid.ExecutionHash[0] = 1
+	tied, higher := bid(2, 12), bid(2, 14)
+	for _, tc := range []struct {
+		name          string
+		entries, want []protocol.SignedBid
+	}{
+		{"tie after revisions", []protocol.SignedBid{first, tied, raise, samePrice, raise, lower, invalid}, []protocol.SignedBid{raise, tied}},
+		{"opposite same-price arrival", []protocol.SignedBid{samePrice, raise, tied}, []protocol.SignedBid{samePrice, tied}},
+		{"price precedes index", []protocol.SignedBid{first, higher, raise}, []protocol.SignedBid{higher, raise}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			laterFinished := make(chan struct{})
+			ordered := freezeBids(tc.entries, func(b protocol.SignedBid) bool {
+				// In the first case force the earlier conflicting quote to complete last.
+				if tc.name == "tie after revisions" {
+					switch b {
+					case raise:
+						<-laterFinished
+					case samePrice:
+						close(laterFinished)
+					}
+				}
+				return b != invalid
+			})
+			if !slices.Equal(ordered, tc.want) {
+				t.Fatalf("frozen bids %v, want %v", ordered, tc.want)
+			}
+		})
+	}
+}
+
+type testClock uint64
+
+func (c *testClock) Now() uint64 { return uint64(*c) }
+func (c *testClock) WaitUntil(ctx context.Context, t uint64) error {
+	*c = max(*c, testClock(t))
+	return ctx.Err()
+}
+func validatorSigner(t *testing.T, dir string, b byte) *rolesigner.Signer {
+	t.Helper()
+	key, err := crypto.ToECDSA(common.LeftPadBytes([]byte{b}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := testsigner.Open(dir, key, l1source.ArchivedFacts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}

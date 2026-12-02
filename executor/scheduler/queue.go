@@ -1,0 +1,265 @@
+package scheduler
+
+import (
+	"bytes"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"math/big"
+	"path/filepath"
+	"time"
+
+	"github.com/cockroachdb/pebble/v2"
+	"github.com/ethereum/go-ethereum/common"
+
+	"github.com/metisl2/metis/executor/txmanager"
+	"github.com/metisl2/metis/protocol/bridge"
+)
+
+// Queue owns a durable discovery cursor and a due-time index for each source
+// instance. A waiting message therefore cannot hide a later source nonce.
+type Queue struct{ db *pebble.DB }
+
+type Due struct {
+	Nonce uint64
+	At    uint64
+	// TransactionNonce remains set until authoritative inclusion is reconciled.
+	TransactionNonce *uint64
+}
+
+func OpenQueue(path string, account txmanager.Domain) (*Queue, error) {
+	if account.ChainID == nil || account.ChainID.Sign() <= 0 || account.Genesis == (common.Hash{}) || account.Sender == (common.Address{}) {
+		return nil, errors.New("missing working-account domain for scheduling ledger")
+	}
+	// Preserve old signed liabilities when the active operator changes.
+	dir := filepath.Join(path, account.Genesis.Hex(), account.ChainID.String(), account.Sender.Hex())
+	db, err := pebble.Open(dir, &pebble.Options{})
+	if err != nil {
+		return nil, err
+	}
+	return &Queue{db}, nil
+}
+func (q *Queue) Close() error { return q.db.Close() }
+
+func millis(t time.Time) uint64 {
+	n := t.UnixMilli()
+	if n <= 0 {
+		return 0
+	}
+	return uint64(n)
+}
+
+func (d Due) ReadyAt(t time.Time) bool { return d.At <= millis(t) }
+
+func dueKey(domain common.Hash, d Due) []byte {
+	key := append([]byte("due/"), domain[:]...)
+	key = binary.BigEndian.AppendUint64(key, d.At)
+	return binary.BigEndian.AppendUint64(key, d.Nonce)
+}
+
+// Discover atomically registers a bounded prefix of previously unseen nonces.
+func (q *Queue) Discover(domain common.Hash, count, limit uint64, now time.Time) error {
+	cursor := append([]byte("discovered/"), domain[:]...)
+	v, c, err := q.db.Get(cursor)
+	var next uint64
+	switch {
+	case err == nil:
+		if len(v) != 8 {
+			_ = c.Close()
+			return errors.New("invalid discovery cursor")
+		}
+		next = binary.BigEndian.Uint64(v)
+		_ = c.Close()
+	case errors.Is(err, pebble.ErrNotFound):
+	default:
+		return err
+	}
+	if next > count {
+		return errors.New("authenticated source count regressed")
+	}
+	b := q.db.NewBatch()
+	defer func() { _ = b.Close() }()
+	through := next + min(count-next, limit)
+	if next == through {
+		return nil
+	}
+	for n := next; n < through; n++ {
+		if err = b.Set(dueKey(domain, Due{Nonce: n, At: millis(now)}), nil, nil); err != nil {
+			return err
+		}
+	}
+	if err = b.Set(cursor, binary.BigEndian.AppendUint64(nil, through), nil); err != nil {
+		return err
+	}
+	return b.Commit(pebble.Sync)
+}
+
+func (q *Queue) Ready(domain common.Hash, now time.Time, limit uint64) ([]Due, error) {
+	prefix := append([]byte("due/"), domain[:]...)
+	iter, err := q.db.NewIter(&pebble.IterOptions{LowerBound: prefix})
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = iter.Close() }()
+	var rows []Due
+	for ok := iter.First(); ok && uint64(len(rows)) < limit; ok = iter.Next() {
+		k := iter.Key()
+		if !bytes.HasPrefix(k, prefix) {
+			break
+		}
+		if len(k) != len(prefix)+16 {
+			return nil, errors.New("invalid due index")
+		}
+		at := binary.BigEndian.Uint64(k[len(prefix):])
+		if at > millis(now) {
+			break
+		}
+		d := Due{Nonce: binary.BigEndian.Uint64(k[len(prefix)+8:]), At: at}
+		if len(iter.Value()) != 0 {
+			if len(iter.Value()) != 8 {
+				return nil, errors.New("invalid in-flight nonce")
+			}
+			n := binary.BigEndian.Uint64(iter.Value())
+			d.TransactionNonce = &n
+		}
+		rows = append(rows, d)
+	}
+	return rows, iter.Error()
+}
+
+// Outcome mirrors the dispatcher's permanent storage enum in AssetRetirement.sol.
+type Outcome uint8
+
+const (
+	Unconsumed Outcome = iota
+	Succeeded
+	GenericFailedFinal
+	FailedFinal
+)
+
+// MessageOutcome checks the terminal state at the pinned installed block.
+// A failed Generic call is permanently consumed; a retired asset uses its
+// own terminal branch and is reconciled by the refund index.
+func MessageOutcome(kind uint8, word *big.Int) (Outcome, error) {
+	if word == nil || !word.IsUint64() {
+		return Unconsumed, errors.New("unsupported stored bridge outcome")
+	}
+	value := word.Uint64()
+	if value > uint64(FailedFinal) {
+		return Unconsumed, errors.New("unsupported stored bridge outcome")
+	}
+	outcome := Outcome(value)
+	switch kind {
+	case bridge.GenericCallKind:
+		if outcome == FailedFinal {
+			return Unconsumed, errors.New("asset retirement outcome on Generic message")
+		}
+	case bridge.AssetTransferKind:
+		if outcome == GenericFailedFinal {
+			return Unconsumed, errors.New("generic failure outcome on asset transfer")
+		}
+	default:
+		return Unconsumed, errors.New("unsupported bridge message type")
+	}
+	return outcome, nil
+}
+
+type Settlement struct {
+	Message, Transaction, Block          common.Hash
+	Outcome                              Outcome
+	ExecutionFeeWei, DAFeeWei, EarnedWei string
+}
+
+// Update removes only the serviced due row. Included no-ops and reverts can
+// have actual network costs while their message remains scheduled for retry.
+func (q *Queue) Update(domain common.Hash, old Due, at *time.Time, txNonce *uint64, settled *Settlement) error {
+	b := q.db.NewBatch()
+	defer func() { _ = b.Close() }()
+	if err := b.Delete(dueKey(domain, old), nil); err != nil {
+		return err
+	}
+	if settled != nil {
+		raw, err := json.Marshal(settled)
+		if err != nil {
+			return err
+		}
+		key := append(append([]byte("receipt/"), settled.Transaction[:]...), settled.Message[:]...)
+		if err = b.Set(key, raw, nil); err != nil {
+			return err
+		}
+	}
+	if at != nil {
+		d := Due{Nonce: old.Nonce, At: millis(*at)}
+		var encoded []byte
+		if txNonce != nil {
+			encoded = binary.BigEndian.AppendUint64(nil, *txNonce)
+		}
+		if err := b.Set(dueKey(domain, d), encoded, nil); err != nil {
+			return err
+		}
+	}
+	return b.Commit(pebble.Sync)
+}
+
+func (q *Queue) Settled(hash, message common.Hash) (Settlement, error) {
+	v, c, err := q.db.Get(append(append([]byte("receipt/"), hash[:]...), message[:]...))
+	if err != nil {
+		return Settlement{}, err
+	}
+	defer func() { _ = c.Close() }()
+	var s Settlement
+	err = json.Unmarshal(v, &s)
+	return s, err
+}
+
+// Reserve binds an entire ordinary transaction to its due rows in a single WAL write.
+type Reservation struct {
+	Domain common.Hash
+	Due    Due
+}
+
+func (q *Queue) Reserve(items []Reservation, next time.Time, nonce uint64) error {
+	b := q.db.NewBatch()
+	defer func() { _ = b.Close() }()
+	for i, entry := range items {
+		domain, item := entry.Domain, entry.Due
+		if err := b.Delete(dueKey(domain, item), nil); err != nil {
+			return err
+		}
+		item.At = millis(next)
+		item.TransactionNonce = &nonce
+		items[i].Due = item
+		if err := b.Set(dueKey(domain, item), binary.BigEndian.AppendUint64(nil, nonce), nil); err != nil {
+			return err
+		}
+	}
+	// Only one unresolved transaction can be scheduled for this account.
+	// Keep its ordered rows independently of the discovery scan window.
+	raw, err := json.Marshal(items)
+	if err != nil {
+		return err
+	}
+	if err = b.Set([]byte("reserved-batch"), raw, nil); err != nil {
+		return err
+	}
+	return b.Commit(pebble.Sync)
+}
+
+func (q *Queue) ReservedBatch(nonce uint64) ([]Reservation, error) {
+	raw, closer, err := q.db.Get([]byte("reserved-batch"))
+	if errors.Is(err, pebble.ErrNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = closer.Close() }()
+	var items []Reservation
+	if err = json.Unmarshal(raw, &items); err != nil {
+		return nil, err
+	}
+	if len(items) == 0 || items[0].Due.TransactionNonce == nil || *items[0].Due.TransactionNonce != nonce {
+		return nil, nil
+	}
+	return items, nil
+}

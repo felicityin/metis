@@ -1,0 +1,9 @@
+{
+  "Network": "0x08fc9373799eeb6abbee9353990bbb1c11cace1674b7aec0f17616aa5c1c5842",
+  "Instance": "0xebbbd86b9a6edb9edc20db1065c8bb3b5a4675923d56f81127f49faab043e677",
+  "Profile": "0x83f0e66a57536ef0f4d743b97821604678ca674a0271a43232643204e659bffe",
+  "Epoch": 6,
+  "Slot": 192,
+  "BlockRoot": "0x35cd864c17332d676d27409218d9b6926d8f5de07fc5d52d3afe0015a450c41b",
+  "StateRoot": "0xe609cf3387df111af3beb3ce0b5a00454e8a068d18fac4a04049557e26e929ff"
+}

@@ -1,0 +1,7 @@
+packages:
+  - sdk
+  - integration
+  - tools
+  - spec/testvectors/scripts
+
+projectScopedOptionalPeers: true

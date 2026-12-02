@@ -1,0 +1,133 @@
+package p2p
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"testing"
+	"time"
+
+	ethcrypto "github.com/ethereum/go-ethereum/crypto"
+	lpcrypto "github.com/libp2p/go-libp2p/core/crypto"
+	"github.com/libp2p/go-libp2p/core/peer"
+	ma "github.com/multiformats/go-multiaddr"
+
+	"github.com/metisl2/metis/consensus"
+	"github.com/metisl2/metis/internal/testsigner"
+	"github.com/metisl2/metis/l1source"
+	rolesigner "github.com/metisl2/metis/signer"
+)
+
+func TestDedicatedRelays(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	auth := consensus.RouteAuthority{Operators: make(map[uint64][33]byte)}
+	var signers []*rolesigner.Signer
+	for i := range 2 {
+		k, err := ethcrypto.GenerateKey()
+		if err != nil {
+			t.Fatal(err)
+		}
+		auth.Operators[uint64(i)] = [33]byte(ethcrypto.CompressPubkey(&k.PublicKey))
+		s, err := testsigner.Open(t.TempDir(), k, l1source.Reference{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = s.Close() }()
+		signers = append(signers, s)
+	}
+	create := func(addr ma.Multiaddr, gs []peer.AddrInfo) *Host {
+		k, _, err := lpcrypto.GenerateEd25519Key(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h, err := New(k, auth, addr, gs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return h
+	}
+	var gs []peer.AddrInfo
+	var gateways []*Host
+	for range 2 {
+		h := create(ma.StringCast("/ip4/127.0.0.1/udp/0/quic-v1"), nil)
+		gateways = append(gateways, h)
+		gs = append(gs, peer.AddrInfo{ID: h.ID(), Addrs: h.Addrs()})
+	}
+	t.Cleanup(func() {
+		if gateways[1] != nil {
+			_ = gateways[1].Close()
+		}
+	})
+	var cores []*Host
+	for i := range 2 {
+		h := create(nil, gs)
+		cores = append(cores, h)
+		defer func() { _ = h.Close() }()
+		r, err := auth.Sign(t.Context(), signers[i], uint64(i), []byte(h.ID()), uint64(time.Now().Unix()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, g := range gs {
+			if err = h.Reserve(ctx, g, r); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	payload := bytes.Repeat([]byte{23}, 4096)
+	cores[1].HandleDelivery(ctx, func(peer.ID, []byte) (<-chan []byte, error) {
+		ready := make(chan []byte, 1)
+		ready <- payload
+		return ready, nil
+	})
+	dial := func(g peer.AddrInfo) {
+		p, err := cores[0].Resolve(ctx, g, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var raw []byte
+		now := routeTime()
+		_, err = cores[0].Deliver(ctx, p, g.ID, nil, now+2, func(read func() ([]byte, error)) error {
+			var err error
+			raw, err = read()
+			return err
+		})
+		if err != nil || !bytes.Equal(raw, payload) {
+			t.Fatalf("delivery: %v", err)
+		}
+		for _, c := range cores[0].Network().ConnsToPeer(p) {
+			if !cores[0].gate.circuit(c.RemoteMultiaddr()) {
+				t.Fatal("direct core connection")
+			}
+		}
+	}
+	dial(gs[0])
+	if err := gateways[0].Close(); err != nil {
+		t.Fatal(err)
+	}
+	dial(gs[1])
+	reduced := consensus.RouteAuthority{Instance: auth.Instance, Operators: map[uint64][33]byte{0: auth.Operators[0]}}
+	gateways[1].Update(reduced)
+	if gateways[1].AllowReserve(cores[1].ID(), nil) || gateways[1].AllowConnect(cores[0].ID(), nil, cores[1].ID()) {
+		t.Fatal("revoked peer retains access")
+	}
+	if _, err := cores[0].Resolve(ctx, gs[1], 1); err == nil {
+		t.Fatal("revoked route available")
+	}
+	if err := gateways[1].Close(); err != nil {
+		t.Fatal(err)
+	}
+	gateways[1] = nil
+	for _, c := range cores[0].Network().ConnsToPeer(cores[1].ID()) {
+		_ = c.Close()
+	}
+	directAddr := gs[1].Addrs[0]
+	if cores[0].gate.InterceptAddrDial(cores[1].ID(), directAddr) {
+		t.Fatal("core permits direct dial")
+	}
+	closed, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	if _, err := cores[0].Call(closed, cores[1].ID(), Status, nil); err == nil {
+		t.Fatal("core reachable with both relays down")
+	}
+}

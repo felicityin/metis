@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+set -euo pipefail
+work=$1
+export METIS_DA_BIN="$PWD/$work/metis-da"
+route="$work/route.json"
+for name in fulu gloas; do
+  through=2; if [[ "$name" == gloas ]]; then through=5; fi
+  bash tools/da/prepare-range.sh "$work" "$name" "$through"
+  node tools/genesis/register-checkpoint.mjs "$work" "settlement-$name" --range "$name"
+  if [[ "$name" == fulu ]]; then
+    payer=$(jq -er .registrar "$route")
+    el=$(jq -er .el0 "$work/sources.json")
+    nonce=$(cast nonce "$payer" --rpc-url "$el")
+    node tools/genesis/register-checkpoint.mjs "$work" settlement-fulu --range fulu
+    jq '.Facts[0].ExecutionHash = .Prepared.ID' "$work/fulu.inputs.json" > "$work/conflicting-facts.inputs.json"
+    if node tools/genesis/register-checkpoint.mjs "$work" settlement-fulu --range conflicting-facts >"$work/conflicting-facts.log" 2>&1; then exit 1; fi
+    grep -q 'frozen range history facts changed' "$work/conflicting-facts.log"
+    test "$(cast nonce "$payer" --rpc-url "$el")" = "$nonce"
+  fi
+  node tools/da/accept-local.mjs "$work" "$name"
+done
+accepted=$(jq -er .acceptedID "$work/gloas.accepted.json")
+node tools/genesis/register-checkpoint.mjs "$work" consume-accepted "$accepted"
+for name in fulu gloas; do
+  id=$(jq -er .acceptedID "$work/$name.accepted.json")
+  node tools/genesis/register-checkpoint.mjs "$work" consume-accepted "$id"
+  jq -e --arg id "$id" '.acceptedID==$id and .checkpoint.id!=null and .completed.blockHash!=null' "$work/window/accepted-$id.json" >/dev/null
+done
+jq -e .checkpoint "$work/window/accepted-$accepted.json" > "$work/window/settlement-gloas.json"
+registrar=$(jq -er .registrar "$route")
+el=$(jq -er .el0 "$work/sources.json")
+nonce=$(cast nonce "$registrar" --rpc-url "$el")
+node tools/genesis/register-checkpoint.mjs "$work" consume-accepted "$accepted"
+test "$(cast nonce "$registrar" --rpc-url "$el")" = "$nonce"
+node tools/da/accepted-evidence.mjs "$work"
+node tools/da/derive.mjs "$route" "$work/source" "$work/recovered" "$work/history" --evidence "$work/accepted-finality" > "$work/recovered.json"
+jq -e --slurpfile expected "$work/head.json" '.strictDASafe==$expected[0] and (.heights|length)==5' "$work/recovered.json" >/dev/null
+METIS_GENESIS_SOURCE_DIR="$PWD/$work/source" METIS_RECOVERED_SETTLEMENT="$PWD/$work" go test -count=1 ./rpc -run '^TestRecoveredSettlementRPC$'
+METIS_ACCEPTED_ARCHIVE="$PWD/$work" go test -count=1 ./l1source/checkpoint -run '^TestAcceptedEvidenceIdentity$'
+
+node tools/genesis/register-checkpoint.mjs "$work" audit
+checkpoint=$(jq -er .checkpoint "$work/fulu.accepted.json")
+inclusion=$(jq -er 'select(.finalized.blockHash != null) | .inclusion.transactionHash' "$work"/window/inclusion-*-"$checkpoint".json)
+payer=$(jq -er .registrar "$route")
+el=$(jq -er .el0 "$work/sources.json")
+sender=$(cast rpc eth_getTransactionByHash "$inclusion" --rpc-url "$el" | jq -er .from)
+test "$(cast to-check-sum-address "$sender")" = "$payer"
+jq -e '.pending==[] and .alerts==[] and .nonce>=2' "$work/window/registration-status.json" >/dev/null
+
+METIS_SETTLEMENT_GAP="$PWD/$work" go test -count=1 ./internal/devnet -run '^TestFinalizedWithOfficialDAGap$'

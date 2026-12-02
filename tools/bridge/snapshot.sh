@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+set -euo pipefail
+work=$1
+run=$(mktemp -d "$work/bridge-snapshot.XXXXXX")
+go build -o "$run/metis-node" ./cmd/metis-node
+for role in archive full; do
+  "$run/metis-node" init --dir "$run/$role" --role "$role" --network "$work/source" --listen /ip4/127.0.0.1/udp/0/quic-v1 >/dev/null
+done
+replay=(go run ./cmd/metis-replay --network "$work/source" --history "$work/history")
+final=$(jq -er .H "$work/head.json")
+"${replay[@]}" --datadir "$run/archive" --count "$final" --expected-head "$work/head.json" >/dev/null
+anchor=${2:-enabled}
+if [[ ${METIS_BRIDGE_ASSET:-} == metis && $anchor == asset-minted ]]; then
+  METIS_SOLVENCY_ARCHIVE="$PWD/$run/archive" go test -count=1 ./rpc -run '^TestArchivedMETISSolvency$'
+fi
+accepted=$(jq -er .acceptedID "$work/$anchor.accepted.json")
+cpid=$(jq -er .id "$work/window/settlement-gloas.json")
+evidence="$work/accepted-finality"
+# Re-authenticate the historical Fulu record under the Gloas registry checkpoint.
+node tools/da/accepted-evidence.mjs "$work" gloas "$anchor"
+trust=(--route "$work/route.json" --checkpoint-id "$cpid" --accepted-id "$accepted")
+"$run/metis-node" snapshot --dir "$run/archive" export "${trust[@]}" --registration "$evidence/$cpid.registration.json" --evidence "$evidence/$accepted.$cpid.evidence.json" "$run/bridge.json"
+jq '.OutboxRequests=[]' "$run/bridge.json" > "$run/missing-opening.json"
+if "$run/metis-node" snapshot --dir "$run/full" import "${trust[@]}" "$run/missing-opening.json" 2>"$run/rejection.txt"; then
+  echo "Snapshot import accepted a missing Outbox opening" >&2
+  exit 1
+fi
+rg -q 'snapshot execution requests mismatch' "$run/rejection.txt"
+"$run/metis-node" snapshot --dir "$run/full" import "${trust[@]}" "$run/bridge.json"
+cp "$work/da-recovered/settlement-heads.json" "$run/full/"
+if [[ $anchor == enabled ]]; then
+  METIS_BRIDGE_RUN="$PWD/$work" METIS_INDEX_ARCHIVE="$PWD/$run/archive" METIS_INDEX_SNAPSHOT="$PWD/$run/full" \
+    go test -count=1 -v ./executor/indexer -run '^TestInstalledBridgeArchive$'
+fi
+METIS_BRIDGE_ANCHOR="$anchor" METIS_BRIDGE_RUN="$PWD/$work" METIS_BRIDGE_SNAPSHOT="$PWD/$run/full" go test -count=1 ./rpc -run '^TestBridgeSnapshotContinuation$'

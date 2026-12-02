@@ -1,0 +1,331 @@
+// Manage the local development network from the repository root.
+import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
+import {
+  closeSync,
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { request } from "node:http";
+import { text } from "node:stream/consumers";
+import { dirname, join, resolve } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
+import { pathToFileURL } from "node:url";
+import { parseArgs } from "node:util";
+
+export const nodes = ["relay-a", "relay-b", "validator", "sequencer-a", "sequencer-b"];
+const binary = resolve("build/metis-node");
+const memberCommand = ["devnet", "run"];
+
+export const publicNodes = [...nodes, "archive", "archive-b", "full"];
+
+function checkNetworkMode(root, publicNetwork) {
+  const members = publicNetwork ? publicNodes : nodes;
+  let complete = true;
+  for (const name of publicNodes) {
+    const path = join(root, name, "network.json");
+    if (!existsSync(path)) {
+      if (members.includes(name)) complete = false;
+      continue;
+    }
+    const config = JSON.parse(readFileSync(path, "utf8"));
+    if (config.Network)
+      throw Error(
+        "standalone node configuration in " +
+          path +
+          "; use metis-node run --dir " +
+          JSON.stringify(dirname(path)),
+      );
+    if ((config.Public ?? false) !== publicNetwork) {
+      throw Error("devnet mode differs from existing configuration in " + path);
+    }
+  }
+  return complete;
+}
+
+export function prepareFixture(root, port, publicNetwork = false) {
+  return prepare(root, port, publicNetwork, "spec/testvectors/source-history.tar.gz");
+}
+
+export function prepare(root, port, publicNetwork = false, fixture) {
+  const initialized = checkNetworkMode(root, publicNetwork);
+  const source = join(root, "source");
+  mkdirSync(source, { recursive: true });
+  if (!existsSync(join(source, "commitments.json"))) {
+    if (fixture) {
+      execFileSync("tar", ["-xzf", fixture, "-C", source], { stdio: "inherit" });
+    } else {
+      for (const name of ["authority.json", "evidence.json"]) {
+        const target = join(source, name);
+        if (!existsSync(target)) copyFileSync(join("spec/genesis", name), target);
+      }
+      if (!existsSync(join(source, "manifest.json"))) {
+        execFileSync(binary, ["devnet", "manifest", "--network", source]);
+      }
+      const candidate = execFileSync(binary, ["genesis", "build", "--network", source]);
+      const target = join(source, "commitments.json");
+      writeFileSync(target + ".new", candidate);
+      renameSync(target + ".new", target);
+    }
+  }
+  if (!initialized) {
+    const args = ["devnet", "init", "--dir", root];
+    if (publicNetwork) args.push("--public");
+    if (port !== undefined) args.push("--base-port", port);
+    execFileSync(binary, args, { stdio: "inherit" });
+  }
+}
+
+function livePid(directory) {
+  let pid;
+  try {
+    pid = Number(readFileSync(join(directory, "pid"), "utf8"));
+  } catch (error) {
+    if (error.code === "ENOENT") return;
+    throw error;
+  }
+  if (!Number.isSafeInteger(pid) || pid <= 0) throw Error("invalid pid in " + directory);
+  const ps = spawnSync("ps", ["-ww", "-p", String(pid), "-o", "command="], { encoding: "utf8" });
+  if (ps.error) throw ps.error;
+  const memberPrefix = [binary, ...memberCommand, "--dir", directory, "--network"].join(" ") + " ";
+  if (ps.status === 0 && ps.stdout.trimStart().startsWith(memberPrefix)) return pid;
+}
+
+export async function start(
+  root,
+  name,
+  source = join(root, "source"),
+  bootstrap = existsSync(join(source, "2.ssz")) ? 2 : 0,
+) {
+  const directory = join(root, name);
+  const { AdminPort } = JSON.parse(readFileSync(join(directory, "network.json"), "utf8"));
+  const pidPath = join(directory, "pid");
+  let pid = livePid(directory);
+  let child;
+  if (!pid) {
+    const log = openSync(join(directory, "node.log"), "a");
+    try {
+      child = spawn(
+        binary,
+        [
+          ...memberCommand,
+          "--dir",
+          directory,
+          "--network",
+          source,
+          "--bootstrap",
+          String(bootstrap),
+        ],
+        {
+          detached: true,
+          stdio: ["ignore", log, log],
+        },
+      );
+      await once(child, "spawn");
+      pid = child.pid;
+      writeFileSync(pidPath, String(pid));
+      child.unref();
+    } finally {
+      closeSync(log);
+    }
+  }
+  const deadline = performance.now() + 30_000;
+  while (performance.now() < deadline) {
+    if (livePid(directory) !== pid) {
+      rmSync(pidPath, { force: true });
+      throw Error(name + " exited before startup completed. See " + join(directory, "node.log"));
+    }
+    // Another devnet may already own this port.
+    try {
+      const reply = await fetch("http://127.0.0.1:" + AdminPort + "/ready", {
+        signal: AbortSignal.timeout(500),
+      });
+      if (reply.ok && (await reply.text()).trim() === String(pid)) return;
+    } catch (error) {
+      if (!(error instanceof TypeError) && error.name !== "TimeoutError") throw error;
+    }
+    await sleep(100);
+  }
+  if (child) await stop(root, name);
+  throw Error(name + " did not become ready. See " + join(directory, "node.log"));
+}
+
+export async function stop(root, name) {
+  const directory = join(root, name);
+  const pid = livePid(directory);
+  if (!pid) {
+    rmSync(join(directory, "pid"), { force: true });
+    return;
+  }
+  try {
+    process.kill(pid, "SIGTERM");
+  } catch (error) {
+    if (error.code !== "ESRCH") throw error;
+  }
+  const deadline = performance.now() + 15_000;
+  while (livePid(directory) === pid) {
+    if (performance.now() >= deadline) throw Error(name + " did not shut down");
+    await sleep(100);
+  }
+  rmSync(join(directory, "pid"), { force: true });
+}
+
+export async function waitFor(check, description) {
+  const deadline = performance.now() + 90_000;
+  while (performance.now() < deadline) {
+    try {
+      const result = await check();
+      if (result) return result;
+    } catch (error) {
+      if (!(error instanceof TypeError && error.cause) && error.name !== "TimeoutError")
+        throw error;
+    }
+    await sleep(200);
+  }
+  throw Error("timed out waiting for " + description);
+}
+
+export async function api(root, name, path, data) {
+  const { AdminPort } = JSON.parse(readFileSync(join(root, name, "network.json"), "utf8"));
+  const response = await fetch("http://127.0.0.1:" + AdminPort + path, {
+    method: data === undefined ? "GET" : "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(data),
+    signal: AbortSignal.timeout(12_000),
+  });
+  if (!response.ok)
+    throw Error(
+      name +
+        " " +
+        path +
+        " returned HTTP " +
+        response.status +
+        ": " +
+        (await response.text()).trim(),
+    );
+  return response.json();
+}
+
+export async function exportHistory(root, name, height, target, source = join(root, "source")) {
+  mkdirSync(dirname(target), { recursive: true });
+  if (existsSync(target)) throw Error("export destination already exists: " + target);
+  const stage = mkdtempSync(target + ".tmp-");
+  try {
+    for (const file of ["manifest.json", "authority.json", "evidence.json", "commitments.json"])
+      copyFileSync(join(source, file), join(stage, file));
+    const records = execFileSync(binary, ["genesis", "records", "--network", stage]);
+    writeFileSync(join(stage, "genesis_state.json"), records);
+    const { GenesisBlockID } = JSON.parse(readFileSync(join(stage, "commitments.json"), "utf8"));
+    let head;
+    for (let h = 1; h <= height; h++) {
+      const block = await api(root, name, "/archive/" + h);
+      if (block.GenesisBlockID !== GenesisBlockID)
+        throw Error("archive node Genesis differs from selected network");
+      for (const [field, suffix] of Object.entries({
+        Record: "ssz",
+        Witness: "witness.rlp",
+        Source: "history.json",
+        Header: "header.rlp",
+        BAL: "bal.rlp",
+      })) {
+        if (!block[field]) continue;
+        const bytes = Buffer.from(block[field], "base64");
+        if (bytes.toString("base64") !== block[field]) throw Error("invalid base64 in " + field);
+        writeFileSync(join(stage, h + "." + suffix), bytes);
+      }
+      head = block.Head;
+    }
+    writeFileSync(join(stage, "head.json"), JSON.stringify(head) + "\n");
+    renameSync(stage, target);
+  } catch (error) {
+    rmSync(stage, { recursive: true, force: true });
+    throw error;
+  }
+}
+
+async function main() {
+  const {
+    values,
+    positionals: [action, ...selected],
+  } = parseArgs({
+    allowPositionals: true,
+    options: {
+      dir: { type: "string" },
+      "base-port": { type: "string" },
+      public: { type: "boolean" },
+      height: { type: "string" },
+      from: { type: "string" },
+      to: { type: "string" },
+      output: { type: "string" },
+      network: { type: "string" },
+      help: { type: "boolean", short: "h" },
+    },
+  });
+  const usage =
+    "node tools/devnet/network.mjs <start|stop|restart|status|export|prune> [nodes...] [--public] [--dir DIR] [--base-port PORT] [--height H --output DIR [--network DIR]] [--from H --to H]";
+  if (values.help) return console.log(usage);
+  if (!["start", "stop", "restart", "status", "export", "prune"].includes(action))
+    throw Error(usage);
+  const members = values.public ? publicNodes : nodes;
+  if (selected.some((name) => !members.includes(name))) throw Error("unknown node");
+  const root = resolve(values.dir ?? (values.public ? "build/public-devnet" : "build/core-devnet"));
+  if (action !== "start" && action !== "restart") checkNetworkMode(root, values.public ?? false);
+  if (values.network && action !== "export") throw Error("--network requires export");
+  if (action === "prune") {
+    if (
+      !values.public ||
+      selected.length !== 1 ||
+      selected[0] !== "full" ||
+      !/^[1-9]\d*$/.test(values.from) ||
+      !/^[1-9]\d*$/.test(values.to)
+    )
+      throw Error("prune requires --public full --from H --to H");
+    const directory = join(root, "full");
+    const pid = livePid(directory);
+    if (!pid || (await api(root, "full", "/ready")) !== pid)
+      throw Error("configured Full is not running");
+    const { AdminPort } = JSON.parse(readFileSync(join(directory, "network.json"), "utf8"));
+    // Both genesis replays must finish before the server sends response headers.
+    const req = request({
+      host: "127.0.0.1",
+      port: AdminPort,
+      path: "/prune/" + values.from + "/" + values.to,
+      method: "POST",
+      timeout: 0,
+    });
+    const reply = once(req, "response");
+    req.end();
+    const [response] = await reply;
+    const body = await text(response);
+    if (response.statusCode !== 200) throw Error(body);
+    process.stdout.write(body);
+    return;
+  }
+  if (action === "export") {
+    const height = Number(values.height);
+    if (selected.length !== 1 || !values.output || !Number.isSafeInteger(height) || height < 1) {
+      throw Error("export requires one node, positive --height and --output");
+    }
+    return exportHistory(root, selected[0], height, resolve(values.output), values.network);
+  }
+  if (action === "start" || action === "restart") prepare(root, values["base-port"], values.public);
+  for (const name of selected.length ? selected : members) {
+    if (action === "stop" || action === "restart") await stop(root, name);
+    if (action === "start" || action === "restart") await start(root, name);
+    if (action === "status") {
+      const state = livePid(join(root, name))
+        ? await api(root, name, "/head").catch(() => "starting or unavailable")
+        : "stopped";
+      console.log(name, typeof state === "string" ? state : JSON.stringify(state));
+    }
+  }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) await main();

@@ -1,0 +1,24 @@
+{
+  "name": "@metisl2/sdk",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./bridge": "./bridge.ts",
+    "./claim": "./claim.ts",
+    "./imt": "./imt.ts",
+    "./outbox-opening": "./outbox-opening.ts",
+    "./static-execution": "./static-execution.ts"
+  },
+  "scripts": {
+    "test": "node --test *.test.ts",
+    "typecheck": "tsc"
+  },
+  "dependencies": {
+    "@ethereumjs/mpt": "10.1.3",
+    "viem": "^2.58.8"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "typescript": "^7.0.2"
+  }
+}

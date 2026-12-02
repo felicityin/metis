@@ -1,0 +1,512 @@
+package main
+
+import (
+	"cmp"
+	"context"
+	"errors"
+	"fmt"
+	"math/big"
+	"os"
+	"slices"
+	"time"
+
+	"github.com/cockroachdb/pebble/v2"
+	"github.com/ethereum/go-ethereum"
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/hexutil"
+	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/ethclient"
+
+	"github.com/metisl2/metis/executor/imt"
+	"github.com/metisl2/metis/executor/indexer"
+	"github.com/metisl2/metis/executor/scheduler"
+	"github.com/metisl2/metis/executor/txmanager"
+	"github.com/metisl2/metis/genesis"
+	"github.com/metisl2/metis/l1source"
+	"github.com/metisl2/metis/protocol/bridge"
+	metisrpc "github.com/metisl2/metis/rpc"
+)
+
+type originProof struct {
+	OriginIdentity common.Hash
+	Deployment     struct{ ProxyAccount, ImplementationSlot, ImplementationAccount [][]byte }
+	Tree           struct{ Count, Root [][]byte }
+}
+
+type candidate struct {
+	item   scheduler.Due
+	source bridge.SourceDomain
+	root   bridge.RootIdentity
+}
+
+type scanRound struct {
+	*worker
+	index      *indexer.Index
+	queue      *scheduler.Queue
+	manager    *txmanager.Manager
+	view       txmanager.View
+	nonce      uint64
+	streams    map[common.Hash]candidate
+	receipts   map[uint64]receiptReport
+	replace    bool
+	now, retry time.Time
+	number     uint64
+	originID   common.Hash
+	snapshot   indexer.EthereumSnapshot
+	source     *ethclient.Client
+	image      *genesis.Image
+}
+
+func (w *worker) scan(ctx context.Context, m *txmanager.Manager, view txmanager.View, nonce uint64, frozen error, replace bool, now time.Time) error {
+	cfg := w.cfg.Indexed
+	if cfg.ScanLimit == 0 || cfg.RetrySeconds == 0 || cfg.Directory == "" || cfg.Queue == "" {
+		return errors.New("invalid index or scheduling bounds")
+	}
+	x, err := indexer.Open(cfg.Directory)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = x.Close() }()
+	q, err := scheduler.OpenQueue(cfg.Queue, w.cfg.Domain)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = q.Close() }()
+
+	round := scanRound{worker: w, index: x, queue: q, manager: m, view: view, nonce: nonce, receipts: make(map[uint64]receiptReport), replace: replace, now: now, retry: now.Add(time.Duration(cfg.RetrySeconds) * time.Second)}
+	defer func() {
+		if round.source != nil {
+			round.source.Close()
+		}
+	}()
+	if err := round.resolveOrigin(ctx); err != nil {
+		return err
+	}
+	if !round.snapshot.Deployed {
+		return nil
+	}
+	jobs, err := round.due()
+	if err != nil {
+		return err
+	}
+	jobs, err = round.reconcileDue(ctx, jobs)
+	if err != nil {
+		return err
+	}
+	if frozen != nil {
+		return frozen
+	}
+	return round.schedule(ctx, jobs)
+}
+
+func (round *scanRound) schedule(ctx context.Context, jobs []candidate) error {
+	if sent, err := round.tryBatch(ctx, jobs); err != nil || sent {
+		return err
+	}
+	for _, job := range jobs {
+		sent, err := round.process(ctx, job)
+		if err != nil {
+			return err
+		}
+		if sent {
+			break
+		}
+	}
+	return nil
+}
+
+func (round *scanRound) resolveOrigin(ctx context.Context) error {
+	w, view, x, cfg := round.worker, round.view, round.index, round.cfg.Indexed
+	head, current, err := w.head(ctx)
+	if err != nil {
+		return err
+	}
+	if current.Block.Hash() != view.Block.Hash() {
+		return errors.New("execution head advanced before scan")
+	}
+	var origin metisrpc.AppliedOrigin
+	if err = w.client.Client().CallContext(ctx, &origin, "metis_getAppliedOrigin", hexutil.Uint64(head.H)); err != nil {
+		return err
+	}
+	if origin.Head != head || origin.EthereumNetworkIdentity != w.cfg.Source.SourceNetworkInstanceId {
+		return errors.New("applied origin does not match pinned chain identities")
+	}
+	number := uint64(origin.BlockNumber)
+	snapshot, err := x.EthereumAt(number)
+
+	if cfg.Network != "" && errors.Is(err, pebble.ErrNotFound) {
+		if err = round.openEthereum(ctx); err != nil {
+			return err
+		}
+		_, err = x.SyncEthereum(ctx, round.image, l1source.Reference{ExecutionURL: cfg.EthereumRPC, BeaconURL: cfg.BeaconURL})
+		if err != nil {
+			return err
+		}
+		snapshot, err = x.EthereumAt(number)
+	}
+
+	if err != nil {
+		return err
+	}
+	if snapshot.BlockHash != origin.BlockHash || snapshot.StateRoot != origin.StateRoot {
+		return errors.New("indexed finalized source differs from applied L1Origin")
+	}
+	// Compute the retained projection key through the deployed protocol's identity method.
+	raw, err := w.client.CallContractAtHash(ctx, ethereum.CallMsg{To: new(genesis.OriginAddress()), Data: crypto.Keccak256([]byte("latest()"))[:4]}, view.Block.Hash())
+	if err != nil {
+		return err
+	}
+	id, err := w.readWord(ctx, genesis.OriginAddress(), "identity((uint64,uint64,bytes32,bytes32,bytes32,bytes32))", raw, view.Block.Hash())
+	if err != nil {
+		return err
+	}
+	round.snapshot, round.number, round.originID = snapshot, number, id
+	return nil
+}
+
+func (round *scanRound) openEthereum(ctx context.Context) error {
+	if round.image != nil {
+		return nil
+	}
+	cfg := round.cfg.Indexed
+	image, err := genesis.BuildApproved(cfg.Network, cfg.Contracts)
+	if err != nil {
+		return err
+	}
+	client, err := ethclient.DialContext(ctx, cfg.EthereumRPC)
+	if err != nil {
+		return err
+	}
+	round.image, round.source = image, client
+	return nil
+}
+
+func (round *scanRound) due() ([]candidate, error) {
+	w, cfg, q, now := round.worker, round.cfg.Indexed, round.queue, round.now
+	sources := append([]bridge.SourceDomain{w.cfg.Source}, cfg.AdditionalSources...)
+	var all []candidate
+	round.streams = make(map[common.Hash]candidate)
+	seen := map[common.Hash]bool{}
+	for _, sourceDomain := range sources {
+		domain, err := sourceDomain.Hash()
+		if err != nil {
+			return nil, err
+		}
+		if seen[domain] || sourceDomain.Direction != bridge.EthereumToMetis || sourceDomain.SourceNetworkInstanceId != w.cfg.Source.SourceNetworkInstanceId || sourceDomain.TargetNetworkInstanceId != w.cfg.Source.TargetNetworkInstanceId || sourceDomain.SourceChainId.Cmp(w.cfg.Source.SourceChainId) != 0 || sourceDomain.TargetChainId.Cmp(w.cfg.Domain.ChainID) != 0 {
+			return nil, errors.New("invalid or duplicated Ethereum scheduler stream")
+		}
+		seen[domain] = true
+		root, err := round.domainRoot(domain)
+		if errors.Is(err, pebble.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		round.streams[domain] = candidate{source: sourceDomain, root: root}
+		if err = q.Discover(domain, root.RootGlobalCount, cfg.ScanLimit, now); err != nil {
+			return nil, err
+		}
+		rows, err := q.Ready(domain, now, cfg.ScanLimit)
+		if err != nil {
+			return nil, err
+		}
+		for _, item := range rows {
+			all = append(all, candidate{item, sourceDomain, root})
+		}
+	}
+	slices.SortStableFunc(all, func(a, b candidate) int {
+		if order := cmp.Compare(a.item.At, b.item.At); order != 0 {
+			return order
+		}
+		return cmp.Compare(a.item.Nonce, b.item.Nonce)
+	})
+	return all[:min(uint64(len(all)), cfg.ScanLimit)], nil
+}
+
+func (round *scanRound) domainRoot(domain common.Hash) (bridge.RootIdentity, error) {
+	if round.snapshot.Root.SourceDomain == domain {
+		return round.snapshot.Root, nil
+	}
+	r, _, err := round.index.DomainAt(domain, round.number)
+	return r, err
+}
+
+func (round *scanRound) reconcileMessage(ctx context.Context, item *scheduler.Due, domain common.Hash, env bridge.Envelope, commit bridge.Commitments) (bool, error) {
+	w, m, q, retry := round.worker, round.manager, round.queue, round.retry
+	if item.TransactionNonce == nil {
+		return false, nil
+	}
+	r, err := m.Record(*item.TransactionNonce)
+	if err != nil && !errors.Is(err, pebble.ErrNotFound) {
+		return false, err
+	}
+	owned := err == nil && slices.Contains(r.Intent.Messages, commit.MessageID)
+	if !owned {
+		item.TransactionNonce = nil
+		return false, nil
+	}
+	if r.Included == nil {
+		return false, nil
+	}
+
+	result, ok := round.receipts[*item.TransactionNonce]
+	if !ok {
+		result, err = w.receipt(ctx, m, *item.TransactionNonce)
+		if err != nil {
+			return false, err
+		}
+		round.receipts[*item.TransactionNonce] = result
+	}
+	earned := new(big.Int)
+	if amount := result.MessageEarned[commit.MessageID]; amount != nil {
+		earned = amount
+	}
+	if earned.Sign() != 0 && earned.Cmp(env.SourceFee.AmountWei) != 0 {
+		return false, errors.New("fee ledger accrual differs from authenticated source fee")
+	}
+	outcome, err := scheduler.MessageOutcome(env.MessageType, result.Outcomes[commit.MessageID])
+	if err != nil {
+		return false, err
+	}
+	settled := scheduler.Settlement{Message: commit.MessageID, Transaction: r.Included.Hash, Block: r.Included.Block, Outcome: outcome, ExecutionFeeWei: r.Included.ExecutionFee.String(), DAFeeWei: result.NetworkReceipt.DAFee.ToInt().String(), EarnedWei: earned.String()}
+	var again *time.Time
+	if outcome == scheduler.Unconsumed {
+		again = &retry
+	}
+	if err = q.Update(domain, *item, again, nil, &settled); err != nil {
+		return false, err
+	}
+	fmt.Printf("source nonce=%d outcome=%d earned=%s executionFee=%s daFee=%s\n", item.Nonce, outcome, settled.EarnedWei, settled.ExecutionFeeWei, settled.DAFeeWei)
+	return true, nil
+}
+
+type segmentOpening struct {
+	root  bridge.RootIdentity
+	proof originProof
+	aux   []common.Hash
+}
+
+func (round *scanRound) rootAuthority(ctx context.Context, root bridge.RootIdentity) (originProof, error) {
+	w, x, number, id, view, snapshot := round.worker, round.index, round.number, round.originID, round.view, round.snapshot
+	domain, epoch := root.SourceDomain, root.Epoch
+	rootID, err := root.ID()
+	if err != nil {
+		return originProof{}, err
+	}
+	cacheCall := append(crypto.Keccak256([]byte("authenticatedRoots(bytes32)"))[:4:4], rootID[:]...)
+	cached, err := w.client.CallContractAtHash(ctx, ethereum.CallMsg{To: &w.cfg.Dispatcher, Data: cacheCall}, view.Block.Hash())
+	if err != nil {
+		return originProof{}, err
+	}
+	if len(cached) != 2*common.HashLength {
+		return originProof{}, errors.New("invalid root cache response")
+	}
+	var proof originProof
+	if common.Hash(cached[:32]) == (common.Hash{}) {
+		opening, err := x.EthereumOpening(number, domain, epoch)
+		if err != nil && (epoch != snapshot.Root.Epoch || snapshot.Root.SourceDomain != domain) && w.cfg.Indexed.Network != "" {
+			if err = round.openEthereum(ctx); err != nil {
+				return originProof{}, err
+			}
+			_, opening, err = x.HistoricalEthereumOpening(ctx, round.source, round.image, number, domain, epoch)
+		}
+		if err != nil {
+			return originProof{}, fmt.Errorf("%w: historical root evidence: %w", errWaiting, err)
+		}
+		proof.OriginIdentity = id
+		proof.Deployment.ProxyAccount = opening.ProxyAccount
+		proof.Deployment.ImplementationSlot = opening.ImplementationSlot
+		proof.Deployment.ImplementationAccount = opening.ImplementationAccount
+		proof.Tree.Count = opening.CountProof
+		proof.Tree.Root = opening.RootProof
+	}
+
+	return proof, nil
+}
+
+func (round *scanRound) openSegment(ctx context.Context, job candidate, leaves []common.Hash) (segmentOpening, error) {
+	x, number := round.index, round.number
+	item, domain := job.item, job.root.SourceDomain
+	epoch := item.Nonce / job.root.EpochCapacity
+	root, _, err := x.EpochAt(domain, epoch, number)
+	if err != nil {
+		return segmentOpening{}, err
+	}
+	proof, err := round.rootAuthority(ctx, root)
+	if err != nil {
+		return segmentOpening{}, err
+	}
+	siblings, err := imt.ProofFromTiles(root.Root, common.Hash{}, root.EpochCount, item.Nonce-root.EpochStartNonce, leaves, func(t imt.Tile) ([]byte, error) {
+		return x.Tile(domain, epoch, root.EpochCount, t.Level, t.Index)
+	})
+	if err != nil {
+		return segmentOpening{}, err
+	}
+	return segmentOpening{root, proof, siblings}, nil
+}
+func (round *scanRound) calldata(ctx context.Context, job candidate, raws [][]byte, leaves []common.Hash) ([]byte, error) {
+	o, err := round.openSegment(ctx, job, leaves)
+	if err != nil {
+		return nil, err
+	}
+	w := round.worker
+	method := w.method
+	var rawArg any = raws[0]
+	if len(raws) > 1 {
+		method = w.rangeMethod
+		rawArg = raws
+	}
+	args, err := method.Inputs.Pack(o.root, o.proof, rawArg, o.aux)
+	if err != nil {
+		return nil, err
+	}
+	data := append(method.ID[:4:4], args...)
+	return data, nil
+}
+
+func (round *scanRound) transaction(p scheduler.Permission, data []byte, ids []common.Hash) (*types.Transaction, error) {
+	w, nonce, m, replace := round.worker, round.nonce, round.manager, round.replace
+	tx := types.NewTx(&types.DynamicFeeTx{ChainID: w.cfg.Domain.ChainID, Nonce: nonce, Gas: p.GasLimit, GasFeeCap: p.FeeCapWei, GasTipCap: p.TipCapWei, To: &w.cfg.Dispatcher, Data: data})
+	r, recordErr := m.Record(nonce)
+	if recordErr != nil && !errors.Is(recordErr, pebble.ErrNotFound) {
+		return nil, recordErr
+	}
+	if recordErr == nil {
+		if !slices.Equal(r.Intent.Messages, ids) {
+			return nil, txmanager.ErrBusy
+		}
+		// Resume the frozen request even if a newer proof is now available.
+		last := r.Versions[len(r.Versions)-1]
+		prev := new(types.Transaction)
+		if err := prev.UnmarshalBinary(last.Unsigned); err != nil {
+			return nil, err
+		}
+		if last.Purpose == txmanager.CancelPurpose {
+			return nil, txmanager.ErrBusy
+		}
+		if !replace {
+			tx = prev
+		}
+	}
+	return tx, nil
+}
+
+func (round *scanRound) process(ctx context.Context, job candidate) (bool, error) {
+	w, x, view, q, retry := round.worker, round.index, round.view, round.queue, round.retry
+	item, domain := job.item, job.root.SourceDomain
+	raw, err := x.Envelope(domain, item.Nonce)
+	if err != nil {
+		return false, err
+	}
+	env, commit, err := bridge.DecodeAppended(job.source, raw)
+	if err != nil {
+		return false, err
+	}
+	if env.SourceNonce != item.Nonce {
+		return false, errors.New("indexed source nonce mismatch")
+	}
+
+	outcome, err := w.readWord(ctx, w.cfg.Dispatcher, "outcomes(bytes32)", commit.MessageID[:], view.Block.Hash())
+	if err != nil {
+		return false, err
+	}
+	state, err := scheduler.MessageOutcome(env.MessageType, outcome.Big())
+	if err != nil {
+		return false, err
+	}
+	if state != scheduler.Unconsumed && item.TransactionNonce == nil {
+		if err = q.Update(domain, item, nil, nil, nil); err != nil {
+			return false, err
+		}
+		return false, nil
+	}
+	p, err := w.readPermit()
+	if err != nil {
+		return false, err
+	}
+	if !p.Indexed || len(p.Tasks) != 0 {
+		return false, errors.New("indexed submission requires an explicit indexed-stream spending permission")
+	}
+
+	data, err := round.calldata(ctx, job, [][]byte{raw}, []common.Hash{commit.Leaf})
+	if errors.Is(err, errWaiting) {
+		fmt.Fprintf(os.Stderr, "source nonce=%d: %v\n", item.Nonce, err)
+		return false, q.Update(domain, item, &retry, item.TransactionNonce, nil)
+	}
+	if err != nil {
+		return false, err
+	}
+	tx, err := round.transaction(p, data, []common.Hash{commit.MessageID})
+	if errors.Is(err, txmanager.ErrBusy) {
+		return false, q.Update(domain, item, &retry, item.TransactionNonce, nil)
+	}
+	if err != nil {
+		return false, err
+	}
+	return round.submitMessage(ctx, item, job.source, domain, env, commit, p, tx)
+}
+
+func (round *scanRound) submitMessage(ctx context.Context, item scheduler.Due, source bridge.SourceDomain, domain common.Hash, env bridge.Envelope, commit bridge.Commitments, p scheduler.Permission, tx *types.Transaction) (bool, error) {
+	w, view, q, retry, nonce, m, replace, now := round.worker, round.view, round.queue, round.retry, round.nonce, round.manager, round.replace, round.now
+	msg, err := scheduler.Decode(w.method, source, w.cfg.Dispatcher, scheduler.Prepared{To: w.cfg.Dispatcher, Data: tx.Data()}, env.SourceFee.ServiceGasUnits)
+	if err != nil || msg.ID != commit.MessageID {
+		return false, errors.New("constructed transaction does not execute the indexed message")
+	}
+	w.indexedMessages, w.indexedData = []scheduler.Message{msg}, tx.Data()
+	intent := txmanager.Intent{Purpose: purpose, Profile: w.cfg.ProtocolProfile, Authorization: p.Authorization, Messages: []common.Hash{msg.ID}}
+	if err = w.authorize(ctx, view, intent, tx); err != nil {
+		if !errors.Is(err, errWaiting) {
+			return false, err
+		}
+		if err = q.Update(domain, item, &retry, item.TransactionNonce, nil); err != nil {
+			return false, err
+		}
+		return false, nil
+	}
+	revisit := now
+	if item.TransactionNonce != nil {
+		revisit = retry
+	}
+	if err = q.Update(domain, item, &revisit, &nonce, nil); err != nil {
+		return false, err
+	}
+	hash, err := m.Submit(ctx, view, intent, tx, replace)
+	if err != nil && !errors.Is(err, errWaiting) {
+		return false, err
+	}
+	if hash != (common.Hash{}) {
+		fmt.Printf("source nonce=%d transaction nonce=%d tx=%s\n", item.Nonce, nonce, hash)
+	}
+	if err != nil {
+		return false, fmt.Errorf("reserved execution awaits a fresh check: %w", err)
+	}
+	return true, nil
+}
+
+func (round *scanRound) reconcileDue(ctx context.Context, jobs []candidate) ([]candidate, error) {
+	pending := jobs[:0]
+	for _, job := range jobs {
+		if job.item.TransactionNonce != nil {
+			domain := job.root.SourceDomain
+			raw, err := round.index.Envelope(domain, job.item.Nonce)
+			if err != nil {
+				return nil, err
+			}
+			env, commit, err := bridge.DecodeAppended(job.source, raw)
+			if err != nil {
+				return nil, err
+			}
+			done, err := round.reconcileMessage(ctx, &job.item, domain, env, commit)
+			if err != nil {
+				return nil, err
+			}
+			if done {
+				continue
+			}
+		}
+		pending = append(pending, job)
+	}
+	return pending, nil
+}

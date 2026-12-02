@@ -1,0 +1,17 @@
+{
+  "ExecutionGas": 0,
+  "StateGas": 0,
+  "Profile": "0x64ba71fe6d8b74ce9420ae0eab976e36f2821365c6fad23690dc182ca043728d",
+  "PreRoot": "0x7404d3e9e7e1d866d4e1cb8e1c060f5e38a7c11a960aebd7dc135eb995845155",
+  "OriginStorageRoot": "0x98fa442f24533ad2fab0f572ba52a117f40cfec76737dc77fc982915ffdf8c37",
+  "ChainID": 761001,
+  "Number": 1,
+  "Slot": 1,
+  "Timestamp": 1795910638,
+  "GasLimit": 60000000,
+  "BaseFee": "0x342770c0",
+  "Coinbase": "0x0000000000000000000000000000000000000000",
+  "Random": "0x0000000000000000000000000000000000000000000000000000000000000000",
+  "Projection": "0x",
+  "PostRoot": "0x7404d3e9e7e1d866d4e1cb8e1c060f5e38a7c11a960aebd7dc135eb995845155"
+}

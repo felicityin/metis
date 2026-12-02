@@ -1,0 +1,365 @@
+package consensus
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"math"
+
+	"github.com/ethereum/go-ethereum/common"
+
+	"github.com/metisl2/metis/protocol"
+	rolesigner "github.com/metisl2/metis/signer"
+)
+
+// Clock supplies monotonic local observations and the wait used at the auction deadline.
+type Clock interface {
+	Now() uint64
+	WaitUntil(context.Context, uint64) error
+}
+
+// Offer is one sequencer's candidate, in coordinator arrival order.
+// Submit supplies a signed packet from an independently operated sequencer.
+type Submit func(context.Context, protocol.Open, [65]byte) (protocol.SignedBid, error)
+
+// Delivery is the trusted local delivery service's observation. WindowClosed
+// attests continuous service from authorization through the deadline and that
+// all complete arrivals through the inclusive cutoff have been accounted for.
+type Delivery struct {
+	OriginalInput []byte
+	WindowClosed  bool
+}
+type Deliver func(context.Context, protocol.Selection, protocol.DecisionRecovery) (Delivery, error)
+
+// DirectDelivery supplies the authenticated plan, service window and durable receipt handlers.
+type DirectDelivery struct {
+	Record         *protocol.Record
+	Plan           []byte
+	Deadline       uint64
+	Receive        func(func() ([]byte, error)) error
+	RecordExchange func(*protocol.CircuitWindow, bool) error
+}
+
+// DirectOffer exchanges signed objects with a remote signer. The receive callback
+// completes the durable write before the transport acknowledges the object.
+type DirectOffer interface {
+	PrepareRecovery(context.Context) error
+	Bid(context.Context, protocol.Open, [65]byte, func(func() (protocol.SignedBid, error)) error) error
+	Reveal(context.Context, DirectDelivery) (*protocol.CircuitWindow, error)
+}
+type Offer struct {
+	Direct  DirectOffer
+	Submit  Submit
+	Deliver Deliver
+	Index   uint64
+	Signer  *rolesigner.Signer
+	Input   protocol.Input
+}
+
+// Auction binds a round to the node operations needed for active signing and delivery.
+type Auction struct {
+	Round
+	PrepareOpen         func(context.Context, Clock, *rolesigner.Signer, uint64) (protocol.Open, error)
+	PublicPlan          func(common.Hash) ([]byte, error)
+	Publish             func(*protocol.Record)
+	HaltOnConflict      func([]byte) error
+	CheckSigningHistory func(*rolesigner.Signer) error
+	Halted              bool
+}
+
+func (n *Auction) SignBid(ctx context.Context, clock Clock, sequencer *rolesigner.Signer, r *protocol.Record, index uint64, input protocol.Input) error {
+	o := r.Open
+	if err := protocol.VerifySignature(protocol.OpenSigning, &o, r.OpenSignature, n.Native.ValidatorKey[:]); err != nil {
+		return err
+	}
+	stored, original, err := sequencer.Intent(o.Height, protocol.BidSigning, o.Attempt, input.BidGwei)
+	if err != nil {
+		return err
+	}
+	if stored != nil {
+		if err = protocol.UnmarshalSSZ(&input, original); err != nil {
+			return err
+		}
+	}
+	size, err := protocol.SizeSSZ(&input)
+	if err != nil {
+		return err
+	}
+	if size > MaxCandidateBytes {
+		return errors.New("input exceeds frozen bound")
+	}
+	r.OriginalInput, err = protocol.MarshalSSZ(&input)
+	if err != nil {
+		return err
+	}
+
+	transition, err := n.PreExecuteNormal(ctx, &o, index, &input)
+	if err != nil {
+		return err
+	}
+	auctionID, err := o.AuctionID()
+	if err != nil {
+		return err
+	}
+	r.Descriptor = protocol.DescribeObject(protocol.CandidateObject, protocol.NativeSSZ, r.OriginalInput)
+	r.Bid = protocol.Bid{AuctionID: auctionID, SequencerIndex: index, Amount: input.BidGwei, Payload: protocol.PayloadCommitment(protocol.Hash(auctionID), r.Descriptor, nil), ExecutionHash: transition.Execution.Block.Hash()}
+	if stored == nil {
+		a, err := n.Planned(o.PublicationPlan)
+		if err != nil {
+			return err
+		}
+		if err = sequencer.Confirm(ctx, a); err != nil {
+			return err
+		}
+	}
+	r.BidSignature, err = sequencer.SignBid(ctx, &o, &r.Bid, r.OriginalInput, clock)
+	if err != nil {
+		return err
+	}
+	return nil
+}
+
+func (n *Auction) run(ctx context.Context, clock Clock, validator *rolesigner.Signer, offers []Offer, r *protocol.Record) (uint64, error) {
+	attempt, err := validator.ActiveAttempt(n.Head.H+1, protocol.FirstAttempt)
+	if err != nil {
+		return 0, err
+	}
+	r.Open, r.OpenSignature, err = n.SignOpen(ctx, clock, validator, attempt)
+	if err != nil {
+		return 0, err
+	}
+	n.Publish(r)
+	o := r.Open
+	if _, materials, err := validator.Intent(o.Height, protocol.SelectionSigning); err != nil {
+		return 0, err
+	} else if materials != nil {
+		selected, err := protocol.DecodeRecord(materials)
+		if err != nil {
+			return 0, err
+		}
+		*r = *selected
+	} else {
+		selectedOffer, err := n.freezeAttempt(ctx, clock, validator, offers, r)
+		if err != nil {
+			return 0, err
+		}
+		if selectedOffer != nil {
+			offers = []Offer{*selectedOffer}
+		}
+	}
+	set, err := n.Admit(r)
+	if err != nil {
+		return 0, err
+	}
+	r.Selection, r.SelectionSignature, err = n.signSelection(ctx, clock, validator, r, set)
+	if err != nil {
+		return 0, err
+	}
+	n.Publish(r)
+	return n.deliver(ctx, clock, validator, offers, r)
+}
+
+func (n *Auction) freezeAttempt(ctx context.Context, clock Clock, validator *rolesigner.Signer, offers []Offer, r *protocol.Record) (*Offer, error) {
+	services := make(map[protocol.SignedBid]*Offer)
+	o := r.Open
+	attempt := o.Attempt
+	var entries []protocol.SignedBid
+	var err error
+	if len(offers) > 0 && offers[0].Direct != nil {
+		entries, err = collectDirect(ctx, clock, validator, offers, r)
+	} else {
+		entries, err = n.collectBids(ctx, clock, validator, offers, r, services)
+	}
+	if err != nil {
+		return nil, err
+	}
+	id, err := o.AuctionID()
+	if err != nil {
+		return nil, err
+	}
+	ordered := freezeBids(entries, func(entry protocol.SignedBid) bool { return n.ValidateEntry(&o, id, entry) == nil })
+	if err := clock.WaitUntil(ctx, o.BidDeadline); err != nil {
+		return nil, err
+	}
+	if len(ordered) == 0 || clock.Now() > o.SelectionDeadline {
+		return nil, validator.CloseAttempt(o.Height, attempt)
+	}
+	w := ordered[0]
+	r.Bid, r.BidSignature, r.Descriptor, r.OtherBids = w.Bid, w.Signature, w.Descriptor, ordered[1:]
+	return services[w], nil
+}
+
+func (n *Auction) SignOpen(ctx context.Context, clock Clock, s *rolesigner.Signer, attempt uint64) (o protocol.Open, sig [65]byte, err error) {
+	saved, _, err := s.Intent(n.Head.H+1, protocol.OpenSigning, attempt)
+	if err != nil {
+		return
+	}
+	if saved != nil {
+		if err = protocol.UnmarshalSSZ(&o, saved); err != nil {
+			return
+		}
+		if err = n.ValidateOpen(o); err != nil {
+			return
+		}
+
+	} else {
+		o, err = n.PrepareOpen(ctx, clock, s, attempt)
+		if err != nil {
+			return
+		}
+	}
+
+	if attempt > protocol.FirstAttempt {
+		original, _, readErr := s.Intent(o.Height, protocol.OpenSigning, protocol.FirstAttempt)
+		if readErr != nil {
+			err = readErr
+			return
+		}
+		var first protocol.Open
+		if err = protocol.UnmarshalSSZ(&first, original); err != nil {
+			return
+		}
+		if first.HeightContext != o.HeightContext {
+			err = errors.New("attempt differs from frozen height context")
+			return
+		}
+	}
+	plan, err := n.PublicPlan(o.PublicationPlan)
+	if err != nil {
+		return
+	}
+	sig, err = s.SignOpen(ctx, &o, plan)
+	return
+}
+
+func (n *Auction) signSelection(ctx context.Context, clock Clock, s *rolesigner.Signer, r *protocol.Record, set common.Hash) (sel protocol.Selection, sig [65]byte, err error) {
+	saved, _, err := s.Intent(r.Open.Height, protocol.SelectionSigning)
+	if err != nil {
+		return
+	}
+	now := clock.Now()
+	if saved != nil {
+		if err = protocol.UnmarshalSSZ(&sel, saved); err != nil {
+			return
+		}
+		now = sel.SignedTime
+	} else if now > r.Open.SelectionDeadline {
+		// Revalidating the frozen bids may have used the remaining window.
+		err = s.CloseAttempt(r.Open.Height, r.Open.Attempt)
+		return
+	}
+	sel, err = n.Selection(r, set, now)
+	if err != nil {
+		return
+	}
+	r.Selection = sel
+	materials, err := protocol.MarshalSSZ(r)
+	if err != nil {
+		return
+	}
+	sig, err = s.SignSelection(ctx, &r.Open, &sel, materials, clock)
+	return
+}
+
+var ErrSafetyHalt = errors.New("safety halt: conflicting authenticated history")
+
+// Produce runs a fresh auction after the node has reconciled pending installation and signed history.
+func (n *Auction) Produce(ctx context.Context, clock Clock, validator *rolesigner.Signer, offers []Offer) ([]byte, error) {
+	var r protocol.Record
+	observedAt, err := n.run(ctx, clock, validator, offers, &r)
+	if err != nil {
+		return nil, err
+	}
+	o := r.Open
+	if err = clock.WaitUntil(ctx, max(o.ExecutionTime, n.Head.Time+o.Pacing)); err != nil {
+		return nil, err
+	}
+	r.Header.Time = clock.Now()
+	if r.Header.Time < observedAt {
+		return nil, errors.New("result clock precedes delivery judgment")
+	}
+	native, c, body, err := n.Evaluate(ctx, &r)
+	if err != nil {
+		return nil, err
+	}
+	stamped := clock.Now()
+	if stamped < r.Header.Time {
+		return nil, errors.New("clock moved backwards during decision verification")
+	}
+	switch {
+	case len(r.OriginalInput) == 0:
+		r.Header.Kind = uint8(protocol.NoReveal)
+		if stamped != r.Header.Time {
+			native, err = n.Native.ApplyDiscipline(r.Bid.SequencerIndex, stamped, protocol.NoReveal)
+			if err != nil {
+				return nil, err
+			}
+		}
+	case body.Predicate != 0:
+		r.Header.Kind = uint8(protocol.InvalidPayload)
+	default:
+		r.Header.Kind = uint8(protocol.Normal)
+	}
+	r.Body = body
+	r.Header, err = n.Finalize(&r, native, c, body, stamped)
+	if err != nil {
+		return nil, err
+	}
+	materials, err := protocol.MarshalSSZ(&r)
+	if err != nil {
+		return nil, err
+	}
+	r.Signature, err = validator.SignResult(ctx, &r.Header, materials)
+	if err != nil {
+		return nil, err
+	}
+	return protocol.MarshalSSZ(&r)
+}
+
+// RecoverResult revalidates and completes the exact result reserved in the signer's journal.
+func (n Round) RecoverResult(ctx context.Context, s *rolesigner.Signer) ([]byte, error) {
+	if !bytes.Equal(s.PublicKey(), n.Native.ValidatorKey[:]) {
+		return nil, errors.New("incorrect result signer")
+	}
+	sealed, materials, err := s.Intent(n.Head.H+1, protocol.ResultSigning)
+	if err != nil || sealed == nil {
+		return nil, err
+	}
+	r, err := protocol.DecodeRecord(materials)
+	if err != nil {
+		return nil, err
+	}
+	round := r.Body.Recovery.DecisionRecoveryRound
+	if err = s.CheckDeliveryHistory(r, round, true); err != nil {
+		return nil, err
+	}
+	if round < math.MaxUint64 {
+		future, _, err := s.Intent(r.Open.Height, protocol.NoticeSigning, round+1)
+		if err != nil {
+			return nil, err
+		}
+		if future != nil {
+			return nil, errors.New("sealed result conflicts with higher recovery intent")
+		}
+	}
+	header, err := protocol.MarshalSSZ(&r.Header)
+	if err != nil || !bytes.Equal(header, sealed) {
+		return nil, errors.New("signing intent differs from materials")
+	}
+	native, c, body, err := n.Evaluate(ctx, r)
+	if err != nil {
+		return nil, err
+	}
+	h, err := n.Finalize(r, native, c, body, r.Header.Time)
+	if err != nil {
+		return nil, err
+	}
+	if h != r.Header || !SameBody(body, r.Body) {
+		return nil, errors.New("sealed result differs from replay")
+	}
+	r.Signature, err = s.SignResult(ctx, &h, materials)
+	if err != nil {
+		return nil, err
+	}
+	return protocol.MarshalSSZ(r)
+}

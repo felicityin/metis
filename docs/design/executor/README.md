@@ -1,0 +1,33 @@
+# Executor and Proof Data Service Specification
+
+Version V1.0.5 (2026-11-28). Article numbers are sequential within this specification.
+
+The service is responsible for automatically executing E→M and publishing proof data and performing on-demand execution for M→E. Each direction maintain their own work accounts, nonces, and fee budgets. EX01–EX16 apply to both fresh networks and networks initialized from legacy state; for the boundaries of old bridge historical tasks, refer to the [Contract Migration Specification](../contracts/deployment.md#sc-21). [Design Audit Index](../README.md) / [Specification Versions and Responsibilities](../protocol/architecture.md#04-implementation-and-document-boundaries).
+
+## [Index, Proof Construction, and Publication](indexing.md)
+
+- [0. Specification boundaries and implementation baseline](indexing.md#0-specification-boundaries-and-implementation-baseline)
+- [1. Overall Architecture and Operation Mode](indexing.md#1-overall-architecture-and-operation-mode)
+- [2. Data Sources and Incremental Indexing Across Both Chains](indexing.md#2-data-sources-and-incremental-indexing-across-both-chains)
+- [3. Incremental IMT and Permanent Nodes](indexing.md#3-incremental-imt-and-permanent-nodes)
+- [4. Immutable Merkle Tiles](indexing.md#4-immutable-merkle-tiles)
+- [5. RootRef,Authentication Materials and Root Selection](indexing.md#5-rootref-authentication-materials-and-root-selection)
+- [6. Incremental Release, Object Storage, and CDN](indexing.md#6-incremental-releases-object-storage-and-cdn)
+- [7. Client-side Proof Construction](indexing.md#7-client-side-proof-construction)
+
+## [Scheduling, Signing, and Reconciliation](transactions.md)
+
+- [8. Message scheduling and adaptive batching](transactions.md#8-message-scheduling-and-adaptive-batching)
+- [9. Dual-Chain Transaction Manager](transactions.md#9-dual-chain-transaction-manager)
+- [10. Signing, Deployment, and Budget](transactions.md#10-signatures-deployment-and-budget)
+- [11. Refund, Claim, and Operational Reconciliation](transactions.md#11-refund-claim-and-operations-reconciliation)
+
+## [Recovery, Service Interfaces, and Acceptance Criteria](operations.md)
+
+- [12. Persistence, Disaster Recovery, and High Availability](operations.md#12-persistence-disaster-recovery-and-high-availability)
+- [13. Service Interfaces, Security, and Monitoring](operations.md#13-service-interface-security-and-monitoring)
+- [14. Code Organization and Implementation Phase](operations.md#14-code-organization-and-implementation-phase)
+- [15. Dedicated Acceptance and Release Gates](operations.md#15-dedicated-acceptance-and-release-gates)
+- [Appendix A. Implementation Freeze Checklist](operations.md#appendix-a-implementation-freeze-checklist)
+- [Appendix B. Cross-specification Interface](operations.md#appendix-b-cross-standard-interfaces)
+- [Reference Standards and Engineering Materials](operations.md#reference-standards-and-engineering-documents)

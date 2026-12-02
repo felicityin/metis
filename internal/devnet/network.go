@@ -1,0 +1,218 @@
+package devnet
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/libp2p/go-libp2p/core/peer"
+
+	"github.com/metisl2/metis/consensus"
+	"github.com/metisl2/metis/genesis"
+	"github.com/metisl2/metis/internal/signing"
+	metisnode "github.com/metisl2/metis/node"
+	"github.com/metisl2/metis/p2p"
+	"github.com/metisl2/metis/protocol"
+	rolesigner "github.com/metisl2/metis/signer"
+	"github.com/metisl2/metis/storage"
+	"github.com/metisl2/metis/txpool"
+)
+
+type wallClock struct{}
+
+func (wallClock) Now() uint64 { return uint64(time.Now().Unix()) } // #nosec G115 -- current Unix time is positive
+// Protocol deadlines include the entire named Unix second.
+func (wallClock) EndOfSecond(at uint64) time.Time {
+	return time.Unix(int64(at), 0).Add(time.Second) // #nosec G115 -- live signing windows derive from the local clock.
+}
+
+func (wallClock) WaitUntil(ctx context.Context, at uint64) error {
+	t := time.NewTimer(time.Until(time.Unix(int64(at), 0))) // #nosec G115 -- signing windows are derived from the local clock
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return ctx.Err()
+	}
+}
+
+type service struct {
+	historyReaders sync.RWMutex
+	role           string
+	retention      historySettings
+	historyStatus  historyProgress
+	historyWake    chan struct{}
+	progress       syncProgress
+	image          *genesis.Image
+	archives       []peer.ID
+	pruning        atomic.Bool
+	auctionOut     p2p.AuctionPublisher
+	active         p2p.AuctionStore
+	stopping       bool
+	mesh           *p2p.PublicMesh
+	workers        sync.WaitGroup
+	events         chan common.Hash
+	headers        chan protocol.SignedHeader
+	wake           chan struct{}
+	evidence       publicEvidence
+	mu             *sync.Mutex
+	node           *metisnode.Node
+	host           *p2p.Host
+	signer         *rolesigner.Signer
+	localKey       *signing.Keystore
+	pool           *txpool.Pool
+	gateways       []peer.AddrInfo
+	history        *p2p.HistoryServer
+	index          uint64
+}
+
+func (s *service) install(ctx context.Context, b storage.ReplayBundle) error {
+	before := s.node.Head().H
+	observed, err := s.active.Observed(before + 1)
+	if err != nil {
+		return err
+	}
+	signed, err := s.node.ReplayBundle(ctx, b, s.signer, observed)
+	if err == nil {
+		if signed.Header.Height > before {
+			s.signalHistory()
+			select {
+			case s.headers <- signed:
+			default:
+			}
+		}
+		s.active.Installed(s.node.Head().H)
+	}
+	if err == nil || errors.Is(err, consensus.ErrSafetyHalt) {
+		s.host.Update(s.node.RouteAuthority())
+	}
+	return err
+}
+
+func (s *service) verifyValidator(id peer.ID, route protocol.SignedRoute) error {
+	return s.node.RouteAuthority().VerifyValidator(route, []byte(id), wallClock{}.Now())
+}
+func (s *service) handlers(ctx context.Context, gateway bool) {
+	s.host.ServeStatus(s.commonHead)
+	if gateway || s.role != "" {
+		s.history = s.host.ServeHistoryParts(func(height, part uint64) (storage.ReplayBundle, storage.WitnessIndex, error) {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			return s.node.ExportReplayPart(height, part)
+		})
+	}
+	if gateway {
+		s.host.ServeRecovery(s.recoverDecision)
+		s.host.ServePublication(func(p peer.ID, msg *p2p.ReplayPublication) error {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			if msg.Witness.Length != 0 && msg.Height != s.node.Head().H+1 {
+				return errors.New("nonconsecutive witness publication")
+			}
+			return s.verifyValidator(p, msg.Route)
+		}, func(p peer.ID, msg *p2p.ReplayPublication) error {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			if err := s.verifyValidator(p, msg.Route); err != nil {
+				return err
+			}
+			return s.install(ctx, msg.Bundle)
+		})
+	} else if s.role != "" {
+		return
+	} else if s.index == 0 {
+		s.active.Serve(s.host)
+	} else {
+		s.host.ServeBids(ctx, s.receiveOpen)
+		s.host.ServeSelections(ctx, func(id peer.ID, route protocol.SignedRoute, packet *p2p.SelectionPacket) (<-chan []byte, error) {
+			input, err := s.receiveSelection(id, route, packet)
+			if err != nil {
+				return nil, err
+			}
+			out := make(chan []byte, 1)
+			out <- input
+			return out, nil
+		})
+	}
+}
+
+func (s *service) synchronize(ctx context.Context, g peer.AddrInfo, validator bool) error {
+	remote, err := s.host.PeerHead(ctx, g.ID)
+	if err != nil {
+		return err
+	}
+	var publication func(uint64, uint64) (p2p.ReplayPublication, error)
+	if validator && s.signer != nil {
+		publication = func(height, part uint64) (p2p.ReplayPublication, error) {
+			return s.historyPublication(ctx, height, part)
+		}
+	}
+	return s.host.SyncHistory(ctx, g.ID, remote, s, func(ctx context.Context, b storage.ReplayBundle) error {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return s.install(ctx, b)
+	}, publication)
+}
+
+func (s *service) Head() protocol.Head { return s.commonHead() }
+func (s *service) BlockIDAt(height uint64) (common.Hash, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.node.Records().BlockIDAt(height)
+}
+
+func (s *service) historyPublication(ctx context.Context, height, part uint64) (p2p.ReplayPublication, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	bundle, index, err := s.node.ExportReplayPart(height, part)
+	if err != nil {
+		return p2p.ReplayPublication{}, err
+	}
+	route, err := consensus.SignPeerRecord(ctx, s.signer, s.node.RouteAuthority().Instance, 0, []byte(s.host.ID()), wallClock{}.Now())
+	return p2p.ReplayPublication{Height: height, Part: part, Witness: index, Bundle: bundle, Route: route}, err
+}
+
+func (s *service) receiveOpen(ctx context.Context, id peer.ID, route protocol.SignedRoute, o *protocol.SignedOpen) (protocol.SignedBid, error) {
+	for _, g := range s.gateways {
+		s.mu.Lock()
+		height := s.node.Head().H
+		s.mu.Unlock()
+		if height >= o.Open.Parent.H {
+			break
+		}
+		// Only fetch public history from a configured gateway. Its latest height
+		// can still be behind the Open, so try the other gateway in that case.
+		if err := s.synchronize(ctx, g, false); errors.Is(err, consensus.ErrSafetyHalt) {
+			return protocol.SignedBid{}, err
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.verifyValidator(id, route); err != nil {
+		return protocol.SignedBid{}, err
+	}
+	return s.node.BuildPoolBid(ctx, wallClock{}, s.signer, s.pool, o.Open, o.Signature, s.index, consensus.PoolBidPrices{EmptyGwei: 1, FundedGwei: 2})
+}
+
+func (s *service) recoverDecision(id peer.ID, q protocol.RecoveryRequest) ([]byte, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.node.RecoveryRecord(q, []byte(id), wallClock{}.Now())
+}
+
+func (s *service) receiveSelection(id peer.ID, route protocol.SignedRoute, selection *p2p.SelectionPacket) ([]byte, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.verifyValidator(id, route); err != nil {
+		return nil, err
+	}
+	candidate, err := s.node.SelectedInput(s.signer, &selection.Record, selection.Plan, s.index)
+	if errors.Is(err, consensus.ErrSafetyHalt) {
+		s.host.Update(s.node.RouteAuthority())
+	}
+	return candidate, err
+}

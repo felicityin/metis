@@ -1,0 +1,721 @@
+package node
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"math/big"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"testing"
+
+	"github.com/ethereum/go-ethereum/common"
+	elstate "github.com/ethereum/go-ethereum/core/state"
+	"github.com/ethereum/go-ethereum/core/tracing"
+	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/core/vm"
+	"github.com/ethereum/go-ethereum/core/vm/runtime"
+	"github.com/ethereum/go-ethereum/crypto"
+
+	"github.com/metisl2/metis/consensus"
+	"github.com/metisl2/metis/genesis"
+	"github.com/metisl2/metis/internal/jsonfile"
+	"github.com/metisl2/metis/internal/testarchive"
+	"github.com/metisl2/metis/internal/testgenesis"
+	"github.com/metisl2/metis/l1source"
+	"github.com/metisl2/metis/protocol"
+	metisrpc "github.com/metisl2/metis/rpc"
+	rolesigner "github.com/metisl2/metis/signer"
+	"github.com/metisl2/metis/storage"
+	"github.com/metisl2/metis/txpool"
+)
+
+// Constructor STATICCALLs latest() and saves its stateRoot in slot zero.
+func originReader(t *testing.T, n *Node, s *rolesigner.Signer, nonce uint64) []byte {
+	t.Helper()
+	code := append([]byte{0x63}, crypto.Keccak256([]byte("latest()"))[:4]...)
+	code = append(code, 0x60, 0xe0, 0x1b, 0x5f, 0x52, 0x60, 0xc0, 0x5f, 0x60, 4, 0x5f, 0x73)
+	code = append(code, n.frozen.Origin[:]...)
+	code = append(code, 0x5a, 0xfa, 0x50, 0x60, 0x60, 0x51, 0x5f, 0x55, 0)
+	tx, err := types.SignNewTx(fixtureFor(s).key, types.LatestSigner(n.config), &types.DynamicFeeTx{ChainID: n.config.ChainID, Nonce: nonce, Gas: 500000, GasFeeCap: big.NewInt(2000000000), GasTipCap: big.NewInt(1), Data: code})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := tx.MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+func checkOriginReader(t *testing.T, n *Node, s *rolesigner.Signer, nonce uint64, expected l1source.Anchor) {
+	t.Helper()
+	db, err := elstate.New(n.head.ExecutionRoot, n.db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := crypto.CreateAddress(s.Address(), nonce)
+	if got := db.GetState(addr, common.Hash{}); got != expected.State {
+		t.Fatalf("origin reader nonce %d got %s want %s", nonce, got, expected.State)
+	}
+	latest, _, err := runtime.Call(n.frozen.Origin, crypto.Keccak256([]byte("latest()"))[:4], &runtime.Config{ChainConfig: n.config, BlockNumber: new(big.Int).SetUint64(n.head.E), Time: n.CurrentHeader().Time, State: db})
+	if err != nil || !bytes.Equal(latest, n.image.ParentProjection(expected)) {
+		t.Fatal("latest differs from the full parent projection", err)
+	}
+}
+
+func stageSourceFixture(t *testing.T, n, replica *Node, h *l1source.History) {
+	t.Helper()
+	for _, node := range []*Node{n, replica} {
+		if err := node.StageHistory(h); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a, err := h.Successor(n.image.SourceAuthority(), n.source.parent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := n.image.AnchorRoot(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o, err := n.open(n.head.Time+1, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	input := &protocol.Input{BidGwei: 1}
+	inherit, err := n.PreExecuteNormal(t.Context(), &o, 1, input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o.PublicationPlan = root
+	update, err := n.PreExecuteNormal(t.Context(), &o, 1, input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if update.Execution.Block.Hash() != inherit.Execution.Block.Hash() {
+		t.Fatal("publication changed current execution")
+	}
+	if len(h.Execution) == 0 {
+		t.Fatal("source fixture must skip at least one execution block")
+	}
+	corrupted := *h
+	corrupted.Execution = corrupted.Execution[1:]
+	if err := n.StageHistory(&corrupted); err == nil || n.halted {
+		t.Fatal("incomplete ancestry should reject only the update")
+	}
+	if alt := os.Getenv("METIS_ALTERNATE_HISTORY"); alt != "" {
+		other, err := jsonfile.Read[l1source.History](alt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bytes.Equal(other.Evidence.Light.Data.Aggregate.Signature[:], h.Evidence.Light.Data.Aggregate.Signature[:]) {
+			t.Fatal("identical finality signatures")
+		}
+		if err = replica.StageHistory(&other); err != nil {
+			t.Fatal(err)
+		}
+		if err = replica.round().ValidateOpen(o); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestAuthenticatedFinalityHalt(t *testing.T) {
+	raw, err := exec.CommandContext(t.Context(), "gzip", "-dc", "../spec/testvectors/committee-transition.json.gz").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var e struct {
+		l1source.Evidence
+		ConflictingFinality json.RawMessage
+	}
+	if err = json.Unmarshal(raw, &e); err != nil {
+		t.Fatal(err)
+	}
+	var a map[string]json.RawMessage
+	data, err := os.ReadFile("../spec/genesis/authority.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = json.Unmarshal(data, &a); err != nil {
+		t.Fatal(err)
+	}
+	var light l1source.LightClientAuthority
+	if err = json.Unmarshal(a["lightClient"], &light); err != nil {
+		t.Fatal(err)
+	}
+	light.Checkpoint = common.HexToHash("0x04da30658a7a2c5eb07c67fa903c91b693ac8b7debafe2519c91949ac3db7e77")
+	a["lightClient"], err = json.Marshal(light)
+	if err != nil {
+		t.Fatal(err)
+	}
+	authority, err := json.Marshal(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	auth := filepath.Join(dir, "authority.json")
+	proof := filepath.Join(dir, "evidence.json")
+	if err = os.WriteFile(auth, authority, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(proof, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	img, err := genesis.Build("../spec/genesis/manifest.json", auth, proof, "../contracts/out")
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := installed(t, dir, img)
+	if err = json.Unmarshal(e.ConflictingFinality, &e.Light); err != nil {
+		t.Fatal(err)
+	}
+	if err = n.StageHistory(&l1source.History{Evidence: e.Evidence}); !errors.Is(err, consensus.ErrSafetyHalt) {
+		t.Fatal(err)
+	}
+	if err = n.Close(); err != nil {
+		t.Fatal(err)
+	}
+	n, err = OpenNode(dir, img)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = n.Close() }()
+	if !n.halted || n.Head().H != 0 || !errors.Is(n.Import(t.Context(), nil), consensus.ErrSafetyHalt) {
+		t.Fatal("conflicting finalized anchor did not halt after restart")
+	}
+}
+
+func archivedSourceDirectory(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	testarchive.Extract(t, "../spec/testvectors/source-history.tar.gz", dir)
+	return dir
+}
+
+// An identical older record is an idempotent network delivery, but cannot
+// advance a numbered offline archive.
+func TestReplayDirectoryRequiresNextHeight(t *testing.T) {
+	t.Parallel()
+	dir := archivedSourceDirectory(t)
+	n := installed(t, t.TempDir(), testgenesis.ApprovedFrom(t, dir))
+	defer func() { _ = n.Close() }()
+	if err := n.ReplayDirectory(t.Context(), dir, 1, nil); err != nil {
+		t.Fatal(err)
+	}
+	before := n.Head()
+	if err := os.Rename(filepath.Join(dir, "1.ssz"), filepath.Join(dir, "2.ssz")); err != nil {
+		t.Fatal(err)
+	}
+	if err := n.ReplayDirectory(t.Context(), dir, 2, nil); err == nil || n.Head() != before {
+		t.Fatalf("replayed an older record at height 2: head %v, error %v", n.Head(), err)
+	}
+}
+
+func TestSourceInstallRecovery(t *testing.T) {
+	t.Parallel()
+	const crashDB = "METIS_SOURCE_CRASH_DB"
+	const exitAfterExecution = 73
+	if path := os.Getenv(crashDB); path != "" {
+		img := testgenesis.Approved(t)
+		n, err := OpenNode(path, img)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n.afterSync = func(stage string) {
+			if stage == "execution" {
+				os.Exit(exitAfterExecution)
+			}
+		}
+		raw, err := os.ReadFile(filepath.Join(os.Getenv("METIS_GENESIS_SOURCE_DIR"), "4.ssz"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Fatal("failed to interrupt durable EL installation", n.Import(t.Context(), raw))
+	}
+	dir := archivedSourceDirectory(t)
+	img := testgenesis.ApprovedFrom(t, dir)
+	dbDir := t.TempDir()
+	n := installed(t, dbDir, img)
+	defer func() { _ = n.Close() }()
+	reader := sequencerSigner(t, t.TempDir(), 3)
+	defer func() { _ = reader.Close() }()
+	first, err := jsonfile.Read[l1source.History](filepath.Join(dir, "1.history.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstAnchor, err := first.Successor(img.SourceAuthority(), img.Anchor())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for height := 1; height <= 5; height++ {
+		base := filepath.Join(dir, strconv.Itoa(height))
+		read := func(path string) []byte {
+			t.Helper()
+			data, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return data
+		}
+		record := read(base + ".ssz")
+		witness := read(base + ".witness.rlp")
+		if height <= 2 {
+			before := n.head
+			custody := n.native.Custody
+			if _, err := n.VerifyWitness(t.Context(), record, witness); err == nil {
+				t.Fatal("accepted signed UPDATE without a source witness")
+			}
+			if err := n.Import(t.Context(), record); err == nil || n.native.Custody != custody || n.head != before {
+				t.Fatal("unavailable public plan changed native state")
+			}
+			path := base + ".history.json"
+			if height == 1 {
+				path = base + ".alternate.history.json"
+			}
+			h, err := jsonfile.Read[l1source.History](path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = n.StageHistory(&h); err != nil {
+				t.Fatal(err)
+			}
+		}
+		want, err := n.VerifyWitness(t.Context(), record, witness)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if height == 4 {
+			if err = n.Close(); err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestSourceInstallRecovery$")
+			cmd.Env = append(os.Environ(), crashDB+"="+dbDir, "METIS_GENESIS_SOURCE_DIR="+dir)
+			output, err := cmd.CombinedOutput()
+			var status *exec.ExitError
+			if !errors.As(err, &status) || status.ExitCode() != exitAfterExecution {
+				t.Fatalf("crash subprocess: %s %v", output, err)
+			}
+			n, err = OpenNode(dbDir, img)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		parentPrice := n.daPrice()
+		if err = n.Import(t.Context(), record); err != nil || n.Head() != want {
+			t.Fatalf("install H%d: %v", height, err)
+		}
+		if height == 1 {
+			checkPublicationFees(t, n, reader, parentPrice)
+		}
+		db, err := elstate.New(n.head.ExecutionRoot, n.db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		expected := img.Anchor()
+		if height >= 4 {
+			expected = firstAnchor
+		}
+		if height == 4 {
+			block := n.ExecutionChain().GetBlock(want.ExecutionHash, want.E)
+			var stored common.Hash
+			trace := n.InstalledView().TraceTransaction
+			err := trace(t.Context(), block.Transactions()[0].Hash(), &tracing.Hooks{OnOpcode: func(_ uint64, op byte, _, _ uint64, scope tracing.OpContext, _ []byte, _ int, _ error) {
+				if vm.OpCode(op) == vm.SSTORE {
+					stack := scope.StackData()
+					stored = stack[len(stack)-2].Bytes32()
+				}
+			}})
+			if err != nil || stored != firstAnchor.State {
+				t.Fatalf("trace did not store applied parent origin: %s, %v", stored, err)
+			}
+		}
+		checkOriginReader(t, n, reader, n.head.E-1, expected)
+		slot := db.GetState(n.frozen.Origin, common.Hash{})
+		seq := binary.BigEndian.Uint64(slot[24:])
+		if (height < 4 && seq != 0) || (height >= 4 && seq != 1) {
+			t.Fatalf("ring applied %d times at H%d", seq, height)
+		}
+	}
+	// An installed database can reconstruct an absent derived row from the same block.
+	header := n.CurrentHeader()
+	indexed, err := n.InstalledView().VaultFlows(header)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := storage.VaultFlowKey(header.Hash())
+	if err = n.cl.Delete(key); err != nil {
+		t.Fatal(err)
+	}
+	rebuilt, err := n.InstalledView().VaultFlows(header)
+	if err != nil {
+		t.Fatal(err)
+	}
+	original, err := json.Marshal(indexed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restored, err := json.Marshal(rebuilt)
+	if err != nil || !bytes.Equal(original, restored) {
+		t.Fatal("rebuilt vault index differs", err)
+	}
+	// Re-query old parent prices after later installations and crash recovery.
+	for h := uint64(0); h <= 3; h++ {
+		expected := firstAnchor
+		if h == 0 {
+			expected = img.Anchor()
+		}
+		cfg, err := n.InstalledView().DAFeeConfig(h)
+		if err != nil || cfg == nil || cfg.Source.Head.H != h || cfg.Source.ExecutionHash != expected.Execution || cfg.Source.BaseFee.Cmp(expected.BaseFee) != 0 || cfg.Source.BlobBaseFee.Cmp(expected.BlobFee) != 0 || cfg.PriceWei != cfg.Parameters.Price(expected.BaseFee, expected.BlobFee) {
+			t.Fatalf("fee config at H%d: %+v, %v", h, cfg, err)
+		}
+	}
+	if err := n.StageHistory(&first); !errors.Is(err, l1source.ErrNotSuccessor) || n.halted {
+		t.Fatal("consistent old finalized observation should only reject the UPDATE", err)
+	}
+	// Exercise an intermediate point inside the published interval, distinct
+	// from either of its endpoints. Both chains include the same predecessor.
+	ancestor := l1source.Anchor{
+		BeaconSlot: first.Beacon[0].Slot, Finality: first.Beacon[0].Hash(),
+		Number: first.Execution[0].Number.Uint64(), Execution: first.Execution[0].Hash(),
+	}
+	if err := n.checkOlderSource(ancestor); !errors.Is(err, l1source.ErrNotSuccessor) {
+		t.Fatal("lost an intermediate historical ancestor", err)
+	}
+	ancestor.Finality[0] ^= 1
+	if err := n.checkOlderSource(ancestor); !errors.Is(err, l1source.ErrFinalityConflict) {
+		t.Fatal("missed contradiction within an already published interval", err)
+	}
+}
+
+func TestFrozenSourceAttempt(t *testing.T) {
+	t.Parallel()
+	dir := archivedSourceDirectory(t)
+	img := testgenesis.ApprovedFrom(t, dir)
+	database := t.TempDir()
+	n := installed(t, database, img)
+	defer func() { _ = n.Close() }()
+	load := func(file string) l1source.History {
+		t.Helper()
+		h, err := jsonfile.Read[l1source.History](filepath.Join(dir, file))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return h
+	}
+	first, second := load("1.history.json"), load("2.history.json")
+	if err := n.StageHistory(&first); err != nil {
+		t.Fatal(err)
+	}
+	s := validatorSigner(t, t.TempDir(), 1)
+	defer func() { _ = s.Close() }()
+	clock := testClock(n.head.Time)
+	// The ordinary Genesis-only reference cannot authorize an UPDATE.
+	if _, _, err := n.auction().SignOpen(t.Context(), &clock, s, protocol.FirstAttempt); err == nil {
+		t.Fatal("signed before independent confirmation")
+	}
+	fixtureFor(s).source = archivedSource{Finalized: true, Canonical: true, ExecutionOptimistic: new(bool), ExecutionHash: first.Evidence.Header.Hash(), ExecutionNumber: first.Evidence.Header.Number.Uint64(), BeaconRoot: first.Evidence.Light.Data.Finalized.Beacon.Hash()}
+	open, sig, err := n.auction().SignOpen(t.Context(), &clock, s, protocol.FirstAttempt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second.Execution = append(second.Execution, first.Evidence.Header)
+	second.Execution = append(second.Execution, first.Execution...)
+	second.Beacon = append(second.Beacon, first.Evidence.Light.Data.Finalized.Beacon)
+	second.Beacon = append(second.Beacon, first.Beacon...)
+	if err = n.StageHistory(&second); err != nil {
+		t.Fatal(err)
+	}
+	if err = n.cl.Delete(storage.SourceWitnessKey(n.source.parentRoot, open.PublicationPlan)); err != nil {
+		t.Fatal(err)
+	}
+	clear(n.verified)
+	_, normative, err := s.Intent(open.Height, protocol.OpenSigning, open.Attempt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expected, err := n.PublicPlan(open.PublicationPlan)
+	if err != nil || !bytes.Equal(normative, expected) || len(expected) == 0 {
+		t.Fatal("lost normative plan with its auxiliary witness", err)
+	}
+	clock++
+	if _, _, err = n.auction().SignOpen(t.Context(), &clock, s, protocol.FirstAttempt); err == nil {
+		t.Fatal("signed history missing but newer anchor substituted")
+	}
+	alternate := load("1.alternate.history.json")
+	if err = n.StageHistory(&alternate); err != nil {
+		t.Fatal(err)
+	}
+	restored, again, err := n.auction().SignOpen(t.Context(), &clock, s, protocol.FirstAttempt)
+	if err != nil || restored != open || again != sig {
+		t.Fatal("same-fact witness failed to recover durable signed Open", err)
+	}
+	secondAnchor, err := l1source.Authenticate(img.SourceAuthority(), second.Evidence)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondRoot, err := img.AnchorRoot(secondAnchor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Losing a later candidate's proof must not block the older signed result.
+	missing := storage.SourceWitnessKey(n.source.parentRoot, secondRoot)
+	raw, err := n.cl.Get(missing)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = n.cl.Delete(missing); err != nil {
+		t.Fatal(err)
+	}
+	record, err := os.ReadFile(filepath.Join(dir, "1.ssz"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = n.Import(t.Context(), record); err != nil {
+		t.Fatal(err)
+	}
+	if err = n.Close(); err != nil {
+		t.Fatal(err)
+	}
+	n, err = OpenNode(database, img)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = n.cl.Put(missing, raw); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = n.planned(secondRoot); err != nil {
+		t.Fatal("publishing the older signed plan lost the later authenticated successor", err)
+	}
+	fixtureFor(s).source = archivedSource{Finalized: true, Canonical: true, ExecutionOptimistic: new(bool), ExecutionHash: secondAnchor.Execution, ExecutionNumber: secondAnchor.Number, BeaconRoot: secondAnchor.Finality}
+	clock = testClock(n.head.Time + 1)
+	next, _, err := n.auction().SignOpen(t.Context(), &clock, s, protocol.FirstAttempt)
+	if err != nil || next.PublicationPlan != secondRoot {
+		t.Fatal("next Open did not retain the newest authenticated successor", err)
+	}
+}
+
+func checkPublicationFees(t *testing.T, n *Node, signer *rolesigner.Signer, parentPrice uint64) {
+	t.Helper()
+	if n.daPrice() == parentPrice {
+		t.Fatal("source fixture needs distinct parent and successor Anchor prices")
+	}
+	block := n.ExecutionChain().GetBlock(n.Head().ExecutionHash, n.Head().E)
+	if block == nil || len(block.Transactions()) == 0 {
+		t.Fatal("UPDATE did not execute the origin-reader transaction")
+	}
+	for _, tx := range block.Transactions() {
+		rc, err := metisrpc.ReadReceipt(n.ExecutionChain(), tx.Hash())
+		if err != nil || rc == nil || uint64(rc.DAGasPrice) != parentPrice {
+			t.Fatalf("UPDATE receipt used wrong parent Anchor price: %+v %v", rc, err)
+		}
+	}
+	view := n.InstalledView()
+	projection, err := view.TraceProjection(view.CurrentHeader())
+	if want := n.frozenExecution().ParentProjection; err != nil || len(want) == 0 || !bytes.Equal(projection, want) {
+		t.Fatalf("estimated parent projection %x, want %x (%v)", projection, want, err)
+	}
+	pool, err := txpool.New(n.InstalledView, signer.Address())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = pool.Close() }()
+	now := n.Head().Time + 1
+	from := signer.Address()
+	raw := originReader(t, n, signer, 0)
+	if _, _, _, err := pool.PendingAccount(from); err != nil {
+		t.Fatal(err)
+	}
+	open, estimate, err := pool.Estimate(t.Context(), from, raw, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := n.open(now, protocol.FirstAttempt)
+	if err != nil || open != want || estimate.DAGasPrice != n.daPrice() {
+		t.Fatalf("estimate after UPDATE: open %+v, price %d, want %+v, %d (%v)", open, estimate.DAGasPrice, want, n.daPrice(), err)
+	}
+	// A warm estimate uses the already opened source and projection.
+	key := storage.RecordKey(n.head.H)
+	record, err := n.cl.Get(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = n.cl.Delete(key); err != nil {
+		t.Fatal(err)
+	}
+	again, quote, estimateErr := pool.Estimate(t.Context(), from, raw, now)
+	if err = n.cl.Put(key, record); err != nil {
+		t.Fatal(err)
+	}
+	if estimateErr != nil || again != open || quote.Gas != estimate.Gas || quote.Total.Cmp(estimate.Total) != 0 {
+		t.Fatalf("warm estimate changed: open %+v, quote %+v (%v)", again, quote, estimateErr)
+	}
+}
+
+func TestGloasInheritOpen(t *testing.T) {
+	t.Parallel()
+	raw, err := exec.CommandContext(t.Context(), "gzip", "-dc", "../spec/testvectors/gloas-inherit.json.gz").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var v struct {
+		l1source.Evidence
+		Authority, Parent, Child, Divergent, Sibling, ConflictingAncestor json.RawMessage
+	}
+	if err = json.Unmarshal(raw, &v); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	authority := filepath.Join(dir, "authority.json")
+	evidence := filepath.Join(dir, "evidence.json")
+	if err = os.WriteFile(authority, v.Authority, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err = json.Unmarshal(v.Parent, &v.Light); err != nil {
+		t.Fatal(err)
+	}
+	proof, err := json.Marshal(v.Evidence)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(evidence, proof, 0600); err != nil {
+		t.Fatal(err)
+	}
+	img, err := genesis.Build("../spec/genesis/manifest.json", authority, evidence, "../contracts/out")
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := installed(t, dir, img)
+	defer func() { _ = n.Close() }()
+	var child l1source.History
+	child.Evidence.Header = v.Header
+	child.Evidence.ExecutionGenesis = v.ExecutionGenesis
+	child.Evidence.Bootstrap = v.Bootstrap
+	if err = json.Unmarshal(v.Child, &child.Evidence.Light); err != nil {
+		t.Fatal(err)
+	}
+	if err = n.StageHistory(&child); !errors.Is(err, l1source.ErrNotSuccessor) || n.halted {
+		t.Fatal("same execution should leave the published anchor intact", err)
+	}
+	s := validatorSigner(t, t.TempDir(), 1)
+	defer func() { _ = s.Close() }()
+	parent := img.Anchor()
+	fixtureFor(s).source = l1source.ArchivedFacts{parent.Finality: parent}
+	clock := testClock(n.head.Time)
+	open, _, err := n.auction().SignOpen(t.Context(), &clock, s, protocol.FirstAttempt)
+	if err != nil || open.PublicationPlan != n.source.parentRoot || n.source.parent.Finality != parent.Finality {
+		t.Fatal("failed to sign INHERIT at the original Beacon root", err)
+	}
+	observed, err := l1source.Authenticate(img.SourceAuthority(), child.Evidence)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := img.AnchorRoot(observed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	open.PublicationPlan = root
+	if err := n.round().ValidateOpen(open); !errors.Is(err, l1source.ErrNotSuccessor) {
+		t.Fatal("accepted retained Beacon observation as an UPDATE", err)
+	}
+	t.Run("conflicting inherited sibling after restart", func(t *testing.T) {
+		if err := n.Close(); err != nil {
+			t.Fatal(err)
+		}
+		n, err = OpenNode(dir, img)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sibling := child
+		if err := json.Unmarshal(v.Sibling, &sibling.Evidence.Light); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := sibling.Successor(img.SourceAuthority(), parent); !errors.Is(err, l1source.ErrNotSuccessor) {
+			t.Fatal("sibling must independently inherit from the published parent", err)
+		}
+		// The signed endpoints already conflict at equal slot, regardless of
+		// whether the incoming history supplies usable intermediate headers.
+		sibling.Beacon = append(sibling.Beacon, sibling.Evidence.Light.Data.Finalized.Beacon)
+		if err := n.StageHistory(&sibling); !errors.Is(err, consensus.ErrSafetyHalt) {
+			t.Fatal("lost previous finalized observation after restart", err)
+		}
+	})
+	if err := n.Close(); err != nil {
+		t.Fatal(err)
+	}
+	n = installed(t, t.TempDir(), img)
+	// The divergent endpoint is genuinely signed by the same trusted committee.
+	if err = json.Unmarshal(v.Divergent, &child.Evidence.Light); err != nil {
+		t.Fatal(err)
+	}
+	branch, err := json.Marshal([]json.RawMessage{v.ConflictingAncestor})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = json.Unmarshal(branch, &child.Beacon); err != nil {
+		t.Fatal(err)
+	}
+	if err = n.StageHistory(&child); !errors.Is(err, consensus.ErrSafetyHalt) || n.Head().H != 0 {
+		t.Fatal("authenticated fork crossing retained execution failed to halt at the parent", err)
+	}
+
+}
+
+func TestTraceProjectionAtSnapshotParent(t *testing.T) {
+	t.Parallel()
+	history := archivedSourceDirectory(t)
+	img := testgenesis.ApprovedFrom(t, history)
+	n := installed(t, t.TempDir(), img)
+	defer func() { _ = n.Close() }()
+	ctx := t.Context()
+	if err := n.ReplayDirectory(ctx, history, 3, nil); err != nil {
+		t.Fatal(err)
+	}
+	first, err := jsonfile.Read[l1source.History](filepath.Join(history, "1.history.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	anchor, err := first.Successor(img.SourceAuthority(), img.Anchor())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Use the H3 checkpoint as the installed snapshot base. The H4 fixture is
+	// the first execution block after it and needs the pending L1 projection.
+	n.useBase(&installedBase{Head: n.head, Source: n.source, Native: *n.native, OriginStorageRoot: n.frozen.OriginStorageRoot})
+	n.publishInstalledView()
+	if err := n.ReplayDirectory(ctx, history, 4, nil); err != nil {
+		t.Fatal(err)
+	}
+	block := n.ExecutionChain().GetBlock(n.head.ExecutionHash, n.head.E)
+	hash := block.Transactions()[0].Hash()
+	var stored common.Hash
+	err = n.InstalledView().TraceTransaction(ctx, hash, &tracing.Hooks{OnOpcode: func(_ uint64, op byte, _, _ uint64, scope tracing.OpContext, _ []byte, _ int, _ error) {
+		if vm.OpCode(op) == vm.SSTORE {
+			stack := scope.StackData()
+			stored = stack[len(stack)-2].Bytes32()
+		}
+	}})
+	if err != nil || stored != anchor.State {
+		t.Fatalf("first trace after the snapshot base wrote %s, want %s (%v)", stored, anchor.State, err)
+	}
+	canceled, cancel := context.WithCancel(ctx)
+	defer cancel()
+	err = n.InstalledView().TraceTransaction(canceled, hash, &tracing.Hooks{OnOpcode: func(uint64, byte, uint64, uint64, tracing.OpContext, []byte, int, error) {
+		cancel()
+	}})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("trace canceled during EVM execution: %v", err)
+	}
+	if n.head.E <= img.Execution.Number+1 || n.source.parentRoot == n.source.applied {
+		t.Fatal("expected a pending publication after multiple execution blocks")
+	}
+	n.useBase(&installedBase{Head: n.head, Source: n.source, Native: *n.native, OriginStorageRoot: n.frozen.OriginStorageRoot})
+	got, err := n.readView().TraceProjection(n.GetHeader(n.head.ExecutionHash, n.head.E))
+	if err != nil || !bytes.Equal(got, img.ParentProjection(n.source.parent)) {
+		t.Fatalf("incorrect pending projection at base: %v", err)
+	}
+}

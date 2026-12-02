@@ -1,0 +1,261 @@
+package rpc_test
+
+import (
+	"context"
+	"encoding/json"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"testing"
+	"time"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/hexutil"
+	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/crypto"
+
+	"github.com/metisl2/metis/consensus"
+	"github.com/metisl2/metis/genesis"
+	"github.com/metisl2/metis/internal/jsonfile"
+	"github.com/metisl2/metis/internal/testsigner"
+	"github.com/metisl2/metis/l1source"
+	metisnode "github.com/metisl2/metis/node"
+	"github.com/metisl2/metis/protocol"
+	metisrpc "github.com/metisl2/metis/rpc"
+	rolesigner "github.com/metisl2/metis/signer"
+	"github.com/metisl2/metis/txpool"
+)
+
+type bridgeClock uint64
+
+func (c *bridgeClock) Now() uint64 { return uint64(*c) }
+func (c *bridgeClock) WaitUntil(ctx context.Context, when uint64) error {
+	*c = bridgeClock(max(uint64(*c), when))
+	return ctx.Err()
+}
+
+// TestBridgeLiveStep appends a signed record to the shared development archive.
+// The CLI reads historical state from the same RPC exposed to ordinary wallets.
+func TestBridgeLiveStep(t *testing.T) {
+	if os.Getenv("METIS_BRIDGE_STEP") == "asset-retire" {
+		if !t.Run("governance", runBridgeLiveStep) {
+			return
+		}
+		t.Setenv("METIS_BRIDGE_STEP", "asset-retirement-delivery")
+	}
+	runBridgeLiveStep(t)
+}
+func runBridgeLiveStep(t *testing.T) {
+	work := os.Getenv("METIS_BRIDGE_RUN")
+	if work == "" {
+		t.Skip("requires deployed bridge and live reference nodes")
+	}
+	image, err := genesis.BuildApproved(filepath.Join(work, "source"), "../contracts/out")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(work, "producer")
+	if _, statErr := os.Stat(filepath.Join(dir, "genesis")); os.IsNotExist(statErr) {
+		if err = image.Install(dir); err != nil {
+			t.Fatal(err)
+		}
+	}
+	n, err := metisnode.OpenNode(dir, image)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = n.Close() }()
+	if file := os.Getenv("METIS_BRIDGE_SOURCE"); file != "" {
+		h, err := jsonfile.Read[l1source.History](file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = n.StageHistory(&h); err != nil {
+			t.Fatal(err)
+		}
+	}
+	val, seq, err := l1source.ReadReferences(filepath.Join(work, "sources.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	open := func(id byte, reference l1source.Reference) *rolesigner.Signer {
+		key, err := crypto.ToECDSA(common.LeftPadBytes([]byte{id}, 32))
+		if err != nil {
+			t.Fatal(err)
+		}
+		signer, err := testsigner.Open(filepath.Join(work, "signer-"+strconv.Itoa(int(id))), key, reference)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = signer.Close() })
+		return signer
+	}
+	parent := n.Head()
+	clock := bridgeClock(max(parent.Time+1, uint64(time.Now().Unix())))
+	sequencer := open(2, seq)
+
+	pool, err := txpool.New(n.InstalledView, sequencer.Address())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = pool.Close() }()
+	rpc, err := metisrpc.NewServer(n.InstalledView, pool, &clock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rpc.Stop()
+	server := httptest.NewServer(rpc)
+	defer server.Close()
+	action := os.Getenv("METIS_BRIDGE_STEP")
+	var txs [][]byte
+	if action == "deliver-l2" || action == "asset-deliver-l2" || action == "asset-retirement-delivery" {
+		txs = executorDelivery(t, work, server.URL, n, image, pool, seq)
+	} else if action != "" {
+		cmd := exec.CommandContext(t.Context(), "node", "tools/bridge/live-step.mjs", work, server.URL, action)
+		cmd.Dir = ".."
+		cmd.Stderr = os.Stderr
+		out, err := cmd.Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var signed []hexutil.Bytes
+		if err = json.Unmarshal(out, &signed); err != nil {
+			t.Fatal(err)
+		}
+		if (action == "asset-release" || action == "asset-audit" || action == "static-history-audit") && len(signed) == 0 {
+			return // The final proof pays on Ethereum. Preserve its finalized Metis anchor.
+		}
+		for _, tx := range signed {
+			txs = append(txs, tx)
+		}
+	}
+	proposal := consensus.Offer{Index: 1, Signer: sequencer, Input: protocol.Input{BidGwei: 1, Transactions: txs}}
+	if action == "audit" {
+		proposal.Deliver = func(ctx context.Context, selection protocol.Selection, d protocol.DecisionRecovery) (consensus.Delivery, error) {
+			deadline := selection.RevealDeadline
+			if d.ActualRecoveryNotice != nil {
+				deadline = d.ActualRecoveryNotice.Notice.RevealDeadline
+			}
+			return consensus.Delivery{WindowClosed: true}, clock.WaitUntil(ctx, deadline)
+		}
+	}
+	raw, err := n.ProduceAuction(t.Context(), &clock, open(1, val), []consensus.Offer{proposal})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = n.Import(t.Context(), raw); err != nil {
+		t.Fatal(err)
+	}
+	if action == "deliver-l2" || action == "asset-deliver-l2" || action == "asset-retirement-delivery" {
+		checkExecutorDelivery(t, work, server.URL)
+	}
+	a, err := n.ExportArchive(n.Head().H)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if action == "audit" {
+		if len(a.Header) != 0 || a.Head.E != parent.E || a.Head.ExecutionHash != parent.ExecutionHash || a.Head.ExecutionRoot != parent.ExecutionRoot {
+			t.Fatal("CL-only result changed execution anchor")
+		}
+	} else {
+		if len(a.Header) == 0 {
+			t.Fatal("expected NORMAL")
+		}
+		receipts, err := n.ExecutionChain().BlockFeeReceipts(n.CurrentHeader())
+		if err != nil || len(receipts) != len(txs) {
+			t.Fatal("missing ordinary transactions", err)
+		}
+		if action == "deliver-l2" || action == "asset-deliver-l2" || action == "asset-retirement-delivery" {
+			if len(receipts) != 2 || len(receipts[1].Receipt.Logs) != 0 {
+				t.Fatal("duplicate delivery emitted a second effect")
+			}
+		}
+		for i, priced := range receipts {
+			r := priced.Receipt
+			if r.Status != types.ReceiptStatusSuccessful || r.TxHash != crypto.Keccak256Hash(txs[i]) || priced.DAFee.Sign() <= 0 {
+				t.Fatalf("missing successful priced receipt for %s", r.TxHash)
+			}
+		}
+		if len(receipts) > 0 {
+			data, err := json.Marshal(receipts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = os.WriteFile(filepath.Join(work, action+".receipts.json"), data, 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	base := filepath.Join(work, "history", strconv.FormatUint(n.Head().H, 10))
+	var families [][]byte
+	if len(a.Header) != 0 {
+		families, err = n.InstalledView().ExecutionRequests(n.Head().ExecutionHash)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	requests := make([]hexutil.Bytes, len(families))
+	for i := range families {
+		requests[i] = families[i]
+	}
+	opening, err := json.Marshal(requests)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for suffix, data := range map[string][]byte{".requests.json": opening, ".ssz": a.Record, ".witness.rlp": a.Witness, ".history.json": a.Source, ".header.rlp": a.Header, ".bal.rlp": a.BAL} {
+		if len(data) != 0 {
+			if err = os.WriteFile(base+suffix, data, 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	head, err := json.Marshal(n.Head())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(filepath.Join(work, "head.json"), head, 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestBridgeSnapshotContinuation(t *testing.T) {
+	dir := os.Getenv("METIS_BRIDGE_SNAPSHOT")
+	if dir == "" {
+		t.Skip("requires installed bridge snapshot")
+	}
+	work := os.Getenv("METIS_BRIDGE_RUN")
+	img, err := genesis.BuildApproved(filepath.Join(work, "source"), "../contracts/out")
+	if err != nil {
+		t.Fatal(err)
+	}
+	n, err := metisnode.OpenNode(dir, img)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = n.Close() }()
+	raw, err := n.InstalledView().ExecutionRequests(n.Head().ExecutionHash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	box, err := protocol.OutboxFromRequests(raw, img.FrozenExecution().OutboxDomainAt(n.Head().E))
+	wantCount := uint64(1)
+	if os.Getenv("METIS_BRIDGE_ANCHOR") == "asset-minted" {
+		wantCount = 0 // Source enabled, ERC20 minted, first outbound burn still pending.
+	}
+	if err != nil || !box.Present || box.Count != wantCount {
+		t.Fatalf("installed Outbox %+v: %v", box, err)
+	}
+	tip, err := jsonfile.Read[protocol.Head](filepath.Join(work, "head.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = n.ReplayDirectory(t.Context(), filepath.Join(work, "history"), tip.H, nil); err != nil || n.Head() != tip {
+		t.Fatal("post-snapshot replay", err)
+	}
+	view, err := n.SettlementView()
+	if err != nil || view.Finalized == nil || *view.Finalized != tip || view.StrictDASafe == nil || *view.StrictDASafe != tip {
+		t.Fatal("post-snapshot settlement view", err)
+	}
+}

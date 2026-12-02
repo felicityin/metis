@@ -1,0 +1,271 @@
+package node
+
+import (
+	"context"
+	"encoding/json"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/rawdb"
+	"github.com/ethereum/go-ethereum/core/types"
+
+	"github.com/metisl2/metis/execution"
+	"github.com/metisl2/metis/l1source"
+	"github.com/metisl2/metis/l1source/checkpoint"
+	"github.com/metisl2/metis/protocol"
+	chainsnapshot "github.com/metisl2/metis/snapshot"
+	"github.com/metisl2/metis/state"
+	"github.com/metisl2/metis/storage"
+)
+
+const snapshotBaseKey = "metis/finalized-snapshot"
+
+type installedBase struct {
+	Head              protocol.Head
+	Native            state.BidState
+	Source            sourceState
+	OriginStorageRoot common.Hash
+	Trust             chainsnapshot.Trust
+	Sources           []l1source.History
+}
+
+func collectSnapshotSources(s *chainsnapshot.Base, n *History, through uint64) error {
+	first := uint64(1)
+	if n.base != nil {
+		first = n.base.Head.H + 1
+		s.Sources = append(s.Sources, n.base.Sources...)
+	}
+	for i := first; i <= through; i++ {
+		raw, err := storage.ReadArchiveSource(n.cl, i)
+		if err != nil {
+			return err
+		}
+		if len(raw) > 0 {
+			signed, err := n.Records().SignedHeaderAt(i)
+			if err != nil {
+				return err
+			}
+			if protocol.CommitResult(signed.Header.Kind) != protocol.Normal {
+				continue
+			}
+			var history l1source.History
+			if err = json.Unmarshal(raw, &history); err != nil {
+				return err
+			}
+			s.Sources = append(s.Sources, history)
+		}
+	}
+	return nil
+}
+
+func (n *Node) authenticateSnapshot(s *chainsnapshot.Base, trust chainsnapshot.Trust, accepted checkpoint.VerifiedAccepted, indexSources bool) (*installedBase, error) {
+	verified, err := s.Authenticate(n.image, accepted, n.ExecutionChain(), func(hash common.Hash, height uint64) *types.Header { return rawdb.ReadHeader(n.el, hash, height) })
+	if err != nil {
+		return nil, err
+	}
+	if indexSources {
+		parent := n.profile.AnchorRoot
+		for i, source := range verified.Sources {
+			if err := n.indexSnapshotSource(parent, source.Root, source.Anchor, &s.Sources[i]); err != nil {
+				return nil, err
+			}
+			parent = source.Root
+		}
+	}
+	return &installedBase{verified.Head, verified.Native, sourceState{verified.Anchor, verified.Published, verified.Applied}, verified.OriginStorageRoot, trust, s.Sources}, nil
+}
+
+func (n *Node) indexSnapshotSource(parent, childRoot common.Hash, child l1source.Anchor, history *l1source.History) error {
+	raw, err := json.Marshal(history)
+	if err != nil {
+		return err
+	}
+	input, err := n.image.AnchorBytes(child)
+	if err != nil {
+		return err
+	}
+	if err = storage.StoreSource(n.cl, parent, childRoot, childRoot, input, raw); err != nil {
+		return err
+	}
+	rows := n.cl.NewBatch()
+	err = storage.IndexPublishedSource(n.cl, rows, parent, childRoot, child.BeaconSlot)
+	if err == nil {
+		err = rows.Write()
+	}
+	rows.Close()
+	if err != nil {
+		return err
+	}
+	return nil
+}
+
+func (n *Node) restoreSnapshotBase() error {
+	generation, err := readStateGeneration(n.cl)
+	if err != nil {
+		return err
+	}
+	var earlier *durableSnapshot
+	hasBase, err := n.cl.Has([]byte(snapshotBaseKey))
+	if err != nil {
+		return err
+	}
+	if hasBase {
+		data, err := n.cl.Get([]byte(snapshotBaseKey))
+		if err != nil {
+			return err
+		}
+		earlier = new(durableSnapshot)
+		if err := json.Unmarshal(data, earlier); err != nil {
+			return err
+		}
+	}
+	saved := generation.Snapshot
+	if saved == nil {
+		saved = earlier
+	}
+	if saved == nil {
+		return nil
+	}
+	h, err := saved.Base.Accepted(n.image, saved.Trust)
+	if err != nil {
+		return err
+	}
+	base, err := n.authenticateSnapshot(&saved.Base, saved.Trust, h, false)
+	if err != nil {
+		return err
+	}
+	n.useBase(base)
+	if earlier == nil {
+		return nil
+	}
+	if earlier == saved {
+		n.historyBase = base
+		return nil
+	}
+	h, err = earlier.Base.Accepted(n.image, earlier.Trust)
+	if err != nil {
+		return err
+	}
+	if err := earlier.Base.VerifyHeader(n.image, h.Head); err != nil {
+		return err
+	}
+	h.Time = earlier.Base.Header.Time
+	n.historyBase = &installedBase{Head: h.Head, Trust: earlier.Trust}
+	return nil
+}
+
+// SnapshotHead is the originally imported anchor, which bounds raw history.
+func (n *History) SnapshotHead() (protocol.Head, bool) {
+	if n.historyBase == nil {
+		return protocol.Head{}, false
+	}
+	return n.historyBase.Head, true
+}
+
+func (n *History) EarliestExecutionState() uint64 {
+	if n.base != nil {
+		return n.base.Head.E
+	}
+	return n.image.Execution.Number
+}
+func (n *Node) useBase(b *installedBase) {
+	n.base = b
+	native := b.Native
+	n.head, n.native, n.source = b.Head, &native, b.Source
+	n.frozen.OriginStorageRoot = b.OriginStorageRoot
+}
+
+type durableSnapshot struct {
+	Base  chainsnapshot.Base
+	Trust chainsnapshot.Trust
+}
+
+func (n *Node) installSnapshot(s *chainsnapshot.Snapshot, trust chainsnapshot.Trust) error {
+	accepted, err := s.Accepted(n.image, trust)
+	h := accepted.Head
+	if err != nil {
+		return err
+	}
+	if n.frozen.OutboxDomain != (common.Hash{}) && h.E != n.image.Execution.Number {
+		if err := s.VerifyOutbox(n.frozen.OutboxDomainAt(h.E), accepted.Outbox); err != nil {
+			return err
+		}
+	}
+	if err = n.installExecutionSnapshot(h, s); err != nil {
+		return err
+	}
+	if n.afterSync != nil {
+		n.afterSync("execution")
+	}
+	b, err := n.authenticateSnapshot(&s.Base, trust, accepted, true)
+	if err != nil {
+		return err
+	}
+	data, err := json.Marshal(durableSnapshot{s.Base, trust})
+	if err != nil {
+		return err
+	}
+	encoded, err := protocol.MarshalSSZ(&b.Head)
+	if err != nil {
+		return err
+	}
+	rows := n.cl.NewBatch()
+	defer rows.Close()
+	if n.frozen.OutboxDomain != (common.Hash{}) && h.E != n.image.Execution.Number {
+		if err = storage.ArchiveRequests(rows, h.ExecutionHash, s.OutboxRequests); err != nil {
+			return err
+		}
+	}
+	if err = rows.Put([]byte(snapshotBaseKey), data); err != nil {
+		return err
+	}
+	if err = storage.PublishHead(n.cl, rows, encoded, h.H, h.BlockID, false); err != nil {
+		return err
+	}
+	n.useBase(b)
+	n.historyBase = b
+	n.publishInstalledView()
+	if n.afterSync != nil {
+		n.afterSync("published")
+	}
+	return nil
+}
+
+func (n *Node) installExecutionSnapshot(h protocol.Head, s *chainsnapshot.Snapshot) error {
+	body, err := s.ExecutionBody(h, n.image.Execution.Number)
+	if err != nil {
+		return err
+	}
+	if err := execution.InstallPathState(n.stateDB, n.el, n.trie, h.ExecutionRoot, s.Accounts); err != nil {
+		return err
+	}
+	headers := n.el.NewBatch()
+	defer headers.Close()
+	for _, header := range s.Headers {
+		rawdb.WriteHeader(headers, header)
+		rawdb.WriteCanonicalHash(headers, header.Hash(), header.Number.Uint64())
+	}
+	rawdb.WriteBody(headers, h.ExecutionHash, h.E, body)
+	rawdb.WriteHeadBlockHash(headers, h.ExecutionHash)
+	rawdb.WriteHeadHeaderHash(headers, h.ExecutionHash)
+	if err := headers.Write(); err != nil {
+		return err
+	}
+	if err := n.el.SyncKeyValue(); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (n *History) ExportSnapshot(ctx context.Context, trust chainsnapshot.Trust, reg checkpoint.Registration, evidence checkpoint.AcceptedEvidence) (*chainsnapshot.Snapshot, error) {
+	archive := chainsnapshot.Archive{Image: n.image, History: n.readView(), Execution: n.el, Trie: n.trie,
+		Replay: func(ctx context.Context, height uint64) (protocol.Head, state.BidState, error) {
+			replay, err := n.replayedNode(ctx, height)
+			if err != nil {
+				return protocol.Head{}, state.BidState{}, err
+			}
+			return replay.head, *replay.native, nil
+		},
+		CollectSources: func(base *chainsnapshot.Base, height uint64) error { return collectSnapshotSources(base, n, height) },
+	}
+	return archive.Export(ctx, trust, reg, evidence)
+}

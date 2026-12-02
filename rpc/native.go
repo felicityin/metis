@@ -1,0 +1,211 @@
+package rpc
+
+import (
+	"context"
+	"math/big"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/hexutil"
+
+	"github.com/metisl2/metis/execution"
+	"github.com/metisl2/metis/protocol"
+	"github.com/metisl2/metis/state"
+)
+
+type nativeAPI struct {
+	read func() InstalledView
+}
+
+type SettlementHeads struct {
+	ExecutionTags ExecutionTags `json:"executionTags"`
+	Local         protocol.Head
+	protocol.SettlementView
+}
+
+type ExecutionTags struct {
+	Safe      *ExecutionTag `json:"safe"`
+	Finalized *ExecutionTag `json:"finalized"`
+}
+
+type ExecutionTag struct {
+	Number hexutil.Uint64 `json:"number"`
+	Hash   common.Hash    `json:"hash"`
+	Source string         `json:"source,omitempty"`
+}
+
+func (a *nativeAPI) GetSettlementHeads() (SettlementHeads, error) {
+	node := a.read()
+	v, err := node.SettlementView()
+	if err != nil {
+		return SettlementHeads{}, err
+	}
+	heads := SettlementHeads{Local: node.Head(), SettlementView: v}
+	if h := v.ExecutionAnchor(true); h != nil {
+		heads.ExecutionTags.Finalized = &ExecutionTag{Number: hexutil.Uint64(h.E), Hash: h.ExecutionHash}
+	}
+	if h := v.ExecutionAnchor(false); h != nil {
+		source := "officialDA"
+		if h == v.Finalized {
+			source = "finalizedSettlement"
+		}
+		heads.ExecutionTags.Safe = &ExecutionTag{Number: hexutil.Uint64(h.E), Hash: h.ExecutionHash, Source: source}
+	}
+	return heads, nil
+}
+
+func (a *nativeAPI) GetCommonHead(height *hexutil.Uint64) (*protocol.Head, error) {
+	node := a.read()
+	target := heightOrLatest(node, height)
+	if target > node.Head().H {
+		return nil, nil
+	}
+	head, err := node.InstalledHeadAt(target)
+	return &head, err
+}
+
+// GetSignedRecord returns the exact installed SSZ bytes, including the signed
+// result, auction inputs, recovery decision and execution commitments.
+func (a *nativeAPI) GetSignedRecord(height hexutil.Uint64) (hexutil.Bytes, error) {
+	node := a.read()
+	return node.InstalledRecord(uint64(height))
+}
+
+type Sequencer struct {
+	Head               protocol.Head  `json:"head"`
+	Operator           hexutil.Bytes  `json:"operator"`
+	Owner              common.Address `json:"owner"`
+	Beneficiary        common.Address `json:"beneficiary"`
+	Nominee            common.Address `json:"nominee"`
+	NominationSequence hexutil.Uint64 `json:"nominationSequence"`
+	CreatedAt          hexutil.Uint64 `json:"createdAt"`
+	ActiveGwei         hexutil.Uint64 `json:"activeGwei"`
+	PendingGwei        hexutil.Uint64 `json:"pendingGwei"`
+	JailUntil          hexutil.Uint64 `json:"jailUntil"`
+	EverQualified      bool           `json:"everQualified"`
+	Permission         bool           `json:"permission"`
+	SlashRestricted    bool           `json:"slashRestricted"`
+	Exiting            bool           `json:"exiting"`
+	Exited             bool           `json:"exited"`
+}
+
+func (a *nativeAPI) GetSequencer(index hexutil.Uint64, height *hexutil.Uint64) (*Sequencer, error) {
+	node := a.read()
+	head, native, err := node.NativeStateAt(heightOrLatest(node, height))
+	if err != nil {
+		return nil, err
+	}
+	m, ok := native.Members[uint64(index)]
+	if !ok {
+		return nil, nil
+	}
+	return &Sequencer{Head: head, Operator: m.Key[:], Owner: common.Address(m.Owner), Beneficiary: common.Address(m.Beneficiary), Nominee: common.Address(m.Nominee), NominationSequence: hexutil.Uint64(m.RequestSequence), CreatedAt: hexutil.Uint64(m.CreationHeight), ActiveGwei: hexutil.Uint64(m.ActiveGwei), PendingGwei: hexutil.Uint64(m.PendingGwei), JailUntil: hexutil.Uint64(m.JailUntil), EverQualified: m.EverQualified, Permission: m.Permission, SlashRestricted: m.SlashRestricted, Exiting: m.Exiting, Exited: m.Exited}, nil
+}
+
+type Custody struct {
+	Head                protocol.Head  `json:"head"`
+	BondGwei            hexutil.Uint64 `json:"bondGwei"`
+	RewardPoolGwei      hexutil.Uint64 `json:"rewardPoolGwei"`
+	PendingPenaltyGwei  hexutil.Uint64 `json:"pendingPenaltyGwei"`
+	UnpaidPrincipalGwei hexutil.Uint64 `json:"unpaidPrincipalGwei"`
+}
+
+func (a *nativeAPI) GetCustody(height *hexutil.Uint64) (*Custody, error) {
+	node := a.read()
+	head, native, err := node.NativeStateAt(heightOrLatest(node, height))
+	if err != nil {
+		return nil, err
+	}
+	c := native.Custody
+	return &Custody{head, hexutil.Uint64(c.BondGwei), hexutil.Uint64(c.RewardPoolGwei), hexutil.Uint64(c.PendingPenaltyGwei), hexutil.Uint64(c.UnpaidPrincipalGwei)}, nil
+}
+
+func (a *nativeAPI) GetPublishedAnchor(height hexutil.Uint64, executionHash common.Hash) (*protocol.SourcePublication, error) {
+	node := a.read()
+	return node.PublishedAnchorAt(uint64(height), executionHash)
+}
+
+func (a *nativeAPI) GetDAFeeConfig(height *hexutil.Uint64) (*protocol.DAFeeConfig, error) {
+	node := a.read()
+	return node.DAFeeConfig(heightOrLatest(node, height))
+}
+
+func heightOrLatest(node InstalledView, height *hexutil.Uint64) uint64 {
+	if height != nil {
+		return uint64(*height)
+	}
+	return node.Head().H
+}
+
+type Request struct {
+	Head                                             protocol.Head
+	ID                                               common.Hash
+	Sequence, Entity, AmountGwei, MatureAt, EnqueueE hexutil.Uint64
+	AcceptedHeight, AcceptedTime, QueuePosition      hexutil.Uint64
+	Kind, Status                                     hexutil.Uint64
+	Applicant, Recipient                             common.Address
+}
+
+func (a *nativeAPI) GetRequest(ctx context.Context, sequence hexutil.Uint64, height *hexutil.Uint64) (*Request, error) {
+	head, native, err := a.ledgerAt(ctx, height)
+	if err != nil {
+		return nil, err
+	}
+	r, ok := native.Request(uint64(sequence))
+	if !ok {
+		return nil, native.Tree.Err()
+	}
+	return &Request{Head: head, ID: r.ID, Sequence: sequence, Entity: hexutil.Uint64(r.Entity), AmountGwei: hexutil.Uint64(r.Amount), MatureAt: hexutil.Uint64(r.MatureAt), EnqueueE: hexutil.Uint64(r.EnqueueE),
+		AcceptedHeight: hexutil.Uint64(r.AcceptedHeight), AcceptedTime: hexutil.Uint64(r.AcceptedTime), QueuePosition: hexutil.Uint64(r.QueuePosition), Kind: hexutil.Uint64(r.Kind), Status: hexutil.Uint64(r.Status), Applicant: common.Address(r.Applicant), Recipient: common.Address(r.Recipient)}, nil
+}
+
+type BeneficiaryReward struct {
+	Head                                   protocol.Head
+	TotalGwei, ReservedGwei, AvailableGwei *hexutil.Big
+}
+
+// Index zero selects validator bids. Positive indices select sequencer rewards.
+func (a *nativeAPI) GetBeneficiaryReward(ctx context.Context, index hexutil.Uint64, beneficiary common.Address, height *hexutil.Uint64) (*BeneficiaryReward, error) {
+	head, native, err := a.ledgerAt(ctx, height)
+	if err != nil {
+		return nil, err
+	}
+	kind := state.SequencerRewardClaimable
+	if index == 0 {
+		kind = state.ValidatorBidClaimable
+	}
+	reward, _, err := native.Tree.Get(state.RewardKey{Index: uint64(index), Kind: kind, Beneficiary: state.Address(beneficiary)})
+	if err != nil {
+		return nil, err
+	}
+	total, reserved := reward.Total.ToBig(), reward.Reserved.ToBig()
+	return &BeneficiaryReward{head, (*hexutil.Big)(total), (*hexutil.Big)(reserved), (*hexutil.Big)(new(big.Int).Sub(total, reserved))}, nil
+}
+
+func (a *nativeAPI) ledgerAt(ctx context.Context, height *hexutil.Uint64) (protocol.Head, state.BidState, error) {
+	node := a.read()
+	return node.LedgerStateAt(ctx, heightOrLatest(node, height))
+}
+
+type NativeConfig struct {
+	Head                                                          protocol.Head
+	ValidatorOperator                                             hexutil.Bytes
+	ValidatorBeneficiary                                          common.Address
+	MemberCount, MinBondGwei, MaxBidGwei                          hexutil.Uint64
+	FixedRewardGwei, SlashGwei, JailSeconds, MaturityDelaySeconds hexutil.Uint64
+}
+
+// GetNativeConfig returns the committed roles and economic parameters governing the successor.
+func (a *nativeAPI) GetNativeConfig(height *hexutil.Uint64) (*NativeConfig, error) {
+	node := a.read()
+	head, native, err := node.NativeStateAt(heightOrLatest(node, height))
+	if err != nil {
+		return nil, err
+	}
+	return &NativeConfig{Head: head, ValidatorOperator: native.ValidatorKey[:], ValidatorBeneficiary: common.Address(native.Validator),
+		MemberCount: hexutil.Uint64(len(native.Members)), MinBondGwei: hexutil.Uint64(native.MinBond), MaxBidGwei: hexutil.Uint64(native.MaxBid),
+		FixedRewardGwei: hexutil.Uint64(native.FixedReward), SlashGwei: hexutil.Uint64(native.SlashGwei), JailSeconds: hexutil.Uint64(native.JailSeconds), MaturityDelaySeconds: hexutil.Uint64(native.Delay)}, nil
+}
+
+func (a *nativeAPI) GetSystemCalls(ctx context.Context, height hexutil.Uint64) (*execution.SystemCalls, error) {
+	return a.read().SystemCalls(ctx, uint64(height))
+}

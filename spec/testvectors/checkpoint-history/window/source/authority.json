@@ -1,0 +1,52 @@
+{
+  "chain": {
+    "chainId": 754157,
+    "homesteadBlock": 0,
+    "eip150Block": 0,
+    "eip155Block": 0,
+    "eip158Block": 0,
+    "byzantiumBlock": 0,
+    "constantinopleBlock": 0,
+    "petersburgBlock": 0,
+    "istanbulBlock": 0,
+    "muirGlacierBlock": 0,
+    "berlinBlock": 0,
+    "londonBlock": 0,
+    "arrowGlacierBlock": 0,
+    "grayGlacierBlock": 0,
+    "mergeNetsplitBlock": 0,
+    "shanghaiTime": 0,
+    "cancunTime": 0,
+    "pragueTime": 0,
+    "osakaTime": 0,
+    "amsterdamTime": 1795939879,
+    "terminalTotalDifficulty": 0,
+    "depositContractAddress": "0x4242424242424242424242424242424242424242",
+    "blobSchedule": {
+      "cancun": {
+        "target": 3,
+        "max": 6,
+        "baseFeeUpdateFraction": 3338477
+      },
+      "prague": {
+        "target": 6,
+        "max": 9,
+        "baseFeeUpdateFraction": 5007716
+      }
+    }
+  },
+  "genesis": "0x08fc9373799eeb6abbee9353990bbb1c11cace1674b7aec0f17616aa5c1c5842",
+  "beaconGenesis": {
+    "genesis_time": "1795939495",
+    "genesis_validators_root": "0x72e7b2153099f859727ac70b7b0d425f07a89b6da07c8de556afbadb30d0692c",
+    "genesis_fork_version": "0x000b81ed"
+  },
+  "slotSeconds": 2,
+  "fuluEpoch": "0",
+  "gloasEpoch": "6",
+  "lightClient": {
+    "Checkpoint": "0x71812da5655fbca3b7023a3640c083d2ee16c0dc10407a4f53391a630c13f2c0",
+    "ForkVersion": "0x060b81ed",
+    "GloasVersion": "0x070b81ed"
+  }
+}

@@ -1,0 +1,114 @@
+package storage
+
+import (
+	"bytes"
+	"math/big"
+	"testing"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/rawdb"
+	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/params"
+	"github.com/ethereum/go-ethereum/trie"
+)
+
+func TestPublishedReceiptInputs(t *testing.T) {
+	db := rawdb.NewMemoryDatabase()
+	defer func() { _ = db.Close() }()
+	cl := rawdb.NewMemoryDatabase()
+	defer func() {
+		if err := cl.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	store := NewExecution(db, cl)
+	tx := types.NewTx(&types.DynamicFeeTx{ChainID: big.NewInt(1), To: &common.Address{}, Gas: params.TxGas, GasFeeCap: big.NewInt(3), GasTipCap: big.NewInt(1)})
+	first := types.NewTx(&types.LegacyTx{Nonce: 1, To: &common.Address{}, Gas: params.TxGas, GasPrice: big.NewInt(3)})
+	receipts := types.Receipts{
+		{Status: types.ReceiptStatusSuccessful, CumulativeGasUsed: params.TxGas, Logs: []*types.Log{{}, {}}},
+		{Status: types.ReceiptStatusSuccessful, CumulativeGasUsed: 2 * params.TxGas},
+	}
+	block := types.NewBlock(&types.Header{Number: big.NewInt(1), BaseFee: big.NewInt(1)}, &types.Body{Transactions: types.Transactions{first, tx}}, receipts, trie.NewStackTrie(nil))
+	rawdb.WriteBlock(db, block)
+	rawdb.WriteCanonicalHash(db, block.Hash(), 1)
+	rawdb.WriteTxLookupEntriesByBlock(db, block)
+	missing := common.HexToHash("0xbad")
+	if got, _, _, err := store.Transaction(missing, 1); got != nil || err != nil {
+		t.Fatalf("unknown transaction: %v, %v", got, err)
+	}
+	rawdb.WriteTxLookupEntries(db, 1, []common.Hash{missing})
+	if got, _, _, err := store.Transaction(tx.Hash(), 0); got != nil || err != nil {
+		t.Fatalf("unpublished index: %v, %v", got, err)
+	}
+	if got, _, _, err := store.Transaction(missing, 1); got != nil || err != nil {
+		t.Fatalf("dangling published index: %v, %v", got, err)
+	}
+	if got, err := store.Receipt(tx.Hash(), 0); got != nil || err != nil {
+		t.Fatalf("unpublished receipt: %+v, %v", got, err)
+	}
+	if got, err := store.Receipt(tx.Hash(), 1); got != nil || err == nil || err.Error() != "indexed receipt unavailable" {
+		t.Fatalf("missing indexed receipt: %+v, %v", got, err)
+	}
+	rawdb.WriteReceipts(db, block.Hash(), 1, receipts)
+	if got, err := store.Receipt(tx.Hash(), 1); got != nil || err == nil || err.Error() != "historical DA price unavailable" {
+		t.Fatalf("missing DA price: %+v, %v", got, err)
+	}
+	if err := cl.Put(feePriceKey(block.Hash()), []byte{0, 0, 0, 0, 0, 0, 0, 7}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := store.Receipt(tx.Hash(), 1)
+	if err != nil || got == nil || got.TxIndex != 1 || got.FirstLogIndex != 2 || got.Tx.Hash() != tx.Hash() || got.Header.Hash() != block.Hash() || got.DAGasPrice != 7 || got.GasUsed != params.TxGas {
+		t.Fatalf("published receipt inputs: %+v, %v", got, err)
+	}
+	raw := got.Receipt
+	if raw.CumulativeGasUsed != 2*params.TxGas || raw.GasUsed != 0 || raw.EffectiveGasPrice != nil || raw.TxHash != (common.Hash{}) {
+		t.Fatalf("expected stored receipt before execution field derivation: %+v", raw)
+	}
+	// The indexed read only needs receipts through the target position.
+	rawdb.WriteReceipts(db, block.Hash(), 1, receipts[:1])
+	if got, err := store.Receipt(first.Hash(), 1); err != nil || got == nil || got.TxIndex != 0 || got.FirstLogIndex != 0 || got.GasUsed != params.TxGas {
+		t.Fatalf("first receipt without suffix: %+v, %v", got, err)
+	}
+	if _, err := store.Receipt(tx.Hash(), 1); err == nil || err.Error() != "indexed receipt unavailable" {
+		t.Fatalf("missing second receipt: %v", err)
+	}
+	if got, _ := store.RawReceiptsAndTransactions(block.Header()); got != nil {
+		t.Fatal("block-wide read accepted mismatched receipt count")
+	}
+}
+
+func TestPublishedExecutionRequests(t *testing.T) {
+	el := rawdb.NewMemoryDatabase()
+	defer func() {
+		if err := el.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	cl := rawdb.NewMemoryDatabase()
+	defer func() {
+		if err := cl.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	store := NewExecution(el, cl)
+	block := types.NewBlockWithHeader(&types.Header{Number: big.NewInt(1)})
+	rawdb.WriteHeader(el, block.Header())
+	requests := [][]byte{{1, 2, 3}}
+	if err := ArchiveExecution(cl, block, requests, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Requests(block.Hash(), 1); err == nil {
+		t.Fatal("returned requests for a noncanonical block")
+	}
+	rawdb.WriteCanonicalHash(el, block.Hash(), 1)
+	if _, err := store.Requests(block.Hash(), 0); err == nil {
+		t.Fatal("returned unpublished requests")
+	}
+	got, err := store.Requests(block.Hash(), 1)
+	if err != nil || len(got) != 1 || !bytes.Equal(got[0], requests[0]) {
+		t.Fatalf("published requests %x: %v", got, err)
+	}
+	if ok, err := cl.Has(feePriceKey(block.Hash())); err != nil || ok {
+		t.Fatal("unexpected DA price for empty block", err)
+	}
+}

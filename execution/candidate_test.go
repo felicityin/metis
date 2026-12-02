@@ -1,0 +1,172 @@
+package execution_test
+
+import (
+	"bytes"
+	"errors"
+	"math/big"
+	"testing"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/consensus/beacon"
+	"github.com/ethereum/go-ethereum/consensus/ethash"
+	"github.com/ethereum/go-ethereum/core"
+	"github.com/ethereum/go-ethereum/core/rawdb"
+	"github.com/ethereum/go-ethereum/core/state"
+	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/core/vm"
+	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/params"
+	"github.com/ethereum/go-ethereum/triedb"
+
+	"github.com/metisl2/metis/execution"
+	"github.com/metisl2/metis/genesis"
+)
+
+func TestCandidateTransactions(t *testing.T) {
+	img, err := genesis.Build("../spec/genesis/manifest.json", "../spec/genesis/authority.json", "../spec/genesis/evidence.json", "../contracts/out")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bc := candidateChain(t, img)
+	parent := bc.CurrentHeader()
+	db, err := bc.StateAt(parent.Root, parent.Number, parent.Time)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := crypto.ToECDSA(common.LeftPadBytes([]byte{3}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sender := crypto.PubkeyToAddress(key.PublicKey)
+	addr := crypto.CreateAddress(sender, 1)
+	coinbase := common.HexToAddress("0x1234")
+	random := common.HexToHash("0xdecaf")
+	parentID := img.Commitments.GenesisBlockID
+	h, err := execution.NormalHeader(bc.Config(), parent, 7, parentID, parent.Time+1, random, coinbase)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if *h.ParentBeaconRoot != parentID || h.ParentHash != img.Commitments.ExecutionBlockHash {
+		t.Fatal("parent identities")
+	}
+	// On empty input, record the environment. Otherwise revert.
+	runtime := []byte{byte(vm.CALLDATASIZE), byte(vm.ISZERO), byte(vm.PUSH1), 8, byte(vm.JUMPI), byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.REVERT), byte(vm.JUMPDEST)}
+	for slot, op := range []vm.OpCode{vm.NUMBER, vm.SLOTNUM, vm.TIMESTAMP, vm.PREVRANDAO, vm.COINBASE} {
+		runtime = append(runtime, byte(op), byte(vm.PUSH1), byte(slot), byte(vm.SSTORE))
+	}
+	frozen := img.FrozenExecution()
+	for i, address := range []common.Address{frozen.Treasury, frozen.DAVault} {
+		runtime = append(runtime, byte(vm.PUSH20))
+		runtime = append(runtime, address[:]...)
+		runtime = append(runtime, byte(vm.BALANCE), byte(vm.PUSH1), byte(5+i), byte(vm.SSTORE))
+	}
+	runtime = append(runtime, byte(vm.STOP))
+	init := append([]byte{0x60, byte(len(runtime)), 0x60, 10, 0x5f, 0x39, 0x60, byte(len(runtime)), 0x5f, 0xf3}, runtime...)
+	receiver := common.HexToAddress("0x1235")
+	sign := func(n uint64, to *common.Address, data []byte, amount int64) *types.Transaction {
+		t.Helper()
+		tx := types.NewTx(&types.DynamicFeeTx{ChainID: bc.Config().ChainID, Nonce: n, GasTipCap: big.NewInt(3), GasFeeCap: big.NewInt(2 * params.GWei), Gas: 5000000, To: to, Value: big.NewInt(amount), Data: data})
+		tx, err := types.SignTx(tx, types.LatestSigner(bc.Config()), key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tx
+	}
+	txs := types.Transactions{sign(0, &receiver, nil, 17), sign(1, nil, init, 0), sign(2, &addr, nil, 0), sign(3, &addr, []byte{1}, 1)}
+	fees := frozen.Fees
+	run := func(txs types.Transactions) (*execution.Candidate, error) {
+		return execution.ExecuteNormal(t.Context(), bc, parent, db, h, txs, frozen, true)
+	}
+	c, err := run(txs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(c.State.GetCode(addr), runtime) || c.State.GetBalance(receiver).Uint64() != 17 || !c.State.GetBalance(addr).IsZero() {
+		t.Fatal("candidate code/value")
+	}
+	for i, want := range []common.Hash{common.BigToHash(big.NewInt(1)), common.BigToHash(big.NewInt(8)), common.BigToHash(new(big.Int).SetUint64(h.Time)), random, common.BytesToHash(coinbase.Bytes())} {
+		if got := c.State.GetState(addr, common.BigToHash(big.NewInt(int64(i)))); got != want {
+			t.Fatalf("slot %d: %s want %s", i, got, want)
+		}
+	}
+	if len(c.Witness.State) == 0 || len(c.Witness.Codes) == 0 || c.Witness.Headers[0].Hash() != parent.Hash() {
+		t.Fatal("missing EL witness")
+	}
+	if _, used := c.Witness.Codes[string(img.Execution.Alloc[frozen.Origin].Code)]; used {
+		t.Fatal("unchanged INHERIT projection executed L1Origin code")
+	}
+	mismatch := frozen
+	mismatch.OriginStorageRoot = common.Hash{}
+	if _, err := execution.ExecuteNormal(t.Context(), bc, parent, db, h, nil, mismatch, true); err == nil || err.Error() != "L1Origin differs from authenticated parent mirror" {
+		t.Fatalf("L1Origin mismatch: %v", err)
+	}
+	hashDB := c.Witness.MakeHashDB()
+	defer func() {
+		if err := hashDB.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	trieDB := triedb.NewDatabase(hashDB, triedb.HashDefaults)
+	defer func() {
+		if err := trieDB.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	witnessed, err := state.New(parent.Root, state.NewDatabase(trieDB, state.NewCodeDB(hashDB)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	replay, err := execution.ExecuteNormal(t.Context(), bc, parent, witnessed, h, txs, frozen, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if replay.Block.Hash() != c.Block.Hash() {
+		t.Fatalf("witness replay differs: %s want %s", replay.Block.Hash(), c.Block.Hash())
+	}
+	var gas, units uint64
+	for i, receipt := range c.Receipts {
+		if (receipt.Status == types.ReceiptStatusFailed) != (i == 3) || receipt.TxHash != txs[i].Hash() {
+			t.Fatalf("receipt %d", i)
+		}
+		gas += receipt.GasUsed
+		units += uint64(128 + len(txs[i].Data()))
+	}
+	beforeCall := new(big.Int).Mul(h.BaseFee, new(big.Int).SetUint64(c.Receipts[0].GasUsed+c.Receipts[1].GasUsed))
+	throughCall := new(big.Int).SetUint64((3*128 + uint64(len(init))) * fees.Price.Uint64())
+	if c.State.GetState(addr, common.BigToHash(big.NewInt(5))) != common.BigToHash(beforeCall) || c.State.GetState(addr, common.BigToHash(big.NewInt(6))) != common.BigToHash(throughCall) {
+		t.Fatal("wrong intra-block fee visibility")
+	}
+	base := new(big.Int).Mul(new(big.Int).SetUint64(gas), h.BaseFee)
+	da := units * fees.Price.Uint64()
+	if c.State.GetBalance(fees.Treasury).ToBig().Cmp(base) != 0 || c.State.GetBalance(fees.DAVault).Uint64() != da || c.State.GetBalance(coinbase).Uint64() != gas*3 {
+		t.Fatal("fee settlement")
+	}
+	initial := db.GetBalance(sender).ToBig()
+	spend := new(big.Int).Add(base, new(big.Int).SetUint64(da+gas*3+17))
+	if new(big.Int).Sub(initial, c.State.GetBalance(sender).ToBig()).Cmp(spend) != 0 {
+		t.Fatal("sender debit")
+	}
+	if _, err = run(append(txs, txs[0])); !errors.Is(err, core.ErrNonceTooLow) {
+		t.Fatalf("duplicate nonce: %v", err)
+	}
+	rules := bc.Config().Rules(h.Number, true, h.Time)
+	if db.IntermediateRoot(rules) != parent.Root || db.GetNonce(sender) != 0 {
+		t.Fatal("candidate mutated parent")
+	}
+}
+
+func candidateChain(t *testing.T, img *genesis.Image) *core.BlockChain {
+	t.Helper()
+	disk := rawdb.NewMemoryDatabase()
+	t.Cleanup(func() {
+		if err := disk.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	bc, err := core.NewBlockChain(disk, img.Execution, beacon.New(ethash.NewFaker()), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(bc.Stop)
+	return bc
+}

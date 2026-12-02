@@ -1,0 +1,282 @@
+package node
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"testing"
+	"time"
+
+	"github.com/ethereum/go-ethereum/ethdb/pebble"
+
+	"github.com/metisl2/metis/consensus"
+	"github.com/metisl2/metis/internal/testgenesis"
+	"github.com/metisl2/metis/protocol"
+	rolesigner "github.com/metisl2/metis/signer"
+	"github.com/metisl2/metis/storage"
+)
+
+type interruptDirect struct {
+	n     *Node
+	s     *rolesigner.Signer
+	clock consensus.Clock
+	mode  string
+	used  bool
+}
+
+func (d *interruptDirect) PrepareRecovery(context.Context) error { return nil }
+
+func (d *interruptDirect) Bid(ctx context.Context, o protocol.Open, sig [65]byte, receive func(func() (protocol.SignedBid, error)) error) error {
+	r := protocol.Record{Open: o, OpenSignature: sig}
+	if err := d.n.auction().SignBid(ctx, d.clock, d.s, &r, 1, protocol.Input{BidGwei: 1}); err != nil {
+		return err
+	}
+	if d.mode == "bid-before" {
+		os.Exit(74)
+	}
+	err := receive(func() (protocol.SignedBid, error) {
+		return protocol.SignedBid{Bid: r.Bid, Signature: r.BidSignature, Descriptor: r.Descriptor}, nil
+	})
+	if err == nil && d.mode == "bid-after" {
+		os.Exit(74)
+	}
+	return err
+}
+func (d *interruptDirect) Reveal(_ context.Context, delivery consensus.DirectDelivery) (*protocol.CircuitWindow, error) {
+	d.used = true
+	raw, err := d.n.SelectedInput(d.s, delivery.Record, delivery.Plan, 1)
+	if err != nil {
+		return nil, err
+	}
+	if d.mode == "reveal-before" {
+		os.Exit(74)
+	}
+	err = delivery.Receive(func() ([]byte, error) { return raw, nil })
+	if err == nil && d.mode == "reveal-after" {
+		os.Exit(74)
+	}
+	return nil, err
+}
+func TestDirectReceiptRestart(t *testing.T) {
+	t.Parallel()
+
+	for _, mode := range []string{"bid-before", "bid-after", "reveal-before", "reveal-after"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			dir := os.Getenv("METIS_RECEIPT_CHILD")
+			child := dir != ""
+			img := testgenesis.Approved(t)
+			if !child {
+				dir = t.TempDir()
+				if err := img.Install(dir); err != nil {
+					t.Fatal(err)
+				}
+				cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestDirectReceiptRestart$/^"+mode+"$")
+				cmd.Env = append(os.Environ(), "METIS_RECEIPT_CHILD="+dir)
+				out, err := cmd.CombinedOutput()
+				var exit *exec.ExitError
+				if !errors.As(err, &exit) || exit.ExitCode() != 74 {
+					t.Fatalf("interruption: %v %s", err, out)
+				}
+			}
+			n, err := OpenNode(dir, img)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = n.Close() }()
+			v := validatorSigner(t, filepath.Join(dir, "validator"), 1)
+			defer func() { _ = v.Close() }()
+			s := sequencerSigner(t, filepath.Join(dir, "sequencer"), 2)
+			defer func() { _ = s.Close() }()
+			clock := testClock(n.head.Time + 1)
+			d := &interruptDirect{n: n, s: s, clock: &clock}
+			if child {
+				d.mode = mode
+			}
+			if !child {
+				_, saved, err := v.ReceivedDelivery(1, 0)
+				if err != nil || (saved != nil) != (mode == "reveal-after") {
+					t.Fatalf("durable reveal %v %v", saved != nil, err)
+				}
+				o, err := n.open(clock.Now(), 1)
+				if err != nil {
+					t.Fatal(err)
+				}
+				entries, err := v.BidReceipts(o)
+				if err != nil || (len(entries) == 0) != (mode == "bid-before") {
+					t.Fatalf("durable bids %d %v", len(entries), err)
+				}
+				switch mode {
+				case "reveal-after":
+					clock = testClock(o.SelectionDeadline + o.RevealWindow + 20)
+				case "reveal-before":
+					clock = testClock(o.BidDeadline)
+				}
+			}
+			raw, err := n.ProduceAuction(t.Context(), &clock, v, []consensus.Offer{{Index: 1, Direct: d}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = n.Import(t.Context(), raw); err != nil {
+				t.Fatal(err)
+			}
+			if !child && (n.head.E != 1 || d.used == (mode == "reveal-after")) {
+				t.Fatal("receipt recovery requested wrong delivery")
+			}
+		})
+	}
+}
+
+func TestResultAndRecoveryShareSigner(t *testing.T) {
+	t.Parallel()
+
+	n := installed(t, t.TempDir(), testgenesis.Approved(t))
+	v, s := validatorSigner(t, t.TempDir(), 1), sequencerSigner(t, t.TempDir(), 2)
+	defer func() { _ = n.Close(); _ = v.Close(); _ = s.Close() }()
+	clock := testClock(n.Head().Time)
+	entered, resume := make(chan struct{}), make(chan struct{})
+	offer := consensus.Offer{Index: 1, Signer: s, Input: protocol.Input{BidGwei: 2}, Deliver: func(ctx context.Context, sel protocol.Selection, _ protocol.DecisionRecovery) (consensus.Delivery, error) {
+		clock = testClock(sel.RevealDeadline)
+		close(entered)
+		<-resume
+		return consensus.Delivery{WindowClosed: true}, nil
+	}}
+	type result struct {
+		raw []byte
+		err error
+	}
+	done := make(chan result, 2)
+	go func() {
+		raw, err := n.ProduceAuction(t.Context(), &clock, v, []consensus.Offer{offer})
+		done <- result{raw, err}
+	}()
+	<-entered
+	later := testClock(clock.Now() + 10)
+	competing := make(chan struct{})
+	go func() {
+		close(competing)
+		raw, err := n.ProduceAuction(t.Context(), &later, v, nil)
+		done <- result{raw, err}
+	}()
+	<-competing
+	close(resume)
+	a, b := <-done, <-done
+	if a.err != nil || b.err != nil || !bytes.Equal(a.raw, b.raw) {
+		t.Fatal("competing recovery changed sealed result", a.err, b.err)
+	}
+	if notice, _, err := v.Intent(1, protocol.NoticeSigning, 1); err != nil || notice != nil {
+		t.Fatal("notice issued after result", err)
+	}
+}
+
+// Cross-check the live validator's private journal with records exported by a
+// different process, after all decisions have been installed and the signer stopped.
+func TestArchivedCircuitJudgment(t *testing.T) {
+	dir := os.Getenv("METIS_AUCTION_ARCHIVE")
+	if dir == "" {
+		t.Skip("requires the seven-process auction export")
+	}
+	db, err := pebble.New(filepath.Join(dir, "validator", "signer"), 16, 16, "", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	for _, h := range []uint64{3, 4, 5} {
+		archived, err := os.ReadFile(filepath.Join(dir, "export", strconv.FormatUint(h, 10)+".ssz"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		r, err := protocol.DecodeRecord(archived)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, prior, err := storage.ReceivedDelivery(db, h, 0); err != nil || prior != nil {
+			t.Fatal("interrupted original round produced a judgment", h, err)
+		}
+		round := r.Body.Recovery.DecisionRecoveryRound
+		at, input, err := storage.ReceivedDelivery(db, h, round)
+		if err != nil || input == nil || !bytes.Equal(input, r.OriginalInput) {
+			t.Fatal("local judgment differs from exported result", h, err)
+		}
+		if h != 5 {
+			continue
+		}
+		facts, err := storage.ReadCircuitJudgment(db, h, round)
+		if err != nil {
+			t.Fatal(err)
+		}
+		selected, err := protocol.HashTreeRoot(&protocol.SignedSelection{Selection: r.Selection, Signature: r.SelectionSignature})
+		if err != nil {
+			t.Fatal(err)
+		}
+		notice := r.Body.Recovery.ActualRecoveryNotice.Notice
+		saved, err := facts.Recovery.HashTreeRoot()
+		expected, otherErr := r.Body.Recovery.HashTreeRoot()
+		if err != nil || otherErr != nil || saved != expected || facts.Selection != selected || facts.Auction != r.Selection.AuctionID {
+			t.Fatal("window bound to wrong authorization")
+		}
+		w := facts.Window
+		if len(w.Gateway) == 0 || len(w.Winner) == 0 || w.SentNanos > w.ReadyNanos || w.ReadyNanos/uint64(time.Second) != notice.NoticeTime ||
+			w.ReadyNanos+uint64(500*time.Millisecond) > notice.WindowStart*uint64(time.Second) || w.ClosedNanos/uint64(time.Second) <= notice.RevealDeadline || w.ClosedNanos/uint64(time.Second) > at ||
+			w.ElapsedNanos < r.Open.RevealWindow*uint64(time.Second) || w.Probes == 0 || w.ClockRollback || w.MaxGapNanos > uint64(500*time.Millisecond) || at > r.Header.Time {
+			t.Fatal("incomplete local service evidence")
+		}
+	}
+}
+
+func TestLoadedAuctionReceipts(t *testing.T) {
+	dir := os.Getenv("METIS_LOAD_ARCHIVE")
+	if dir == "" {
+		t.Skip("requires background devnet acceptance")
+	}
+	db, err := pebble.New(filepath.Join(dir, "validator", "signer"), 16, 16, "", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	for h := 3; h <= 5; h++ {
+		t.Run(strconv.Itoa(h), func(t *testing.T) {
+			raw, err := os.ReadFile(filepath.Join(dir, "export", strconv.Itoa(h)+".ssz"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			r, err := protocol.DecodeRecord(raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			first, err := os.ReadFile(filepath.Join(dir, "first-open-"+strconv.Itoa(h)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if r.Header.Kind != uint8(protocol.Normal) || r.Body.Recovery.DecisionRecoveryRound != 0 || !bytes.Equal(first, r.OpenSignature[:]) {
+				t.Fatal("expected NORMAL for the first eligible signed Open under load")
+			}
+			receipts, err := storage.BidReceipts(db, r.Open.Height, r.Open.Attempt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, receipt := range receipts {
+				if receipt.At < r.Open.OpenTime || receipt.At > r.Open.BidDeadline {
+					t.Fatal("bid receipt outside attempt")
+				}
+			}
+			for _, receipt := range receipts {
+				bid, bidAt := receipt.Bid, receipt.At
+				if bid.Bid != r.Bid || bid.Signature != r.BidSignature {
+					continue
+				}
+				at, input, err := storage.ReceivedDelivery(db, r.Open.Height, 0)
+				if err != nil || len(input) == 0 || !bytes.Equal(input, r.OriginalInput) || at < r.Selection.SignedTime || at > r.Selection.RevealDeadline {
+					t.Fatal("missing timely winning reveal", err)
+				}
+				t.Logf("H=%d bid=%d cutoff=%d reveal=%d cutoff=%d", r.Open.Height, bidAt, r.Open.BidDeadline, at, r.Selection.RevealDeadline)
+				return
+			}
+			t.Fatal("missing durable winning bid")
+		})
+	}
+}

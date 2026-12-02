@@ -1,0 +1,191 @@
+package storage
+
+import (
+	"encoding/binary"
+	"errors"
+	"iter"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/ethdb"
+
+	"github.com/metisl2/metis/protocol"
+)
+
+func preparedKey(height uint64) []byte {
+	return binary.BigEndian.AppendUint64([]byte("prepared-delivery/"), height)
+}
+
+func deliveryPrefix(height uint64) []byte {
+	key := binary.BigEndian.AppendUint64([]byte("received/"), height)
+	return append(key, byte(protocol.SelectionSigning))
+}
+
+func deliveryKey(height, round uint64) []byte {
+	return binary.BigEndian.AppendUint64(deliveryPrefix(height), round)
+}
+
+func HasPreparedDelivery(db ethdb.KeyValueReader, height uint64) (bool, error) {
+	return db.Has(preparedKey(height))
+}
+
+func PreparedDelivery(db ethdb.KeyValueReader, height uint64) (uint64, []byte, error) {
+	saved, err := readOptional(db, preparedKey(height))
+	if err != nil || saved == nil {
+		return 0, nil, err
+	}
+	if len(saved) <= 8 {
+		return 0, nil, errors.New("incomplete prepared delivery")
+	}
+	return binary.LittleEndian.Uint64(saved), saved[8:], nil
+}
+
+// ReceivedDelivery returns nil input for a missing round and an empty slice for a closed empty round.
+func ReceivedDelivery(db ethdb.KeyValueReader, height, round uint64) (uint64, []byte, error) {
+	saved, err := readOptional(db, deliveryKey(height, round))
+	if err != nil || saved == nil {
+		return 0, nil, err
+	}
+	return decodeDelivery(saved)
+}
+
+func decodeDelivery(saved []byte) (uint64, []byte, error) {
+	if len(saved) < 8 {
+		return 0, nil, errors.New("incomplete delivery journal")
+	}
+	return binary.LittleEndian.Uint64(saved), saved[8:], nil
+}
+
+func StorePreparedDelivery(db ethdb.KeyValueStore, height, at uint64, input []byte) error {
+	return putSynced(db, preparedKey(height), encodeDelivery(at, input))
+}
+
+func StoreReceivedDelivery(db ethdb.KeyValueStore, height, round, at uint64, input []byte) error {
+	return putSynced(db, deliveryKey(height, round), encodeDelivery(at, input))
+}
+
+func encodeDelivery(at uint64, input []byte) []byte {
+	return append(binary.LittleEndian.AppendUint64(nil, at), input...)
+}
+
+type DeliveryObservation struct {
+	Round, At uint64
+	Input     []byte
+}
+
+// DeliveryHistory visits receipts in ascending round order. Input is valid until
+// the next iteration.
+func DeliveryHistory(db ethdb.Iteratee, height uint64) iter.Seq2[DeliveryObservation, error] {
+	return func(yield func(DeliveryObservation, error) bool) {
+		prefix := deliveryPrefix(height)
+		it := db.NewIterator(prefix, nil)
+		defer it.Release()
+		for it.Next() {
+			key := it.Key()
+			if len(key) != len(prefix)+8 {
+				yield(DeliveryObservation{}, errors.New("invalid delivery journal key"))
+				return
+			}
+			obs := DeliveryObservation{Round: binary.BigEndian.Uint64(key[len(prefix):])}
+			var err error
+			obs.At, obs.Input, err = decodeDelivery(it.Value())
+			if err != nil {
+				yield(DeliveryObservation{}, err)
+				return
+			}
+			if !yield(obs, nil) {
+				return
+			}
+		}
+		if err := it.Error(); err != nil {
+			yield(DeliveryObservation{}, err)
+		}
+	}
+}
+
+func BeginCircuit(db ethdb.KeyValueStore, height uint64, auction, selection common.Hash, recovery protocol.DecisionRecovery, serviceStart uint64) (bool, error) {
+	// An interrupted attempt leaves its intent durable. Another stream can
+	// still supply a valid reveal, but cannot attest to the missing interval.
+	attemptKey := append([]byte("circuit-start/"), deliveryKey(height, recovery.DecisionRecoveryRound)...)
+	resumed, err := db.Has(attemptKey)
+	if err != nil || resumed {
+		return resumed, err
+	}
+	started, err := protocol.MarshalSSZ(&struct {
+		Auction, Selection common.Hash
+		Recovery           protocol.DecisionRecovery
+		At                 uint64
+	}{auction, selection, recovery, serviceStart})
+	if err != nil {
+		return false, err
+	}
+	return false, putSynced(db, attemptKey, started)
+}
+
+const circuitJudgmentPrefix = "circuit/"
+
+func CloseCircuit(db ethdb.KeyValueStore, height uint64, facts *protocol.CircuitJudgment, at uint64) error {
+	// Commit the supporting local observations and the empty judgment together.
+	// Restart can only reuse a closed window for this exact signed responsibility.
+	data, err := protocol.MarshalSSZ(facts)
+	if err != nil {
+		return err
+	}
+	key := deliveryKey(height, facts.Recovery.DecisionRecoveryRound)
+	batch := db.NewBatch()
+	defer batch.Close()
+	if err = batch.Put(append([]byte(circuitJudgmentPrefix), key...), data); err != nil {
+		return err
+	}
+	if err = batch.Put(key, encodeDelivery(at, nil)); err != nil {
+		return err
+	}
+	if err = batch.Write(); err != nil {
+		return err
+	}
+	return db.SyncKeyValue()
+}
+
+func ReadCircuitJudgment(db ethdb.KeyValueReader, height, round uint64) (protocol.CircuitJudgment, error) {
+	var facts protocol.CircuitJudgment
+	raw, err := db.Get(append([]byte(circuitJudgmentPrefix), deliveryKey(height, round)...))
+	if err != nil {
+		return facts, err
+	}
+	err = protocol.UnmarshalSSZ(&facts, raw)
+	return facts, err
+}
+
+// RecordCircuitExchange keeps per-relay facts for the signed responsibility,
+// including interrupted transmissions that cannot authorize an absence judgment.
+func RecordCircuitExchange(db ethdb.KeyValueStore, height, round uint64, window *protocol.CircuitWindow, interrupted bool) error {
+	if window == nil {
+		return nil
+	} // No signed material was sent on an authenticated circuit.
+	key := append([]byte("circuit-transmission/"), deliveryKey(height, round)...)
+	key = append(key, window.Gateway...)
+	var history struct {
+		FirstSentNanos, Transmissions, Interruptions uint64
+		Last                                         protocol.CircuitWindow
+	}
+	prior, err := readOptional(db, key)
+	if err != nil {
+		return err
+	}
+	if prior != nil {
+		if err = protocol.UnmarshalSSZ(&history, prior); err != nil {
+			return err
+		}
+	} else {
+		history.FirstSentNanos = window.SentNanos
+	}
+	history.Transmissions++
+	if interrupted {
+		history.Interruptions++
+	}
+	history.Last = *window
+	raw, err := protocol.MarshalSSZ(&history)
+	if err != nil {
+		return err
+	}
+	return putSynced(db, key, raw)
+}

@@ -1,0 +1,237 @@
+package p2p
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/rand"
+	"errors"
+	"io"
+	"time"
+
+	"github.com/metisl2/metis/protocol"
+
+	"github.com/libp2p/go-libp2p/core/network"
+	"github.com/libp2p/go-libp2p/core/peer"
+	ma "github.com/multiformats/go-multiaddr"
+)
+
+// During an idle delivery the winner can send its candidate on the open stream.
+// Each idle interval ends in a fresh round trip over that same Circuit.
+const (
+	idleInterval           = 100 * time.Millisecond
+	readyFrame        byte = 4
+	challengeFrame    byte = 5
+	echoFrame         byte = 6
+	windowClosedFrame byte = 7
+	challengeBytes         = 16
+)
+
+var deliveryStream = method{"selection", controlLimit, candidateLimit, false, true}
+
+// The handler authenticates the entire selection before acknowledging readiness.
+// A candidate can become available at any point on the live authorization.
+func (h *Host) HandleDelivery(ctx context.Context, authorize func(peer.ID, []byte) (<-chan []byte, error)) {
+	h.handleStream(deliveryStream, func(s network.Stream) bool {
+		r := bufio.NewReader(s)
+		raw, err := readScopedFrame(r, requestFrame, controlLimit, false, s.Scope())
+		if err != nil {
+			return false
+		}
+		candidates, err := authorize(s.Conn().RemotePeer(), raw)
+		if err != nil || writeFrame(s, readyFrame, nil, 0, false) != nil {
+			return false
+		}
+		return serveReveals(ctx, s, r, candidates)
+	})
+}
+func serveReveals(ctx context.Context, s network.Stream, r *bufio.Reader, candidates <-chan []byte) bool {
+	tick := time.NewTicker(idleInterval)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return false
+		case candidate, ok := <-candidates:
+			return ok && sendReveal(s, r, responseFrame, candidate) == nil
+		case <-tick.C:
+			done, err := answerProbe(s, r, candidates)
+			if err != nil || done {
+				return err == nil
+			}
+		}
+	}
+}
+
+func sendReveal(s io.Writer, r *bufio.Reader, kind byte, candidate []byte) error {
+	if len(candidate) == 0 {
+		return errors.New("empty Reveal")
+	}
+	if err := writeFrame(s, kind, candidate, candidateLimit, true); err != nil {
+		return err
+	}
+	if _, err := readFrame(r, terminalFrame, 0, false); err != nil {
+		return err
+	}
+	return writeFrame(s, terminalFrame, nil, 0, false)
+}
+
+func answerProbe(s io.Writer, r *bufio.Reader, candidates <-chan []byte) (bool, error) {
+	if err := writeFrame(s, responseFrame, nil, candidateLimit, false); err != nil {
+		return false, err
+	}
+	challenge, err := readFrame(r, challengeFrame, challengeBytes, false)
+	if err != nil {
+		return false, err
+	}
+	if len(challenge) != challengeBytes {
+		return false, errors.New("invalid circuit challenge")
+	}
+	if err = writeFrame(s, echoFrame, challenge, challengeBytes, false); err != nil {
+		return false, err
+	}
+	cmd, err := readFrame(r, terminalFrame, 1, false)
+	if err != nil {
+		return false, err
+	}
+	if len(cmd) == 0 {
+		// A candidate may have become ready while the probe owned the stream.
+		// Finish that handoff before acknowledging an empty window.
+		select {
+		case candidate := <-candidates:
+			return true, sendReveal(s, r, windowClosedFrame, candidate)
+		default:
+			return true, writeFrame(s, windowClosedFrame, nil, 0, false)
+		}
+	}
+	if cmd[0] != 1 {
+		return false, errors.New("invalid continuation")
+	}
+	return false, nil
+}
+
+func (h *Host) Deliver(ctx context.Context, to, via peer.ID, req []byte, deadlineSecond uint64, receive func(func() ([]byte, error)) error) (*protocol.CircuitWindow, error) {
+	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	stream, err := h.NewStream(network.WithAllowLimitedConn(ctx, "selected delivery"), to, h.IDFor(deliveryStream))
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = stream.Close() }()
+	stop := context.AfterFunc(ctx, func() { _ = stream.Reset() })
+	defer stop()
+	deadline, _ := ctx.Deadline()
+	if err = stream.SetDeadline(deadline); err != nil {
+		return nil, err
+	}
+	addr := stream.Conn().RemoteMultiaddr()
+	if !h.gate.circuit(addr) {
+		return nil, errors.New("delivery requires an approved circuit")
+	}
+	prefix, _ := ma.SplitLast(addr)
+	_, relay := ma.SplitLast(prefix)
+	if relay.Value() != via.String() {
+		return nil, errors.New("selection used a different relay")
+	}
+	sent := time.Now()
+	evidence := protocol.CircuitWindow{Gateway: []byte(via), Winner: []byte(to), SentNanos: uint64(sent.UnixNano())}
+	if err = writeFrame(stream, requestFrame, req, controlLimit, false); err != nil {
+		return nil, err
+	}
+	reader := bufio.NewReader(stream)
+	if _, err = readFrame(reader, readyFrame, 0, false); err != nil {
+		return &evidence, err
+	}
+	ready := time.Now()
+
+	evidence.ReadyNanos = uint64(ready.UnixNano())
+	observeInterval(&evidence, sent, ready)
+	err = receiveReveals(stream, reader, receive, ready, deadlineSecond, &evidence)
+	return &evidence, err
+}
+func receiveReveals(stream network.Stream, reader *bufio.Reader, receive func(func() ([]byte, error)) error, ready time.Time, deadlineSecond uint64, evidence *protocol.CircuitWindow) error {
+	previous := ready
+	for {
+		read, err := readObject(reader, responseFrame, candidateLimit, true, stream.Scope())
+		if err != nil {
+			return err
+		}
+		// Distinguish an idle frame without decompressing a candidate before its
+		// receipt timestamp. A zero-length canonical response is the idle signal.
+		if !read.empty {
+			return receiveReveal(stream, reader, read, receive)
+		}
+		before := time.Now()
+		if err = probeCircuit(stream, reader); err != nil {
+			return err
+		}
+		now := time.Now()
+		observeInterval(evidence, previous, now)
+		if before.Round(0).Before(previous.Round(0)) || now.Round(0).Before(before.Round(0)) {
+			evidence.ClockRollback = true
+		}
+		evidence.Probes++
+		previous = now
+		if uint64(before.Unix()) > deadlineSecond { // #nosec G115 -- local Unix seconds
+			return closeWindow(stream, reader, ready, previous, evidence, receive)
+		}
+		if err = writeFrame(stream, terminalFrame, []byte{1}, 1, false); err != nil {
+			return err
+		}
+	}
+}
+
+func receiveReveal(stream io.Writer, reader *bufio.Reader, read *encodedObject, receive func(func() ([]byte, error)) error) error {
+	if err := receive(read.decode); err != nil {
+		return err
+	}
+	if err := writeFrame(stream, terminalFrame, nil, 0, false); err != nil {
+		return err
+	}
+	_, err := readFrame(reader, terminalFrame, 0, false)
+	return err
+}
+
+func closeWindow(stream network.Stream, reader *bufio.Reader, ready, previous time.Time, evidence *protocol.CircuitWindow, receive func(func() ([]byte, error)) error) error {
+	if err := writeFrame(stream, terminalFrame, nil, 1, false); err != nil {
+		return err
+	}
+	closed, err := readObject(reader, windowClosedFrame, candidateLimit, true, stream.Scope())
+	if err != nil {
+		return err
+	}
+	if !closed.empty {
+		return receiveReveal(stream, reader, closed, receive)
+	}
+	now := time.Now()
+	observeInterval(evidence, previous, now)
+	evidence.ClosedNanos = uint64(now.UnixNano())
+	evidence.ElapsedNanos = uint64(max(now.Sub(ready), 0))
+	return nil
+}
+
+// Keep both clocks: the wall clock defines the signed cutoff while the
+// monotonic clock measures how long the stream was actually available.
+func observeInterval(w *protocol.CircuitWindow, previous, current time.Time) {
+	wall := current.Round(0).Sub(previous.Round(0))
+	elapsed := current.Sub(previous)
+	if wall < 0 || elapsed < 0 {
+		w.ClockRollback = true
+	}
+	w.MaxGapNanos = max(w.MaxGapNanos, uint64(max(wall, elapsed, 0)))
+}
+
+func probeCircuit(stream network.Stream, reader *bufio.Reader) error {
+	var challenge [challengeBytes]byte
+	if _, err := rand.Read(challenge[:]); err != nil {
+		return err
+	}
+	if err := writeFrame(stream, challengeFrame, challenge[:], challengeBytes, false); err != nil {
+		return err
+	}
+	echo, err := readFrame(reader, echoFrame, challengeBytes, false)
+	if err != nil || !bytes.Equal(echo, challenge[:]) {
+		return errors.New("delivery circuit challenge failed")
+	}
+	return nil
+}

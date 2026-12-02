@@ -1,0 +1,48 @@
+{
+  "Instance": "0x6d657469732f66726573682f6c6f63616c000000000000000000000000000000",
+  "ExecutionProfileID": "0x64ba71fe6d8b74ce9420ae0eab976e36f2821365c6fad23690dc182ca043728d",
+  "ChainID": 761001,
+  "Validator": {
+    "Key": "0x0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+    "Beneficiary": "0x7E5F4552091A69125d5DfCb7b8C2659029395Bdf"
+  },
+  "HubOwner": "0x1efF47bc3a10a45D4B230B5d10E37751FE6AA718",
+  "TreasuryOwner": "0xe1AB8145F7E55DC933d51a18c793F901A3A0b276",
+  "DAOwner": "0xE57bFE9F44b819898F47BF37E5AF72a0783e1141",
+  "ExecutorOwner": "0xF1F6619B38A98d6De0800F1DefC0a6399eB6d30C",
+  "Operator": "0xF7Edc8FA1eCc32967F827C9043FcAe6ba73afA5c",
+  "MinBondGwei": 1000,
+  "MaxBidGwei": 200,
+  "ReserveGwei": 10000,
+  "LiquidGwei": 999978968,
+  "SupplyGwei": 1000031000,
+  "Economics": {
+    "SlashGwei": 100,
+    "FixedRewardGwei": 1,
+    "JailSeconds": 10,
+    "WithdrawalDelaySeconds": 5
+  },
+  "DA": {
+    "BlobWeight": 1000000,
+    "ExecutionWeight": 1000,
+    "Rate": 1000000,
+    "Minimum": 1,
+    "Maximum": 1000000000000
+  },
+  "LiquidRecipient": "0x6813Eb9362372EEF6200f3b1dbC3f819671cBA69",
+  "Sequencers": [
+    {
+      "Key": "0x02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
+      "Beneficiary": "0x2B5AD5c4795c026514f8317c7a215E218DcCD6cF",
+      "Owner": "0x6813Eb9362372EEF6200f3b1dbC3f819671cBA69",
+      "BondGwei": 21000
+    },
+    {
+      "Key": "0x02f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9",
+      "Owner": "0xF7Edc8FA1eCc32967F827C9043FcAe6ba73afA5c",
+      "Beneficiary": "0xF7Edc8FA1eCc32967F827C9043FcAe6ba73afA5c",
+      "BondGwei": 21000
+    }
+  ],
+  "RewardPoolGwei": 32
+}

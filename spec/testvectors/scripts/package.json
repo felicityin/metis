@@ -1,0 +1,7 @@
+{
+  "name": "@metisl2/testvectors",
+  "private": true,
+  "devDependencies": {
+    "viem": "^2.58.8"
+  }
+}

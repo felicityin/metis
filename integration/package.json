@@ -1,0 +1,10 @@
+{
+  "name": "@metisl2/integration",
+  "private": true,
+  "scripts": {
+    "test": "make -C .. integration-check"
+  },
+  "devDependencies": {
+    "viem": "^2.58.8"
+  }
+}

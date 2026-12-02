@@ -1,0 +1,353 @@
+import { prepareFeeClaim } from "@metisl2/sdk/claim";
+// Local ceremony for the signed Fulu bridge run. Both wallet CLIs produce ordinary calldata.
+import { acceptedSlots, implementationSlot as implSlot } from "../da/accepted-layout.mjs";
+import { assetStep } from "./asset-step.mjs";
+import { cacheVector } from "./cache-vector.mjs";
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import {
+  createPublicClient,
+  createWalletClient,
+  defineChain,
+  encodeFunctionData,
+  encodeAbiParameters,
+  http,
+  keccak256,
+  parseAbiParameters,
+  stringToHex,
+  toHex,
+} from "viem";
+import { privateKeyToAccount, mnemonicToAccount } from "viem/accounts";
+import { parseProtocolJSON } from "../da/protocol-json.mjs";
+const [work, l2RPC, action] = process.argv.slice(2);
+const load = (p) => parseProtocolJSON(readFileSync(p));
+const file = (p) => join(work, p);
+const save = (p, v) =>
+  writeFileSync(
+    file(p),
+    JSON.stringify(v, (_, x) => (typeof x === "bigint" ? x.toString() : x)),
+  );
+const cfg = load(file("bridge.json")),
+  route = load(file("route.json"));
+const { el0: submissionRPC, el1: l1RPC } = load(file("sources.json"));
+const m = load(file("source/manifest.json"));
+const a = load("genesis/profile.json").SystemAddresses;
+const abi = (name) => load("contracts/out/" + name + ".sol/" + name + ".json").abi;
+const chain = defineChain({
+  id: m.GenericBridge.L1ChainID,
+  name: "Bridge development",
+  nativeCurrency: { name: "Ether", symbol: "ETH", decimals: 18 },
+  rpcUrls: { default: { http: [l1RPC] } },
+});
+const l1 = createPublicClient({ chain, transport: http(l1RPC) }),
+  l2 = createPublicClient({ transport: http(l2RPC) });
+const wallet = createWalletClient({
+  chain,
+  transport: http(submissionRPC),
+  account: mnemonicToAccount("test test test test test test test test test test test junk"),
+});
+const read = (client, name, address, functionName, args = []) =>
+  client.readContract({ abi: abi(name), address, functionName, args });
+const calldata = (name, functionName, args) =>
+  encodeFunctionData({ abi: abi(name), functionName, args });
+const signers = new Map(),
+  signed = [];
+const sign = async (id, to, data, value = 0n) => {
+  const account = privateKeyToAccount(toHex(id, { size: 32 }));
+  const nonce =
+    signers.get(id) ??
+    (await l2.getTransactionCount({ address: account.address, blockTag: "latest" }));
+  signed.push(
+    await account.signTransaction({
+      chainId: m.ChainID,
+      type: "eip1559",
+      nonce,
+      to,
+      data,
+      value,
+      gas: 8000000n,
+      maxFeePerGas: 2000000000n,
+      maxPriorityFeePerGas: 1n,
+    }),
+  );
+  signers.set(id, nonce + 1);
+};
+const txL1 = async ({ to, data, value }) => {
+  const hash = await wallet.sendTransaction({ to, data, value: BigInt(value ?? 0) });
+  const r = await l1.waitForTransactionReceipt({ hash, pollingInterval: 500 });
+  assert.equal(r.status, "success");
+  return r;
+};
+const opening = (client, address, slots, blockHash) =>
+  client.request({
+    method: "eth_getProof",
+    params: [address, slots, { blockHash, requireCanonical: true }],
+  });
+
+const readySlot = (domain) =>
+  keccak256(
+    encodeAbiParameters(parseAbiParameters("bytes32,bytes32"), [
+      keccak256(stringToHex("METIS_GENERIC_RECEIVE_PREPARED_V1")),
+      domain,
+    ]),
+  );
+const entry = (p, key) => {
+  const x = p.storageProof.find((r) => BigInt(r.key) === BigInt(key));
+  assert(x);
+  return x;
+};
+const proxyProof = (p, impl) => ({
+  proxyAccount: p.accountProof,
+  implementationSlot: entry(p, implSlot).proof,
+  implementationAccount: impl.accountProof,
+});
+const cli = (script, ...args) =>
+  JSON.parse(
+    execFileSync("node", ["tools/bridge/" + script + ".mjs", file("wallet-route.json"), ...args], {
+      encoding: "utf8",
+    }),
+  );
+save("wallet-route.json", { ...cfg, l1RPC, l2RPC });
+const origin = await read(l2, "L1Origin", a.L1Origin, "latest");
+const originID = await read(l2, "L1Origin", a.L1Origin, "identity", [origin]);
+const maxData = (name, fn, args) =>
+  calldata(name, fn, args).padEnd(2 + 2 * m.GenericBridge.MaxDataBytes, "f");
+const gas = String(m.GenericBridge.MaxTargetGas);
+const vaultRecipient = privateKeyToAccount(toHex(10, { size: 32 })).address;
+if (action.startsWith("asset-")) {
+  const asset = process.env.METIS_BRIDGE_ASSET;
+  if (action === "asset-prepare-l1" && (asset === "eth" || asset === "metis")) {
+    execFileSync("node", ["tools/bridge/native-backing.mjs", work, l2RPC, asset], {
+      stdio: ["ignore", "ignore", "inherit"],
+    });
+  }
+  if (action === "asset-release")
+    execFileSync("bash", ["tools/bridge/static-delivery.sh", work, l2RPC, "asset-return"], {
+      stdio: ["ignore", "ignore", "inherit"],
+    });
+  await assetStep({
+    action,
+    cfg,
+    m,
+    a,
+    route,
+    abi,
+    l1,
+    l2,
+    wallet,
+    file,
+    load,
+    save,
+    sign,
+    txL1,
+    opening,
+    calldata,
+    read,
+    origin,
+    originID,
+    readySlot,
+    proxyProof,
+    entry,
+    cli,
+  });
+} else if (action === "activate") {
+  const { acceptedID, height } = load(file("fulu.accepted.json"));
+  const [record, id] = await read(l1, "L1Settlement", cfg.settlement, "readAcceptedRecord", [
+    BigInt(height),
+  ]);
+  assert.equal(id, acceptedID);
+  const { config, record: slots } = acceptedSlots(height);
+  const domain = await read(l2, "L2Outbox", a.L2Outbox, "sourceDomain");
+  const ready = readySlot(domain);
+  const [p, impl, d, di] = await Promise.all([
+    opening(l1, route.address, [implSlot, ...config, ...slots], origin.blockHash),
+    opening(l1, route.implementation, [], origin.blockHash),
+    opening(l1, cfg.l1Dispatcher, [implSlot, ready], origin.blockHash),
+    opening(l1, cfg.Receiver.Implementation.Account, [], origin.blockHash),
+  ]);
+  assert.equal(BigInt(entry(d, ready).value), 1n);
+  const proof = {
+    deployment: proxyProof(p, impl),
+    config: config.map((k) => entry(p, k).proof),
+    record: slots.map((k) => entry(p, k).proof),
+  };
+  const boot = [originID, acceptedID, record, proof];
+  await sign(
+    3,
+    a.L2BridgeDispatcher,
+    calldata("L2BridgeDispatcher", "enableReceiving", [cfg.outboxInstances.e2m[0].domain, ...boot]),
+  );
+  await sign(
+    3,
+    a.L2Outbox,
+    calldata("L2Outbox", "enableSending", [
+      domain,
+      ...boot,
+      { deployment: proxyProof(d, di), prepared: entry(d, ready).proof },
+    ]),
+  );
+  const targetData = maxData("GenericCallerFactory", "callerAddress", [domain, m.LiquidRecipient]);
+  const send = cli("prepare-send", "m2e", cfg.l1Factory, targetData, gas);
+  await sign(3, send.to, send.data, BigInt(send.value));
+  for (const address of [m.Operator, m.ExecutorOwner])
+    await sign(3, address, "0x", 80000000000000000n);
+} else if (action === "deliver-l1") {
+  const { acceptedID, height } = load(file("enabled.accepted.json"));
+  execFileSync("bash", ["tools/bridge/static-delivery.sh", work, l2RPC], {
+    stdio: ["ignore", "ignore", "inherit"],
+  });
+  const result = load(file("static-wallet-result.json"));
+  const msg = (
+    await l2.getContractEvents({
+      address: a.L2Outbox,
+      abi: abi("L2Outbox"),
+      eventName: "MessageAppended",
+      fromBlock: 0n,
+    })
+  )[0];
+  const done = await l1.getTransactionReceipt({ hash: result.execution });
+  assert.equal(done.status, "success");
+  assert.equal(
+    await read(l1, "L1BridgeDispatcher", cfg.l1Dispatcher, "outcomes", [msg.args.messageID]),
+    1,
+  );
+  const [record] = await read(l1, "L1Settlement", cfg.settlement, "readAcceptedRecord", [
+    BigInt(height),
+  ]);
+  assert.equal(record.postAnchor.outbox.count, 1n);
+  const domain = await read(l1, "L1BridgeHub", cfg.l1Hub, "sourceDomain");
+  const ready = readySlot(domain);
+  const p = await opening(l2, a.L2BridgeDispatcher, [ready], record.postAnchor.executionBlockHash);
+  await txL1({
+    to: cfg.l1Hub,
+    data: calldata("L1BridgeHub", "enableSending", [
+      domain,
+      BigInt(height),
+      acceptedID,
+      p.accountProof,
+      entry(p, ready).proof,
+    ]),
+  });
+  // An EOA remains a legal waiting Generic target. Its earlier nonce must
+  // not block execution or earn a fee from the later, ready message.
+  assert.equal(await l2.getCode({ address: m.Operator }), undefined);
+  const waiting = cli("prepare-send", "e2m", m.Operator, "0x", gas);
+  await txL1(waiting);
+  const send = cli("prepare-send", "e2m", a.L1Origin, maxData("L1Origin", "latest", []), gas);
+  await txL1(send);
+  // A real Generic target revert consumes the adjacent message permanently.
+  const failed = cli("prepare-send", "e2m", a.L1Origin, "0xffffffff", gas);
+  await txL1(failed);
+  const nextEpoch = cli("prepare-send", "e2m", a.L1Origin, calldata("L1Origin", "latest", []), gas);
+  const receipt = await txL1(nextEpoch);
+  assert.equal(
+    await read(l1, "L1BridgeEscrow", cfg.l1Escrow, "totalLockedFeeWei"),
+    BigInt(send.value) + BigInt(waiting.value) + BigInt(failed.value) + BigInt(nextEpoch.value),
+  );
+  save("l1-send.json", {
+    waiting: true,
+    block: receipt.blockHash,
+    batch: true,
+    multi: true,
+    fee: BigInt(send.value) + BigInt(failed.value) + BigInt(nextEpoch.value),
+    transaction: receipt.transactionHash,
+    m2eExecution: done.transactionHash,
+    m2eMessage: msg.args.messageID,
+  });
+} else if (action === "claim") {
+  const { fee } = load(file("l1-send.json"));
+  assert.equal(await read(l2, "L2FeeLedger", a.L2FeeLedger, "claimableETHWei", []), BigInt(fee));
+  const claim = await prepareFeeClaim(
+    l2,
+    (await l2.getBlock()).hash,
+    a.L2ExecutorRegistry,
+    a.L2FeeLedger,
+    m.ExecutorOwner,
+  );
+  assert.equal(claim.from.toLowerCase(), m.ExecutorOwner.toLowerCase());
+  await sign(8, claim.to, claim.data);
+  assert.equal(
+    await l2.getBalance({ address: a.L2BridgeFeeVault }),
+    BigInt(m.GenericBridge.FixedFeeWei),
+  );
+  assert.equal(await l2.getBalance({ address: vaultRecipient }), 0n);
+  await sign(3, m.DAOwner, "0x", 80000000000000000n);
+  await sign(
+    6,
+    a.L2BridgeFeeVault,
+    calldata("L2BridgeFeeVault", "withdraw", [vaultRecipient, BigInt(m.GenericBridge.FixedFeeWei)]),
+  );
+} else if (action === "extend-outbox") {
+  const data = calldata("GenericCallerFactory", "callerAddress", [
+    cfg.outboxInstances.m2e[0].domain,
+    m.LiquidRecipient,
+  ]);
+  const tx = cli("prepare-send", "m2e", cfg.l1Factory, data, gas);
+  await sign(3, tx.to, tx.data, BigInt(tx.value));
+} else if (action === "static-history-audit") {
+  execFileSync("bash", ["tools/bridge/static-delivery.sh", work, l2RPC, "static-history"], {
+    stdio: ["ignore", "ignore", "inherit"],
+  });
+} else if (action === "audit") {
+  const { fee, block, waiting, batch, multi } = load(file("l1-send.json"));
+  assert.equal(await read(l2, "L2BridgeETH", a.L2ETH, "balanceOf", [m.ExecutorOwner]), BigInt(fee));
+  assert.equal(await read(l2, "L2FeeLedger", a.L2FeeLedger, "totalClaimedETHWei"), BigInt(fee));
+  assert.equal(await l2.getBalance({ address: a.L2BridgeFeeVault }), 0n);
+  assert.equal(
+    await l2.getBalance({ address: vaultRecipient }),
+    BigInt(m.GenericBridge.FixedFeeWei),
+  );
+  const logs = await l1.getContractEvents({
+    address: cfg.l1Hub,
+    abi: abi("L1BridgeHub"),
+    eventName: "MessageAppended",
+    fromBlock: BigInt(cfg.l1HubFromBlock),
+  });
+  assert.equal(logs.length, multi ? 4 : batch ? 3 : waiting ? 2 : 1);
+  if (waiting) {
+    assert.equal(
+      await read(l2, "L2BridgeDispatcher", a.L2BridgeDispatcher, "outcomes", [
+        logs[0].args.messageID,
+      ]),
+      0,
+    );
+  }
+  if (batch) {
+    assert.equal(
+      await read(l2, "L2BridgeDispatcher", a.L2BridgeDispatcher, "outcomes", [
+        logs[2].args.messageID,
+      ]),
+      2,
+    );
+  }
+  if (multi)
+    assert.equal(
+      await read(l2, "L2BridgeDispatcher", a.L2BridgeDispatcher, "outcomes", [
+        logs[3].args.messageID,
+      ]),
+      1,
+    );
+  const delivered = logs[waiting ? 1 : 0].args;
+  assert.equal(
+    await read(l2, "L2BridgeDispatcher", a.L2BridgeDispatcher, "outcomes", [delivered.messageID]),
+    1,
+  );
+  const cached = cli("prepare-execution", "e2m", String(delivered.sourceNonce), "cached", block);
+  await l2.call({ account: m.Operator, to: cached.to, data: cached.data });
+  save("cache-vector.json", {
+    ...(await cacheVector(l2, a, m, cfg, route, abi)),
+    fee: Number(fee),
+    messageID: delivered.messageID,
+  });
+  save("bridge-result.json", {
+    fee,
+    sourceNonce: String(delivered.sourceNonce),
+    e2mMessage: delivered.messageID,
+    originID,
+    targetGas: gas,
+    dataBytes: m.GenericBridge.MaxDataBytes,
+  });
+} else throw Error("unknown bridge stage " + action);
+console.log(JSON.stringify(signed));

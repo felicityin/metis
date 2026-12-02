@@ -1,0 +1,183 @@
+package state
+
+import (
+	"bytes"
+	"errors"
+	"slices"
+
+	"github.com/metisl2/metis/protocol"
+)
+
+// Sixteen pushes and sixteen pops visit at most 31 levels each. Even opening
+// both children on every descent, plus FIFO, requests, claims and all sixteen
+// members, fits within this native-leaf budget.
+const maxFrontierLeaves = 4096
+
+// The largest opened native preimage is a RequestRecord in fixed-width SSZ.
+const maxOpenedValueBytes = 32 + 8*8 + 2 + 2*20
+
+// Frontier opens exactly the leaves read or replaced by a transition. Opaque
+// subtrees retain their authenticated digest and cannot be traversed.
+type Frontier struct {
+	Leaves          []OpenedLeaf
+	Bitmap, Helpers []byte
+}
+type OpenedLeaf struct {
+	Path, Hash protocol.Hash
+	Data       []byte
+}
+type accessSet map[protocol.Hash]struct{}
+
+func (t *Tree) EndTrace() { t.access = nil }
+func (t *Tree) Track()    { t.access = make(accessSet) }
+func (t *Tree) touch(path digest) {
+	if t.access != nil {
+		t.access[path] = struct{}{}
+	}
+	if t.allowed != nil {
+		if _, ok := t.allowed[path]; !ok {
+			t.fault = errors.New("missing native witness path")
+		}
+	}
+}
+func (t *Tree) Err() error { return t.fault }
+func (t *Tree) frontier(paths accessSet) Frontier {
+	keys := make([]digest, 0, len(paths))
+	for p := range paths {
+		keys = append(keys, p)
+	}
+	slices.SortFunc(keys, func(a, b digest) int { return bytes.Compare(a[:], b[:]) })
+	f := Frontier{}
+	var proof bitmap
+	var walk func(*node, []digest, int)
+	walk = func(n *node, paths []digest, level int) {
+		if len(paths) == 0 {
+			proof.add(n)
+			return
+		}
+		if level == depth {
+			entry := OpenedLeaf{Path: paths[0], Hash: t.digest(n, 0)}
+			if n != nil {
+				entry.Data = n.data
+				if n.value != nil {
+					entry.Data = n.value.bytes()
+				}
+			}
+			f.Leaves = append(f.Leaves, entry)
+			return
+		}
+		split := 0
+		for split < len(paths) && branch(paths[split], level) == 0 {
+			split++
+		}
+		walk(child(n, 0), paths[:split], level+1)
+		walk(child(n, 1), paths[split:], level+1)
+	}
+	walk(t.root, keys, 0)
+	f.Bitmap, f.Helpers = proof.bits, proof.helpers
+	return f
+}
+
+func OpenFrontier(network protocol.NetworkInstanceID, root ConsensusStateRoot, f Frontier) (Tree, error) {
+	t := New(network)
+	if len(f.Leaves) > maxFrontierLeaves {
+		return *t, errors.New("native frontier exceeds leaf budget")
+	}
+	t.allowed = make(accessSet, len(f.Leaves))
+	for i, l := range f.Leaves {
+		if len(l.Data) > maxOpenedValueBytes {
+			return *t, errors.New("native frontier exceeds preimage budget")
+		}
+		if i > 0 && bytes.Compare(f.Leaves[i-1].Path[:], l.Path[:]) >= 0 {
+			return *t, errors.New("unordered native witness leaves")
+		}
+		t.allowed[l.Path] = struct{}{}
+	}
+	reader := frontierReader{Tree: t, bitmap: f.Bitmap, helpers: f.Helpers}
+	var err error
+	t.root, err = reader.walk(f.Leaves, 0)
+	if err != nil {
+		return *t, err
+	}
+	count := reader.count
+	if len(reader.helpers) != 0 || len(f.Bitmap) != (count+7)/8 || count%8 != 0 && f.Bitmap[count/8]>>uint(count%8) != 0 || t.Root() != root {
+		return *t, errors.New("invalid native frontier")
+	}
+	return *t, nil
+}
+
+type frontierReader struct {
+	*Tree
+	bitmap, helpers []byte
+	count           int
+}
+
+func (r *frontierReader) sibling(level int) (*node, error) {
+	pos := r.count
+	r.count++
+	if pos/8 >= len(r.bitmap) {
+		return nil, errors.New("missing frontier bitmap")
+	}
+	if r.bitmap[pos/8]&(1<<(pos%8)) == 0 {
+		return nil, nil
+	}
+	if len(r.helpers) < digestBytes {
+		return nil, errors.New("missing frontier sibling")
+	}
+	h := digest(r.helpers[:digestBytes])
+	r.helpers = r.helpers[digestBytes:]
+	if h == r.empty[depth-level] {
+		return nil, errors.New("redundant default sibling")
+	}
+	return &node{hash: h}, nil
+}
+func (r *frontierReader) walk(leaves []OpenedLeaf, level int) (*node, error) {
+	if len(leaves) == 0 {
+		return r.sibling(level)
+	}
+	if level == depth {
+		l := leaves[0]
+		if l.Hash == r.empty[0] {
+			if len(l.Data) != 0 {
+				return nil, errors.New("preimage for absent leaf")
+			}
+			return nil, nil
+		}
+		return &node{hash: l.Hash, data: l.Data}, nil
+	}
+	split := 0
+	for split < len(leaves) && branch(leaves[split].Path, level) == 0 {
+		split++
+	}
+	l, err := r.walk(leaves[:split], level+1)
+	if err != nil {
+		return nil, err
+	}
+	rightNode, err := r.walk(leaves[split:], level+1)
+	if err != nil {
+		return nil, err
+	}
+	if l == nil && rightNode == nil {
+		return nil, nil
+	}
+	left, right := r.digest(l, depth-level-1), r.digest(rightNode, depth-level-1)
+	return &node{children: [2]*node{l, rightNode}, hash: hash(nodeDomain, left[:], right[:])}, nil
+}
+
+// SnapshotProof adds the paths necessary to authenticate the bounded member
+// table and configuration. Dynamic ledger access comes from the actual replay.
+func (s BidState) SnapshotProof(next *BidState) (Frontier, error) {
+	s.Tree.Track()
+	if err := s.RestoreCommitments(); err != nil {
+		return Frontier{}, err
+	}
+	if next != nil {
+		for p := range next.Tree.access {
+			s.Tree.access[p] = struct{}{}
+		}
+	}
+	if len(s.Tree.access) > maxFrontierLeaves {
+		return Frontier{}, errors.New("native transition exceeds leaf budget")
+	}
+	return s.Tree.frontier(s.Tree.access), nil
+}

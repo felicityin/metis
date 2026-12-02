@@ -1,0 +1,191 @@
+#[path = "../../test-support/archive.rs"]
+mod archive;
+use archive::Fixture;
+#[path = "support/signature.rs"]
+mod signing;
+
+use alloy_primitives::hex;
+use metis_protocol::{
+    Hash,
+    normal::{Input, ReplayRecord},
+    payload::{ObjectDescriptor, payload_commitment},
+};
+use ssz::{Decode, Encode};
+use tree_hash::TreeHash;
+
+#[test]
+fn signed_normal_vector() {
+    let bytes = include_bytes!("../../../spec/testvectors/normal.ssz");
+    let record = ReplayRecord::from_ssz_bytes(bytes).unwrap();
+    assert_eq!(record.as_ssz_bytes(), bytes);
+    let commitments: serde_json::Value =
+        serde_json::from_str(include_str!("../../../spec/genesis/commitments.json")).unwrap();
+    let parent = &record.open.parent;
+    assert_eq!((parent.h, parent.e, record.open.height), (0, 0, 1));
+    for (actual, field) in [
+        (parent.block_id, "GenesisBlockID"),
+        (parent.consensus_root, "ConsensusStateRoot"),
+        (parent.execution_hash, "ExecutionBlockHash"),
+        (parent.execution_root, "ExecutionStateRoot"),
+    ] {
+        assert_eq!(
+            format!("0x{}", hex::encode(actual)),
+            commitments[field],
+            "{field}"
+        );
+    }
+    assert_eq!(record.header.parent_id, parent.block_id);
+    assert_eq!(record.header.parent_root, parent.consensus_root);
+    assert_eq!(
+        (
+            record.header.kind,
+            record.header.height,
+            record.header.execution_height
+        ),
+        (1, 1, 1)
+    );
+    let manifest: serde_json::Value =
+        serde_json::from_str(include_str!("../../../spec/genesis/manifest.json")).unwrap();
+    let key = |role: &serde_json::Value| {
+        hex::decode(role["Key"].as_str().unwrap().strip_prefix("0x").unwrap()).unwrap()
+    };
+    let validator = key(&manifest["Validator"]);
+    assert_eq!(record.bid.sequencer_index, 1);
+    assert!(record.other_bids.is_empty());
+    for (tag, root, sig, signer) in [
+        (
+            b"METIS_OPEN_SIGN".as_slice(),
+            record.open.tree_hash_root(),
+            &record.open_signature,
+            &validator,
+        ),
+        (
+            b"METIS_SELECTION_SIGN",
+            record.selection.tree_hash_root(),
+            &record.selection_signature,
+            &validator,
+        ),
+        (
+            b"METIS_BLOCK_SIGN",
+            record.header.tree_hash_root(),
+            &record.signature,
+            &validator,
+        ),
+        (
+            b"METIS_BID_SIGN",
+            record.bid.tree_hash_root(),
+            &record.bid_signature,
+            &key(&manifest["Sequencers"][0]),
+        ),
+    ] {
+        signing::signature(tag, root.0, sig, signer);
+    }
+    let input = Input::from_ssz_bytes(&record.original_input).unwrap();
+    assert_eq!(input.as_ssz_bytes().as_slice(), &record.original_input[..]);
+    assert_eq!(input.transactions.len(), 4);
+    assert_eq!(input.bid_gwei, record.bid.amount);
+    assert_eq!(record.body.recovery.decision_recovery_round(), 0);
+    assert_eq!(
+        record.descriptor,
+        ObjectDescriptor::new(1, 1, &record.original_input)
+    );
+    assert_eq!(
+        payload_commitment(Hash(record.bid.auction_id), record.descriptor, &[]).0,
+        record.body.payload
+    );
+    assert_eq!(record.bid.payload, record.body.payload);
+    assert_eq!(record.body.execution_hash, record.header.execution_hash);
+    let container = |roots: &[tree_hash::Hash256]| {
+        let bytes: Vec<u8> = roots.iter().flat_map(|r| r.0).collect();
+        tree_hash::merkle_root(&bytes, roots.len())
+    };
+    let mut context = b"METIS_HEIGHT_CONTEXT".to_vec();
+    context.resize(32, 0);
+    record.open.parent.ssz_append(&mut context);
+    context.extend_from_slice(&record.open.protocol_profile);
+    context.extend_from_slice(&record.open.execution_profile);
+    assert_eq!(
+        record.open.height_context,
+        metis_protocol::keccak256(&context).0
+    );
+    let open = container(&[
+        record.open.tree_hash_root(),
+        record.open_signature.tree_hash_root(),
+    ]);
+    assert_eq!(record.body.open_root, open.0);
+    let winner = container(&[
+        record.bid.tree_hash_root(),
+        record.bid_signature.tree_hash_root(),
+        record.descriptor.tree_hash_root(),
+    ]);
+    assert_eq!(record.selection.winning_bid, winner.0);
+    assert_eq!(
+        record.body.bid_set_root,
+        tree_hash::mix_in_length(&tree_hash::merkle_root(winner.as_slice(), 16), 1).0
+    );
+    let selection = container(&[
+        record.selection.tree_hash_root(),
+        record.selection_signature.tree_hash_root(),
+    ]);
+    assert_eq!(record.body.selection_root, selection.0);
+    assert_eq!(record.body.tree_hash_root().0, record.header.body_root);
+    assert_eq!(record.selection.bid_set_root, record.body.bid_set_root);
+    assert_eq!(record.header.execution_hash, record.bid.execution_hash);
+    // Parent BlockID carried by the second signed Open in the accepted history.
+    let mut domain = [0; 32];
+    domain[..14].copy_from_slice(b"METIS_BLOCK_ID");
+    let id = metis_protocol::derive_block_id(
+        metis_protocol::HeaderRoot(Hash(record.header.tree_hash_root().0)),
+        metis_protocol::BlockIDDomain(Hash(domain)),
+    );
+    let archive = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../spec/testvectors/normal-history.tar.gz");
+    let history = Fixture::open(archive, None).unwrap();
+    assert_eq!(history.read("1.ssz").unwrap().as_slice(), bytes.as_slice());
+    let second = ReplayRecord::from_ssz_bytes(&history.read("2.ssz").unwrap()).unwrap();
+    signing::signature(
+        b"METIS_OPEN_SIGN",
+        second.open.tree_hash_root().0,
+        &second.open_signature,
+        &validator,
+    );
+    assert_eq!(second.open.height, 2);
+    assert_eq!(id.0.0, second.open.parent.block_id);
+}
+#[test]
+fn witness_sections_require_a_complete_four_item_list() {
+    use metis_protocol::normal::WitnessSections;
+
+    let encoded = [0xc4, 0x01, 0x80, 0xc0, 0x04];
+    let sections = WitnessSections::decode(&encoded).unwrap();
+    assert_eq!(sections.head, &encoded[1..2]);
+    assert_eq!(sections.native_table, &encoded[2..3]);
+    assert_eq!(sections.native_frontier, &encoded[3..4]);
+    assert_eq!(sections.execution, &encoded[4..5]);
+
+    for malformed in [&encoded[..4], &[0xc4, 0x01, 0x80, 0xc0, 0x81], &[0x80]] {
+        assert!(
+            WitnessSections::decode(malformed).is_err(),
+            "{malformed:02x?}"
+        );
+    }
+    for (encoded, reason) in [
+        (
+            &[0xc3, 0x01, 0x80, 0xc0][..],
+            "expected four Witness sections",
+        ),
+        (
+            &[0xc5, 0x01, 0x80, 0xc0, 0x04, 0x05],
+            "expected four Witness sections",
+        ),
+        (
+            &[0xc4, 0x01, 0x80, 0xc0, 0x04, 0x05],
+            "trailing Witness data",
+        ),
+    ] {
+        assert_eq!(
+            WitnessSections::decode(encoded).unwrap_err().to_string(),
+            reason
+        );
+    }
+}

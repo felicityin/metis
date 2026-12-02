@@ -1,0 +1,328 @@
+package node
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"testing"
+
+	"github.com/ethereum/go-ethereum/crypto"
+
+	"github.com/metisl2/metis/consensus"
+	"github.com/metisl2/metis/internal/testgenesis"
+	"github.com/metisl2/metis/l1source"
+	"github.com/metisl2/metis/protocol"
+	rolesigner "github.com/metisl2/metis/signer"
+)
+
+type unavailableSource struct{ calls int }
+
+func (s *unavailableSource) Confirm(context.Context, l1source.Anchor) error {
+	s.calls++
+	return errors.New("source unavailable")
+}
+
+func TestIndependentBidFailure(t *testing.T) {
+	n := installed(t, t.TempDir(), testgenesis.Approved(t))
+	v := validatorSigner(t, t.TempDir(), 1)
+	s1 := sequencerSigner(t, t.TempDir(), 2)
+	s2 := sequencerSigner(t, t.TempDir(), 3)
+	defer func() {
+		if err := errors.Join(n.Close(), v.Close(), s1.Close(), s2.Close()); err != nil {
+			t.Error(err)
+		}
+	}()
+	outage := new(unavailableSource)
+	fixtureFor(s2).source = outage
+	ordinary := consensus.Offer{Index: 1, Signer: s1, Input: protocol.Input{BidGwei: 20}}
+	failed := consensus.Offer{Index: 2, Signer: s2, Input: protocol.Input{BidGwei: 50}}
+	parent := n.Head()
+	clock := testClock(parent.Time)
+	var invalidChecks int
+	invalidRaise := consensus.Offer{Index: 1, Submit: func(ctx context.Context, o protocol.Open, sig [65]byte) (protocol.SignedBid, error) {
+		r := protocol.Record{Open: o, OpenSignature: sig}
+		if err := n.auction().SignBid(ctx, &clock, s1, &r, 1, protocol.Input{BidGwei: 60}); err != nil {
+			t.Fatal(err)
+		}
+		packet := protocol.SignedBid{Bid: r.Bid, Signature: r.BidSignature, Descriptor: r.Descriptor}
+		packet.Signature[64] ^= 1
+		if err := n.round().ValidateEntry(&o, r.Bid.AuctionID, packet); err == nil || err.Error() != "wrong signer for "+protocol.BidSigning.String() {
+			t.Fatalf("invalid higher quote: %v", err)
+		}
+		invalidChecks++
+		return packet, nil
+	}}
+	if raw, err := n.ProduceAuction(t.Context(), &clock, v, []consensus.Offer{failed, invalidRaise}); !errors.Is(err, rolesigner.ErrAttemptClosed) || len(raw) != 0 || n.Head() != parent || outage.calls != 1 || invalidChecks != 1 {
+		t.Fatalf("no eligible bid: source calls %d, head %v, error %v", outage.calls, n.Head(), err)
+	}
+	for _, kind := range []protocol.SigningPurpose{protocol.SelectionSigning, protocol.ResultSigning} {
+		body, _, err := v.Intent(1, kind)
+		if err != nil || body != nil {
+			t.Fatalf("closed attempt retained %s intent: %v", kind.String(), err)
+		}
+	}
+	raw, err := n.ProduceAuction(t.Context(), &clock, v, []consensus.Offer{failed, ordinary, invalidRaise})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := protocol.DecodeRecord(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if outage.calls != 2 || invalidChecks != 2 || r.Bid.Amount != ordinary.Input.BidGwei || r.Open.Parent != parent || r.Open.Attempt != 2 || r.Bid.SequencerIndex != 1 || len(r.OtherBids) != 0 {
+		t.Fatal("bidder failure affected selection")
+	}
+}
+
+func TestInstalledClosedAttemptStopsSigner(t *testing.T) {
+	t.Parallel()
+	img := testgenesis.Approved(t)
+	n := installed(t, t.TempDir(), img)
+	v := validatorSigner(t, t.TempDir(), 1)
+	fork := validatorSigner(t, t.TempDir(), 1)
+	s := sequencerSigner(t, t.TempDir(), 2)
+	defer func() {
+		if err := errors.Join(n.Close(), v.Close(), fork.Close(), s.Close()); err != nil {
+			t.Error(err)
+		}
+	}()
+	clock := testClock(n.head.Time)
+	if _, err := n.ProduceAuction(t.Context(), &clock, v, nil); !errors.Is(err, rolesigner.ErrAttemptClosed) {
+		t.Fatal(err)
+	}
+	clock = testClock(n.head.Time)
+	raw, err := n.Produce(t.Context(), &clock, fork, s, protocol.Input{BidGwei: 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = n.Import(t.Context(), raw); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = n.Produce(t.Context(), &clock, v, s, protocol.Input{BidGwei: 20}); err == nil || err.Error() != "installed result belongs to a locally closed attempt" {
+		t.Fatalf("closed-attempt history: %v", err)
+	}
+}
+
+func TestAdmissionBudgetSurvivesSignerRestart(t *testing.T) {
+	dir := t.TempDir()
+	s := validatorSigner(t, dir, 1)
+	o := protocol.Open{Height: 1, Attempt: 1}
+	for range rolesigner.MaxProposalChecksPerMember {
+		ok, err := s.ReserveProposal(o, 1)
+		if !ok || err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s = validatorSigner(t, dir, 1)
+	defer func() {
+		if err := s.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	if ok, err := s.ReserveProposal(o, 1); ok || err != nil {
+		t.Fatal("budget reset", err)
+	}
+	if ok, err := s.ReserveProposal(o, 2); !ok || err != nil {
+		t.Fatal("charged another member", err)
+	}
+	o.Attempt++
+	if ok, err := s.ReserveProposal(o, 1); !ok || err != nil {
+		t.Fatal("new attempt inherited work usage", err)
+	}
+}
+
+func TestAmbiguousSelectionDeadline(t *testing.T) {
+	img := testgenesis.Approved(t)
+	for _, boundary := range []string{"signed", "signature"} {
+		t.Run(boundary, func(t *testing.T) {
+			n := installed(t, t.TempDir(), img)
+			dir := t.TempDir()
+			v := validatorSigner(t, dir, 1)
+			s := sequencerSigner(t, t.TempDir(), 2)
+			defer func() {
+				if err := errors.Join(n.Close(), v.Close(), s.Close()); err != nil {
+					t.Error(err)
+				}
+			}()
+			clock := testClock(n.head.Time)
+			const stop = "interrupted"
+			v.OnSigningStage = func(p protocol.SigningPurpose, stage string) {
+				if p == protocol.SelectionSigning && stage == boundary {
+					panic(stop)
+				}
+			}
+			func() {
+				defer func() {
+					if recover() != stop {
+						t.Fatal("signer did not reach the interrupted boundary")
+					}
+				}()
+				_, _ = n.Produce(t.Context(), &clock, v, s, protocol.Input{BidGwei: 20})
+			}()
+			if err := v.Close(); err != nil {
+				t.Fatal(err)
+			}
+			v = validatorSigner(t, dir, 1)
+			clock += 10
+			v.OnSigningStage = func(p protocol.SigningPurpose, stage string) {
+				if p == protocol.SelectionSigning && stage == "signed" {
+					t.Fatal("computed a second Selection signature")
+				}
+			}
+			raw, err := n.Produce(t.Context(), &clock, v, s, protocol.Input{BidGwei: 30})
+			if boundary == "signed" {
+				if err == nil || err.Error() != protocol.SelectionSigning.String()+" signing deadline passed" {
+					t.Fatalf("ambiguous Selection after deadline: %v", err)
+				}
+			} else {
+				if err != nil {
+					t.Fatal(err)
+				}
+				r, err := protocol.DecodeRecord(raw)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if r.Open.Attempt != 1 || r.Bid.Amount != 20 || r.Selection.SignedTime > r.Open.SelectionDeadline {
+					t.Fatal("recovery changed the original selection")
+				}
+			}
+			attempt, err := v.ActiveAttempt(1, protocol.FirstAttempt)
+			if err != nil || attempt != 1 {
+				t.Fatal("lost selected attempt", err)
+			}
+		})
+	}
+}
+
+func TestSignedHistoryHalt(t *testing.T) {
+	t.Parallel()
+	img := testgenesis.Approved(t)
+	dir := t.TempDir()
+	n := installed(t, dir, img)
+	v := validatorSigner(t, t.TempDir(), 1)
+	v2 := validatorSigner(t, t.TempDir(), 1)
+	s := sequencerSigner(t, t.TempDir(), 2)
+	s2 := sequencerSigner(t, t.TempDir(), 3)
+	defer func() {
+		if err := errors.Join(n.Close(), v.Close(), v2.Close(), s.Close(), s2.Close()); err != nil {
+			t.Error(err)
+		}
+	}()
+	clock := testClock(n.head.Time)
+	a, err := n.Produce(t.Context(), &clock, v, s, protocol.Input{BidGwei: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	clock = testClock(n.head.Time)
+	b, err := n.Produce(t.Context(), &clock, v2, s2, protocol.Input{BidGwei: 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = n.Import(t.Context(), a); err != nil {
+		t.Fatal(err)
+	}
+	forged := append([]byte(nil), b...)
+	r, err := protocol.DecodeRecord(forged)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Signature = [65]byte{}
+	forged, err = protocol.MarshalSSZ(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = n.Import(t.Context(), forged); !errors.Is(err, consensus.ErrInvalidSignedHeader) || !errors.Is(err, protocol.ErrInvalidSignatureValues) {
+		t.Fatal("unauthenticated conflict", err)
+	}
+	if err = n.Import(t.Context(), a); err != nil {
+		t.Fatal("unauthenticated conflict blocked history", err)
+	}
+	// A profile change does not give the original validator a second result
+	// responsibility for the same height and network.
+	r.Header.ExecutionProfile[0] ^= 1
+	d, err := protocol.SigningDigest(protocol.ResultSigning, &r.Header)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sig, err := crypto.Sign(d[:], fixtureFor(v2).key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Signature = [65]byte(sig)
+	b, err = protocol.MarshalSSZ(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = n.Import(t.Context(), b); !errors.Is(err, consensus.ErrSafetyHalt) {
+		t.Fatal("missing authenticated conflict", err)
+	}
+	parent := n.Head()
+	if err = n.Close(); err != nil {
+		t.Fatal(err)
+	}
+	n, err = OpenNode(dir, img)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n.Head() != parent {
+		t.Fatal("halt replaced published head")
+	}
+	if _, err = n.Produce(t.Context(), &clock, v, s, protocol.Input{BidGwei: 30}); !errors.Is(err, consensus.ErrSafetyHalt) {
+		t.Fatal("restart lost safety halt", err)
+	}
+	if data, _, err := n.Export(parent.H); err != nil || !bytes.Equal(data, a) {
+		t.Fatal("original history unavailable", err)
+	}
+}
+
+// At the bid barrier the clock is still on time. The next observation, just
+// before preparing Selection, is already past the cutoff.
+type selectionCutoffClock struct {
+	testClock
+	readsAfterBarrier int
+}
+
+func (c *selectionCutoffClock) WaitUntil(ctx context.Context, at uint64) error {
+	c.readsAfterBarrier = 1
+	return c.testClock.WaitUntil(ctx, at)
+}
+
+func (c *selectionCutoffClock) Now() uint64 {
+	if c.readsAfterBarrier == 2 {
+		c.testClock += testClock(consensus.SelectionWindowSeconds + 1)
+	}
+	if c.readsAfterBarrier > 0 {
+		c.readsAfterBarrier++
+	}
+	return c.testClock.Now()
+}
+
+func TestUnsignedSelectionCutoff(t *testing.T) {
+	n := installed(t, t.TempDir(), testgenesis.Approved(t))
+	v := validatorSigner(t, t.TempDir(), 1)
+	s := sequencerSigner(t, t.TempDir(), 2)
+	defer func() {
+		if err := errors.Join(n.Close(), v.Close(), s.Close()); err != nil {
+			t.Error(err)
+		}
+	}()
+	parent := n.Head()
+	clock := selectionCutoffClock{testClock: testClock(parent.Time)}
+	if raw, err := n.Produce(t.Context(), &clock, v, s, protocol.Input{BidGwei: 20}); !errors.Is(err, rolesigner.ErrAttemptClosed) || len(raw) != 0 || n.Head() != parent {
+		t.Fatalf("unsigned Selection past cutoff: result bytes %d, head %v, error %v", len(raw), n.Head(), err)
+	}
+	next, err := n.Produce(t.Context(), &clock.testClock, v, s, protocol.Input{BidGwei: 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := protocol.DecodeRecord(next)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Open.Attempt != 2 || r.Open.Parent != parent {
+		t.Fatal("did not retry the same parent at attempt 2")
+	}
+}

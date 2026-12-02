@@ -1,0 +1,722 @@
+// SPDX-License-Identifier: MIT
+pragma solidity 0.8.39;
+
+import {LegacyDisposition} from "../contracts/l2/bridge/LegacyDisposition.sol";
+import {LegacyTokenController, LEGACY_TOKEN_CONTROLLER} from "../contracts/l2/bridge/LegacyTokenController.sol";
+import {L2_ASSET_ADAPTER_REGISTRY} from "../contracts/l2/system/SystemAddresses.sol";
+import {InstanceTransition} from "../contracts/shared/bridge/OutboxInstances.sol";
+import {Test} from "forge-std/Test.sol";
+import {Hashes} from "@openzeppelin/contracts/utils/cryptography/Hashes.sol";
+import {ERC20} from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
+import {RLP} from "@openzeppelin/contracts/utils/RLP.sol";
+import {BridgeCodec as B} from "../contracts/shared/bridge/BridgeCodec.sol";
+import {GenericOutbox} from "../contracts/shared/bridge/GenericOutbox.sol";
+import {GenericDelivery} from "../contracts/shared/bridge/GenericDelivery.sol";
+import {GenericCallerFactory} from "../contracts/shared/bridge/GenericCallerFactory.sol";
+import {OutboxStorage} from "../contracts/shared/proofs/OutboxStorage.sol";
+import {StateProof} from "../contracts/shared/proofs/StateProof.sol";
+import {EpochIMT} from "../contracts/shared/proofs/EpochIMT.sol";
+import {AssetMappingRegistry, ERC20Mapping, ERC20Adapter} from "../contracts/shared/bridge/AssetMappingRegistry.sol";
+import {
+    AssetDisposition,
+    AssetOperation,
+    InvalidAssetDisposition
+} from "../contracts/shared/bridge/AssetDisposition.sol";
+import {
+    Outcome,
+    RetirementBoundary,
+    RefundEntitlement,
+    EntitlementProof,
+    boundaryID,
+    closureSlot,
+    outcomeSlot,
+    entitlementSlot,
+    refundCommitment
+} from "../contracts/shared/bridge/AssetRetirement.sol";
+import {L1BridgeEscrow} from "../contracts/l1/L1BridgeEscrow.sol";
+import {BridgedERC20} from "../contracts/l2/assets/BridgedERC20.sol";
+import {DevelopmentERC20} from "../contracts/dev/l1/DevelopmentERC20.sol";
+import {DevelopmentMETIS} from "../contracts/dev/l1/DevelopmentMETIS.sol";
+import {L2NativeReserve} from "../contracts/l2/bridge/L2NativeReserve.sol";
+import {L2BridgeETH} from "../contracts/l2/bridge/L2BridgeETH.sol";
+import {NativeTransfer, nativeTransferAddress} from "../contracts/shared/NativeTransfer.sol";
+
+import {L2_NATIVE_RESERVE, L2_ETH, L2_OUTBOX, L2_BRIDGE_DISPATCHER} from "../contracts/l2/system/SystemAddresses.sol";
+
+/// @dev Exercises production source principal and epoch logic with directly supplied test commitments.
+contract AssetSourceFixture is GenericOutbox, LegacyDisposition {
+    AssetMappingRegistry private immutable registry;
+    /// @dev Ethereum escrow holding source-side fixture principal.
+    L1BridgeEscrow public immutable escrow;
+
+    /// @dev Initialize the source fixture with its local registry and custody pool.
+    constructor(B.SourceDomain memory d, AssetMappingRegistry r, L1BridgeEscrow pool)
+        GenericOutbox(d, 100000, 4096, InstanceTransition(bytes32(uint256(99)), 2, 100))
+    {
+        registry = r;
+        escrow = pool;
+        _initializeTrees(3);
+        _setFee(13, 0, 0);
+    }
+
+    /// @dev Enable the mapping using the test-supplied preparation commitment.
+    function enable(bytes32 asset, uint32 version, bytes32 proven) external {
+        _enableAsset(successorDomain, asset, version, proven);
+        _enableAsset(primaryDomain, asset, version, proven);
+    }
+
+    /// @dev Commit a source closure for the given asset version.
+    function close(bytes32 asset, uint32 version, uint32 next) external nonReentrant {
+        _closeAssetSending(primaryDomain, asset, version, next);
+    }
+
+    function _registry() internal view override returns (AssetMappingRegistry) {
+        return registry;
+    }
+
+    function _takePrincipal(AssetDisposition memory ctx) internal override {
+        if (ctx.token == address(escrow)) {
+            escrow.lockETH{value: ctx.amount}(ctx);
+        } else if (ctx.token == L2_NATIVE_RESERVE) {
+            L2NativeReserve(L2_NATIVE_RESERVE).lockNative{value: ctx.amount}(ctx);
+        } else if (direction == B.Direction.EthereumToMetis) {
+            escrow.lockERC20(ctx);
+        } else if (address(registry) == L2_ASSET_ADAPTER_REGISTRY && _beginLegacy(ctx, activeAssetDisposition)) {
+            _collectLegacyBurn(ctx);
+        } else {
+            BridgedERC20(ctx.token).burnBridgeAsset(ctx);
+        }
+    }
+
+    function _collectFee(bytes32, uint256) internal override {}
+}
+
+/// @dev Exercises production asset delivery and refunds with roots and storage evidence supplied by tests.
+contract AssetTargetFixture is GenericDelivery, LegacyDisposition {
+    function _authenticateBatchRoot(RootInput calldata input) internal view override {
+        _identity(input.identity);
+    }
+
+    AssetMappingRegistry private immutable registry;
+    L1BridgeEscrow private immutable escrow;
+    /// @dev Cumulative fees earned by fixture deliveries.
+    uint256 public earned;
+
+    /// @dev Initialize the target fixture with its local registry and custody pool.
+    constructor(B.SourceDomain memory d, AssetMappingRegistry r, L1BridgeEscrow pool)
+        GenericDelivery(d, 3, GenericCallerFactory(address(1)), InstanceTransition(bytes32(uint256(99)), 2, 100))
+    {
+        registry = r;
+        escrow = pool;
+    }
+
+    /// @dev Prepare the mapping for the successor and primary source domains.
+    function prepare(bytes32 asset, uint32 version) external {
+        _prepareAsset(successorDomain, asset, version);
+        _prepareAsset(primaryDomain, asset, version);
+    }
+
+    /// @dev Apply the test-supplied source closure commitment as the retirement cutoff.
+    function retire(RetirementBoundary calldata b, bytes32 proven) external nonReentrant {
+        _retire(b, proven);
+    }
+
+    /// @dev Pause ordinary asset delivery.
+    function pause() external {
+        deliveryPaused = true;
+    }
+
+    /// @dev Deliver a single proven envelope using the fixture root.
+    function execute(RootIdentity calldata r, bytes calldata raw, bytes32[] calldata aux) external nonReentrant {
+        _identity(r);
+        (bool first, uint256 fee) = _deliver(r, raw, aux);
+        if (first) earned += fee;
+    }
+
+    /// @dev Run the shared principal refund against the test's remote storage root.
+    function refund(
+        bytes calldata raw,
+        RefundEntitlement calldata entitlement,
+        bytes32 root,
+        EntitlementProof calldata proof
+    ) external nonReentrant {
+        _refund(raw, entitlement, root, proof);
+    }
+
+    function _registry() internal view override returns (AssetMappingRegistry) {
+        return registry;
+    }
+
+    function _deliverPrincipal(AssetDisposition memory ctx) internal override {
+        if (ctx.token == L2_NATIVE_RESERVE) {
+            L2NativeReserve(ctx.token).releaseNative(ctx);
+        } else if (address(registry) == L2_ASSET_ADAPTER_REGISTRY && _beginLegacy(ctx, activeAssetDisposition)) {
+            LegacyTokenController(LEGACY_TOKEN_CONTROLLER).mintBridgeAsset(ctx.token, ctx.account, ctx.amount);
+        } else if (ctx.operation == AssetOperation.Mint) {
+            BridgedERC20(ctx.token).mintBridgeAsset(ctx);
+        } else if (ctx.token == address(escrow)) {
+            escrow.releaseETH(ctx);
+        } else {
+            escrow.releaseERC20(ctx);
+        }
+    }
+
+    function _refundPrincipal(AssetDisposition memory ctx) internal override {
+        if (ctx.token == L2_NATIVE_RESERVE) {
+            L2NativeReserve(ctx.token).refundNative(ctx);
+        } else if (address(registry) == L2_ASSET_ADAPTER_REGISTRY && _beginLegacy(ctx, activeAssetDisposition)) {
+            LegacyTokenController(LEGACY_TOKEN_CONTROLLER).restoreBridgeBurn(ctx.token, ctx.account, ctx.amount);
+        } else if (ctx.operation == AssetOperation.RestoreBurn) {
+            BridgedERC20(ctx.token).restoreBridgeBurn(ctx);
+        } else if (ctx.token == address(escrow)) {
+            escrow.refundETH(ctx);
+        } else {
+            escrow.refundERC20(ctx);
+        }
+    }
+}
+
+/// @dev ERC20 whose inexact transfers exercise bridge custody balance checks.
+contract TransferFeeFixture is ERC20 {
+    /// @dev Mint the fixture's test balance.
+    constructor() ERC20("Fee token", "FEE") {
+        _mint(msg.sender, 100);
+    }
+
+    function _update(address from, address to, uint256 value) internal override {
+        if (from != address(0) && to != address(0) && value > 0) {
+            super._update(from, address(0), 1);
+            --value;
+        }
+        super._update(from, to, value);
+    }
+}
+
+abstract contract AssetLifecycleFixture is Test {
+    function _deliver(AssetSourceFixture source, AssetTargetFixture target, bytes memory raw) internal {
+        B.Envelope memory e = abi.decode(raw, (B.Envelope));
+        (bytes32 root, uint64 count, uint64 capacity, uint64 closesAt) = source.checkpointFor(e.sourceDomain);
+        bytes32 instance = closesAt == 0
+            ? bytes32(uint256(99))
+            : (source.direction() == B.Direction.MetisToEthereum ? bytes32(uint256(4)) : bytes32(uint256(3)));
+        GenericDelivery.RootIdentity memory r =
+            GenericDelivery.RootIdentity(e.sourceDomain, instance, 1, capacity, 0, 0, count, count, root);
+        bytes32[] memory aux = new bytes32[](32);
+        for (uint256 i = 1; i < 32; ++i) aux[i] = Hashes.efficientKeccak256(aux[i - 1], aux[i - 1]);
+        target.execute(r, raw, aux);
+    }
+
+    // Two-key storage trie containing the actual terminal and entitlement words.
+    function _opening(AssetTargetFixture target, bytes32 id)
+        internal
+        view
+        returns (bytes32 root, EntitlementProof memory proof)
+    {
+        return _twoLeaves(
+            keccak256(abi.encode(outcomeSlot(id))),
+            uint256(vm.load(address(target), outcomeSlot(id))),
+            keccak256(abi.encode(entitlementSlot(id))),
+            uint256(vm.load(address(target), entitlementSlot(id)))
+        );
+    }
+
+    function _twoLeaves(bytes32 keyO, uint256 outcome, bytes32 keyE, uint256 entitlement)
+        internal
+        pure
+        returns (bytes32 root, EntitlementProof memory proof)
+    {
+        uint256 common;
+        while (_nibble(keyO, common) == _nibble(keyE, common)) ++common;
+        bytes[] memory children = new bytes[](17);
+        for (uint256 i; i < children.length; ++i) children[i] = hex"80";
+        bytes memory leafO = _node(_path(keyO, common + 1, 64, true), RLP.encode(outcome));
+        bytes memory leafE = _node(_path(keyE, common + 1, 64, true), RLP.encode(entitlement));
+        children[_nibble(keyO, common)] = RLP.encode(keccak256(leafO));
+        children[_nibble(keyE, common)] = RLP.encode(keccak256(leafE));
+        bytes memory branch = RLP.encode(children);
+        uint256 n = common == 0 ? 2 : 3;
+        proof.terminal = new bytes[](n);
+        proof.entitlement = new bytes[](n);
+        proof.terminal[n - 1] = leafO;
+        proof.entitlement[n - 1] = leafE;
+        proof.terminal[n - 2] = branch;
+        proof.entitlement[n - 2] = branch;
+        if (common != 0) {
+            bytes memory extension = _node(_path(keyO, 0, common, false), abi.encodePacked(keccak256(branch)));
+            proof.terminal[0] = extension;
+            proof.entitlement[0] = extension;
+        }
+        root = keccak256(proof.terminal[0]);
+    }
+
+    function _node(bytes memory key, bytes memory value) private pure returns (bytes memory) {
+        bytes[] memory fields = new bytes[](2);
+        fields[0] = RLP.encode(key);
+        fields[1] = RLP.encode(value);
+        return RLP.encode(fields);
+    }
+
+    function _nibble(bytes32 key, uint256 pos) private pure returns (uint8) {
+        return uint8(key[pos / 2]) >> (pos % 2 == 0 ? 4 : 0) & 15;
+    }
+
+    function _path(bytes32 key, uint256 start, uint256 end, bool leaf) private pure returns (bytes memory path) {
+        uint256 n = end - start;
+        path = new bytes(1 + n / 2);
+        path[0] = bytes1(uint8((leaf ? 2 : 0) + n % 2) << 4);
+        if (n % 2 == 1) path[0] |= bytes1(_nibble(key, start++));
+        for (uint256 i = 1; start < end; start += 2) {
+            path[i++] = bytes1((_nibble(key, start) << 4) | _nibble(key, start + 1));
+        }
+    }
+}
+
+/// @dev Covers mapped asset custody, historical Outbox roots, retirement and one-time refunds.
+contract FreshERC20BridgeTest is AssetLifecycleFixture {
+    bytes32 private constant ethereum = bytes32(uint256(1));
+    bytes32 private constant metis = bytes32(uint256(2));
+    AssetSourceFixture private constant hub = AssetSourceFixture(address(0x1030));
+    AssetSourceFixture private constant outbox = AssetSourceFixture(L2_OUTBOX);
+    AssetTargetFixture private constant l1 = AssetTargetFixture(address(0x1060));
+    AssetTargetFixture private constant l2 = AssetTargetFixture(L2_BRIDGE_DISPATCHER);
+    AssetMappingRegistry private l1Registry;
+    AssetMappingRegistry private l2Registry;
+    L1BridgeEscrow private escrow;
+    DevelopmentMETIS private metisToken;
+    DevelopmentERC20 private original;
+    BridgedERC20 private representation;
+    ERC20Mapping private mappingConfig;
+    bytes32 private asset;
+    address private constant refundRecipient = address(0x900);
+    uint256 private constant amount = 123456789;
+
+    function setUp() external {
+        metisToken = new DevelopmentMETIS(address(this), 4 * amount);
+        l1Registry = new AssetMappingRegistry(
+            address(this), ethereum, metis, true, address(metisToken), address(hub), address(l1)
+        );
+        l2Registry = new AssetMappingRegistry(
+            address(this), ethereum, metis, false, address(metisToken), address(outbox), address(l2)
+        );
+        escrow = new L1BridgeEscrow(address(hub), address(l1), address(metisToken));
+        original = new DevelopmentERC20("Test", "TT", address(this));
+        representation = new BridgedERC20(address(original), "Test", "TT", 6);
+        ERC20Adapter a1 = new ERC20Adapter(l1Registry);
+        ERC20Adapter a2 = new ERC20Adapter(l2Registry);
+        asset = keccak256(abi.encode(keccak256("METIS_ASSET_ID_V1"), ethereum, uint8(1), address(original)));
+        mappingConfig = ERC20Mapping(
+            ethereum,
+            metis,
+            asset,
+            1,
+            1,
+            1,
+            address(original),
+            address(representation),
+            address(a1),
+            address(a2),
+            address(original).codehash,
+            address(representation).codehash,
+            address(a1).codehash,
+            address(a2).codehash,
+            6,
+            3,
+            50000,
+            address(escrow)
+        );
+        B.SourceDomain memory e2m = B.SourceDomain(
+            block.chainid, ethereum, block.chainid, metis, bytes32(uint256(3)), 1, 1, B.Direction.EthereumToMetis
+        );
+        B.SourceDomain memory m2e = B.SourceDomain(
+            block.chainid, metis, block.chainid, ethereum, bytes32(uint256(4)), 1, 1, B.Direction.MetisToEthereum
+        );
+        deployCodeTo("AssetSourceFixture", abi.encode(e2m, l1Registry, escrow), address(hub));
+        deployCodeTo("AssetSourceFixture", abi.encode(m2e, l2Registry, escrow), address(outbox));
+        deployCodeTo("AssetTargetFixture", abi.encode(e2m, l2Registry, escrow), address(l2));
+        deployCodeTo("AssetTargetFixture", abi.encode(m2e, l1Registry, escrow), address(l1));
+        l1Registry.register(mappingConfig);
+        l2Registry.register(mappingConfig);
+        l1.prepare(asset, 1);
+        l2.prepare(asset, 1);
+        hub.enable(asset, 1, l2Registry.route(asset, 1).commitment);
+        outbox.enable(asset, 1, l1Registry.route(asset, 1).commitment);
+    }
+
+    function _send(AssetSourceFixture source) private returns (bytes memory raw, bytes32 id) {
+        (bytes32 domain,, B.SourceFee memory fee) = source.quoteAssetFee(asset, 1);
+        B.AssetTransfer memory transfer =
+            B.AssetTransfer(asset, 1, source.direction(), amount, address(this), refundRecipient);
+        raw = abi.encode(B.Envelope(domain, 0, address(this), B.MessageType.AssetTransfer, fee, abi.encode(transfer)));
+        bool native = source == hub ? mappingConfig.assetType == 2 : mappingConfig.assetType == 3;
+        id = source.sendAsset{value: fee.amountWei + (native ? amount : 0)}(
+            asset, 1, amount, address(this), refundRecipient, domain, fee.feeVersion
+        );
+    }
+
+    function _registerNative(bool eth) private {
+        (bool deployed,) = address(0x4e59b44847b379578588920cA78FbF26c0B4956C)
+            .call(abi.encodePacked(keccak256("Metis.NativeTransfer.v1"), type(NativeTransfer).creationCode));
+        assertTrue(deployed);
+        mappingConfig.assetType = eth ? 2 : 3;
+        mappingConfig.representationKind = eth ? 3 : 4;
+        mappingConfig.decimals = 18;
+        mappingConfig.l1Token = eth ? address(0) : address(metisToken);
+        mappingConfig.l1TokenCode = eth ? bytes32(0) : address(metisToken).codehash;
+        mappingConfig.l2Token = eth ? L2_ETH : L2_NATIVE_RESERVE;
+        if (eth) {
+            deployCodeTo("L2BridgeETH", L2_ETH);
+        } else {
+            deployCodeTo("L2NativeReserve", L2_NATIVE_RESERVE);
+            vm.deal(L2_NATIVE_RESERVE, 4 * amount);
+            metisToken.transfer(address(escrow), amount);
+        }
+        mappingConfig.l2TokenCode = mappingConfig.l2Token.codehash;
+        asset = keccak256(
+            abi.encode(keccak256("METIS_ASSET_ID_V1"), ethereum, mappingConfig.assetType, mappingConfig.l1Token)
+        );
+        mappingConfig.assetId = asset;
+        l1Registry.register(mappingConfig);
+        l2Registry.register(mappingConfig);
+        l1.prepare(asset, 1);
+        l2.prepare(asset, 1);
+        hub.enable(asset, 1, l2Registry.route(asset, 1).commitment);
+        outbox.enable(asset, 1, l1Registry.route(asset, 1).commitment);
+    }
+
+    function testETHNativeValueAndHistoricalBurnRelease() external {
+        _registerNative(true);
+        bytes32 domain = hub.sourceDomain();
+        vm.expectRevert(GenericOutbox.InvalidSend.selector);
+        hub.sendAsset{value: amount}(asset, 1, amount, address(this), refundRecipient, domain, 1);
+        vm.expectRevert(AssetMappingRegistry.InvalidMapping.selector);
+        hub.sendAsset{value: amount + 13}(asset, 1, amount, address(this), nativeTransferAddress(), domain, 1);
+        (bytes memory raw,) = _send(hub);
+        assertEq(address(escrow).balance, amount);
+        _deliver(hub, l2, raw);
+        L2BridgeETH(L2_ETH).approve(address(outbox), amount);
+        (raw,) = _send(outbox);
+        assertEq(L2BridgeETH(L2_ETH).totalSupply(), 0);
+        uint256 before = address(this).balance;
+        _deliver(outbox, l1, raw);
+        _deliver(outbox, l1, raw);
+        assertEq(address(this).balance, before + amount);
+        assertEq(address(escrow).balance, 0);
+    }
+
+    /// @dev Check the historical Outbox tree opening with the shared proof verifier.
+    function verifyTree(bytes32 root, GenericDelivery.RootIdentity calldata r, OutboxStorage.Proof calldata p)
+        external
+        pure
+    {
+        OutboxStorage.verify(root, r, p);
+    }
+
+    function testClosedInstanceOpensSealedAndPartialEpochs() external {
+        original.approve(address(escrow), 4 * amount);
+        bytes32 domain = hub.sourceDomain();
+        bytes32 instance = hub.outboxInstance();
+        for (uint256 i; i < 4; ++i) {
+            hub.sendAsset{value: 13}(asset, 1, amount, address(this), refundRecipient, domain, 1);
+        }
+        vm.roll(100);
+        (bytes32 frozen, uint64 count,,) = hub.checkpointFor(domain);
+        bytes32 sealedEpoch = hub.sealedRoot(domain, 0);
+        assertEq(count, 4);
+        bytes32 base = keccak256(abi.encode(keccak256("METIS_OUTBOX_TREE_V1"), domain));
+        uint256 packed = uint256(vm.load(address(hub), base));
+        assertEq(packed, (uint256(4) << 64) | 3);
+        for (uint64 epoch; epoch < 2; ++epoch) {
+            bytes32 slot =
+                epoch == 0 ? keccak256(abi.encode(uint64(0), uint256(base) + 35)) : bytes32(uint256(base) + 2);
+            bytes32 treeRoot = vm.load(address(hub), slot);
+            assertEq(treeRoot, epoch == 0 ? sealedEpoch : frozen);
+            (bytes32 storageRoot, EntitlementProof memory opens) =
+                _twoLeaves(keccak256(abi.encode(base)), packed, keccak256(abi.encode(slot)), uint256(treeRoot));
+            OutboxStorage.Proof memory proof = OutboxStorage.Proof(opens.terminal, opens.entitlement);
+            GenericDelivery.RootIdentity memory r = GenericDelivery.RootIdentity(
+                domain, instance, 1, 3, epoch, epoch * 3, epoch == 0 ? 3 : 1, epoch == 0 ? 3 : 4, treeRoot
+            );
+            this.verifyTree(storageRoot, r, proof);
+            r.sourceDomain = hub.sourceDomain();
+            vm.expectRevert(StateProof.InvalidProof.selector);
+            this.verifyTree(storageRoot, r, proof);
+        }
+    }
+
+    function testMETISNativeLockRefundUsesOriginalLock() external {
+        _registerNative(false);
+        bytes32 domain = outbox.sourceDomain();
+        vm.expectRevert(GenericOutbox.InvalidSend.selector);
+        outbox.sendAsset{value: 13}(asset, 1, amount, address(this), refundRecipient, domain, 1);
+        (bytes memory raw, bytes32 id) = _send(outbox);
+        assertEq(L2_NATIVE_RESERVE.balance, 5 * amount);
+        bytes32 commitment = l2Registry.route(asset, 1).commitment;
+        assertEq(
+            outbox.sourceAssetCommitment(id),
+            keccak256(
+                abi.encode(
+                    keccak256("METIS_SOURCE_ASSET_V1"),
+                    id,
+                    domain,
+                    uint64(0),
+                    asset,
+                    uint32(1),
+                    commitment,
+                    AssetOperation.Lock,
+                    amount,
+                    refundRecipient
+                )
+            )
+        );
+        bytes32 originalInstance = outbox.outboxInstance();
+        vm.roll(100);
+        assertNotEq(outbox.sourceDomain(), domain);
+        // The active instance redeems the same mapping version against the original custody.
+        (bytes memory newRaw, bytes32 newID) = _send(outbox);
+        assertNotEq(newID, id);
+        _deliver(outbox, l1, newRaw);
+        assertEq(metisToken.balanceOf(address(this)), 4 * amount);
+        outbox.close(asset, 1, 1);
+        bytes32 closure = vm.load(address(outbox), closureSlot(domain, asset, 1));
+        l1.retire(
+            RetirementBoundary(domain, originalInstance, asset, 1, commitment, B.Direction.MetisToEthereum, 1), closure
+        );
+        _deliver(outbox, l1, raw);
+        assertEq(metisToken.balanceOf(address(escrow)), 0);
+        RefundEntitlement memory entitlement =
+            RefundEntitlement(domain, id, asset, 1, amount, refundRecipient, outbox.sourceAssetCommitment(id), closure);
+        (bytes32 root, EntitlementProof memory proof) = _opening(l1, id);
+        l2.refund(raw, entitlement, root, proof);
+        assertEq(L2_NATIVE_RESERVE.balance, 5 * amount);
+        assertEq(refundRecipient.balance, amount);
+        assertTrue(l2.refundPaid(id));
+    }
+
+    function testPrincipalRoundTripAndRealSpenders() external {
+        uint256 starting = original.balanceOf(address(this));
+        original.approve(address(hub), amount);
+        bytes32 hubDomain = hub.sourceDomain();
+        vm.expectRevert();
+        hub.sendAsset{value: 13}(asset, 1, amount, address(this), refundRecipient, hubDomain, 1);
+        (, uint64 count) = hub.checkpoint();
+        assertEq(count, 0);
+        original.approve(address(escrow), amount);
+        (bytes memory deposit, bytes32 id) = _send(hub);
+        assertEq(original.balanceOf(address(escrow)), amount);
+        assertEq(escrow.lockedPrincipal(address(original)), amount);
+        _deliver(hub, l2, deposit);
+        _deliver(hub, l2, deposit);
+        assertEq(l2.earned(), 13);
+        assertEq(uint256(l2.outcomes(id)), uint256(Outcome.Succeeded));
+        assertEq(representation.balanceOf(address(this)), amount);
+        assertEq(representation.totalSupply(), amount);
+        representation.approve(mappingConfig.l2Adapter, amount);
+        bytes32 sourceDomain = outbox.sourceDomain();
+        vm.expectRevert();
+        outbox.sendAsset{value: 13}(asset, 1, amount, address(this), refundRecipient, sourceDomain, 1);
+        representation.approve(address(outbox), amount);
+        (bytes memory withdrawal,) = _send(outbox);
+        assertEq(representation.allowance(address(this), address(outbox)), 0);
+        assertEq(representation.totalSupply(), 0);
+        _deliver(outbox, l1, withdrawal);
+        _deliver(outbox, l1, withdrawal);
+        assertEq(original.balanceOf(address(this)), starting);
+        assertEq(escrow.lockedPrincipal(address(original)), 0);
+        assertEq(original.balanceOf(address(escrow)), 0);
+    }
+
+    function testRetiredDepositRefundAndReplay() external {
+        original.approve(address(escrow), amount);
+        (bytes memory raw, bytes32 id) = _send(hub);
+        bytes32 domain = hub.sourceDomain();
+        bytes32 commitment = l1Registry.route(asset, 1).commitment;
+        hub.close(asset, 1, 0);
+        vm.expectRevert(GenericOutbox.InvalidSend.selector);
+        hub.sendAsset{value: 13}(asset, 1, 1, address(this), refundRecipient, domain, 1);
+        RetirementBoundary memory b =
+            RetirementBoundary(domain, hub.outboxInstance(), asset, 1, commitment, B.Direction.EthereumToMetis, 1);
+        bytes32 closure = vm.load(address(hub), closureSlot(domain, asset, 1));
+        assertEq(closure, boundaryID(b));
+        l2.pause();
+        vm.warp(block.timestamp + 30 days);
+        _deliver(hub, l2, raw);
+        assertEq(uint256(l2.outcomes(id)), uint256(Outcome.None));
+        assertEq(vm.load(address(l2), entitlementSlot(id)), bytes32(0));
+        assertEq(l2.earned(), 0);
+        RefundEntitlement memory entitlement =
+            RefundEntitlement(domain, id, asset, 1, amount, refundRecipient, hub.sourceAssetCommitment(id), closure);
+        EntitlementProof memory absent = EntitlementProof(new bytes[](0), new bytes[](0));
+        vm.expectRevert(GenericOutbox.InvalidSend.selector);
+        l1.refund(raw, entitlement, keccak256(hex"80"), absent);
+        assertFalse(l1.refundPaid(id));
+        assertEq(original.balanceOf(refundRecipient), 0);
+        b.closeSourceNonce = 2;
+        vm.expectRevert(GenericDelivery.InvalidDelivery.selector);
+        l2.retire(b, closure);
+        b.closeSourceNonce = 1;
+        l2.retire(b, closure);
+        _deliver(hub, l2, raw);
+        _deliver(hub, l2, raw);
+        assertEq(l2.earned(), 13);
+        assertEq(representation.totalSupply(), 0);
+        assertEq(uint256(l2.outcomes(id)), uint256(Outcome.FailedFinal));
+        assertEq(vm.load(address(l2), entitlementSlot(id)), refundCommitment(entitlement));
+        (bytes32 root, EntitlementProof memory proof) = _opening(l2, id);
+        entitlement.refundRecipient = address(this);
+        vm.expectRevert(GenericOutbox.InvalidSend.selector);
+        l1.refund(raw, entitlement, root, proof);
+        entitlement.refundRecipient = refundRecipient;
+        l1.pause();
+        deal(address(original), address(escrow), 0);
+        vm.expectRevert();
+        l1.refund(raw, entitlement, root, proof);
+        assertFalse(l1.refundPaid(id));
+        assertEq(escrow.lockedPrincipal(address(original)), amount);
+        deal(address(original), address(escrow), amount);
+        l1.refund(raw, entitlement, root, proof);
+        assertTrue(l1.refundPaid(id));
+        assertEq(original.balanceOf(refundRecipient), amount);
+        assertEq(original.balanceOf(address(escrow)), 0);
+        vm.expectRevert(GenericDelivery.InvalidDelivery.selector);
+        l1.refund(raw, entitlement, root, proof);
+        assertEq(original.balanceOf(refundRecipient), amount);
+    }
+
+    function testRetiredWithdrawalRestoresOnlyOriginalBurn() external {
+        original.approve(address(escrow), amount);
+        (bytes memory deposit,) = _send(hub);
+        _deliver(hub, l2, deposit);
+        representation.approve(address(outbox), amount);
+        (bytes memory raw, bytes32 id) = _send(outbox);
+        _enableSuccessor();
+        outbox.close(asset, 1, 2);
+        bytes32 domain = outbox.sourceDomain();
+        bytes32 closure = vm.load(address(outbox), closureSlot(domain, asset, 1));
+        l1.retire(
+            RetirementBoundary(
+                domain,
+                outbox.outboxInstance(),
+                asset,
+                1,
+                l2Registry.route(asset, 1).commitment,
+                B.Direction.MetisToEthereum,
+                1
+            ),
+            closure
+        );
+        _deliver(outbox, l1, raw);
+        assertEq(uint256(l1.outcomes(id)), uint256(Outcome.FailedFinal));
+        assertEq(original.balanceOf(address(escrow)), amount);
+        RefundEntitlement memory entitlement =
+            RefundEntitlement(domain, id, asset, 1, amount, refundRecipient, outbox.sourceAssetCommitment(id), closure);
+        (bytes32 root, EntitlementProof memory proof) = _opening(l1, id);
+        (bytes32 wrongRoot, EntitlementProof memory wrong) = _twoLeaves(
+            keccak256(abi.encode(outcomeSlot(id))),
+            uint256(Outcome.Succeeded),
+            keccak256(abi.encode(entitlementSlot(id))),
+            uint256(refundCommitment(entitlement))
+        );
+        vm.expectRevert(GenericOutbox.InvalidSend.selector);
+        l2.refund(raw, entitlement, wrongRoot, wrong);
+        assertFalse(l2.refundPaid(id));
+        l2.refund(raw, entitlement, root, proof);
+        assertEq(representation.balanceOf(refundRecipient), amount);
+        assertEq(representation.totalSupply(), amount);
+        assertEq(original.balanceOf(address(escrow)), amount);
+        vm.expectRevert(GenericDelivery.InvalidDelivery.selector);
+        l2.refund(raw, entitlement, root, proof);
+    }
+
+    function _enableSuccessor() private {
+        mappingConfig.version = 2;
+        l2Registry.register(mappingConfig);
+        l1Registry.register(mappingConfig);
+        l1.prepare(asset, 2);
+        outbox.enable(asset, 2, l1Registry.route(asset, 2).commitment);
+    }
+
+    function testEscrowRejectsInexactTokenReceipts() external {
+        TransferFeeFixture feeToken = new TransferFeeFixture();
+        feeToken.approve(address(escrow), 10);
+        AssetDisposition memory ctx = AssetDisposition(
+            bytes32(uint256(7)),
+            hub.sourceDomain(),
+            0,
+            l1Registry.route(asset, 1).commitment,
+            AssetOperation.Lock,
+            address(feeToken),
+            address(this),
+            10,
+            address(this),
+            refundRecipient
+        );
+        vm.mockCall(
+            address(hub), abi.encodeWithSignature("activeAssetDisposition()"), abi.encode(keccak256(abi.encode(ctx)))
+        );
+        vm.prank(address(hub));
+        vm.expectRevert(InvalidAssetDisposition.selector);
+        escrow.lockERC20(ctx);
+        assertEq(feeToken.balanceOf(address(this)), 100);
+        assertEq(feeToken.balanceOf(address(escrow)), 0);
+        assertEq(feeToken.allowance(address(this), address(escrow)), 10);
+        assertEq(escrow.lockedPrincipal(address(feeToken)), 0);
+    }
+
+    function testMappingBindsActualCustody() external {
+        mappingConfig.version = 2;
+        mappingConfig.l1Escrow = address(1);
+        vm.expectRevert(AssetMappingRegistry.InvalidMapping.selector);
+        l1Registry.register(mappingConfig);
+    }
+
+    function testTwoChainsMustMatchEntireDescriptor() external {
+        mappingConfig.version = 2;
+        l1Registry.register(mappingConfig);
+        mappingConfig.serviceGasUnits++;
+        l2Registry.register(mappingConfig);
+        l2.prepare(asset, 2);
+        bytes32 remote = l2Registry.route(asset, 2).commitment;
+        assertTrue(remote != l1Registry.route(asset, 2).commitment);
+        vm.expectRevert(GenericOutbox.InvalidSend.selector);
+        hub.enable(asset, 2, remote);
+    }
+
+    function testCloseRedemptionRequiresEquivalentOpenPath() external {
+        bytes32 domain = outbox.sourceDomain();
+        vm.expectRevert(AssetMappingRegistry.InvalidMapping.selector);
+        outbox.close(asset, 1, 2);
+        mappingConfig.version = 2;
+        l2Registry.register(mappingConfig);
+        l1Registry.register(mappingConfig);
+        vm.expectRevert(GenericOutbox.InvalidSend.selector);
+        outbox.close(asset, 1, 2);
+        l1.prepare(asset, 2);
+        outbox.enable(asset, 2, l1Registry.route(asset, 2).commitment);
+        outbox.close(asset, 1, 2);
+        assertTrue(vm.load(address(outbox), closureSlot(domain, asset, 1)) != bytes32(0));
+        vm.expectRevert(GenericOutbox.InvalidSend.selector);
+        outbox.close(asset, 2, 1);
+    }
+
+    function testRetirementPreservesDeliveredOutcome() external {
+        original.approve(address(escrow), amount);
+        (bytes memory raw, bytes32 id) = _send(hub);
+        _deliver(hub, l2, raw);
+        hub.close(asset, 1, 0);
+        bytes32 domain = hub.sourceDomain();
+        RetirementBoundary memory b = RetirementBoundary(
+            domain,
+            hub.outboxInstance(),
+            asset,
+            1,
+            l1Registry.route(asset, 1).commitment,
+            B.Direction.EthereumToMetis,
+            1
+        );
+        l2.retire(b, vm.load(address(hub), closureSlot(domain, asset, 1)));
+        _deliver(hub, l2, raw);
+        assertEq(uint256(l2.outcomes(id)), uint256(Outcome.Succeeded));
+        assertEq(vm.load(address(l2), entitlementSlot(id)), bytes32(0));
+        assertEq(representation.totalSupply(), amount);
+    }
+}

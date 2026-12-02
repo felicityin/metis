@@ -1,0 +1,233 @@
+package indexer
+
+import (
+	"bytes"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"math"
+	"math/big"
+	"os"
+	"strings"
+	"testing"
+
+	"github.com/cockroachdb/pebble/v2"
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/hexutil"
+	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/crypto"
+	gethrpc "github.com/ethereum/go-ethereum/rpc"
+	"github.com/ethereum/go-ethereum/trie"
+
+	"github.com/metisl2/metis/executor/imt"
+	"github.com/metisl2/metis/protocol"
+	"github.com/metisl2/metis/protocol/bridge"
+	metisrpc "github.com/metisl2/metis/rpc"
+)
+
+type receiptCase struct {
+	domain         bridge.SourceDomain
+	id, root, leaf common.Hash
+	outbox         common.Address
+	base           position
+	block          func(common.Hash) *metisrpc.OutboxBlock
+}
+
+func indexCase(t *testing.T) receiptCase {
+	t.Helper()
+	b, err := os.ReadFile("../../spec/testvectors/bridge/generic.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cases []struct{ Canonical hexutil.Bytes }
+	if err = json.Unmarshal(b, &cases); err != nil {
+		t.Fatal(err)
+	}
+	hash := func(n int64) common.Hash { return common.BigToHash(big.NewInt(n)) }
+	domain := bridge.SourceDomain{SourceChainId: big.NewInt(1), TargetChainId: big.NewInt(3), SourceNetworkInstanceId: hash(2), TargetNetworkInstanceId: hash(4), OutboxInstanceId: hash(5), MessageVersion: 1, CommitmentVersion: 1, Direction: bridge.MetisToEthereum}
+	id, err := domain.Hash()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Reuse the cross-language M→E envelope, now at the first nonce.
+	raw := cases[1].Canonical
+	clear(raw[64:96])
+	_, _, commit, err := bridge.DecodeGeneric(domain, raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := eventData.Pack([]byte(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	outbox := common.HexToAddress("0x01")
+	receipt := &types.Receipt{Status: types.ReceiptStatusSuccessful, Logs: []*types.Log{{Address: outbox, Topics: []common.Hash{eventID, commit.MessageID, id, {}}, Data: data}}}
+	rawReceipt, err := receipt.MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, empty := commit.Leaf, common.Hash{}
+	for range imt.Depth {
+		root = crypto.Keccak256Hash(root[:], empty[:])
+		empty = crypto.Keccak256Hash(empty[:], empty[:])
+	}
+	var base position
+	base.Head = protocol.Head{ExecutionHash: hash(42)}
+	tx := types.NewTx(&types.LegacyTx{Gas: 21000})
+	txBytes, err := tx.MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	getBlock := func(checkpointRoot common.Hash) *metisrpc.OutboxBlock {
+		req := make([]byte, 97)
+		req[0] = protocol.OutboxRequestType
+		copy(req[1:], id[:])
+		copy(req[33:], checkpointRoot[:])
+		binary.BigEndian.PutUint64(req[89:], 1)
+		requests := [][]byte{req}
+		requestsHash := types.CalcRequestsHash(requests)
+		header := &types.Header{Number: big.NewInt(1), ParentHash: base.Head.ExecutionHash, TxHash: types.DeriveSha(types.Transactions{tx}, trie.NewStackTrie(nil)), ReceiptHash: types.DeriveSha(types.Receipts{receipt}, trie.NewStackTrie(nil)), RequestsHash: &requestsHash}
+		return &metisrpc.OutboxBlock{Head: protocol.Head{H: 1, E: 1, ExecutionHash: header.Hash()}, Parent: base.Head, Header: header, Receipts: []hexutil.Bytes{rawReceipt}, Transactions: []hexutil.Bytes{txBytes}, Requests: requests}
+	}
+	return receiptCase{domain, id, root, commit.Leaf, outbox, base, getBlock}
+}
+
+func TestAtomicReceiptIndex(t *testing.T) {
+	f := indexCase(t)
+	domain, id, root, outbox, base, getBlock := f.domain, f.id, f.root, f.outbox, f.base, f.block
+	dir := t.TempDir()
+	x, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = x.save(base); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, reason string
+		block        func() *metisrpc.OutboxBlock
+	}{
+		{"wrong root", "checkpoint root/count mismatch", func() *metisrpc.OutboxBlock { return getBlock(common.HexToHash("0x63")) }},
+		{"missing receipt", "receipt trie root mismatch", func() *metisrpc.OutboxBlock { b := getBlock(root); b.Receipts = nil; return b }},
+		{"missing transaction", "transaction trie mismatch", func() *metisrpc.OutboxBlock { b := getBlock(root); b.Transactions = nil; return b }},
+		{"wrong request", "execution request opening mismatch", func() *metisrpc.OutboxBlock { b := getBlock(root); b.Requests = nil; return b }},
+		{"skipped height", "noncontiguous common head", func() *metisrpc.OutboxBlock { b := getBlock(root); b.Head.H++; return b }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := x.apply(base, tc.block(), domain, 3, outbox, common.Address{}); err == nil || !strings.Contains(err.Error(), tc.reason) {
+				t.Fatal(err)
+			}
+			p, err := x.cursor()
+			if err != nil || p != base {
+				t.Fatal("failure advanced index", err)
+			}
+			if _, err = x.Envelope(id, 0); !errors.Is(err, pebble.ErrNotFound) {
+				t.Fatal("failure persisted envelope", err)
+			}
+		})
+	}
+	block := getBlock(root)
+	if err = x.apply(base, block, domain, 3, outbox, common.Address{}); err != nil {
+		t.Fatal(err)
+	}
+	if err = x.Close(); err != nil {
+		t.Fatal(err)
+	}
+	x, err = Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = x.Close() }()
+	p, err := x.cursor()
+	if err != nil || p.Head != block.Head || p.Root.Root != root {
+		t.Fatal(p, err)
+	}
+	nodes, err := x.Tile(id, 0, 1, 0, 0)
+	if err != nil || !bytes.Equal(nodes, f.leaf[:]) {
+		t.Fatal(nodes, err)
+	}
+	old, err := x.At(1)
+	if err != nil || old != p.Snapshot {
+		t.Fatal(old, err)
+	}
+	for _, height := range []uint64{1, 2, math.MaxUint64} {
+		r, at, err := x.EpochAt(id, 0, height)
+		if err != nil || r != p.Root || at != 1 {
+			t.Fatal("indexed append height", height, r, at, err)
+		}
+	}
+	if _, _, err = x.EpochAt(id, 0, 0); !errors.Is(err, pebble.ErrNotFound) {
+		t.Fatal("opened unpublished future epoch", err)
+	}
+	cl := &metisrpc.OutboxBlock{Head: p.Head, Parent: p.Head}
+	cl.Head.H++
+	if err = x.apply(p, cl, domain, 3, outbox, common.Address{}); err != nil {
+		t.Fatal(err)
+	}
+	next, err := x.At(2)
+	if err != nil || next.Checkpoint != p.Checkpoint || next.Root != old.Root {
+		t.Fatal(next, err)
+	}
+}
+
+// RPC may return a header with a truncated receipt list after pruning.
+type receiptRPC struct{ block *metisrpc.OutboxBlock }
+
+func (r receiptRPC) GetCommonHead(hexutil.Uint64) protocol.Head          { return r.block.Head }
+func (r receiptRPC) GetOutboxBlock(hexutil.Uint64) *metisrpc.OutboxBlock { return r.block }
+
+func TestIncompletePrimaryReceiptRecoveredFromArchive(t *testing.T) {
+	f := indexCase(t)
+	complete := f.block(f.root)
+	complete.Header.Difficulty = new(big.Int)
+	complete.Head.ExecutionHash = complete.Header.Hash()
+	serve := func(b *metisrpc.OutboxBlock) *gethrpc.Client {
+		server := gethrpc.NewServer()
+		if err := server.RegisterName("metis", receiptRPC{b}); err != nil {
+			t.Fatal(err)
+		}
+		client := gethrpc.DialInProc(server)
+		t.Cleanup(server.Stop)
+		t.Cleanup(client.Close)
+		return client
+	}
+	for _, tc := range []struct {
+		name     string
+		truncate func(*metisrpc.OutboxBlock)
+	}{
+		{"receipts", func(b *metisrpc.OutboxBlock) { b.Receipts = nil }},
+		{"parent", func(b *metisrpc.OutboxBlock) { b.Parent = protocol.Head{} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			partial := *complete
+			tc.truncate(&partial)
+			x, err := Open(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = x.Close() }()
+			if err = x.save(f.base); err != nil {
+				t.Fatal(err)
+			}
+			s := commonSource{primary: serve(&partial), tip: complete.Head}
+			install := func() error {
+				return s.install(t.Context(), 1, func(b *metisrpc.OutboxBlock) error {
+					return x.apply(f.base, b, f.domain, 3, f.outbox, common.Address{})
+				})
+			}
+			if err = install(); !errors.Is(err, errIncompleteBlock) {
+				t.Fatal(err)
+			}
+			if p, e := x.cursor(); e != nil || p != f.base {
+				t.Fatal("truncated response advanced cursor", e)
+			}
+			s.archive = serve(complete)
+			if err = install(); err != nil {
+				t.Fatal(err)
+			}
+			if p, e := x.cursor(); e != nil || p.Head != complete.Head || p.Root.Root != f.root {
+				t.Fatal("archive did not restore the authenticated root", e)
+			}
+		})
+	}
+}

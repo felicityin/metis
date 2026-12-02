@@ -1,0 +1,33 @@
+{
+  "profile": "fresh-genesis development",
+  "schemaVersionU16": 1,
+  "valueTypeID": "namespaceU16",
+  "keyEncoding": "concatenate identity fields in declaration order using their fixed-width SSZ serialization; a singleton has zero identity bytes",
+  "commitments": "domains, path order, Empty and SMT proof encoding follow rewards.json; value roots use standard SSZ hash_tree_root",
+  "types": {
+    "Origin": ["number:u64","timestamp:u64","blockHash:bytes32","stateRoot:bytes32","ethereumNetworkIdentity:bytes32","authenticationVersion:bytes32"]
+  },
+  "namespaces": [
+    {"id":1,"name":"ValidatorBidClaimable","identity":["beneficiary:bytes20"],"value":["totalGwei:u256","reservedGwei:u256"]},
+    {"id":2,"name":"SequencerRewardClaimable","identity":["index:u64","beneficiary:bytes20"],"value":["totalGwei:u256","reservedGwei:u256"]},
+    {"id":3,"name":"Validator","identity":[],"value":["key:bytes33","beneficiary:bytes20"]},
+    {"id":4,"name":"SequencerIdentity","identity":["index:u64"],"value":["key:bytes33","owner:bytes20","beneficiary:bytes20","permission:bool","creationHeight:u64"]},
+    {"id":5,"name":"SequencerBond","identity":["index:u64"],"value":["activeGwei:u64","pendingGwei:u64","everQualified:bool"]},
+    {"id":6,"name":"Auction","identity":[],"value":["minBondGwei:u64","maxBidGwei:u64"]},
+    {"id":7,"name":"Custody","identity":[],"value":["bondGwei:u64","rewardPoolGwei:u64","pendingPenaltyGwei:u64","unpaidPrincipalGwei:u64"]},
+    {"id":8,"name":"PaymentQueueMeta","identity":[],"value":["head:u64","tail:u64","nextWithdrawalIndex:u64"]},
+    {"id":9,"name":"L1Anchor","identity":[],"value":["origin:Origin","beaconRoot:bytes32","beaconSlot:u64","baseFee:bytes32","blobFee:bytes32","forkVersion:bytes4"]},
+    {"id":10,"name":"LastSequencerIndex","identity":[],"value":["lastIndex:u64"]},
+    {"id":11,"name":"Discipline","identity":["index:u64"],"value":["jailUntil:u64","slashRestricted:bool","exiting:bool","exited:bool"]},
+    {"id":12,"name":"Nomination","identity":["index:u64"],"value":["nominee:bytes20","requestSequence:u64"]},
+    {"id":13,"name":"MaturityHeapSize","identity":[],"value":["size:u64"]},
+    {"id":14,"name":"HubConsumption","identity":[],"value":["consumedSequence:u64"]},
+    {"id":15,"name":"Economics","identity":[],"value":["slashGwei:u64","fixedRewardGwei:u64","jailSeconds:u64","withdrawalDelaySeconds:u64"]},
+    {"id":16,"name":"DAParameters","identity":[],"value":["blobWeight:u64","executionWeight:u64","rate:u64","minimum:u64","maximum:u64"]},
+    {"id":17,"name":"InitialSupply","identity":[],"value":["supplyGwei:u64"]},
+    {"id":18,"name":"RequestRecord","identity":["sequence:u64"],"value":["id:bytes32","sequence:u64","entity:u64","amount:u64","matureAt:u64","enqueueE:u64","acceptedHeight:u64","acceptedTime:u64","queuePosition:u64","kind:u8","status:u8","applicant:bytes20","recipient:bytes20"]},
+    {"id":19,"name":"PaymentQueueItem","identity":["position:u64"],"value":"u64"},
+    {"id":20,"name":"MaturityHeapNode","identity":["position:u64"],"value":["matureAt:u64","requestSequence:u64"]},
+    {"id":21,"name":"L2OutboxCheckpoint","identity":[],"value":["sourceDomain:bytes32","root:bytes32","globalCount:u64"],"absentUntil":"first enabled Outbox checkpoint"}
+  ]
+}

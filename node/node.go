@@ -1,0 +1,744 @@
+package node
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"maps"
+	"os"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+
+	"github.com/ethereum/go-ethereum/common"
+	gethconsensus "github.com/ethereum/go-ethereum/consensus"
+	"github.com/ethereum/go-ethereum/core/filtermaps"
+	"github.com/ethereum/go-ethereum/core/rawdb"
+	elstate "github.com/ethereum/go-ethereum/core/state"
+	"github.com/ethereum/go-ethereum/core/stateless"
+	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/ethdb"
+	"github.com/ethereum/go-ethereum/ethdb/pebble"
+	"github.com/ethereum/go-ethereum/params"
+	"github.com/ethereum/go-ethereum/rlp"
+	"github.com/ethereum/go-ethereum/triedb"
+
+	"github.com/metisl2/metis/chainview"
+	"github.com/metisl2/metis/consensus"
+	"github.com/metisl2/metis/execution"
+	"github.com/metisl2/metis/genesis"
+	"github.com/metisl2/metis/l1source"
+	"github.com/metisl2/metis/protocol"
+	"github.com/metisl2/metis/state"
+	"github.com/metisl2/metis/storage"
+)
+
+// installedState binds a CommonHead to its immutable native state. The working
+// node replaces the native handle at each transition.
+type installedState struct {
+	head   protocol.Head
+	native *state.BidState
+}
+
+type installedBackend struct {
+	image       *genesis.Image
+	profile     genesis.ConsensusProfile
+	config      *params.ChainConfig
+	cl          *pebble.Database
+	el          ethdb.Database
+	trie        *triedb.Database
+	stateDB     ethdb.Database
+	code        *elstate.CodeDB
+	db          elstate.Database
+	base        *installedBase
+	historyBase *installedBase
+	stateDir    string
+	outbox      protocol.OutboxSchedule
+	settlement  settlementBackend
+}
+
+// History binds one published state to the node's history backend.
+type History struct {
+	installedState
+	*installedBackend
+	logIndex *filtermaps.FilterMaps
+}
+
+// The live node reuses the same readers against its private working state.
+type installedView = History
+
+type nodeRuntime struct {
+	coordinator sync.Mutex
+	published   atomic.Pointer[History]
+	logIndex    atomic.Pointer[filtermaps.FilterMaps]
+	logDisabled atomic.Bool
+}
+
+// Node's working state is driven serially by its in-process coordinator.
+type Node struct {
+	installedView
+	runtime *nodeRuntime
+	source  sourceState
+	frozen  execution.NormalContext
+	// OnPublicAuction receives immutable public material after signing.
+	OnPublicAuction func(protocol.PublicAuction)
+	verified        map[common.Hash]l1source.Anchor
+	observed        *protocol.SignedHeader
+	halted          bool
+	afterSync       func(string)
+}
+
+// Coordinator serializes live node writes, including settlement conflict handling.
+func (n *Node) Coordinator() *sync.Mutex { return &n.runtime.coordinator }
+
+// History loads the latest published view without taking the coordinator.
+func (n *Node) History() *History {
+	view := *n.runtime.published.Load()
+	if !n.runtime.logDisabled.Load() {
+		view.logIndex = n.runtime.logIndex.Load()
+	}
+	return &view
+}
+
+func (n *Node) publishInstalledView() {
+	if n.runtime != nil {
+		view := History{installedState: n.installedState, installedBackend: n.installedBackend}
+		previous := n.runtime.published.Swap(&view)
+		if index := n.runtime.logIndex.Load(); index != nil && !n.runtime.logDisabled.Load() &&
+			(previous == nil || previous.head.ExecutionHash != view.head.ExecutionHash) {
+			published := view.readView()
+			if target := published.LogIndexView(); target != nil {
+				index.SetTarget(target, published.LogIndexCutoff(), 0)
+			}
+		}
+	}
+}
+
+func (n *History) ExecutionHeight() uint64 { return n.head.E }
+
+func (n *History) ExecutionChain() execution.Chain {
+	return execution.NewChain(n, storage.NewExecution(n.el, n.cl), n.openExecutionStateContext, n.image.Execution.Number)
+}
+
+func (n *History) openExecutionState(root common.Hash) (*elstate.StateDB, error) {
+	return n.openExecutionStateContext(context.Background(), root)
+}
+
+func (n *History) openExecutionStateContext(ctx context.Context, root common.Hash) (*elstate.StateDB, error) {
+	return execution.OpenState(ctx, root, n.db, n.code)
+}
+
+// Halted reports a durable authenticated history conflict.
+func (n *Node) Halted() bool { return n.halted }
+
+func (n *History) Head() protocol.Head          { return n.head }
+func (n *History) Config() *params.ChainConfig  { return n.config }
+func (n *History) Engine() gethconsensus.Engine { return nil } // The authenticated candidate supplies the author.
+func (n *History) CurrentHeader() *types.Header {
+	return n.GetHeader(n.head.ExecutionHash, n.head.E)
+}
+func (n *History) GetHeader(hash common.Hash, e uint64) *types.Header {
+	if e < n.image.Execution.Number || e > n.head.E {
+		return nil
+	}
+	return rawdb.ReadHeader(n.el, hash, e)
+}
+func (n *History) GetHeaderByNumber(e uint64) *types.Header {
+	if e < n.image.Execution.Number || e > n.head.E {
+		return nil
+	}
+	return n.GetHeader(rawdb.ReadCanonicalHash(n.el, e), e)
+}
+func (n *History) GetHeaderByHash(hash common.Hash) *types.Header {
+	e, ok := rawdb.ReadHeaderNumber(n.el, hash)
+	if !ok {
+		return nil
+	}
+	return n.GetHeader(hash, e)
+}
+func (n *Node) Close() error {
+	if n.runtime != nil {
+		if index := n.runtime.logIndex.Swap(nil); index != nil {
+			index.Stop()
+		}
+	}
+	return errors.Join(storage.ClosePathState(n.stateDB, n.trie), n.el.Close(), n.cl.Close())
+}
+
+// OpenNode opens an installed Genesis, then rebuilds the native working tree up to the durable common head.
+func OpenNode(dir string, image *genesis.Image) (*Node, error) {
+	return openNode(dir, image, false)
+}
+
+func openNode(dir string, image *genesis.Image, readOnlyExecution bool) (*Node, error) {
+	if err := image.VerifyBase(dir); err != nil {
+		return nil, err
+	}
+	cl, err := pebble.New(filepath.Join(dir, "genesis", "cl"), 16, 16, "", false)
+	if err != nil {
+		return nil, err
+	}
+	ekv, err := pebble.New(filepath.Join(dir, "genesis", "el"), 16, 16, "", readOnlyExecution)
+	if err != nil {
+		_ = cl.Close()
+		return nil, err
+	}
+	el := rawdb.NewDatabase(ekv)
+	generation, err := readStateGeneration(cl)
+	if err != nil {
+		return nil, errors.Join(err, el.Close(), cl.Close())
+	}
+	stateDir := filepath.Join(dir, "genesis", generation.Directory)
+	if _, err := os.Stat(filepath.Join(stateDir, "kv")); err != nil { // #nosec G703 -- operator-selected data directory and validated generation basename.
+		return nil, errors.Join(fmt.Errorf("path state directory unavailable, initialize a new directory from authenticated history: %w", err), el.Close(), cl.Close())
+	}
+	stateDB, trieDB, err := storage.OpenPathState(stateDir, false)
+	if err != nil {
+		return nil, errors.Join(err, el.Close(), cl.Close())
+	}
+	n, err := loadNodeState(image, cl, el, dir, stateDB, trieDB, stateDir)
+	if err == nil {
+		n.discardInactiveStateDirectories()
+	}
+	return n, err
+}
+
+func loadNodeState(image *genesis.Image, cl *pebble.Database, el ethdb.Database, dir string, stateDB ethdb.Database, trieDB *triedb.Database, stateDir string) (*Node, error) {
+	frozen := image.FrozenExecution()
+	backend := &installedBackend{
+		cl: cl, el: el, stateDB: stateDB, trie: trieDB, stateDir: stateDir, image: image, profile: image.ConsensusProfile(), config: image.Execution.Config, outbox: frozen.OutboxSchedule,
+	}
+	n := &Node{
+		installedBackend: backend,
+		runtime:          new(nodeRuntime), frozen: frozen, verified: make(map[common.Hash]l1source.Anchor),
+	}
+	n.settlement = settlementBackend{dir, n.persistSettlementConflict}
+	n.source = sourceState{image.Anchor(), n.profile.AnchorRoot, n.profile.AnchorRoot}
+	native, err := image.BidState()
+	if err != nil {
+		return nil, errors.Join(err, n.Close())
+	}
+	n.native = &native
+	n.code = elstate.NewCodeDB(n.el)
+	n.db = elstate.NewDatabase(n.trie, n.code)
+	if n.halted, err = storage.HasConflictEvidence(n.cl); err != nil {
+		return nil, errors.Join(err, n.Close())
+	}
+	if err = n.restore(); err != nil {
+		return nil, errors.Join(err, n.Close())
+	}
+	n.publishInstalledView()
+	return n, nil
+}
+
+func (n *Node) restore() error {
+	n.head = n.Records().GenesisHead()
+	if parent := n.CurrentHeader(); parent == nil || parent.Root != n.head.ExecutionRoot {
+		return errors.New("missing approved execution genesis")
+	}
+	if err := n.restoreSnapshotBase(); err != nil {
+		return err
+	}
+	has, err := n.cl.Has([]byte(storage.CommonHeadKey))
+	if err != nil {
+		return err
+	}
+	if has {
+		if err = n.restoreHead(); err != nil {
+			return err
+		}
+	}
+	if n.observed, err = storage.ReadObservedHeader(n.cl); err != nil {
+		return err
+	}
+	// Import the exact verified WAL entry after an interruption, even if one side was already installed.
+	pending, err := n.cl.Has([]byte(storage.PendingRecordKey))
+	if err != nil {
+		return err
+	}
+	if pending {
+		if err := n.restorePending(); err != nil || n.halted {
+			return err // Halted readers stay at the last published common head.
+		}
+	}
+
+	if rawdb.ReadHeadBlockHash(n.el) != n.head.ExecutionHash || rawdb.ReadHeadHeaderHash(n.el) != n.head.ExecutionHash {
+		return errors.New("execution installation ahead of recoverable common head")
+	}
+
+	if root := n.durablePathRoot(); root != n.head.ExecutionRoot {
+		return fmt.Errorf("durable Path state %s differs from common head %s at H%d/E%d", root, n.head.ExecutionRoot, n.head.H, n.head.E)
+	}
+	return nil
+}
+
+func (n *Node) restorePending() error {
+	data, err := n.cl.Get([]byte(storage.PendingRecordKey))
+	if err != nil {
+		return err
+	}
+	if err := n.rewindPendingPathState(data); err != nil || n.halted {
+		return err
+	}
+	return n.Import(context.Background(), data)
+}
+
+func (n *Node) rewindPendingPathState(data []byte) error {
+	record, err := protocol.DecodeRecord(data)
+	if err != nil {
+		return err
+	}
+	durableRoot := n.durablePathRoot()
+	if durableRoot == n.head.ExecutionRoot {
+		return nil
+	}
+	if record.Open.Parent != n.head || record.Header.ExecutionRoot != durableRoot {
+		return errors.New("path state ahead of recoverable common head")
+	}
+	if err := storage.WaitPathHistory(context.Background(), n.trie); err != nil {
+		return err
+	}
+	if err := n.trie.Recover(n.head.ExecutionRoot); err != nil {
+		return fmt.Errorf("restore published path state: %w", err)
+	}
+	return nil
+}
+
+func (n *Node) durablePathRoot() common.Hash {
+	if node := rawdb.ReadAccountTrieNode(n.stateDB, nil); len(node) != 0 {
+		return crypto.Keccak256Hash(node)
+	}
+	return types.EmptyRootHash
+}
+
+type transition struct {
+	anchor    l1source.Anchor
+	root      common.Hash
+	head      protocol.Head
+	native    state.BidState
+	candidate *execution.Candidate
+}
+
+func (n *Node) Import(ctx context.Context, data []byte) error {
+	if n.halted {
+		return consensus.ErrSafetyHalt
+	}
+	r, err := protocol.DecodeRecord(data)
+	if err != nil {
+		return err
+	}
+	return n.importRecord(ctx, data, r, nil)
+}
+
+func (n *Node) importRecord(ctx context.Context, data []byte, r *protocol.Record, expected *protocol.Head) error {
+	if r.Header.Height <= n.head.H {
+		saved, err := n.cl.Get(storage.RecordKey(r.Header.Height))
+		if err != nil {
+			return err
+		}
+		if !bytes.Equal(data, saved) {
+			return n.checkConflict(saved, data, r)
+		}
+		return nil
+	}
+	if n.observed != nil && r.Header != n.observed.Header {
+		return n.ObserveNextHeader(protocol.SignedHeader{Header: r.Header, Signature: r.Signature})
+	}
+	// A retry may only install the record which owns the outstanding commit.
+	saved, err := storage.PendingRecord(n.cl)
+	if err != nil {
+		return err
+	}
+	if saved != nil && !bytes.Equal(saved, data) {
+		return n.checkConflict(saved, data, r)
+	}
+	next, err := n.verify(ctx, r)
+	if err != nil {
+		return err
+	}
+	if expected != nil && next.head != *expected {
+		return errors.New("independent replay differs")
+	}
+	if err = storage.PrepareRecord(n.cl, data); err != nil {
+		return err
+	}
+	if n.afterSync != nil {
+		n.afterSync("prepare")
+	}
+	if err = n.installExecution(next); err != nil {
+		return err
+	}
+	return n.publish(next, data)
+}
+
+func (n *Node) installExecution(next transition) error {
+	c := next.candidate
+	if next.head.E == n.head.E {
+		if next.head.ExecutionHash != n.head.ExecutionHash || next.head.ExecutionRoot != n.head.ExecutionRoot {
+			return errors.New("CL-only execution anchor changed")
+		}
+		return nil
+	}
+	b := c.Block
+	if err := n.commitExecutionState(c); err != nil {
+		return err
+	}
+	if n.afterSync != nil {
+		n.afterSync("trie")
+	}
+	if err := storage.InstallBlock(n.el, b, c.Receipts); err != nil {
+		return err
+	}
+	if n.afterSync != nil {
+		n.afterSync("execution")
+	}
+	return nil
+}
+
+func (n *Node) commitExecutionState(c *execution.Candidate) error {
+	b := c.Block
+	if b.Root() != n.head.ExecutionRoot {
+		// An interrupted installation can leave the signed successor's
+		// state durable before its block and CL commit are published.
+		if n.durablePathRoot() == b.Root() {
+			return n.stateDB.SyncKeyValue()
+		}
+		if err := storage.WaitPathHistory(context.Background(), n.trie); err != nil {
+			return err
+		}
+	}
+	root, err := c.State.Commit(n.config.Rules(b.Number(), true, b.Time()), b.NumberU64())
+	if err != nil {
+		return err
+	}
+	if root != b.Root() {
+		return errors.New("committed execution root differs")
+	}
+	if root == n.head.ExecutionRoot {
+		return nil
+	}
+	// The path commit persists the reference to the already written code.
+	if err = n.el.SyncKeyValue(); err != nil {
+		return err
+	}
+	if err = n.trie.Commit(root, false); err != nil {
+		return err
+	}
+	return n.stateDB.SyncKeyValue()
+}
+
+func (n *Node) checkInstalled(h protocol.Head) error {
+	b := rawdb.ReadHeader(n.el, h.ExecutionHash, h.E)
+	if b == nil || b.Root != h.ExecutionRoot {
+		return errors.New("missing installed execution header")
+	}
+	if rawdb.ReadCanonicalHash(n.el, h.E) != h.ExecutionHash {
+		return errors.New("installed execution block is not canonical")
+	}
+	if h.ExecutionHash != n.image.Commitments.ExecutionBlockHash && (n.historyBase == nil || h.ExecutionHash != n.historyBase.Head.ExecutionHash) {
+		height, ok := rawdb.ReadHeaderNumber(n.el, h.ExecutionHash)
+		if !ok || height != h.E || !rawdb.HasBody(n.el, h.ExecutionHash, h.E) || !rawdb.HasReceipts(n.el, h.ExecutionHash, h.E) || !rawdb.HasAccessList(n.el, h.ExecutionHash, h.E) {
+			return errors.New("incomplete installed execution block")
+		}
+	}
+	if _, err := n.openExecutionState(h.ExecutionRoot); err != nil {
+		return err
+	}
+	_, err := n.NativeAtHead(h)
+	return err
+}
+
+func (n *History) NativeAtHead(h protocol.Head) (state.BidState, error) {
+	if n.base != nil && h == n.base.Head {
+		native := n.base.Native
+		native.Members = maps.Clone(native.Members)
+		return native, nil
+	}
+	if n.base != nil && h.H < n.base.Head.H {
+		return state.BidState{}, execution.HistoryUnavailable("CL state", "H", n.base.Head.H)
+	}
+	if h.H == 0 {
+		return n.image.BidState()
+	}
+	stored, err := n.stateDB.Get(storage.NativeSnapshotKey(h.ConsensusRoot))
+	if err != nil {
+		return state.BidState{}, err
+	}
+	var native nativeSnapshot
+	if err = rlp.DecodeBytes(stored, &native); err != nil {
+		return state.BidState{}, err
+	}
+	return (&consensus.Witness{Parent: h, NativeValues: native.Values, Proof: native.Proof}).NativeParent(n.image)
+}
+
+func (n *Node) archiveVaultFlows(rows ethdb.KeyValueWriter, c *execution.Candidate) error {
+	before, err := n.openExecutionState(n.head.ExecutionRoot)
+	if err != nil {
+		return err
+	}
+	after, err := n.openExecutionState(c.Block.Root())
+	if err != nil {
+		return err
+	}
+	flows, err := chainview.ComputeVaultFlows(before, after, c.Block, c.Receipts, n.daPrice(), n.native.Custody.PendingPenaltyGwei)
+	if err != nil {
+		return err
+	}
+	raw, err := rlp.EncodeToBytes(flows)
+	if err != nil {
+		return err
+	}
+	return rows.Put(storage.VaultFlowKey(c.Block.Hash()), raw)
+}
+
+func (n *Node) archiveTransition(next transition, data []byte) error {
+	var elWitness *stateless.Witness
+	if next.candidate != nil {
+		elWitness = next.candidate.Witness
+	} else {
+		elWitness = &stateless.Witness{Headers: []*types.Header{n.CurrentHeader()}}
+	}
+	witness, err := n.encodeWitness(elWitness, &next.native)
+	if err != nil {
+		return err
+	}
+	rows := n.cl.NewBatch()
+	defer rows.Close()
+	if next.head.E != n.head.E {
+		c := next.candidate
+		if err := n.archiveVaultFlows(rows, c); err != nil {
+			return err
+		}
+		if err := storage.ArchiveExecution(rows, c.Block, c.ExecutionRequests, n.daPrice()); err != nil {
+			return err
+		}
+	}
+	if err = rows.Put(storage.RecordKey(next.head.H), data); err != nil {
+		return err
+	}
+	if err = n.archiveSource(rows, next); err != nil {
+		return err
+	}
+	if err = storage.PutWitness(rows, next.head.H, witness); err != nil {
+		return err
+	}
+	if err = n.storeNative(next.native); err != nil {
+		return err
+	}
+	if err := n.stateDB.SyncKeyValue(); err != nil {
+		return err
+	}
+	if err = rows.Write(); err != nil {
+		return err
+	}
+	return n.cl.SyncKeyValue()
+}
+
+func (n *Node) publish(next transition, data []byte) error {
+	encoded, err := protocol.MarshalSSZ(&next.head)
+	if err != nil {
+		return err
+	}
+	if err := n.archiveTransition(next, data); err != nil {
+		return err
+	}
+	if n.afterSync != nil {
+		n.afterSync("consensus")
+	}
+	if rawdb.ReadHeadBlockHash(n.el) != next.head.ExecutionHash || rawdb.ReadHeadHeaderHash(n.el) != next.head.ExecutionHash {
+		return errors.New("installed execution tip differs from successor")
+	}
+	if err = n.checkInstalled(next.head); err != nil {
+		return err
+	}
+	rows := n.cl.NewBatch()
+	defer rows.Close()
+	if err = n.carrySource(next, rows); err != nil {
+		return err
+	}
+	if err = storage.PublishHead(n.cl, rows, encoded, next.head.H, next.head.BlockID, n.observed != nil); err != nil {
+		return err
+	}
+	n.observed = nil
+	next.native.Tree.EndTrace()
+	n.advance(next)
+	n.publishInstalledView()
+	if n.afterSync != nil {
+		n.afterSync("published")
+	}
+	return nil
+}
+
+// PruneWitnesses removes only the served witness bytes at verified installed heights.
+// The caller establishes archive recoverability and serializes node access.
+func (n *Node) PruneWitnesses(from, to uint64) error {
+	if from == 0 || from > to || to > n.head.H || n.halted || (n.historyBase != nil && from <= n.historyBase.Head.H) {
+		return errors.New("cannot prune requested history")
+	}
+	return storage.PruneWitnesses(n.cl, from, to, nil)
+}
+
+func (n *Node) Export(h uint64) (record, witness []byte, err error) {
+	if h == 0 || h > n.head.H {
+		return nil, nil, errors.New("height outside installed history")
+	}
+	return storage.ReadArchive(n.cl, h)
+}
+
+func (n *Node) PreExecuteNormal(ctx context.Context, o *protocol.Open, index uint64, input *protocol.Input) (*consensus.CandidateTransition, error) {
+	return n.round().PreExecuteNormal(ctx, o, index, input)
+}
+
+func (n *Node) openCandidateState(root common.Hash) (*elstate.StateDB, error) {
+	db, err := elstate.New(root, n.db)
+	if err != nil {
+		// Restore and historical replays execute without committing.
+		return n.openExecutionState(root)
+	}
+	return db, err
+}
+
+func (n *Node) restoreHead() error {
+	data, err := n.cl.Get([]byte(storage.CommonHeadKey))
+	if err != nil {
+		return err
+	}
+	var published protocol.Head
+	if err = protocol.UnmarshalSSZ(&published, data); err != nil {
+		return err
+	}
+	if err = n.replayTo(context.Background(), published.H); err != nil {
+		return err
+	}
+	if err = n.checkInstalled(n.head); err != nil {
+		return err
+	}
+	if n.head != published {
+		return errors.New("stored head differs from replay")
+	}
+	return nil
+}
+
+func (n *Node) daPrice() uint64 {
+	return n.round().DAPrice()
+}
+
+func (n *Node) archiveSource(rows ethdb.Batch, next transition) error {
+	if next.root != n.source.parentRoot {
+		ref := storage.ReplaySourceKey(n.source.parentRoot, next.root)
+		has, err := n.cl.Has(ref)
+		if err != nil {
+			return err
+		}
+		if !has {
+			h, err := n.sourceHistory(next.root)
+			if err != nil {
+				return err
+			}
+			raw, err := json.Marshal(h)
+			if err != nil {
+				return err
+			}
+			if err = rows.Put(ref, raw); err != nil {
+				return err
+			}
+		}
+		if err = rows.Put(storage.ArchiveSourceKey(next.head.H), ref); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (n *Node) frozenExecution() execution.NormalContext {
+	return n.round().FrozenExecution()
+}
+
+func (n *Node) replayTo(ctx context.Context, height uint64) error {
+	for n.head.H < height {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		data, err := n.cl.Get(storage.RecordKey(n.head.H + 1))
+		if err != nil {
+			return err
+		}
+		r, err := protocol.DecodeRecord(data)
+		if err != nil {
+			return err
+		}
+		transition, err := n.verify(ctx, r)
+		if err != nil {
+			return fmt.Errorf("restore height %d: %w", r.Header.Height, err)
+		}
+		transition.native.Tree.EndTrace()
+		n.advance(transition)
+	}
+	return nil
+}
+
+func (n *History) ReplayLedger(ctx context.Context, target protocol.Head) (protocol.Head, state.BidState, error) {
+	replay, err := n.replayedNode(ctx, target.H)
+	if err != nil {
+		return protocol.Head{}, state.BidState{}, err
+	}
+	if replay.head != target {
+		return protocol.Head{}, state.BidState{}, errors.New("historical ledger head differs from installed head")
+	}
+	native := *replay.native
+	native.Members = maps.Clone(native.Members)
+	return replay.head, native, nil
+}
+
+func (n *History) replayedNode(ctx context.Context, height uint64) (*Node, error) {
+	// Replay owns its working state and can install the authenticated snapshot
+	// base without changing the backend seen by requests on the live node.
+	backend := *n.installedBackend
+	backend.settlement = settlementBackend{}
+	native, err := n.image.BidState()
+	if err != nil {
+		return nil, err
+	}
+	replay := &Node{
+		head: n.Records().GenesisHead(), native: &native, installedBackend: &backend,
+		frozen: n.image.FrozenExecution(), source: sourceState{n.image.Anchor(), n.profile.AnchorRoot, n.profile.AnchorRoot},
+		verified: make(map[common.Hash]l1source.Anchor),
+	}
+	if n.base != nil {
+		if height < n.base.Head.H {
+			return nil, execution.HistoryUnavailable("CL ledger", "H", n.base.Head.H)
+		}
+		replay.useBase(n.base)
+	}
+	if err = replay.replayTo(ctx, height); err != nil {
+		return nil, err
+	}
+	return replay, nil
+}
+
+func (n *Node) InstalledView() *chainview.View { return n.History().readView() }
+
+func (v *History) readView() *chainview.View {
+	var base *chainview.SourceBase
+	if v.base != nil {
+		s := v.base.Source
+		base = &chainview.SourceBase{ExecutionHash: v.base.Head.ExecutionHash, Applied: s.applied, Root: s.parentRoot, Anchor: s.parent}
+	}
+	return chainview.New(v.Records(), v.ExecutionChain(), v, v.native, v.el, base, v.logIndex)
+}
+
+func (v *History) WitnessPrunedThrough() (uint64, error) {
+	p, err := v.WitnessPruneProgress()
+	return p.Through, err
+}
+
+func (v *History) Records() chainview.Records {
+	var base *protocol.Head
+	if v.historyBase != nil {
+		base = &v.historyBase.Head
+	}
+	return chainview.NewRecords(v.head, v.image, base, v.cl, v.profile.AnchorRoot)
+}

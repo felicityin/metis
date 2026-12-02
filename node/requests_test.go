@@ -1,0 +1,1630 @@
+package node
+
+import (
+	"bytes"
+	"compress/gzip"
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"io"
+	"maps"
+	"math/big"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/ethereum/go-ethereum/accounts/abi"
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/hexutil"
+	"github.com/ethereum/go-ethereum/core/rawdb"
+	elstate "github.com/ethereum/go-ethereum/core/state"
+	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/params"
+	"github.com/ethereum/go-ethereum/rlp"
+	"github.com/ethereum/go-ethereum/rpc"
+	"github.com/holiman/uint256"
+	"github.com/pk910/dynamic-ssz/sszutils"
+
+	"github.com/metisl2/metis/consensus"
+	"github.com/metisl2/metis/execution"
+	"github.com/metisl2/metis/genesis"
+	"github.com/metisl2/metis/internal/jsonfile"
+	"github.com/metisl2/metis/internal/testgenesis"
+	"github.com/metisl2/metis/l1source"
+	"github.com/metisl2/metis/protocol"
+	metisrpc "github.com/metisl2/metis/rpc"
+	rolesigner "github.com/metisl2/metis/signer"
+	chainsnapshot "github.com/metisl2/metis/snapshot"
+	"github.com/metisl2/metis/state"
+	"github.com/metisl2/metis/txpool"
+)
+
+type requestStep struct {
+	Interval             *execution.TransactionInterval `json:",omitempty"`
+	RequiredNode         *common.Hash                   `json:",omitempty"`
+	Witness              hexutil.Bytes                  `json:",omitempty"`
+	ReleaseCode          []hexutil.Bytes                `json:",omitempty"`
+	RetiredOpenSignature hexutil.Bytes                  `json:",omitempty"`
+	RetiredBidSignature  hexutil.Bytes                  `json:",omitempty"`
+	Record, Header       hexutil.Bytes
+	Requests             []hexutil.Bytes
+	Withdrawals          types.Withdrawals
+	AccessList           hexutil.Bytes   `json:",omitempty"`
+	Receipts             []hexutil.Bytes `json:",omitempty"`
+}
+type requestHistory struct {
+	steps           []requestStep
+	t               *testing.T
+	n, replica      *Node
+	val, seq, other *rolesigner.Signer
+	clock           testClock
+	hub, escrow     abi.ABI
+	nonce           map[byte]uint64
+}
+
+func newRequestHistory(t *testing.T, img *genesis.Image) *requestHistory {
+	t.Helper()
+	f := newRequestNodes(t, img)
+	t.Cleanup(f.vector)
+	return f
+}
+
+func newRequestNodes(t *testing.T, img *genesis.Image) *requestHistory {
+	t.Helper()
+	f := &requestHistory{t: t, n: installed(t, t.TempDir(), img), replica: installed(t, t.TempDir(), img), val: validatorSigner(t, t.TempDir(), 1), seq: sequencerSigner(t, t.TempDir(), 2), other: sequencerSigner(t, t.TempDir(), 3), nonce: map[byte]uint64{}}
+	f.clock = testClock(f.n.head.Time)
+	for _, closer := range []interface{ Close() error }{f.n, f.replica, f.val, f.seq, f.other} {
+		t.Cleanup(func() {
+			if err := closer.Close(); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	for name, dst := range map[string]*abi.ABI{"L2RequestHub": &f.hub, "L2DepositEscrow": &f.escrow} {
+		data, err := os.ReadFile(filepath.Join("../contracts/out", name+".sol", name+".json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var art struct{ ABI json.RawMessage }
+		if err = json.Unmarshal(data, &art); err != nil {
+			t.Fatal(err)
+		}
+		*dst, err = abi.JSON(bytes.NewReader(art.ABI))
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	return f
+}
+
+func (f *requestHistory) vector() {
+	if f.t.Failed() {
+		return
+	}
+	name := f.t.Name() + ".json.gz"
+	data, err := json.Marshal(struct {
+		Genesis          genesis.Commitments
+		HubUpgrades      [2]uint64
+		Steps            []requestStep
+		ExecutionGenesis uint64 `json:",omitempty"`
+	}{f.n.image.Commitments, f.n.frozen.Forks.Heights, f.steps, f.n.image.Execution.Number})
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	if dir := os.Getenv("METIS_REQUEST_HISTORY_EXPORT"); dir != "" {
+		if err = os.MkdirAll(dir, 0755); err != nil {
+			f.t.Fatal(err)
+		}
+		out, err := os.Create(filepath.Join(dir, name))
+		if err != nil {
+			f.t.Fatal(err)
+		}
+		w := gzip.NewWriter(out)
+		if _, err = w.Write(data); err != nil {
+			f.t.Fatal(err)
+		}
+		if err = w.Close(); err != nil {
+			f.t.Fatal(err)
+		}
+		if err = out.Close(); err != nil {
+			f.t.Fatal(err)
+		}
+		return
+	}
+	in, err := os.Open(filepath.Join("../spec/testvectors/requests", name))
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	defer func() {
+		if err := in.Close(); err != nil {
+			f.t.Error(err)
+		}
+	}()
+	z, err := gzip.NewReader(in)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	want, err := io.ReadAll(z)
+	if err != nil || !bytes.Equal(want, data) {
+		f.t.Fatal("request vector differs", err)
+	}
+}
+func (f *requestHistory) rpcClient() *rpc.Client {
+	f.t.Helper()
+	pool, err := txpool.New(f.replica.InstalledView, f.other.Address())
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	f.t.Cleanup(func() {
+		if err := pool.Close(); err != nil {
+			f.t.Error(err)
+		}
+	})
+	server, err := metisrpc.NewServer(f.replica.InstalledView, pool, nil)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	f.t.Cleanup(server.Stop)
+	client := rpc.DialInProc(server)
+	f.t.Cleanup(client.Close)
+	return client
+}
+
+func (f *requestHistory) tx(k byte, to common.Address, value uint64, method string, args ...any) []byte {
+	f.t.Helper()
+	var data []byte
+	var err error
+	if method != "" {
+		contract := f.hub
+		if to == f.n.frozen.Escrow {
+			contract = f.escrow
+		}
+		data, err = contract.Pack(method, args...)
+		if err != nil {
+			f.t.Fatal(err)
+		}
+	}
+	return f.signedTx(k, to, value, data)
+}
+
+func (f *requestHistory) signedTx(k byte, to common.Address, value uint64, data []byte) []byte {
+	f.t.Helper()
+	key, err := crypto.ToECDSA(common.LeftPadBytes([]byte{k}, 32))
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	signed, err := types.SignNewTx(key, types.LatestSigner(f.n.config), &types.DynamicFeeTx{ChainID: f.n.config.ChainID, Nonce: f.nonce[k], GasFeeCap: big.NewInt(2_000_000_000), GasTipCap: big.NewInt(1), Gas: 8_000_000, To: &to, Value: new(big.Int).Mul(new(big.Int).SetUint64(value), big.NewInt(params.GWei)), Data: data})
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	f.nonce[k]++
+	raw, err := signed.MarshalBinary()
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return raw
+}
+func (f *requestHistory) block(offers ...consensus.Offer) {
+	f.t.Helper()
+	raw, err := f.n.ProduceAuction(f.t.Context(), &f.clock, f.val, offers)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	f.installRecord(raw)
+}
+
+func (f *requestHistory) installRecord(raw []byte) {
+	f.t.Helper()
+	if err := f.n.Import(f.t.Context(), raw); err != nil {
+		f.t.Fatal(err)
+	}
+	_, w, err := f.n.Export(f.n.head.H)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	if (len(f.steps) == 1 || len(f.steps) == 2) && f.t.Name() == "TestFullPaymentPrefix" {
+		var damaged consensus.Witness
+		if err := rlp.DecodeBytes(w, &damaged); err != nil {
+			f.t.Fatal(err)
+		}
+		first := requestAt(f.t, f.replica.native, 1)
+		found := false
+		for i := range damaged.Proof.Leaves {
+			p := &damaged.Proof.Leaves[i]
+			if bytes.HasPrefix(p.Data, first.ID[:]) {
+				p.Data[0] ^= 1
+				found = true
+				break
+			}
+		}
+		if !found {
+			f.t.Fatal("expected principal preimage")
+		}
+		bad, err := rlp.EncodeToBytes(&damaged)
+		if err != nil {
+			f.t.Fatal(err)
+		}
+		if _, err = f.replica.VerifyWitness(f.t.Context(), raw, bad); err == nil || err.Error() != "invalid native ledger preimage" {
+			f.t.Fatalf("altered maturity or FIFO principal witness: %v", err)
+		}
+	}
+	verified, err := f.replica.VerifyWitness(f.t.Context(), raw, w)
+	if err != nil || verified != f.n.head {
+		f.t.Fatal("request witness", err)
+	}
+	if err = f.replica.Import(f.t.Context(), raw); err != nil || f.replica.head != f.n.head {
+		f.t.Fatal("request replay", err)
+	}
+	// Repeat the exact signed record before observing the replica's settlement.
+	f.replica.afterSync = func(stage string) { f.t.Fatalf("duplicate request record reached %s", stage) }
+	if err := f.replica.Import(f.t.Context(), raw); err != nil || f.replica.head != verified {
+		f.t.Fatal("duplicate request replay", err)
+	}
+	f.replica.afterSync = nil
+	b := rawdb.ReadBlock(f.n.el, f.n.head.ExecutionHash, f.n.head.E)
+	header, err := rlp.EncodeToBytes(b.Header())
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	step := requestStep{Record: raw, Header: header, Withdrawals: b.Withdrawals(), Witness: w}
+	requests, err := f.n.readView().ExecutionRequests(b.Hash())
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	if types.CalcRequestsHash(requests) != *b.RequestsHash() {
+		f.t.Fatal("installed EIP-7685 commitment")
+	}
+	for _, req := range requests {
+		step.Requests = append(step.Requests, req)
+	}
+	if testing.Verbose() {
+		size := 0
+		for _, r := range requests {
+			size += len(r)
+		}
+		f.t.Logf("H=%d E=%d withdrawals=%d requestBytes=%d witnessBytes=%d", f.n.head.H, f.n.head.E, len(step.Withdrawals), size, len(w))
+	}
+	f.steps = append(f.steps, step)
+
+}
+
+func (f *requestHistory) normal(txs ...[]byte) {
+	f.block(consensus.Offer{Index: 1, Signer: f.seq, Input: protocol.Input{BidGwei: 1, Transactions: txs}})
+}
+
+func (f *requestHistory) el() *elstate.StateDB {
+	f.t.Helper()
+	db, err := elstate.New(f.replica.CurrentHeader().Root, f.replica.db)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return db
+}
+
+func requestAt(t *testing.T, s *state.BidState, seq uint64) state.RequestRecord {
+	t.Helper()
+	r, ok := s.Request(seq)
+	if !ok {
+		t.Fatalf("missing request %d", seq)
+	}
+	return r
+}
+
+func (f *requestHistory) captureAccessList() {
+	h := f.replica.Head()
+	f.steps[len(f.steps)-1].AccessList = hexutil.Bytes(rawdb.ReadAccessListRLP(f.replica.el, h.ExecutionHash, h.E))
+}
+
+// Export the EL evidence for refunds, which do not appear in EIP-4895 withdrawals.
+func (f *requestHistory) captureRefundExecution() {
+	f.t.Helper()
+	h := f.replica.Head()
+	step := &f.steps[len(f.steps)-1]
+	f.captureAccessList()
+	receipts := rawdb.ReadReceipts(f.replica.el, h.ExecutionHash, h.E, f.replica.CurrentHeader().Time, f.replica.config)
+	for _, receipt := range receipts {
+		raw, err := receipt.MarshalBinary()
+		if err != nil {
+			f.t.Fatal(err)
+		}
+		step.Receipts = append(step.Receipts, raw)
+	}
+}
+
+func TestNativePayments(t *testing.T) {
+	t.Parallel()
+
+	f := newRequestHistory(t, testgenesis.Approved(t))
+	hub, escrow := f.n.frozen.Hub, f.n.frozen.Escrow
+	recipient := common.HexToAddress("0xcafe")
+	f.normal(
+		f.tx(3, escrow, 100, "deposit", protocol.TopUp, uint64(1), recipient),
+		f.tx(3, escrow, 30, "deposit", protocol.TopUp, uint64(3), recipient),
+		f.tx(3, escrow, 20, "deposit", protocol.FundRewards, uint64(0), recipient),
+		f.tx(3, hub, 0, "request", protocol.WithdrawPrincipal, uint64(1), recipient, uint64(1000)),
+		f.tx(3, hub, 0, "request", protocol.ClaimReward, uint64(2), recipient, uint64(1)),
+	)
+	f.captureRefundExecution()
+	n := f.replica
+	readAtFirst := n.InstalledView().LedgerStateAt
+	acceptanceTime := n.CurrentHeader().Time
+	count := n.native.ConsumedSequence
+	if count != 5 {
+		t.Fatalf("received %d requests", count)
+	}
+	for i, want := range []uint8{state.Accepted, state.Rejected, state.Accepted, state.Reserved, state.Rejected} {
+		if requestAt(t, n.native, uint64(i+1)).Status != want {
+			t.Fatalf("request %d: got %d", i+1, requestAt(t, n.native, uint64(i+1)).Status)
+		}
+	}
+	if n.native.Members[1].ActiveGwei != 20099 || n.native.Members[1].PendingGwei != 1000 || n.native.Custody.RewardPoolGwei != 51 || f.el().GetBalance(escrow).Uint64() != 30*params.GWei {
+		t.Fatal("deposit or reserve accounting")
+	}
+	f.clock += 5
+	otherRecipient := common.HexToAddress("0xbeef")
+	f.normal(
+		f.tx(3, escrow, 30, "deposit", protocol.TopUp, uint64(3), otherRecipient),
+		f.tx(3, escrow, 0, "claimRefund", uint64(2)),
+		f.tx(3, escrow, 0, "claimRefund", uint64(2)),
+	)
+	f.captureRefundExecution()
+	receipts := rawdb.ReadReceipts(n.el, n.head.ExecutionHash, n.head.E, n.CurrentHeader().Time, n.config)
+	if len(receipts) != 3 || receipts[0].Status != 1 || receipts[1].Status != 1 || receipts[2].Status != 0 || f.el().GetBalance(escrow).Uint64() != 30*params.GWei || f.el().GetBalance(recipient).Uint64() != 30*params.GWei || n.native.Ledger.Meta.Tail-n.native.Ledger.Meta.Head != 1 {
+		t.Fatal("refund or premature withdrawal")
+	}
+	f.normal(f.tx(3, escrow, 0, "claimRefund", uint64(6)))
+	f.captureRefundExecution()
+	if !f.el().GetBalance(escrow).IsZero() || f.el().GetBalance(otherRecipient).Uint64() != 30*params.GWei {
+		t.Fatal("second deposit refund")
+	}
+	b := rawdb.ReadBlock(n.el, n.head.ExecutionHash, n.head.E)
+	w := b.Withdrawals()
+	if len(w) != 1 || *w[0] != (types.Withdrawal{Index: 0, Validator: 1, Address: recipient, Amount: 1000}) || requestAt(t, n.native, 4).Status != state.Paid || f.el().GetBalance(recipient).Uint64() != 1030*params.GWei || n.native.Members[1].PendingGwei != 0 {
+		t.Fatal("parent FIFO payment")
+	}
+	pinnedHead, pinnedState, err := readAtFirst(t.Context(), 1)
+	if err != nil || pinnedHead.H != 1 || requestAt(t, &pinnedState, 4).Status != state.Reserved {
+		t.Fatal("pinned ledger changed during installs", err)
+	}
+	if _, _, err := readAtFirst(t.Context(), 3); err == nil {
+		t.Fatal("old ledger reader exposed later installation")
+	}
+	client := f.rpcClient()
+	for _, tc := range []struct {
+		height, seq uint64
+		status      uint8
+	}{{0, 4, 0}, {1, 2, state.Rejected}, {1, 4, state.Reserved}, {3, 4, state.Paid}} {
+		var got *metisrpc.Request
+		if err := client.CallContext(t.Context(), &got, "metis_getRequest", hexutil.Uint64(tc.seq), hexutil.Uint64(tc.height)); err != nil {
+			t.Fatal(err)
+		}
+		if tc.status == 0 {
+			if got != nil {
+				t.Fatal("request visible before submission")
+			}
+			continue
+		}
+		if got == nil || got.Status != hexutil.Uint64(tc.status) || got.Head.H != tc.height || got.Recipient != recipient || got.Sequence != hexutil.Uint64(tc.seq) {
+			t.Fatalf("historical request %+v", got)
+		}
+		if tc.seq == 4 && (got.AcceptedHeight != 1 || uint64(got.AcceptedTime) != acceptanceTime || got.QueuePosition != 0) {
+			t.Fatalf("historical withdrawal acceptance %+v", got)
+		}
+	}
+	for _, index := range []uint64{0, 1} {
+		beneficiary := n.native.Validator
+		if index != 0 {
+			beneficiary = n.native.Members[index].Beneficiary
+		}
+		for _, height := range []uint64{0, 1, 3} {
+			var got metisrpc.BeneficiaryReward
+			if err := client.CallContext(t.Context(), &got, "metis_getBeneficiaryReward", hexutil.Uint64(index), common.Address(beneficiary), hexutil.Uint64(height)); err != nil {
+				t.Fatal(err)
+			}
+			if got.Head.H != height || got.TotalGwei.ToInt().Uint64() != height || got.AvailableGwei.ToInt().Uint64() != height || got.ReservedGwei.ToInt().Sign() != 0 {
+				t.Fatalf("beneficiary ledger at H%d: %+v", height, got)
+			}
+		}
+	}
+	f.interruptInstall(f.n.image, nil)
+}
+
+func TestDeferredHubUpgrades(t *testing.T) {
+	t.Parallel()
+
+	m, err := jsonfile.Read[genesis.Manifest]("../spec/genesis/manifest.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.HubUpgrades = [2]uint64{2, 3}
+	data, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(t.TempDir(), "manifest.json")
+	if err = os.WriteFile(file, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	img, err := genesis.Build(file, "../spec/genesis/authority.json", "../spec/genesis/evidence.json", "../contracts/out")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := newRequestHistory(t, img)
+	recipient := common.HexToAddress("0xabcd")
+	var txs [][]byte
+	for range 17 {
+		txs = append(txs, f.tx(3, f.n.frozen.Escrow, 1, "deposit", protocol.FundRewards, uint64(0), recipient))
+	}
+	f.normal(txs...)
+	f.captureAccessList()
+	hub := f.n.frozen.Hub
+	cursorSlot := common.BytesToHash([]byte{3}) // exported and allocated are packed uint64 fields.
+	releaseSlot := common.BytesToHash([]byte{5})
+	prior := f.n.head
+	checkSnapshot := func() {
+		t.Helper()
+		head := f.replica.Head()
+		signed, err := f.replica.Records().SignedHeaderAt(head.H)
+		if err != nil {
+			t.Fatal(err)
+		}
+		base := chainsnapshot.Base{Header: signed.Header}
+		if err := base.VerifyHeader(f.replica.image, head); err != nil {
+			t.Fatal(err)
+		}
+		base.CaptureNative(*f.replica.native)
+		rebuilt, err := base.NativeState(img, f.replica.source.parentRoot, head.ConsensusRoot, protocol.OutboxCheckpoint{})
+		if err != nil || rebuilt.ConsumedSequence != f.replica.native.ConsumedSequence {
+			t.Fatalf("snapshot at H%d: %v", head.H, err)
+		}
+	}
+	checkSnapshot()
+	checkBacklog := func() {
+		t.Helper()
+		db := f.el()
+		cursor := db.GetState(hub, cursorSlot)
+		if f.n.head.E != 1 || f.n.head.ExecutionHash != prior.ExecutionHash || f.n.head.ExecutionRoot != prior.ExecutionRoot ||
+			db.GetCodeHash(hub) != f.n.frozen.Forks.Releases[0].Hash || db.GetState(hub, releaseSlot) != (common.Hash{}) ||
+			binary.BigEndian.Uint64(cursor[16:24]) != 17 || binary.BigEndian.Uint64(cursor[24:]) != 16 ||
+			f.replica.native.ConsumedSequence != 16 || db.GetBalance(f.n.frozen.Escrow).CmpUint64(params.GWei) != 0 || f.replica.native.Custody.RewardPoolGwei != 47 {
+			t.Fatal("initial Hub or queued deposit changed before first NORMAL")
+		}
+	}
+	// At H=2 a discarded NORMAL applies only the intermediate release. Both
+	// this candidate and the H=4 candidate must return the same stored item.
+	probe := func(stage int) []byte {
+		t.Helper()
+		o, err := f.n.open(f.clock.Now(), protocol.FirstAttempt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pre, err := f.n.PreExecuteNormal(t.Context(), &o, 1, &protocol.Input{BidGwei: 2})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if pre.Execution.State.GetCodeHash(hub) != f.n.frozen.Forks.Releases[stage].Hash ||
+			pre.Execution.State.GetState(hub, releaseSlot) != common.BigToHash(big.NewInt(int64(stage))) || len(pre.Execution.ExecutionRequests) != 1 {
+			t.Fatalf("discarded candidate did not install Hub release %d", stage)
+		}
+		out := pre.Execution.ExecutionRequests[0]
+		values, err := f.hub.Methods["dequeue"].Outputs.Unpack(out[1:])
+		if err != nil {
+			t.Fatal(err)
+		}
+		items := values[0].([][]byte)
+		if len(items) != 1 || out[0] != protocol.HubRequestType {
+			t.Fatal("expected only the stored request")
+		}
+		checkBacklog()
+		return items[0]
+	}
+	previousProtocol, previousExecution := img.ProfilesAt(prior.H)
+	approvedOpen, err := f.n.open(f.clock.Now(), protocol.FirstAttempt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if approvedOpen.ProtocolProfile == previousProtocol && approvedOpen.ExecutionProfile == previousExecution {
+		t.Fatal("activation did not advance either profile")
+	}
+	stale := protocol.Record{Open: approvedOpen}
+	stale.Open.ProtocolProfile, stale.Open.ExecutionProfile = previousProtocol, previousExecution
+	stale.Open.HeightContext, err = protocol.HeightContext(prior, previousProtocol, previousExecution)
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest, err := protocol.SigningDigest(protocol.OpenSigning, &stale.Open)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sig, err := crypto.Sign(digest[:], fixtureFor(f.val).key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stale.OpenSignature = [65]byte(sig)
+	if _, err := f.n.round().Admit(&stale); err == nil || err.Error() != "auction Open differs from frozen parent or development profile" || f.n.Head() != prior {
+		t.Fatalf("stale re-signed profile at activation: %v", err)
+	}
+	queued := probe(1)
+	for range 2 {
+		f.clock += 12
+		f.block(consensus.Offer{Index: 2, Signer: f.other, Input: protocol.Input{BidGwei: 1}, Deliver: func(ctx context.Context, s protocol.Selection, _ protocol.DecisionRecovery) (consensus.Delivery, error) {
+			return consensus.Delivery{WindowClosed: true}, f.clock.WaitUntil(ctx, s.RevealDeadline)
+		}})
+		checkBacklog()
+		checkSnapshot()
+	}
+	if !bytes.Equal(probe(2), queued) {
+		t.Fatal("upgrades changed the queued request bytes")
+	}
+	f.normal(f.tx(3, f.n.frozen.Escrow, 2, "deposit", protocol.FundRewards, uint64(0), recipient))
+	f.captureAccessList()
+	checkSnapshot()
+	current := testgenesis.Approved(t)
+	want := current.Execution.Alloc[f.n.frozen.Hub]
+	actual := f.el()
+	if actual.GetCodeHash(f.n.frozen.Hub) != crypto.Keccak256Hash(want.Code) || f.n.native.ConsumedSequence != 18 || f.n.native.Custody.RewardPoolGwei != 49 || !actual.GetBalance(f.n.frozen.Escrow).IsZero() {
+		t.Fatal("release, backlog or funds after upgrade")
+	}
+	for _, pos := range []byte{5, 6} {
+		key := common.BytesToHash([]byte{pos})
+		if actual.GetState(f.n.frozen.Hub, key) != want.Storage[key] {
+			t.Fatal("wrong final release or layout")
+		}
+	}
+	requests := f.steps[3].Requests
+	if len(requests) != 1 || requests[0][0] != protocol.HubRequestType {
+		t.Fatal("missing mixed Hub prefix")
+	}
+	prefix, err := protocol.DecodeRequestPrefix(requests[0][1:], m.HubUpgrades[1])
+	if err != nil || len(prefix) != 2 {
+		t.Fatal("invalid mixed prefix", err)
+	}
+	values, err := f.hub.Methods["dequeue"].Outputs.Unpack(requests[0][1:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(values[0].([][]byte)[0], queued) {
+		t.Fatal("published export changed the queued request")
+	}
+	for i, r := range prefix {
+		wantHeight, schema := uint64(1), protocol.InitialRequestSchema
+		if i == 1 {
+			wantHeight, schema = 4, protocol.RequestSchema
+		}
+		if r.Sequence != uint64(17+i) || r.Schema != schema || r.EnqueuedHeight != wantHeight || r.GweiAmount != uint64(i+1) || requestAt(t, f.replica.native, r.Sequence).Status != state.Accepted {
+			t.Fatalf("unexpected mixed prefix item %d", i)
+		}
+	}
+	for _, activation := range []uint64{1, 5} {
+		if _, err := protocol.DecodeRequestPrefix(requests[0][1:], activation); err == nil || err.Error() != "request Schema differs from enqueue profile" {
+			t.Fatalf("schema activation %d: %v", activation, err)
+		}
+	}
+	f.steps[3].ReleaseCode = []hexutil.Bytes{f.n.frozen.Forks.Releases[1].Code, f.n.frozen.Forks.Releases[2].Code}
+	recovered := f.interruptInstall(img, nil)
+	checkSettled := func(head protocol.Head, pool uint64) {
+		t.Helper()
+		db, err := elstate.New(recovered.CurrentHeader().Root, recovered.db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		output, err := recovered.readView().ExecutionRequests(head.ExecutionHash)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if head.H == 4 {
+			if len(output) != 1 || !bytes.Equal(output[0], requests[0]) {
+				t.Fatal("recovery changed mixed request export")
+			}
+		} else if len(output) != 0 {
+			t.Fatal("recovery duplicated Hub export")
+		}
+		cursor := db.GetState(hub, cursorSlot)
+		if recovered.Head() != head || recovered.native.ConsumedSequence != 18 || recovered.native.Custody.RewardPoolGwei != pool ||
+			binary.BigEndian.Uint64(cursor[16:24]) != 18 || binary.BigEndian.Uint64(cursor[24:]) != 18 ||
+			db.GetState(hub, releaseSlot) != want.Storage[releaseSlot] || db.GetCodeHash(hub) != crypto.Keccak256Hash(want.Code) || !db.GetBalance(f.n.frozen.Escrow).IsZero() {
+			t.Fatal("recovered Hub cursor, pool, escrow or runtime differs")
+		}
+	}
+	checkSettled(f.n.Head(), 49)
+	nextOpen, err := recovered.open(f.clock.Now(), protocol.FirstAttempt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := recovered.head.E + 1
+	trial, _, err := recovered.native.BeginNormal(1, 1, e)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := state.RequestContext{Instance: recovered.profile.Instance, Hub: hub, Height: nextOpen.Height, ExecutionHeight: e, Time: nextOpen.ExecutionTime, Parent: recovered.native}
+	if _, err := trial.EndNormal(ctx, 1, 1, prefix[:1]); err == nil || err.Error() != "hub request sequence mismatch" {
+		t.Fatalf("resubmitted original sequence 17 after recovery: %v", err)
+	}
+	f.normal()
+	f.captureAccessList()
+	if len(f.steps[4].Requests) != 0 {
+		t.Fatal("settled backlog exported again")
+	}
+	if err := recovered.Import(t.Context(), f.steps[4].Record); err != nil {
+		t.Fatal(err)
+	}
+	checkSettled(f.n.Head(), 48)
+}
+
+func (f *requestHistory) interruptInstall(img *genesis.Image, source *l1source.History) *Node {
+	f.t.Helper()
+	dir := f.t.TempDir()
+	n := installed(f.t, dir, img)
+	if source != nil {
+		if err := n.StageHistory(source); err != nil {
+			f.t.Fatal(err)
+		}
+	}
+	for _, step := range f.steps[:len(f.steps)-1] {
+		if err := n.Import(f.t.Context(), step.Record); err != nil {
+			f.t.Fatal(err)
+		}
+	}
+	const stopped = "after execution sync"
+	n.afterSync = func(stage string) {
+		if stage == "execution" {
+			panic(stopped)
+		}
+	}
+	last := f.steps[len(f.steps)-1].Record
+	func() {
+		defer func() {
+			if recover() != stopped {
+				f.t.Fatal("missed execution interruption")
+			}
+		}()
+		if err := n.Import(f.t.Context(), last); err != nil {
+			f.t.Fatal(err)
+		}
+	}()
+	if err := n.Close(); err != nil {
+		f.t.Fatal(err)
+	}
+	recovered, err := OpenNode(dir, img)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	f.t.Cleanup(func() {
+		if err := recovered.Close(); err != nil {
+			f.t.Error(err)
+		}
+	})
+	if recovered.Head() != f.n.head {
+		f.t.Fatal("incomplete shared install after restart")
+	}
+	recovered.afterSync = func(stage string) { f.t.Fatalf("duplicate installed record reached %s", stage) }
+	if err = recovered.Import(f.t.Context(), last); err != nil || recovered.Head() != f.n.head {
+		f.t.Fatal("duplicate settlement after restart", err)
+	}
+	recovered.afterSync = nil
+	return recovered
+}
+
+func TestRightToHistoricalReward(t *testing.T) {
+	t.Parallel()
+
+	f := newRequestHistory(t, testgenesis.Approved(t))
+	payout := f.seq.Address()
+	next := f.other.Address()
+	recipient := common.HexToAddress("0xac")
+	hub := f.n.frozen.Hub
+	f.normal(f.tx(3, payout, 30000000, ""), f.tx(3, hub, 0, "configurePayout", uint64(1), next), f.tx(3, hub, 0, "nominateOwner", uint64(1), payout))
+	f.normal(f.tx(2, hub, 0, "acceptOwner", uint64(1), uint64(2)),
+		f.tx(3, hub, 0, "request", protocol.WithdrawPrincipal, uint64(1), recipient, uint64(7)),
+		f.tx(2, hub, 0, "request", protocol.WithdrawPrincipal, uint64(1), recipient, uint64(7)),
+		f.tx(2, hub, 0, "request", protocol.ClaimReward, uint64(1), recipient, uint64(1)),
+		f.tx(2, hub, 0, "request", protocol.ClaimReward, uint64(1), recipient, uint64(1)))
+	for i, want := range []uint8{state.Accepted, state.Accepted, state.Accepted, state.Rejected, state.Rejected, state.Reserved, state.Rejected} {
+		if requestAt(t, f.n.native, uint64(i+1)).Status != want {
+			t.Fatalf("unexpected disposition at %d", i+1)
+		}
+	}
+	claimKey := state.RewardKey{Kind: state.SequencerRewardClaimable, Index: 1, Beneficiary: state.Address(payout)}
+	claim, found, err := f.replica.native.Tree.Get(claimKey)
+	if err != nil || !found || claim.Total.CmpUint64(1) != 0 || claim.Reserved.CmpUint64(1) != 0 {
+		t.Fatal("competing claim changed reservation", err)
+	}
+	// Replace the replica's native tree at the reserved claim, then again
+	// after payment. The producer retains its independently executed state.
+	restoreLedger := func() {
+		t.Helper()
+		var s chainsnapshot.Base
+		s.CaptureNative(*f.replica.native)
+		restored, err := s.NativeState(f.replica.image, f.replica.source.parentRoot, f.replica.head.ConsensusRoot, protocol.OutboxCheckpoint{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.replica.native = &restored
+		f.replica.publishInstalledView()
+	}
+	restoreLedger()
+	f.normal(f.tx(2, hub, 0, "request", protocol.WithdrawPrincipal, uint64(1), recipient, uint64(7)))
+	if requestAt(t, f.n.native, 8).Status != state.Reserved || f.el().GetBalance(recipient).Uint64() != params.GWei {
+		t.Fatal("handoff or historical payout")
+	}
+	claim, found, err = f.replica.native.Tree.Get(claimKey)
+	if err != nil || !found || !claim.Total.IsZero() || !claim.Reserved.IsZero() || requestAt(t, f.replica.native, 6).Status != state.Paid || requestAt(t, f.replica.native, 7).Status != state.Rejected {
+		t.Fatal("historical claim payment", err)
+	}
+	restoreLedger()
+	if requestAt(t, f.replica.native, 6).Status != state.Paid {
+		t.Fatal("snapshot lost paid claim")
+	}
+	client := f.rpcClient()
+	for _, tc := range []struct {
+		height          uint64
+		payee           common.Address
+		total, reserved int64
+	}{
+		{1, payout, 1, 0}, {2, payout, 1, 1}, {2, next, 1, 0}, {3, payout, 0, 0}, {3, next, 2, 0},
+	} {
+		var got metisrpc.BeneficiaryReward
+		if err := client.CallContext(t.Context(), &got, "metis_getBeneficiaryReward", "0x1", tc.payee, hexutil.Uint64(tc.height)); err != nil {
+			t.Fatal(err)
+		}
+		if got.Head.H != tc.height || got.TotalGwei.ToInt().Cmp(big.NewInt(tc.total)) != 0 || got.ReservedGwei.ToInt().Cmp(big.NewInt(tc.reserved)) != 0 || got.AvailableGwei.ToInt().Cmp(big.NewInt(tc.total-tc.reserved)) != 0 {
+			t.Fatalf("historical reward at H%d: %+v", tc.height, got)
+		}
+	}
+	// The new owner holds a valid PoP for the second sequencer's occupied key.
+	op := f.other.PublicKey()
+	r := protocol.HubRequest{Kind: protocol.SetSequencerKey, Entity: 1, Schema: protocol.RequestSchema, Instance: f.n.profile.Instance, Applicant: payout, Operator: op}
+	digest := state.OperatorProofDigest(hub, r)
+	pop, err := crypto.Sign(digest[:], fixtureFor(f.other).key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.normal(f.tx(2, hub, 0, "setSequencerKey", uint64(1), op, pop), f.tx(2, hub, 0, "nominateOwner", uint64(1), payout))
+	f.normal(f.tx(2, hub, 0, "acceptOwner", uint64(1), uint64(10)), f.tx(2, hub, 0, "configurePayout", uint64(1), recipient))
+	for i, want := range []uint8{state.Rejected, state.Accepted, state.Accepted, state.Rejected} {
+		if requestAt(t, f.n.native, uint64(i+9)).Status != want {
+			t.Fatalf("occupied key or self-handoff disposition at %d", i+9)
+		}
+	}
+	// Renominating the same address still invalidates the previous sequence.
+	f.normal(f.tx(2, hub, 0, "nominateOwner", uint64(1), next), f.tx(3, hub, 0, "acceptOwner", uint64(1), uint64(13)))
+	f.normal(f.tx(2, hub, 0, "nominateOwner", uint64(1), next), f.tx(3, hub, 0, "acceptOwner", uint64(1), uint64(13)), f.tx(3, hub, 0, "acceptOwner", uint64(1), uint64(15)))
+	member := f.replica.native.Members[1]
+	if member.Owner != state.Address(payout) || member.Nomination != (state.Nomination{Nominee: state.Address(next), RequestSequence: 15}) {
+		t.Fatal("uncommitted or stale nomination accepted")
+	}
+	f.normal(f.tx(3, hub, 0, "acceptOwner", uint64(1), uint64(15)), f.tx(2, hub, 0, "configurePayout", uint64(1), recipient), f.tx(3, hub, 0, "configurePayout", uint64(1), recipient))
+	member = f.replica.native.Members[1]
+	if member.Owner != state.Address(next) || member.Nomination != (state.Nomination{}) || member.Beneficiary != state.Address(next) {
+		t.Fatal("handoff changed payout or retained nomination")
+	}
+	f.normal(f.tx(3, hub, 0, "configurePayout", uint64(1), recipient))
+	for i, want := range []uint8{state.Accepted, state.Rejected, state.Accepted, state.Rejected, state.Rejected, state.Accepted, state.Rejected, state.Rejected, state.Accepted} {
+		if requestAt(t, f.replica.native, uint64(i+13)).Status != want {
+			t.Fatalf("nomination or payout disposition %d", i+13)
+		}
+	}
+	if f.replica.native.Members[1].Beneficiary != state.Address(recipient) {
+		t.Fatal("new owner's payout did not take effect")
+	}
+
+}
+
+// Substitute only the signature on an otherwise valid record and retain it for Rust replay.
+func checkRetiredSignature[T any](t *testing.T, verifier *Node, record *protocol.Record, kind protocol.SigningPurpose, object *T, signature *[65]byte, retired *rolesigner.Signer) []byte {
+	t.Helper()
+	d, err := protocol.SigningDigest(kind, object)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stale, err := crypto.Sign(d[:], fixtureFor(retired).key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	original := *signature
+	*signature = [65]byte(stale)
+	raw, err := protocol.MarshalSSZ(record)
+	*signature = original
+	if err != nil {
+		t.Fatal(err)
+	}
+	parent := verifier.Head()
+	if err := verifier.Import(t.Context(), raw); err == nil || err.Error() != "wrong signer for "+kind.String() || verifier.Head() != parent {
+		t.Fatalf("retired signer for %s: %v", kind.String(), err)
+	}
+	return stale
+}
+
+func TestOperatorRotation(t *testing.T) {
+	t.Parallel()
+
+	f := newRequestHistory(t, testgenesis.Approved(t))
+	adminKey, err := crypto.ToECDSA(common.LeftPadBytes([]byte{4}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	admin := crypto.PubkeyToAddress(adminKey.PublicKey)
+	next := validatorSigner(t, t.TempDir(), 6)
+	defer func() {
+		if err := next.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	key := next.PublicKey()
+	beneficiary := common.HexToAddress("0x123")
+	hub := f.n.frozen.Hub
+	r := protocol.HubRequest{Kind: protocol.AppointValidator, Schema: protocol.RequestSchema, Instance: f.n.profile.Instance, Operator: key, Recipient: beneficiary, Applicant: admin}
+	validatorProof := state.OperatorProofDigest(hub, r)
+	sig, err := crypto.Sign(validatorProof[:], fixtureFor(next).key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	operator := sequencerSigner(t, t.TempDir(), 9)
+	created := sequencerSigner(t, t.TempDir(), 10)
+	t.Cleanup(func() {
+		if err := errors.Join(operator.Close(), created.Close()); err != nil {
+			t.Error(err)
+		}
+	})
+	owner := f.other.Address()
+	newOp := operator.PublicKey()
+	createKey := created.PublicKey()
+	rotation := protocol.HubRequest{Kind: protocol.SetSequencerKey, Entity: 1, Schema: protocol.RequestSchema, Instance: f.n.profile.Instance, Applicant: owner, Operator: newOp}
+	d := state.OperatorProofDigest(hub, rotation)
+	rotateSig, err := crypto.Sign(d[:], fixtureFor(operator).key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	create := protocol.HubRequest{Kind: protocol.CreateSequencer, Schema: protocol.RequestSchema, Instance: f.n.profile.Instance, Applicant: owner, Recipient: owner, Beneficiary: owner, Operator: createKey, GweiAmount: 2000}
+	d = state.OperatorProofDigest(hub, create)
+	createSig, err := crypto.Sign(d[:], fixtureFor(created).key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrongRecovery := func(sig []byte) []byte { other := bytes.Clone(sig); other[64] ^= 1; return other }
+	oldValidator, oldOperator := f.val, f.seq
+	parentAuthority := f.n.RouteAuthority()
+	oldRoute, err := f.n.RouteAuthority().Sign(t.Context(), oldOperator, 1, []byte("old-peer"), f.clock.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.normal(f.tx(3, admin, 30000000, ""),
+		f.tx(4, hub, 0, "appointValidator", beneficiary, key, wrongRecovery(sig)),
+		f.tx(4, hub, 0, "appointValidator", beneficiary, key, sig),
+		f.tx(3, hub, 0, "setSequencerKey", uint64(1), newOp, wrongRecovery(rotateSig)),
+		f.tx(3, hub, 0, "setSequencerKey", uint64(1), newOp, rotateSig),
+		f.tx(3, f.n.frozen.Escrow, 2000, "createSequencer", owner, owner, createKey, wrongRecovery(createSig)),
+		f.tx(3, f.n.frozen.Escrow, 2000, "createSequencer", owner, owner, createKey, createSig),
+		f.tx(3, hub, 0, "configurePayout", uint64(3), beneficiary))
+	after := f.replica.native
+	verifyRetiredRoute(t, f.replica, oldRoute, f.clock.Now())
+	verifyRotationPublication(t, parentAuthority, f.replica.RouteAuthority(), oldValidator, f.clock.Now())
+	for i, want := range []uint8{state.Rejected, state.Accepted, state.Rejected, state.Accepted, state.Rejected, state.Accepted, state.Rejected} {
+		if requestAt(t, after, uint64(i+1)).Status != want {
+			t.Fatalf("role disposition %d", i+1)
+		}
+	}
+	member := after.Members[3]
+	if len(after.Members) != 3 || member.Key != [33]byte(createKey) || member.Owner != state.Address(owner) || member.Beneficiary != state.Address(owner) || member.ActiveGwei != 2000 || member.Permission || member.CreationHeight != 1 || requestAt(t, after, 5).Entity != 0 || requestAt(t, after, 6).Entity != 3 || f.el().GetBalance(f.n.frozen.Escrow).CmpUint64(2000*params.GWei) != 0 {
+		t.Fatal("creation allocated the wrong identity, permission or deposit")
+	}
+	if after.ValidatorKey != [33]byte(key) || after.Validator != state.Address(beneficiary) || after.Members[1].Key != [33]byte(newOp) || !after.Members[1].Permission {
+		t.Fatal("wrong successor keys or permission")
+	}
+	client := f.rpcClient()
+	for _, tc := range []struct {
+		height   uint64
+		operator []byte
+		owner    common.Address
+		members  uint64
+	}{
+		{0, oldValidator.PublicKey(), oldValidator.Address(), 2},
+		{1, key, beneficiary, 3},
+	} {
+		var cfg metisrpc.NativeConfig
+		if err := client.CallContext(t.Context(), &cfg, "metis_getNativeConfig", hexutil.Uint64(tc.height)); err != nil {
+			t.Fatal(err)
+		}
+		if cfg.Head.H != tc.height || !bytes.Equal(cfg.ValidatorOperator, tc.operator) || cfg.ValidatorBeneficiary != tc.owner || uint64(cfg.MemberCount) != tc.members {
+			t.Fatalf("validator configuration at H%d: %+v", tc.height, cfg)
+		}
+	}
+	parent := f.n.Head()
+	if _, err = f.n.Produce(t.Context(), &f.clock, oldValidator, operator, protocol.Input{BidGwei: 1}); err == nil || err.Error() != "wrong validator" || f.n.Head() != parent {
+		t.Fatalf("old validator after rotation: %v", err)
+	}
+	if _, err = f.n.Produce(t.Context(), &f.clock, next, oldOperator, protocol.Input{BidGwei: 1}); err == nil || err.Error() != "unknown sequencer signer" || f.n.Head() != parent {
+		t.Fatalf("old operator after rotation: %v", err)
+	}
+	f.val, f.seq = next, operator
+	f.normal(f.tx(3, hub, 0, "configurePayout", uint64(3), beneficiary), f.tx(4, hub, 0, "authorizeSequencer", uint64(3), true),
+		f.tx(4, hub, 0, "appointValidator", owner, key, sig)) // The original valid PoP bound a different beneficiary.
+	if requestAt(t, f.replica.native, 10).Status != state.Rejected || f.replica.native.Validator != state.Address(beneficiary) {
+		t.Fatal("validator PoP reused with a different beneficiary")
+	}
+	if f.replica.native.Members[3].Beneficiary != state.Address(beneficiary) || !f.replica.native.Members[3].Permission {
+		t.Fatal("created member not activated for next height")
+	}
+	step := &f.steps[1]
+	r2, err := protocol.DecodeRecord(step.Record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifier := installed(t, t.TempDir(), f.n.image)
+	t.Cleanup(func() {
+		if err := verifier.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	if err := verifier.Import(t.Context(), f.steps[0].Record); err != nil {
+		t.Fatal(err)
+	}
+	step.RetiredOpenSignature = checkRetiredSignature(t, verifier, r2, protocol.OpenSigning, &r2.Open, &r2.OpenSignature, oldValidator)
+	step.RetiredBidSignature = checkRetiredSignature(t, verifier, r2, protocol.BidSigning, &r2.Bid, &r2.BidSignature, oldOperator)
+	if err := verifier.Import(t.Context(), step.Record); err != nil || verifier.Head() != f.n.Head() {
+		t.Fatal("current keys after rejection", err)
+	}
+	f.block(consensus.Offer{Index: 3, Signer: created, Input: protocol.Input{BidGwei: 2}}, consensus.Offer{Index: 1, Signer: operator, Input: protocol.Input{BidGwei: 1}})
+	step = &f.steps[2]
+	r3, err := protocol.DecodeRecord(step.Record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.n.native.Members[3].ActiveGwei != 1998 || r3.Bid.SequencerIndex != 3 || len(r3.OtherBids) != 1 || r3.OtherBids[0].Bid.SequencerIndex != 1 {
+		t.Fatal("new sequencer did not win against the rotated operator")
+	}
+	loser := &r3.OtherBids[0]
+	step.RetiredBidSignature = checkRetiredSignature(t, verifier, r3, protocol.BidSigning, &loser.Bid, &loser.Signature, oldOperator)
+	if err := verifier.Import(t.Context(), step.Record); err != nil || verifier.Head() != f.n.Head() {
+		t.Fatal("valid losing bid after rejection", err)
+	}
+}
+
+// Create an unpermitted member owned by the funded account.
+func (f *requestHistory) createSequencer(operator byte, bond uint64) []byte {
+	f.t.Helper()
+	owner := f.other.Address()
+	key, err := crypto.ToECDSA(common.LeftPadBytes([]byte{operator}, 32))
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	op := crypto.CompressPubkey(&key.PublicKey)
+	r := protocol.HubRequest{Schema: protocol.RequestSchema, Instance: f.n.profile.Instance, Kind: protocol.CreateSequencer, Applicant: owner, Recipient: owner, Beneficiary: owner, Operator: op, GweiAmount: bond}
+	d := state.OperatorProofDigest(f.n.frozen.Hub, r)
+	pop, err := crypto.Sign(d[:], key)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return f.tx(3, f.n.frozen.Escrow, bond, "createSequencer", owner, owner, op, pop)
+}
+
+func TestPrincipalRequestOrder(t *testing.T) {
+	t.Parallel()
+
+	f := newRequestHistory(t, testgenesis.Approved(t))
+	hub, escrow := f.n.frozen.Hub, f.n.frozen.Escrow
+	refund, principal := common.HexToAddress("0xcafe"), common.HexToAddress("0xbeef")
+	adminKey, err := crypto.ToECDSA(common.LeftPadBytes([]byte{4}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	setMin := func(minimum uint64) []byte {
+		return f.tx(4, hub, 0, "setParameters", uint64(2), [5]uint64{minimum, 200, 100})
+	}
+	f.normal(f.tx(3, crypto.PubkeyToAddress(adminKey.PublicKey), 40000000, ""),
+		f.createSequencer(10, 600), f.createSequencer(11, 600), setMin(500))
+	s := f.replica.native
+	checkMember := func(index, active, pending uint64, qualified, exiting bool) {
+		t.Helper()
+		m := s.Members[index]
+		if m.CreationHeight != 1 || m.Permission || m.EverQualified != qualified || m.Exiting != exiting || m.Exited || m.ActiveGwei != active || m.PendingGwei != pending {
+			t.Fatalf("H=%d member %d: %+v", f.replica.head.H, index, m)
+		}
+	}
+	if s.MinBond != 500 {
+		t.Fatal("missing successor minimum")
+	}
+	checkMember(3, 600, 0, false, false)
+	checkMember(4, 600, 0, false, false)
+	withdraw := func(index uint64) []byte {
+		return f.tx(3, hub, 0, "request", protocol.WithdrawPrincipal, index, principal, uint64(150))
+	}
+	topup := func(index uint64) []byte { return f.tx(3, escrow, 100, "deposit", protocol.TopUp, index, refund) }
+	f.normal(setMin(400), withdraw(3), topup(3), topup(4), withdraw(4))
+	s = f.replica.native
+	f.captureAccessList()
+	checkMember(3, 450, 150, true, true)
+	checkMember(4, 550, 150, true, false)
+	if s.MinBond != 400 || s.Custody.UnpaidPrincipalGwei != 300 || f.el().GetBalance(escrow).CmpUint64(100*params.GWei) != 0 {
+		t.Fatal("wrong successor minimum, principal reserve or refundable amount")
+	}
+	for i, want := range []uint8{state.Accepted, state.Reserved, state.Rejected, state.Accepted, state.Reserved} {
+		if got := requestAt(t, s, uint64(i+4)).Status; got != want {
+			t.Fatalf("request %d: got %d, want %d", i+4, got, want)
+		}
+	}
+	f.clock += 5
+	f.normal(f.tx(3, escrow, 0, "claimRefund", uint64(7)), f.tx(3, escrow, 0, "claimRefund", uint64(6)))
+	f.captureRefundExecution()
+	s = f.replica.native
+	receipts := rawdb.ReadReceipts(f.replica.el, f.replica.head.ExecutionHash, f.replica.head.E, f.replica.CurrentHeader().Time, f.replica.config)
+	if len(receipts) != 2 || receipts[0].Status != types.ReceiptStatusFailed || receipts[1].Status != types.ReceiptStatusSuccessful || !f.el().GetBalance(escrow).IsZero() || f.el().GetBalance(refund).CmpUint64(100*params.GWei) != 0 || !f.el().GetBalance(principal).IsZero() {
+		t.Fatal("only the rejected deposit should refund while principal awaits settlement")
+	}
+	checkMember(3, 450, 150, true, true)
+	checkMember(4, 550, 150, true, false)
+	f.normal()
+	s = f.replica.native
+	f.captureAccessList()
+	checkMember(3, 450, 0, true, true)
+	checkMember(4, 550, 0, true, false)
+	w := f.steps[3].Withdrawals
+	if len(w) != 2 || s.Custody.UnpaidPrincipalGwei != 0 || f.el().GetBalance(principal).CmpUint64(300*params.GWei) != 0 || f.el().GetBalance(refund).CmpUint64(100*params.GWei) != 0 {
+		t.Fatal("incorrect principal or refund settlement")
+	}
+	for i, seq := range []uint64{5, 8} {
+		want := types.Withdrawal{Index: uint64(i), Validator: uint64(3 + i), Address: principal, Amount: 150}
+		if *w[i] != want || requestAt(t, s, seq).Status != state.Paid {
+			t.Fatalf("payment for request %d: %+v", seq, w[i])
+		}
+	}
+}
+
+func TestPermanentSequencers(t *testing.T) {
+	t.Parallel()
+	permanentSequencers(t, protocol.Normal)
+}
+func TestPermanentSequencersNoReveal(t *testing.T) {
+	t.Parallel()
+	permanentSequencers(t, protocol.NoReveal)
+}
+func TestPermanentSequencersInvalidPayload(t *testing.T) {
+	t.Parallel()
+
+	permanentSequencers(t, protocol.InvalidPayload)
+}
+
+func permanentSequencers(t *testing.T, kind protocol.CommitResult) {
+	f := newRequestHistory(t, testgenesis.Approved(t))
+	sender := f.other.Address()
+	adminKey, err := crypto.ToECDSA(common.LeftPadBytes([]byte{4}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	admin := crypto.PubkeyToAddress(adminKey.PublicKey)
+	txs := [][]byte{f.tx(3, admin, 40000000, "")}
+	for id := byte(10); id < 26; id++ {
+		txs = append(txs, f.createSequencer(id, 1))
+	}
+	f.normal(txs...)
+	if len(f.n.native.Members) != 16 || requestAt(t, f.n.native, 15).Status != state.Rejected {
+		t.Fatalf("permanent entity limit: %d members, %d records", len(f.n.native.Members), f.n.native.ConsumedSequence)
+	}
+	for seq := uint64(1); seq <= 16; seq++ {
+		r := requestAt(t, f.replica.native, seq)
+		if seq <= 14 {
+			m := f.replica.native.Members[seq+2]
+			if r.Status != state.Accepted || r.Entity != seq+2 || m.CreationHeight != 1 || m.Permission || m.ActiveGwei != 1 {
+				t.Fatalf("created member at sequence %d", seq)
+			}
+		} else if r.Status != state.Rejected || r.Entity != 0 {
+			t.Fatalf("creation beyond permanent capacity at sequence %d", seq)
+		}
+	}
+	hub := f.n.frozen.Hub
+	paramsTx := func(minimum, slash uint64) []byte {
+		return f.tx(4, hub, 0, "setParameters", uint64(2), [5]uint64{minimum, 200, slash})
+	}
+	check := func(minimum uint64, qualified, exiting bool) {
+		t.Helper()
+		s := f.replica.native
+		if s.MinBond != minimum || s.MaxBid != 200 || s.SlashGwei != 1 || s.Members[1].Exiting || s.Members[2].Exiting {
+			t.Fatalf("H=%d: auction parameters or genesis member exit", f.replica.head.H)
+		}
+		for i := uint64(3); i <= 16; i++ {
+			m := s.Members[i]
+			if m.ActiveGwei != 1 || m.Permission || m.EverQualified != qualified || m.Exiting != exiting || m.Exited {
+				t.Fatalf("H=%d member %d: %+v", f.replica.head.H, i, m)
+			}
+		}
+	}
+	f.normal(paramsTx(1, 1), paramsTx(2, 1), paramsTx(3, 4))
+	check(2, false, false)
+	f.normal(paramsTx(25000, 1), paramsTx(1, 1), paramsTx(1, 2),
+		f.tx(4, hub, 0, "setParameters", uint64(3), [5]uint64{0, state.MaxDurationSeconds + 1, 0}))
+	check(1, false, false)
+	for i, want := range []uint8{state.Accepted, state.Accepted, state.Rejected, state.Accepted, state.Accepted, state.Rejected, state.Rejected} {
+		if got := requestAt(t, f.replica.native, uint64(17+i)).Status; got != want {
+			t.Fatalf("parameter request %d: got %d, want %d", 17+i, got, want)
+		}
+	}
+
+	f.outcome(kind, 2, f.other)
+	check(1, true, false)
+	f.normal(paramsTx(2, 1))
+	check(2, true, false)
+	if requestAt(t, f.replica.native, 24).Status != state.Accepted {
+		t.Fatal("successor minimum increase rejected")
+	}
+	if kind == protocol.Normal {
+		f.outcome(kind, 1, f.seq, paramsTx(1, 1))
+		check(1, true, true)
+		if requestAt(t, f.replica.native, 25).Status != state.Accepted {
+			t.Fatal("successor minimum reduction rejected")
+		}
+		f.normal(f.tx(3, f.n.frozen.Escrow, 1, "deposit", protocol.TopUp, uint64(3), sender),
+			f.tx(3, f.n.frozen.Escrow, 1, "deposit", protocol.TopUp, uint64(2), sender))
+		check(1, true, true)
+		if requestAt(t, f.replica.native, 26).Status != state.Rejected || requestAt(t, f.replica.native, 27).Status != state.Accepted {
+			t.Fatal("topup after effective MinBond reduction")
+		}
+	} else {
+		f.outcome(kind, 1, f.seq)
+		check(2, true, true)
+	}
+}
+
+func TestFullPaymentPrefix(t *testing.T) {
+	t.Parallel()
+
+	f := newRequestHistory(t, testgenesis.Approved(t))
+	recipient := common.HexToAddress("0xc0ffee")
+	other := common.HexToAddress("0xbabe")
+	var secondAcceptanceTime uint64
+	for batch := range 3 {
+		var txs [][]byte
+		for i := range protocol.MaxRequestPrefix {
+			to, amount := recipient, uint64(1)
+			if batch == 1 {
+				to, amount = other, uint64(i+1)
+			}
+			txs = append(txs, f.tx(3, f.n.frozen.Hub, 0, "request", protocol.WithdrawPrincipal, uint64(1), to, amount))
+		}
+		f.clock += 5
+		f.normal(txs...)
+		if batch == 1 {
+			secondAcceptanceTime = f.n.CurrentHeader().Time
+		}
+	}
+	b := rawdb.ReadBlock(f.n.el, f.n.head.ExecutionHash, f.n.head.E)
+	meta := f.n.native.Ledger.Meta
+	if len(b.Withdrawals()) != state.PaymentLimit || meta.Head != 16 || meta.Tail != 32 || f.n.native.Ledger.HeapSize != 16 || f.n.native.ConsumedSequence != 48 || f.el().GetBalance(recipient).Uint64() != 16*params.GWei {
+		t.Fatal("combined maturity, payment and request budgets")
+	}
+	f.clock += 5
+	f.normal()
+	for i, w := range f.steps[3].Withdrawals {
+		want := types.Withdrawal{Index: uint64(16 + i), Validator: 1, Address: other, Amount: uint64(i + 1)}
+		r := requestAt(t, f.replica.native, uint64(17+i))
+		if *w != want || r.Status != state.Paid || r.AcceptedHeight != 2 || r.AcceptedTime != secondAcceptanceTime || r.EnqueueE != 3 || r.QueuePosition != uint64(16+i) {
+			t.Fatalf("FIFO payment %d: %+v", i, w)
+		}
+	}
+	if len(f.steps[3].Withdrawals) != 16 || f.el().GetBalance(other).CmpUint64(136*params.GWei) != 0 {
+		t.Fatal("second FIFO prefix")
+	}
+	f.normal()
+	final := *f.replica.native
+	if len(f.steps[4].Withdrawals) != 16 || final.Ledger.Meta != (state.PaymentMeta{Head: 48, Tail: 48, NextIndex: 48}) || final.Custody.UnpaidPrincipalGwei != 0 || final.Members[1].PendingGwei != 0 || f.el().GetBalance(recipient).CmpUint64(32*params.GWei) != 0 {
+		t.Fatal("principal settlement did not drain the parent queues")
+	}
+}
+
+func TestRequestAuthorityAndExit(t *testing.T) {
+	t.Parallel()
+
+	f := newRequestHistory(t, testgenesis.Approved(t))
+	hub := f.n.frozen.Hub
+	owner := f.other.Address()
+	adminKey, err := crypto.ToECDSA(common.LeftPadBytes([]byte{4}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	admin := crypto.PubkeyToAddress(adminKey.PublicKey)
+	newKey, err := crypto.ToECDSA(common.LeftPadBytes([]byte{9}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	op := crypto.CompressPubkey(&newKey.PublicKey)
+	r := protocol.HubRequest{Kind: protocol.SetSequencerKey, Entity: 1, Schema: protocol.RequestSchema, Instance: f.n.profile.Instance, Applicant: owner, Operator: op}
+	d := state.OperatorProofDigest(hub, r)
+	sig, err := crypto.Sign(d[:], newKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	invalid := bytes.Clone(sig)
+	invalid[0] ^= 1
+	f.normal(f.tx(3, admin, 40000000, ""), f.tx(3, hub, 0, "setSequencerKey", uint64(1), op, invalid), f.tx(3, hub, 0, "setSequencerKey", uint64(1), op, sig), f.tx(4, hub, 0, "authorizeSequencer", uint64(1), false))
+	if requestAt(t, f.n.native, 1).Status != state.Rejected || f.n.native.Members[1].Permission || f.n.native.Members[1].Key != [33]byte(op) {
+		t.Fatal("key proof and revocation")
+	}
+	f.block(consensus.Offer{Index: 2, Signer: f.other, Input: protocol.Input{BidGwei: 1, Transactions: [][]byte{
+		f.tx(4, hub, 0, "authorizeSequencer", uint64(1), true), f.tx(3, hub, 0, "request", protocol.Exit, uint64(1), common.Address{}, uint64(0)),
+		f.tx(3, f.n.frozen.Escrow, 3, "deposit", protocol.TopUp, uint64(1), owner),
+		f.tx(3, hub, 0, "request", protocol.WithdrawPrincipal, uint64(1), owner, uint64(20999)),
+		f.tx(4, hub, 0, "restoreSequencer", uint64(1)),
+	}}})
+	m := f.n.native.Members[1]
+	if !m.Exiting || m.Exited || m.ActiveGwei != 0 || m.PendingGwei != 20999 || requestAt(t, f.n.native, 6).Status != state.Rejected || requestAt(t, f.n.native, 8).Status != state.Rejected {
+		t.Fatal("exiting entity allowed replenishment or restoration")
+	}
+	for i, want := range []uint8{state.Rejected, state.Accepted, state.Accepted, state.Accepted, state.Accepted, state.Rejected, state.Reserved, state.Rejected} {
+		if requestAt(t, f.replica.native, uint64(i+1)).Status != want {
+			t.Fatalf("exit disposition %d", i+1)
+		}
+	}
+	f.captureAccessList()
+	balance := f.el().GetBalance(owner).Clone()
+	f.clock += 5
+	f.block(consensus.Offer{Index: 2, Signer: f.other, Input: protocol.Input{BidGwei: 1}})
+	f.captureAccessList()
+	m = f.replica.native.Members[1]
+	if m.Exited || !m.Exiting || m.PendingGwei != 20999 || requestAt(t, f.replica.native, 7).Status != state.Reserved || len(f.steps[2].Withdrawals) != 0 || !f.el().GetBalance(owner).Eq(balance) {
+		t.Fatal("maturity prematurely completed exit")
+	}
+	f.block(consensus.Offer{Index: 2, Signer: f.other, Input: protocol.Input{BidGwei: 1}})
+	f.captureAccessList()
+	m = f.replica.native.Members[1]
+	want := types.Withdrawal{Index: 0, Validator: 1, Address: owner, Amount: 20999}
+	balance.AddUint64(balance, want.Amount*params.GWei)
+	if !m.Exiting || !m.Exited || m.PendingGwei != 0 || m.ActiveGwei != 0 || requestAt(t, f.replica.native, 7).Status != state.Paid || len(f.steps[3].Withdrawals) != 1 || *f.steps[3].Withdrawals[0] != want || !f.el().GetBalance(owner).Eq(balance) {
+		t.Fatal("exit did not complete with exact principal payment")
+	}
+}
+
+func TestRaisedBidClaim(t *testing.T) {
+	t.Parallel()
+
+	f := newRequestHistory(t, testgenesis.Approved(t))
+	beneficiary := f.val.Address()
+	txs := [][]byte{
+		f.tx(3, beneficiary, 30_000_000, ""),
+		f.tx(1, f.n.frozen.Hub, 0, "request", protocol.ClaimBid, uint64(0), beneficiary, uint64(11)),
+	}
+	first := protocol.Input{BidGwei: 10, Transactions: txs}
+	raise := protocol.Input{BidGwei: 12, Transactions: txs}
+	// Distinct PREVRANDAO makes reuse of the earlier execution hash observable.
+	raise.Random[0] = 1
+	open, err := f.n.open(f.clock.Now(), protocol.FirstAttempt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	low, err := f.n.PreExecuteNormal(t.Context(), &open, 1, &first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	high, err := f.n.PreExecuteNormal(t.Context(), &open, 1, &raise)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if requestAt(t, &low.Native, 1).Status != state.Rejected || requestAt(t, &high.Native, 1).Status != state.Reserved ||
+		low.Native.Tree.Root() == high.Native.Tree.Root() || low.Execution.Block.Hash() == high.Execution.Block.Hash() {
+		t.Fatal("expected only the raised bid to fund the claim and a distinct execution header")
+	}
+	parent := f.n.Head()
+	raisedBytes, err := protocol.MarshalSSZ(&raise)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stale := protocol.Record{Open: open, Bid: protocol.Bid{SequencerIndex: 1, Amount: raise.BidGwei, ExecutionHash: low.Execution.Block.Hash()},
+		Descriptor: protocol.DescribeObject(protocol.CandidateObject, protocol.NativeSSZ, raisedBytes), OriginalInput: raisedBytes}
+	if _, _, body, err := f.n.round().EvaluateReveal(t.Context(), &stale, protocol.ResultBody{}, protocol.Normal); err == nil || err.Error() != "signed candidate violates registered predicate" || body.Predicate != consensus.InvalidExecutionHash {
+		t.Fatalf("raised reveal with stale execution hash: %v", err)
+	}
+	if f.n.Head() != parent || f.n.native.ConsumedSequence != 0 {
+		t.Fatal("pre-execution changed parent")
+	}
+	f.block(consensus.Offer{Index: 1, Signer: f.seq, Input: first}, consensus.Offer{Index: 1, Signer: f.seq, Input: raise})
+	if f.n.head.ExecutionHash != high.Execution.Block.Hash() || f.n.head.ConsensusRoot != common.Hash(high.Native.Tree.Root()) || requestAt(t, f.n.native, 1).Status != state.Reserved {
+		t.Fatal("installed result differs from raised candidate")
+	}
+	for _, tc := range []struct {
+		input protocol.Input
+		hash  common.Hash
+	}{{first, low.Execution.Block.Hash()}, {raise, high.Execution.Block.Hash()}} {
+		body, raw, err := f.seq.Intent(1, protocol.BidSigning, protocol.FirstAttempt, tc.input.BidGwei)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want, err := protocol.MarshalSSZ(&tc.input)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var bid protocol.Bid
+		if err := protocol.UnmarshalSSZ(&bid, body); err != nil {
+			t.Fatal(err)
+		}
+		desc := protocol.DescribeObject(protocol.CandidateObject, protocol.NativeSSZ, want)
+		if !bytes.Equal(raw, want) || bid.Amount != tc.input.BidGwei || bid.ExecutionHash != tc.hash || bid.Payload != protocol.PayloadCommitment(protocol.Hash(bid.AuctionID), desc, nil) {
+			t.Fatalf("wrong durable bid at %d Gwei", tc.input.BidGwei)
+		}
+	}
+	key := state.RewardKey{Kind: state.ValidatorBidClaimable, Beneficiary: state.Address(beneficiary)}
+	claim, found, err := f.replica.native.Tree.Get(key)
+	if err != nil || !found || claim.Total.CmpUint64(12) != 0 || claim.Reserved.CmpUint64(11) != 0 {
+		t.Fatal("validator claim before payment", err)
+	}
+	expectedBalance := f.el().GetBalance(beneficiary).Clone()
+	expectedBalance.AddUint64(expectedBalance, 11*params.GWei)
+	f.normal()
+	w := f.steps[1].Withdrawals
+	claim, found, err = f.replica.native.Tree.Get(key)
+	if err != nil || !found || claim.Total.CmpUint64(2) != 0 || !claim.Reserved.IsZero() || requestAt(t, f.replica.native, 1).Status != state.Paid ||
+		len(w) != 1 || *w[0] != (types.Withdrawal{Index: 0, Validator: 0, Address: beneficiary, Amount: 11}) || !f.el().GetBalance(beneficiary).Eq(expectedBalance) {
+		t.Fatal("validator FIFO payment or remaining claim", err)
+	}
+}
+
+func (f *requestHistory) outcome(kind protocol.CommitResult, index uint64, signer *rolesigner.Signer, txs ...[]byte) {
+	t := f.t
+	t.Helper()
+	offer := consensus.Offer{Index: index, Signer: signer, Input: protocol.Input{BidGwei: 1, Transactions: txs}}
+	switch kind {
+	case protocol.NoReveal:
+		offer.Deliver = func(ctx context.Context, s protocol.Selection, _ protocol.DecisionRecovery) (consensus.Delivery, error) {
+			return consensus.Delivery{WindowClosed: true}, f.clock.WaitUntil(ctx, s.RevealDeadline)
+		}
+	case protocol.InvalidPayload:
+		raw := []byte{0xff}
+		offer.Submit = func(_ context.Context, o protocol.Open, _ [65]byte) (protocol.SignedBid, error) {
+			d := protocol.DescribeObject(protocol.CandidateObject, protocol.NativeSSZ, raw)
+			id, err := o.AuctionID()
+			if err != nil {
+				return protocol.SignedBid{}, err
+			}
+			b := protocol.Bid{AuctionID: id, SequencerIndex: index, Amount: 1, Payload: protocol.PayloadCommitment(protocol.Hash(id), d, nil), ExecutionHash: common.Hash{}}
+			sig, err := signer.SignBid(t.Context(), &o, &b, raw, &f.clock)
+			return protocol.SignedBid{Bid: b, Signature: sig, Descriptor: d}, err
+		}
+		offer.Deliver = func(context.Context, protocol.Selection, protocol.DecisionRecovery) (consensus.Delivery, error) {
+			return consensus.Delivery{OriginalInput: raw}, nil
+		}
+	}
+	parent := *f.replica.native
+	members := maps.Clone(parent.Members)
+	f.block(offer)
+	if !maps.Equal(members, parent.Members) {
+		t.Fatal("qualification modified parent members")
+	}
+	r, err := protocol.DecodeRecord(f.steps[len(f.steps)-1].Record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if protocol.CommitResult(r.Header.Kind) != kind {
+		t.Fatalf("H=%d kind=%d, want %d", r.Header.Height, r.Header.Kind, kind)
+	}
+	switch kind {
+	case protocol.NoReveal:
+		if len(r.OriginalInput) != 0 || r.Header.Time < r.Selection.RevealDeadline || r.Body.Predicate != 0 {
+			t.Fatal("expected absence at the closed reveal window")
+		}
+	case protocol.InvalidPayload:
+		if err := protocol.UnmarshalSSZ(new(protocol.Input), r.OriginalInput); !errors.Is(err, sszutils.ErrUnexpectedEOF) || !bytes.Equal(r.OriginalInput, []byte{0xff}) || r.Body.Predicate != consensus.InvalidCandidateSSZ {
+			t.Fatalf("expected truncated SSZ candidate: %v", err)
+		}
+	}
+}
+
+func TestSlashAndRestore(t *testing.T) {
+	t.Parallel()
+
+	f := newRequestHistory(t, testgenesis.Approved(t))
+	hub := f.n.frozen.Hub
+	adminKey, err := crypto.ToECDSA(common.LeftPadBytes([]byte{4}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	minimum := func(amount uint64) []byte {
+		return f.tx(4, hub, 0, "setParameters", uint64(2), [5]uint64{amount, 200, 1000})
+	}
+	f.normal(f.tx(3, crypto.PubkeyToAddress(adminKey.PublicKey), 40000000, ""), minimum(20000))
+	restore := func(index uint64) []byte { return f.tx(4, hub, 0, "restoreSequencer", index) }
+	check := func(index, bond uint64, restricted, exiting bool) {
+		t.Helper()
+		m := f.replica.native.Members[index]
+		if m.ActiveGwei != bond || m.SlashRestricted != restricted || m.Exiting != exiting || m.Exited || !m.Permission || !m.EverQualified {
+			t.Fatalf("H=%d member %d: %+v", f.n.head.H, index, m)
+		}
+	}
+	f.outcome(protocol.InvalidPayload, 2, f.other)
+	check(2, 20000, true, false)
+	if f.replica.native.MinBond != 20000 {
+		t.Fatal("expected slash to reach minimum exactly")
+	}
+	f.normal(restore(2), restore(2), minimum(19999))
+	check(2, 20000, false, false)
+	if requestAt(t, f.replica.native, 2).Status != state.Accepted || requestAt(t, f.replica.native, 3).Status != state.Rejected {
+		t.Fatal("restoration must consume the restriction once")
+	}
+	f.outcome(protocol.InvalidPayload, 1, f.seq)
+	check(1, 19998, true, true)
+	if f.replica.native.MinBond != 19999 || f.replica.native.Custody.PendingPenaltyGwei != 1000 {
+		t.Fatal("slash below minimum or pending liability")
+	}
+	f.outcome(protocol.Normal, 2, f.other, restore(1), minimum(19000))
+	f.outcome(protocol.Normal, 2, f.other, restore(1))
+	check(1, 19998, true, true)
+	if f.replica.native.MinBond != 19000 || requestAt(t, f.replica.native, 5).Status != state.Rejected || requestAt(t, f.replica.native, 7).Status != state.Rejected {
+		t.Fatal("exit restoration or successor minimum")
+	}
+}
+
+func TestPrincipalMaturityOrder(t *testing.T) {
+	t.Parallel()
+
+	f := newRequestHistory(t, testgenesis.Approved(t))
+	hub := f.n.frozen.Hub
+	adminKey, err := crypto.ToECDSA(common.LeftPadBytes([]byte{4}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	delay := func(seconds uint64) []byte {
+		return f.tx(4, hub, 0, "setParameters", uint64(3), [5]uint64{1, 10, seconds})
+	}
+	recipient := common.HexToAddress("0xcafe")
+	withdraw := func(amount uint64) []byte {
+		return f.tx(3, hub, 0, "request", protocol.WithdrawPrincipal, uint64(1), recipient, amount)
+	}
+	f.normal(f.tx(3, crypto.PubkeyToAddress(adminKey.PublicKey), 40000000, ""), delay(60))
+	f.normal(withdraw(11), delay(10))
+	late := f.replica.CurrentHeader().Time + 60
+	f.normal(withdraw(7))
+	early := f.replica.CurrentHeader().Time + 10
+	s := f.replica.native
+	if requestAt(t, s, 2).MatureAt != late || requestAt(t, s, 4).MatureAt != early || early >= late {
+		t.Fatal("maturity did not freeze at acceptance")
+	}
+	// Commit the second maturity at equality. Its sibling candidate ends one second earlier.
+	open, err := f.replica.open(early-1, protocol.FirstAttempt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	candidate, err := f.replica.PreExecuteNormal(t.Context(), &open, 1, &protocol.Input{BidGwei: 1})
+	if err != nil || candidate.Native.Ledger.HeapSize != 2 || candidate.Native.Ledger.Meta.Tail != 0 {
+		t.Fatal("premature maturity", err)
+	}
+	for _, step := range []struct {
+		at, heap, tail, head, balance uint64
+		seq, amount                   uint64
+	}{
+		{early, 1, 1, 0, 0, 0, 0}, {late - 1, 1, 1, 1, 7, 4, 7}, {late + 1, 0, 2, 1, 7, 0, 0}, {late + 4, 0, 2, 2, 18, 2, 11},
+	} {
+		f.clock = testClock(step.at)
+		f.normal()
+		f.captureAccessList()
+		s := f.replica.native
+		meta := s.Ledger.Meta
+		if s.Ledger.HeapSize != step.heap || meta.Head != step.head || meta.Tail != step.tail || f.el().GetBalance(recipient).CmpUint64(step.balance*params.GWei) != 0 {
+			t.Fatalf("at %d: heap=%d meta=%+v", step.at, s.Ledger.HeapSize, meta)
+		}
+		w := f.steps[len(f.steps)-1].Withdrawals
+		if step.seq == 0 {
+			if len(w) != 0 {
+				t.Fatal("paid newly matured item")
+			}
+		} else if len(w) != 1 || w[0].Amount != step.amount || w[0].Address != recipient || requestAt(t, s, step.seq).Status != state.Paid {
+			t.Fatal("wrong parent FIFO payment")
+		}
+	}
+}
+
+func verifyRetiredRoute(t *testing.T, n *Node, route protocol.SignedRoute, now uint64) {
+	t.Helper()
+	if err := n.RouteAuthority().VerifyRoute(route, route.Record.Peer, now); err == nil {
+		t.Fatal("retired key still grants a current route")
+	}
+	raw, _, err := n.Export(n.head.H)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := protocol.DecodeRecord(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := protocol.HashTreeRoot(&protocol.SignedSelection{Selection: r.Selection, Signature: r.SelectionSignature})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := protocol.RecoveryRequest{Height: n.head.H, Auction: r.Bid.AuctionID, Selection: id, Route: route}
+	original, err := n.RecoveryRecord(req, route.Record.Peer, now)
+	if err != nil || !bytes.Equal(original, raw) {
+		t.Fatalf("original responsibility: %v", err)
+	}
+	req.Selection[0] ^= 1
+	if _, err = n.RecoveryRecord(req, route.Record.Peer, now); err == nil {
+		t.Fatal("retired route authorized unrelated selection")
+	}
+}
+
+func verifyRotationPublication(t *testing.T, parent, successor consensus.RouteAuthority, old *rolesigner.Signer, now uint64) {
+	t.Helper()
+	id := []byte("returning-validator")
+	route, err := consensus.SignPeerRecord(t.Context(), old, parent.Instance, 0, id, now+protocol.RouteLifetimeSeconds)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		at      uint64
+		allowed bool
+	}{
+		{route.Record.Issued - 1, false}, {route.Record.Issued, true}, {route.Record.Expires - 1, true}, {route.Record.Expires, false},
+	} {
+		if got := parent.AllowsRegisteredRoute(&route.Record, tc.at); got != tc.allowed {
+			t.Fatalf("registered route at %d: got %v, want %v", tc.at, got, tc.allowed)
+		}
+	}
+	if err = parent.VerifyRoute(route, id, route.Record.Issued); err != nil {
+		t.Fatalf("lagging gateway rejected rotation publisher: %v", err)
+	}
+	if successor.VerifyRoute(route, id, route.Record.Issued) == nil {
+		t.Fatal("caught-up gateway authorized retired publisher")
+	}
+}
+
+// Exercise each non-dynamic-fee envelope accepted by MeterDA against the signed replay.
+func TestReplayTransactionEnvelopes(t *testing.T) {
+	t.Parallel()
+
+	f := newRequestHistory(t, testgenesis.Approved(t))
+	sender, err := crypto.ToECDSA(common.LeftPadBytes([]byte{3}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	authority, err := crypto.ToECDSA(common.LeftPadBytes([]byte{7}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := crypto.PubkeyToAddress(authority.PublicKey)
+	chain := f.n.config.ChainID
+	price := big.NewInt(2_000_000_000)
+	sign := func(tx types.TxData) []byte {
+		t.Helper()
+		signed, err := types.SignNewTx(sender, types.LatestSigner(f.n.config), tx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := signed.MarshalBinary()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	setCode := func(nonce, authNonce uint64, target common.Address) []byte {
+		t.Helper()
+		auth, err := types.SignSetCode(authority, types.SetCodeAuthorization{ChainID: *uint256.MustFromBig(chain), Address: target, Nonce: authNonce})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return sign(&types.SetCodeTx{ChainID: uint256.MustFromBig(chain), Nonce: nonce, GasFeeCap: uint256.MustFromBig(price), GasTipCap: uint256.NewInt(1), Gas: 8_000_000, To: addr, Value: uint256.NewInt(0), AuthList: []types.SetCodeAuthorization{auth}})
+	}
+	initial := new(uint256.Int).Set(f.el().GetBalance(addr))
+	target := crypto.PubkeyToAddress(sender.PublicKey)
+	f.normal(sign(&types.LegacyTx{To: &addr, Gas: 8_000_000, GasPrice: price, Value: big.NewInt(1)}),
+		sign(&types.AccessListTx{ChainID: chain, Nonce: 1, To: &addr, Gas: 8_000_000, GasPrice: price, Value: big.NewInt(1), AccessList: types.AccessList{{Address: addr}}}),
+		setCode(2, 0, target))
+	if got := f.el().GetCode(addr); !bytes.Equal(got, types.AddressToDelegation(target)) {
+		t.Fatalf("delegated code %x", got)
+	}
+	f.normal(setCode(3, 1, common.Address{}))
+	db := f.el()
+	if len(db.GetCode(addr)) != 0 || db.GetNonce(addr) != 2 || !db.GetBalance(addr).Eq(new(uint256.Int).AddUint64(initial, 2)) {
+		t.Fatalf("delegation clear: code %x, nonce %d, balance delta %s", db.GetCode(addr), db.GetNonce(addr), new(uint256.Int).Sub(db.GetBalance(addr), initial))
+	}
+	// A legal zero DA price preserves the Vault balance while geth still reads its account.
+	f.nonce[3] = 4
+	admin, err := crypto.ToECDSA(common.LeftPadBytes([]byte{4}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.normal(f.tx(3, crypto.PubkeyToAddress(admin.PublicKey), 40000000, ""),
+		f.tx(4, f.n.frozen.Hub, 0, "setParameters", uint64(1), [5]uint64{1, 1, 1, 0, 0}))
+	vault := f.n.frozen.DAVault
+	before := new(uint256.Int).Set(f.el().GetBalance(vault))
+	f.normal(f.tx(3, addr, 1, ""))
+	if f.n.daPrice() != 0 || !before.Eq(f.el().GetBalance(vault)) {
+		t.Fatal("zero DA price changed vault balance")
+	}
+
+}

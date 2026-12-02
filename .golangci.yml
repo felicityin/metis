@@ -1,0 +1,44 @@
+version: "2"
+run:
+  timeout: 15m
+  tests: true
+
+linters:
+  default: standard
+  enable:
+    - asciicheck
+    - bidichk
+    - bodyclose
+    - durationcheck
+    - errorlint
+    - gosec
+    - nilerr
+    - noctx
+    - dupl
+    - dupword
+    - gocognit
+    - modernize
+  exclusions:
+    rules:
+      - path: _test\.go$
+        linters:
+          - gocognit
+          - gosec
+  settings:
+    dupl:
+      threshold: 100
+    gocognit:
+      min-complexity: 20
+formatters:
+  exclusions:
+    paths:
+      - ^build/
+  enable:
+    - gofmt
+    - goimports
+  settings:
+    gofmt:
+      simplify: true
+    goimports:
+      local-prefixes:
+        - github.com/metisl2/metis

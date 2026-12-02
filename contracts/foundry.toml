@@ -1,0 +1,41 @@
+[profile.default]
+src = "contracts"
+fs_permissions = [{ access = "read", path = "../spec/testvectors/bridge" }, { access = "read", path = "../spec/testvectors/da/maximum-record-openings.json" }, { access = "read", path = "../spec/testvectors/da/publication.json" }, { access = "read", path = "../spec/testvectors/da/accepted-range.json" }]
+out = "out"
+libs = ["dependencies"]
+solc = "0.8.39"
+evm_version = "amsterdam"
+experimental = true
+optimizer = true
+optimizer_runs = 200
+additional_compiler_profiles = [{ name = "dispatcher", via_ir = true, optimizer_runs = 1 }]
+compilation_restrictions = [
+  { paths = "contracts/l1/L1BridgeDispatcher.sol", via_ir = true, optimizer_runs = 1 },
+  { paths = "contracts/l2/bridge/L2BridgeDispatcher.sol", via_ir = true, optimizer_runs = 1 },
+]
+extra_output = ["storageLayout"]
+bytecode_hash = "none"
+cbor_metadata = false
+remappings = [
+  "@openzeppelin/contracts/=dependencies/@openzeppelin-contracts-5.7.0/contracts/",
+  "@openzeppelin/contracts-upgradeable/=dependencies/openzeppelin-contracts-upgradeable-5.7.0/contracts/",
+  "forge-std/=dependencies/forge-std-1.17.0/src/",
+]
+ignored_error_codes = [5159]
+
+[profile.default.fuzz]
+seed = "0x743033743035"
+runs = 256
+
+[soldeer]
+remappings_generate = false
+remappings_regenerate = false
+remappings_location = "config"
+remappings_version = false
+
+[dependencies]
+"@openzeppelin-contracts" = { version = "5.7.0", git = "https://github.com/OpenZeppelin/openzeppelin-contracts.git", rev = "cab19933c33c2ad1d4c7a84864a3601dddfd16f3" }
+"openzeppelin-contracts-upgradeable" = { version = "5.7.0", git = "https://github.com/OpenZeppelin/openzeppelin-contracts-upgradeable.git", rev = "14f52c54d3a1eefbda3d4071efba24d3c1e07e8a" }
+forge-std = { version = "1.17.0", git = "https://github.com/foundry-rs/forge-std.git", rev = "f3dae6e6ee381f25eb6a246f7da9b85c91a68219" }
+
+# See more config options https://github.com/foundry-rs/foundry/blob/master/crates/config/README.md#all-options

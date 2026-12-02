@@ -1,0 +1,109 @@
+// Force an EL branch replacement around a real type-3 publication. The
+// journaled retry uses the original signed transaction with no Prepared reader.
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { createPublicClient, http } from "viem";
+const [work, batch, url] = process.argv.slice(2);
+const { address, execution } = JSON.parse(readFileSync(join(work, "route.json")));
+const reader = createPublicClient({ transport: http(execution), cacheTime: 0 });
+const abi = JSON.parse(readFileSync("contracts/out/L1Settlement.sol/L1Settlement.json")).abi;
+const args = [
+  "publish",
+  batch,
+  "--el",
+  execution,
+  "--contract",
+  address,
+  "--journal",
+  join(work, "journal"),
+  "--key",
+  join(work, "publisher.key"),
+];
+const publish = (source) =>
+  execFileSync(process.env.METIS_DA_BIN ?? "build/metis-da", [...args, "--prepared", source], {
+    encoding: "utf8",
+  }).trim();
+const snapshot = await reader.request({ method: "evm_snapshot" });
+const hash = publish(url);
+const old = await reader.getTransactionReceipt({ hash });
+const publication = old.logs.at(-1).topics[2];
+const registered = () =>
+  reader.readContract({ address, abi, functionName: "publications", args: [publication] });
+assert.equal(await registered(), true);
+assert.equal(await reader.request({ method: "evm_revert", params: [snapshot] }), true);
+assert.equal(await registered(), false);
+assert.equal(await reader.request({ method: "eth_getTransactionReceipt", params: [hash] }), null);
+const retryBranch = await reader.request({ method: "evm_snapshot" });
+await reader.request({ method: "evm_mine" });
+assert.equal(publish("http://127.0.0.1:0"), hash);
+const replacement = await reader.getTransactionReceipt({ hash });
+assert.notEqual(replacement.blockHash, old.blockHash);
+assert.equal(await registered(), true);
+const originalTx = await reader.getTransaction({ hash });
+assert.equal(await reader.request({ method: "evm_revert", params: [retryBranch] }), true);
+await reader.request({
+  method: "anvil_setNextBlockBaseFeePerGas",
+  params: ["0x" + (4n * originalTx.maxFeePerGas).toString(16)],
+});
+await reader.request({ method: "evm_mine" });
+const repriced = publish("http://127.0.0.1:0");
+assert.notEqual(repriced, hash);
+const newTx = await reader.getTransaction({ hash: repriced });
+assert.equal(newTx.nonce, originalTx.nonce);
+assert.deepEqual(newTx.blobVersionedHashes, originalTx.blobVersionedHashes);
+assert.equal(newTx.input, originalTx.input);
+assert.equal(
+  (await reader.getTransactionReceipt({ hash: repriced })).logs.at(-1).topics[2],
+  publication,
+);
+assert.equal(await registered(), true);
+const firstBlock = await reader.getBlock({ blockNumber: 0n });
+const status = execFileSync(
+  process.env.METIS_DA_BIN ?? "build/metis-da",
+  [
+    "publication-status",
+    batch,
+    "--network",
+    firstBlock.hash,
+    "--contract",
+    address,
+    "--journal",
+    join(work, "journal"),
+  ],
+  { encoding: "utf8" },
+)
+  .trim()
+  .split("\n")
+  .map((line) => JSON.parse(line));
+const observed = status.find(
+  (o) => o.Index === 0 && o.Publisher.toLowerCase() === originalTx.from.toLowerCase(),
+);
+assert.ok(observed);
+assert.ok(Date.parse(observed.PreparedAt) > 0);
+assert.equal(observed.FirstBroadcastAttempt.TxHash, hash);
+assert.equal(observed.FirstBroadcastObserved.TxHash, hash);
+assert.equal(observed.Included.TxHash, repriced);
+assert.deepEqual(
+  observed.PastInclusions.map((p) => p.BlockHash),
+  [old.blockHash, replacement.blockHash],
+);
+assert.ok(
+  observed.PastInclusions.every(
+    (p) => Date.parse(p.NoLongerObservedAt) >= Date.parse(p.ObservedAt),
+  ),
+);
+assert.equal(
+  observed.Included.BlockHash,
+  (await reader.getTransactionReceipt({ hash: repriced })).blockHash,
+);
+console.log(
+  JSON.stringify({
+    transaction: hash,
+    repriced,
+    original: old.blockHash,
+    replacement: replacement.blockHash,
+    publication,
+  }),
+);

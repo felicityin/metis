@@ -1,0 +1,15 @@
+{
+  "hashes": [
+    {"name":"zero","bytes":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"hex":"0000000000000000000000000000000000000000000000000000000000000000"},
+    {"name":"ascending","bytes":[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31],"hex":"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"},
+    {"name":"high_bit","bytes":[128,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,255],"hex":"80000000000000000000000000000000000000000000000000000000000000ff"}
+  ],
+  "invalid_lengths": [0,31,33],
+  "bindings": [
+    {"network":"ascending","protocol":"high_bit","execution":"zero","same_network":true,"same_profile":true},
+    {"network":"high_bit","protocol":"high_bit","execution":"zero","same_network":false,"same_profile":true},
+    {"network":"ascending","protocol":"zero","execution":"zero","same_network":true,"same_profile":false},
+    {"network":"ascending","protocol":"high_bit","execution":"ascending","same_network":true,"same_profile":false},
+    {"network":"ascending","protocol":"zero","execution":"high_bit","same_network":true,"same_profile":false}
+  ]
+}

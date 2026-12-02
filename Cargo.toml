@@ -1,0 +1,3 @@
+[workspace]
+members = ["crates/da-blob", "crates/da-fees", "crates/native-state", "crates/protocol", "crates/execution-stf"]
+resolver = "3"

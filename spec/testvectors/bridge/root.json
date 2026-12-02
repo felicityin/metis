@@ -1,0 +1,14 @@
+{
+  "identity": {
+    "sourceDomain": "0xef23c41b40ad5ef514a9cebfeaa70a5e221164f69ca9f527c0cfcf8a235e0614",
+    "outboxInstanceId": "0x0000000000000000000000000000000000000000000000000000000000000001",
+    "commitmentVersion": 1,
+    "epochCapacity": 300,
+    "epoch": 0,
+    "epochStartNonce": 0,
+    "epochCount": 1,
+    "rootGlobalCount": 1,
+    "root": "0x6eddfeb0757dabac797cad5acb8915029f329b2476e6d48e8f8971e822e9cfbd"
+  },
+  "id": "0x678855e9ba1735e4b458c995622661f31d533f28177230a151293088b3379eb2"
+}

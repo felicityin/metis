@@ -1,0 +1,293 @@
+package node
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/ethdb"
+
+	"github.com/metisl2/metis/consensus"
+	"github.com/metisl2/metis/l1source"
+	"github.com/metisl2/metis/protocol"
+	rolesigner "github.com/metisl2/metis/signer"
+	"github.com/metisl2/metis/storage"
+)
+
+type sourceState struct {
+	parent              l1source.Anchor
+	parentRoot, applied common.Hash
+}
+
+// StageHistory independently verifies the exact finalized successor before
+// making its witness available to new attempts and historical replay.
+func (n *Node) StageHistory(h *l1source.History) error {
+	if n.halted {
+		return consensus.ErrSafetyHalt
+	}
+	child, err := h.Successor(n.image.SourceAuthority(), n.source.parent)
+	sameExecution := errors.Is(err, l1source.ErrNotSuccessor) && child.BeaconSlot > n.source.parent.BeaconSlot
+	if sameExecution {
+		// This observation can contradict a staged successor even though it cannot be published.
+		err = nil
+	} else if errors.Is(err, l1source.ErrNotSuccessor) && child.BeaconSlot < n.source.parent.BeaconSlot {
+		err = n.checkOlderSource(child)
+	} else if err != nil && !errors.Is(err, l1source.ErrFinalityConflict) && child.BeaconSlot > n.source.parent.BeaconSlot {
+		if endpointErr := n.checkStagedEndpoint(child); endpointErr != nil {
+			err = endpointErr
+		}
+	}
+	if errors.Is(err, l1source.ErrFinalityConflict) {
+		return n.haltSource(h)
+	}
+	if err != nil {
+		return err
+	}
+	root, err := n.image.AnchorRoot(child)
+	if err != nil {
+		return err
+	}
+	newest, err := n.preferredSource(root, child, h)
+	if errors.Is(err, l1source.ErrFinalityConflict) {
+		return n.haltSource(h)
+	}
+	if err != nil {
+		return err
+	}
+	raw, err := json.Marshal(h)
+	if err != nil {
+		return err
+	}
+	input, err := n.image.AnchorBytes(child)
+	if err != nil {
+		return err
+	}
+	if err := storage.StoreSource(n.cl, n.source.parentRoot, root, newest, input, raw); err != nil {
+		return err
+	}
+	if sameExecution {
+		return l1source.ErrNotSuccessor
+	}
+	return nil
+}
+
+// A rejected forward observation may still contradict an authenticated staged endpoint.
+func (n *Node) checkStagedEndpoint(child l1source.Anchor) error {
+	prior, exists, err := storage.LatestObservedSource(n.cl, n.source.parentRoot)
+	if err != nil || !exists {
+		return err
+	}
+	known, err := n.sourceHistory(prior)
+	if err != nil {
+		return err
+	}
+	_, err = known.CheckEndpoint(child)
+	return err
+}
+
+// An old observation is not an UPDATE, but it can contradict a published
+// interval. The first published endpoint at or after its slot covers that slot.
+func (n *Node) checkOlderSource(child l1source.Anchor) error {
+	order, err := child.CompareFinalized(n.image.Anchor())
+	if err != nil {
+		return err
+	}
+	if order <= 0 {
+		return l1source.ErrNotSuccessor
+	}
+	data, err := storage.PublishedSource(n.cl, child.BeaconSlot)
+	if err != nil {
+		return err
+	}
+	var published l1source.History
+	if err := json.Unmarshal(data, &published); err != nil {
+		return err
+	}
+	if !published.Contains(child) {
+		return l1source.ErrFinalityConflict
+	}
+	return l1source.ErrNotSuccessor
+}
+
+// Compare finalized siblings proposed against the same published parent.
+func (n *Node) preferredSource(root common.Hash, child l1source.Anchor, h *l1source.History) (common.Hash, error) {
+	prior, exists, err := storage.LatestObservedSource(n.cl, n.source.parentRoot)
+	if err != nil || !exists {
+		return root, err
+	}
+	if prior == root {
+		return root, nil
+	}
+	old, err := n.observation(prior)
+	if err != nil {
+		return root, err
+	}
+	if child.BeaconSlot >= old.BeaconSlot {
+		if !h.Contains(old) {
+			return root, l1source.ErrFinalityConflict
+		}
+		return root, nil
+	}
+	later, err := n.sourceHistory(prior)
+	if err != nil {
+		return root, err
+	}
+	if !later.Contains(child) {
+		return root, l1source.ErrFinalityConflict
+	}
+	return prior, nil
+}
+
+// Resolve the interval for this plan. A carried reference points to an
+// authenticated interval starting before the current parent. Drop that prefix
+// and let Successor verify the remaining links against the actual parent.
+func (n *Node) sourceHistory(root common.Hash) (l1source.History, error) {
+	var h l1source.History
+	data, carried, err := storage.ReadSourceHistory(n.cl, n.source.parentRoot, root)
+	if err != nil {
+		return h, err
+	}
+	if err = json.Unmarshal(data, &h); err != nil {
+		return h, err
+	}
+	if carried {
+		parent := n.source.parent
+		for i, header := range h.Execution {
+			if header.Number.Uint64() <= parent.Number {
+				h.Execution = h.Execution[:i]
+				break
+			}
+		}
+		for i, header := range h.Beacon {
+			if header.Slot <= parent.BeaconSlot {
+				h.Beacon = h.Beacon[:i]
+				break
+			}
+		}
+	}
+	return h, nil
+}
+
+func (n *Node) observation(root common.Hash) (l1source.Anchor, error) {
+	if root == n.source.parentRoot {
+		return n.source.parent, nil
+	}
+	if a, ok := n.verified[root]; ok {
+		return a, nil
+	}
+	witness, err := n.sourceHistory(root)
+	if err != nil {
+		return l1source.Anchor{}, err
+	}
+	a, err := witness.Successor(n.image.SourceAuthority(), n.source.parent)
+	retained := errors.Is(err, l1source.ErrNotSuccessor) && a.BeaconSlot > n.source.parent.BeaconSlot
+	if err != nil && !retained {
+		return l1source.Anchor{}, err
+	}
+	actual, err := n.image.AnchorRoot(a)
+	if err != nil {
+		return l1source.Anchor{}, err
+	}
+	if actual != root {
+		return l1source.Anchor{}, errors.New("signed source differs from authenticated history")
+	}
+	n.verified[root] = a
+	return a, nil
+}
+
+func (n *Node) planned(root common.Hash) (l1source.Anchor, error) {
+	a, err := n.observation(root)
+	if err == nil && root != n.source.parentRoot && a.Number == n.source.parent.Number {
+		return l1source.Anchor{}, l1source.ErrNotSuccessor
+	}
+	return a, err
+}
+
+// A frozen Open may publish an earlier point on the already authenticated
+// interval. Keep its remaining suffix as the reference for sibling checks
+// and new attempts, atomically with publication of the new common head.
+func (n *Node) carrySource(next transition, batch ethdb.Batch) error {
+	if next.head.E == n.head.E || next.root == n.source.parentRoot {
+		return nil
+	}
+	return storage.IndexPublishedSource(n.cl, batch, n.source.parentRoot, next.root, next.anchor.BeaconSlot)
+}
+
+func (n *Node) advance(t transition) {
+	if t.head.E != n.head.E {
+		n.source.applied = n.source.parentRoot
+		n.frozen.OriginStorageRoot = t.candidate.OriginStorageRoot
+		if n.source.parentRoot != t.root {
+			clear(n.verified)
+		}
+		n.source.parent = t.anchor
+		n.source.parentRoot = t.root
+	}
+	native := t.native
+	n.head, n.native = t.head, &native
+}
+
+// SourceInput reads a node's source preimage, including a staged auction proposal.
+func (n *Node) SourceInput(root common.Hash) ([]byte, error) {
+	return n.image.ReadAnchorInput(n.cl, root)
+}
+
+// PublicPlan returns both fixed-size SSZ inputs frozen in the signer's own durable intent. The
+// signed parent BlockID identifies the first and PublicationPlan the second.
+func (n *Node) PublicPlan(root common.Hash) ([]byte, error) {
+	parent, err := n.SourceInput(n.source.parentRoot)
+	if err != nil {
+		return nil, err
+	}
+	candidate, err := n.SourceInput(root)
+	if err != nil {
+		return nil, err
+	}
+	return append(parent, candidate...), nil
+}
+
+// New attempts may select a newly authenticated successor. Recovery uses the stored Open.
+func (n *Node) prepareOpen(ctx context.Context, clock consensus.Clock, s *rolesigner.Signer, attempt uint64) (protocol.Open, error) {
+	root := n.source.parentRoot
+	proposed, has, err := storage.LatestObservedSource(n.cl, root)
+	if err != nil {
+		return protocol.Open{}, err
+	}
+	a := n.source.parent
+	if has {
+		observed, err := n.observation(proposed)
+		if err != nil {
+			return protocol.Open{}, err
+		}
+		if observed.Number > a.Number {
+			root, a = proposed, observed
+		}
+	}
+	if err = s.Confirm(ctx, a); err != nil {
+		return protocol.Open{}, err
+	}
+	o, err := n.open(clock.Now(), attempt)
+	o.PublicationPlan = root
+	return o, err
+}
+
+func (n *Node) haltSource(h *l1source.History) error {
+	n.halted = true
+	raw, err := json.Marshal(h)
+	if err != nil {
+		return errors.Join(consensus.ErrSafetyHalt, err)
+	}
+	return n.haltOnConflict(raw)
+}
+
+// SourceStatus distinguishes the CL-published anchor from the projection installed in EL.
+type SourceStatus struct {
+	Published, Applied                         common.Hash
+	BeaconSlot, ExecutionNumber, ExecutionTime uint64
+}
+
+func (n *Node) SourceStatus() SourceStatus {
+	a := n.source.parent
+	return SourceStatus{n.source.parentRoot, n.source.applied, a.BeaconSlot, a.Number, a.Time}
+}

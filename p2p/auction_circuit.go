@@ -1,0 +1,145 @@
+package p2p
+
+import (
+	"context"
+	"errors"
+	"time"
+
+	"github.com/libp2p/go-libp2p/core/network"
+	"github.com/libp2p/go-libp2p/core/peer"
+
+	"github.com/metisl2/metis/consensus"
+	"github.com/metisl2/metis/protocol"
+)
+
+// AuctionCircuit delivers one sequencer's auction messages through its authorized gateways.
+type AuctionCircuit struct {
+	Host     *Host
+	Gateways []peer.AddrInfo
+	Target   uint64
+	Route    protocol.SignedRoute
+}
+
+func (d AuctionCircuit) Bid(ctx context.Context, o protocol.Open, sig [65]byte, receive func(func() (protocol.SignedBid, error)) error) error {
+	ctx, cancel := context.WithDeadline(ctx, time.Unix(int64(o.BidDeadline+1), 0)) // #nosec G115 -- locally signed Open bounds the window
+	defer cancel()
+	body, err := protocol.MarshalSSZ(&protocol.SignedOpen{Open: o, Signature: sig})
+	if err != nil {
+		return err
+	}
+	req, err := protocol.MarshalSSZ(&RoleRequest{Route: d.Route, Body: body})
+	if err != nil {
+		return err
+	}
+	last := errors.New("no connected gateway")
+	for _, g := range d.Gateways {
+		if d.Host.Network().Connectedness(g.ID) != network.Connected {
+			continue
+		}
+		id, err := d.Host.Resolve(ctx, g, d.Target)
+		if err == nil {
+			_, err = d.Host.Exchange(ctx, id, Open, req, func(read func() ([]byte, error)) error {
+				return receive(func() (protocol.SignedBid, error) {
+					var bid protocol.SignedBid
+					raw, err := read()
+					if err != nil {
+						return bid, err
+					}
+					err = Decode(raw, &bid)
+					return bid, err
+				})
+			})
+		}
+		if err == nil {
+			return nil
+		}
+		last = err
+	}
+	return last
+}
+func (d AuctionCircuit) PrepareRecovery(ctx context.Context) error {
+	for _, g := range d.Gateways {
+		if d.Host.Network().Connectedness(g.ID) == network.Connected {
+			if _, err := d.Host.Resolve(ctx, g, d.Target); err == nil {
+				return nil
+			}
+		}
+	}
+	return errors.New("winner delivery circuit unavailable")
+}
+
+func (d AuctionCircuit) Reveal(ctx context.Context, delivery consensus.DirectDelivery) (*protocol.CircuitWindow, error) {
+	body, err := protocol.MarshalSSZ(&SelectionPacket{Record: *delivery.Record, Plan: delivery.Plan})
+	if err != nil {
+		return nil, err
+	}
+	req, err := protocol.MarshalSSZ(&RoleRequest{Route: d.Route, Body: body})
+	if err != nil {
+		return nil, err
+	}
+	var last error
+	for _, g := range d.Gateways {
+		if d.Host.Network().Connectedness(g.ID) != network.Connected {
+			continue
+		}
+		var window *protocol.CircuitWindow
+		id, err := d.Host.Resolve(ctx, g, d.Target)
+		if err == nil {
+			window, err = d.Host.Deliver(ctx, id, g.ID, req, delivery.Deadline, delivery.Receive)
+		}
+		if journalErr := delivery.RecordExchange(window, err != nil); journalErr != nil {
+			return nil, journalErr
+		}
+		if err != nil {
+			last = err
+			continue
+		}
+		return window, nil
+	}
+	if last == nil {
+		last = errors.New("no connected gateway")
+	}
+	return nil, last
+}
+
+func (h *Host) ServeBids(ctx context.Context, bid func(context.Context, peer.ID, protocol.SignedRoute, *protocol.SignedOpen) (protocol.SignedBid, error)) {
+	h.Handle(Open, func(id peer.ID, data []byte) ([]byte, error) {
+		var req RoleRequest
+		if err := Decode(data, &req); err != nil {
+			return nil, err
+		}
+		var open protocol.SignedOpen
+		if err := Decode(req.Body, &open); err != nil {
+			return nil, err
+		}
+		signed, err := bid(ctx, id, req.Route, &open)
+		if err != nil {
+			return nil, err
+		}
+		return protocol.MarshalSSZ(&signed)
+	})
+}
+
+func (h *Host) ServeSelections(ctx context.Context, selected func(peer.ID, protocol.SignedRoute, *SelectionPacket) (<-chan []byte, error)) {
+	h.HandleDelivery(ctx, func(id peer.ID, data []byte) (<-chan []byte, error) {
+		var req RoleRequest
+		if err := Decode(data, &req); err != nil {
+			return nil, err
+		}
+		var packet SelectionPacket
+		if err := Decode(req.Body, &packet); err != nil {
+			return nil, err
+		}
+		return selected(id, req.Route, &packet)
+	})
+}
+
+func (h *Host) ServeRecovery(recoverDecision func(peer.ID, protocol.RecoveryRequest) ([]byte, error)) {
+	h.Handle(Recover, func(id peer.ID, raw []byte) ([]byte, error) {
+		var q protocol.RecoveryRequest
+		if err := Decode(raw, &q); err != nil {
+			return nil, err
+		}
+		return recoverDecision(id, q)
+	})
+}

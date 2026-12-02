@@ -1,0 +1,125 @@
+#!/usr/bin/env bash
+set -euo pipefail
+work=$1
+export METIS_BRIDGE_RUN="$PWD/$work"
+mkdir -p "$work/history"
+step(){ METIS_BRIDGE_STEP="${1:-}" METIS_BRIDGE_SOURCE="${2:-}" go test -count=1 ./rpc -run '^TestBridgeLiveStep$'; }
+settle(){
+  local name=$1 fork=$2 slot min=1
+  if [[ -f "$work/current-origin.json" ]]; then min=$(jq -er .BeaconSlot "$work/current-origin.json"); fi
+  node tools/genesis/register-checkpoint.mjs "$work" "settlement-$fork" "$min"
+  bash tools/da/prepare-range.sh "$work" "$name" "$(jq -er .H "$work/head.json")"
+  node tools/da/accept-local.mjs "$work" "$name" "$fork"
+  slot=$(jq -er '.slot|tonumber' "$work/$name.accepted.json")
+  node tools/genesis/register-checkpoint.mjs "$work" "settlement-$fork" "$((slot+4))"
+  node tools/da/accepted-evidence.mjs "$work" "$fork" "$name" "${3:-}"
+}
+project(){
+  local target=$1 count=0 target_number el
+  el=$(jq -er .el1 "$work/sources.json")
+  target_number=$(cast rpc --rpc-url "$el" eth_getBlockByHash "$target" false | jq -er .number)
+  target_number=$((target_number))
+  if [[ -f "$work/current-origin.json" ]]; then
+    count=$(find "$work/observations" -name '*.history.json' | wc -l)
+  fi
+  while [[ ! -s "$work/current-origin.json" ]] || (( $(jq -er .Number "$work/current-origin.json") < target_number )); do
+    count=$((count+1))
+    go run ./cmd/metis-l1-sync --source "$work/source" --archive "$work/observations" --references "$work/sources.json" --count "$count" > "$work/current-origin.json"
+    step "" "$PWD/$work/observations/$(printf '%06d' "$count").history.json"
+  done
+  step
+}
+
+last=gloas
+snapshot=enabled
+mode=${2:-bridge}
+count=1
+if [[ $mode =~ ^(asset|eth|metis)$ ]]; then
+  export METIS_BRIDGE_ASSET="$mode"
+  step asset-deploy
+  step asset-register
+  settle asset-bootstrap gloas
+  step asset-prepare-l1
+  project "$(jq -er .block "$work/asset-prepared.json")"
+  step asset-activate-l2
+  settle asset-enabled gloas
+  step asset-send-l1
+  project "$(jq -er .block "$work/asset-locked.json")"
+  if [[ $mode == eth && ${METIS_BRIDGE_MIXED:-} != 1 ]]; then
+    METIS_INDEX_SEALED="$PWD/$work" go test -count=1 -v ./executor/indexer -run '^TestEthereumSealedOpening$'
+  fi
+  if [[ $mode == asset ]]; then node tools/bridge/upgrade-proxy.mjs "$work" hub; fi
+  step asset-deliver-l2
+  settle asset-minted gloas
+  step asset-burn
+  step asset-retire
+  if [[ $mode == asset ]]; then
+    activation=$(jq -er .GenericBridge.L2Transition.ActivationBlock "$work/source/manifest.json")
+    (( $(jq -er .E "$work/head.json") < activation ))
+    while (( $(jq -er .E "$work/head.json") < activation )); do step; done
+    step asset-successor-burn
+  fi
+  settle asset-return gloas
+  if [[ $mode == asset ]]; then node tools/bridge/upgrade-proxy.mjs "$work"; fi
+  step asset-release
+  last=asset-return
+  if [[ $mode != asset ]]; then
+    project "$(jq -er .block "$work/asset-l1-terminal.json")"
+    step asset-refund-l2
+    settle asset-refunded gloas
+    step asset-audit
+    last=asset-refunded
+    count=2
+  fi
+  snapshot=asset-minted
+else
+step
+settle fulu fulu
+node tools/bridge/enable-l1-receive.mjs "$work"
+project "$(jq -er .block "$work/l1-receive.json")"
+step activate
+settle enabled fulu --wallet-finality
+cp "$work/window/settlement-fulu.json" "$work/static-first-registration.json"
+slot=$(jq -er '.registration.Slot' "$work/static-first-registration.json")
+node tools/genesis/register-checkpoint.mjs "$work" settlement-fulu "$((slot+1))"
+node tools/da/accepted-evidence.mjs "$work" fulu enabled --wallet-finality
+step deliver-l1
+project "$(jq -er .block "$work/l1-send.json")"
+step deliver-l2
+step claim
+step audit
+settle gloas gloas
+step extend-outbox
+settle static-history gloas
+step static-history-audit
+last=static-history
+count=2
+fi
+go run ./cmd/metis-replay --network "$work/source" --datadir "$work/independent" --history "$work/history" --count "$(jq -er .H "$work/head.json")" --expected-head "$work/head.json"
+if [[ $mode == bridge ]]; then
+  go test -count=1 ./rpc -run '^TestArchived(FeeClaimWallet|BatchGasRollback|ProofDuringBudgetPause)$'
+else
+  go test -count=1 ./rpc -run '^TestArchivedRefundWallet$'
+fi
+cargo test --locked -p metis-execution-stf --test normal bridge_ranges -- --ignored
+METIS_DA_BIN="$PWD/$work/metis-da" node tools/da/derive.mjs "$work/route.json" "$work/source" "$work/da-recovered" "$work/history" --evidence "$work/accepted-finality" > "$work/da-recovered.json"
+jq -e --slurpfile head "$work/head.json" '.strictDASafe==$head[0] and .unavailable==[]' "$work/da-recovered.json" >/dev/null
+jq -e --argjson count "$count" --slurpfile head "$work/head.json" --slurpfile accepted "$work/$last.accepted.json" --slurpfile inputs "$work/$last.inputs.json" '
+  (.Finalized | del(.Time)) == ($head[0] | del(.Time)) and .FinalizedID == $accepted[0].acceptedID and
+  any(.FinalizedRecords[]; .ID == $accepted[0].acceptedID and (.Head | del(.Time)) == ($head[0] | del(.Time)) and
+      .Outbox == $inputs[0].PostOutbox and .Outbox.present and .Outbox.count == $count)
+' "$work/da-recovered/settlement-heads.json" >/dev/null
+bash tools/bridge/snapshot.sh "$work" "$snapshot"
+if [[ $mode == asset ]]; then
+  bash tools/bridge/snapshot.sh "$work" asset-return
+fi
+if [[ $mode == bridge ]]; then
+  bash tools/bridge/origin-eviction.sh "$work"
+  METIS_FROZEN_WORK="$PWD/$work" go test -count=1 ./cmd/metis-executor -run '^TestFrozenRouteAtFinalizedDeployment$'
+fi
+if [[ ${METIS_BRIDGE_MIXED:-} == 1 ]]; then
+  METIS_EXECUTOR_INDEX="$work/executor-ethereum" METIS_EXECUTOR_ARCHIVE="$work" go test -count=1 ./cmd/metis-executor -run '^TestSignedBridgeArchive$'
+fi
+if [[ $mode == metis ]]; then
+  METIS_INDEX_ACCEPTED="$PWD/$work" METIS_INDEX_LIVE_DEMAND=1 go test -count=1 ./cmd/metis-executor -run '^TestAcceptedAbovePrimary$'
+fi

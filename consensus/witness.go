@@ -1,0 +1,125 @@
+package consensus
+
+import (
+	"context"
+	"errors"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core"
+	elstate "github.com/ethereum/go-ethereum/core/state"
+	"github.com/ethereum/go-ethereum/core/stateless"
+	"github.com/ethereum/go-ethereum/ethdb"
+	"github.com/ethereum/go-ethereum/rlp"
+	"github.com/ethereum/go-ethereum/triedb"
+
+	"github.com/metisl2/metis/genesis"
+	"github.com/metisl2/metis/protocol"
+	"github.com/metisl2/metis/state"
+)
+
+// The bounded role table and the opened SMT paths authenticate the native parent.
+// The EL read set comes from geth’s stateless witness.
+type Witness struct {
+	Parent       protocol.Head
+	NativeValues [][]byte
+	Proof        state.Frontier
+	EL           *stateless.Witness
+}
+
+func (w *Witness) NativeParent(image *genesis.Image) (state.BidState, error) {
+	s, err := image.BidState()
+	if err != nil {
+		return s, err
+	}
+	if len(w.NativeValues) < 1+len(s.Members) || len(w.NativeValues) > 1+protocol.MaxSequencers {
+		return s, errors.New("missing native witness values")
+	}
+	if err = rlp.DecodeBytes(w.NativeValues[0], &s.NativeConfig); err != nil {
+		return s, err
+	}
+	for i, data := range w.NativeValues[1:] {
+		var member state.Member
+		if err = rlp.DecodeBytes(data, &member); err != nil {
+			return s, err
+		}
+		s.Members[uint64(i+1)] = member
+	}
+	s.Tree, err = state.OpenFrontier(protocol.NetworkInstanceID(image.ConsensusProfile().Instance), state.ConsensusStateRoot(w.Parent.ConsensusRoot), w.Proof)
+	if err != nil {
+		return s, err
+	}
+	if err = s.RestoreCommitments(); err != nil {
+		return s, err
+	}
+	if common.Hash(s.Tree.Root()) != w.Parent.ConsensusRoot {
+		return s, errors.New("native witness root differs")
+	}
+	return s, nil
+}
+
+func NativeValues(s state.BidState) ([][]byte, error) {
+	rows := make([][]byte, 1, 1+len(s.Members))
+	config, err := rlp.EncodeToBytes(s.NativeConfig)
+	if err != nil {
+		return nil, err
+	}
+	rows[0] = config
+	for index := uint64(1); index <= uint64(len(s.Members)); index++ {
+		v, err := rlp.EncodeToBytes(s.Members[index])
+		if err != nil {
+			return nil, err
+		}
+		rows = append(rows, v)
+	}
+	return rows, nil
+}
+
+// WitnessResult carries the authenticated successor and, for NORMAL, the new
+// origin storage root needed for verifying the next record.
+type WitnessResult struct {
+	Head              protocol.Head
+	OriginStorageRoot common.Hash
+}
+
+// VerifyWitness verifies the signed result using only the native opening and
+// the headers, code and trie nodes carried in the execution witness.
+func (round Round) VerifyWitness(ctx context.Context, r *protocol.Record, encoded []byte, headers func(ethdb.Database) core.ChainContext) (WitnessResult, error) {
+	parent := round.Head
+	var w Witness
+	if err := rlp.DecodeBytes(encoded, &w); err != nil {
+		return WitnessResult{}, err
+	}
+	if w.Parent != parent || w.EL == nil || len(w.EL.Headers) == 0 {
+		return WitnessResult{}, errors.New("invalid witness parent")
+	}
+	hash := parent.ExecutionHash
+	for i, h := range w.EL.Headers {
+		if h == nil || h.Number == nil || uint64(i) > parent.E || !h.Number.IsUint64() || h.Number.Uint64() != parent.E-uint64(i) || h.Hash() != hash {
+			return WitnessResult{}, errors.New("witness header chain mismatch")
+		}
+		hash = h.ParentHash
+	}
+	s, err := w.NativeParent(round.Image)
+	if err != nil {
+		return WitnessResult{}, err
+	}
+	s.Tree.Track()
+	disk := w.EL.MakeHashDB()
+	defer func() { _ = disk.Close() }()
+	trie := triedb.NewDatabase(disk, triedb.HashDefaults)
+	defer func() { _ = trie.Close() }()
+	db := elstate.NewDatabase(trie, elstate.NewCodeDB(disk))
+	round.Native = &s
+	round.Chain = headers(disk)
+	round.OpenCandidateState = func(root common.Hash) (*elstate.StateDB, error) { return elstate.New(root, db) }
+	round.CollectWitness = false
+	next, err := round.Verify(ctx, r, protocol.BlockIDDomain(round.Image.ConsensusProfile().BlockDomain))
+	if err != nil {
+		return WitnessResult{}, err
+	}
+	result := WitnessResult{Head: next.Head}
+	if result.Head.E != parent.E {
+		result.OriginStorageRoot = next.Candidate.OriginStorageRoot
+	}
+	return result, nil
+}

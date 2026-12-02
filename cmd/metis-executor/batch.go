@@ -1,0 +1,275 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+
+	"github.com/cockroachdb/pebble/v2"
+
+	"github.com/ethereum/go-ethereum/common"
+
+	"github.com/metisl2/metis/executor/scheduler"
+	"github.com/metisl2/metis/executor/txmanager"
+	"github.com/metisl2/metis/protocol/bridge"
+)
+
+type batchMember struct {
+	candidate
+	raw    []byte
+	commit bridge.Commitments
+}
+
+func (round *scanRound) tryBatch(ctx context.Context, jobs []candidate) (bool, error) {
+	if round.rangeMethod.Sig != scheduler.ExecuteRangeSignature {
+		return false, nil
+	}
+	record, err := round.manager.Record(round.nonce)
+	if err != nil && !errors.Is(err, pebble.ErrNotFound) {
+		return false, err
+	}
+	if len(record.Intent.Messages) == 1 || len(record.Intent.Messages) == 0 && len(jobs) < 2 {
+		return false, nil
+	}
+	permit, err := round.readPermit()
+	if err != nil {
+		return false, err
+	}
+	if !permit.Indexed || len(permit.Tasks) != 0 {
+		return false, errors.New("indexed batch requires indexed-stream permission")
+	}
+	if len(record.Intent.Messages) > 1 {
+		reserved, err := round.queue.ReservedBatch(round.nonce)
+		if err != nil {
+			return false, err
+		}
+		if len(reserved) > 0 {
+			// Keep these rows together even if a member now waits.
+			return true, round.resumeBatch(ctx, permit, record.Intent.Messages, reserved)
+		}
+	}
+	return round.planBatch(ctx, permit, jobs)
+}
+
+func (round *scanRound) planBatch(ctx context.Context, permit scheduler.Permission, jobs []candidate) (bool, error) {
+	limit := uint64(scheduler.MaxBatchMessages)
+	if permit.MaxMessages != 0 {
+		limit = min(limit, permit.MaxMessages)
+	}
+	if limit < 2 {
+		return false, nil
+	}
+	members, err := round.readyBatch(ctx, jobs, limit)
+	if err != nil {
+		return false, err
+	}
+	for width := len(members); width >= 2; width = (width + 1) / 2 {
+		data, err := round.batchData(ctx, members[:width])
+		if errors.Is(err, errWaiting) {
+			continue
+		}
+		if err != nil {
+			return false, err
+		}
+		if data == nil {
+			return false, nil
+		}
+		sent, err := round.submitBatch(ctx, permit, members[:width], data)
+		if err != nil || sent {
+			return sent, err
+		}
+	}
+	return false, nil
+}
+
+func (round *scanRound) resumeBatch(ctx context.Context, permit scheduler.Permission, frozen []common.Hash, reserved []scheduler.Reservation) error {
+	if !reserved[0].Due.ReadyAt(round.now) || permit.MaxMessages != 0 && uint64(len(frozen)) > permit.MaxMessages {
+		return nil
+	}
+	jobs := make([]candidate, 0, len(reserved))
+	for _, entry := range reserved {
+		job, ok := round.streams[entry.Domain]
+		if !ok {
+			return errors.New("frozen batch source unavailable")
+		}
+		job.item = entry.Due
+		jobs = append(jobs, job)
+	}
+	members, err := round.readyBatch(ctx, jobs, uint64(len(jobs)))
+	if err != nil || len(members) != len(frozen) {
+		return err
+	}
+	for i, m := range members {
+		if m.commit.MessageID != frozen[i] {
+			return errors.New("reserved queue rows differ from frozen intent")
+		}
+	}
+	// An exact replay loads the persisted call without regenerating proofs.
+	var data []byte
+	if round.replace {
+		data, err = round.batchData(ctx, members)
+		if err != nil {
+			return err
+		}
+	}
+	_, err = round.submitBatch(ctx, permit, members, data)
+	return err
+}
+
+func (round *scanRound) readyBatch(ctx context.Context, jobs []candidate, limit uint64) ([]batchMember, error) {
+	members := make([]batchMember, 0, min(uint64(len(jobs)), limit))
+	for _, job := range jobs {
+		raw, err := round.index.Envelope(job.root.SourceDomain, job.item.Nonce)
+		if err != nil {
+			return nil, err
+		}
+		env, commit, err := bridge.DecodeAppended(job.source, raw)
+		if err != nil {
+			return nil, err
+		}
+		if env.SourceNonce != job.item.Nonce {
+			return nil, errors.New("indexed batch nonce mismatch")
+		}
+		message, _, err := scheduler.DecodeMessage(job.source, raw, env.SourceFee.ServiceGasUnits)
+		if err != nil {
+			return nil, err
+		}
+		if err = round.messageReady(ctx, round.view, message); errors.Is(err, errWaiting) {
+			continue
+		} else if err != nil {
+			return nil, err
+		}
+		members = append(members, batchMember{job, raw, commit})
+		if uint64(len(members)) == limit {
+			break
+		}
+	}
+	return members, nil
+}
+
+func contiguous(a, b batchMember) bool {
+	return a.root.SourceDomain == b.root.SourceDomain && b.item.Nonce > a.item.Nonce && b.item.Nonce-a.item.Nonce == 1 && a.item.Nonce/a.root.EpochCapacity == b.item.Nonce/b.root.EpochCapacity
+}
+
+func (round *scanRound) batchData(ctx context.Context, members []batchMember) ([]byte, error) {
+	var batch scheduler.ExecutionBatch
+	positions := make(map[bridge.RootIdentity]uint32)
+	for i := 0; i < len(members); {
+		end := i + 1
+		for end < len(members) && contiguous(members[end-1], members[end]) {
+			end++
+		}
+		if i == 0 && end == len(members) {
+			return round.segmentCalldata(ctx, members)
+		}
+		if round.batchMethod.Sig != scheduler.ExecuteMessagesSignature {
+			return nil, errWaiting
+		}
+		if len(batch.Ranges) == scheduler.MaxBatchRanges {
+			return nil, errWaiting
+		}
+		root, part, err := round.buildSegment(ctx, members[i:end])
+		if err != nil {
+			return nil, err
+		}
+		index, ok := positions[root.Identity]
+		if !ok {
+			index = uint32(len(batch.Roots)) // #nosec G115 -- bounded by MaxBatchRanges
+			positions[root.Identity] = index
+			batch.Roots = append(batch.Roots, root)
+		}
+		part.RootIndex = index
+		batch.Ranges = append(batch.Ranges, part)
+		i = end
+	}
+	args, err := round.batchMethod.Inputs.Pack(batch)
+	if err != nil {
+		return nil, err
+	}
+	return append(round.batchMethod.ID[:4:4], args...), nil
+}
+
+func (round *scanRound) segmentCalldata(ctx context.Context, members []batchMember) ([]byte, error) {
+	leaves := make([]common.Hash, len(members))
+	raws := make([][]byte, len(members))
+	for i, m := range members {
+		raws[i], leaves[i] = m.raw, m.commit.Leaf
+	}
+	return round.calldata(ctx, members[0].candidate, raws, leaves)
+}
+
+func (round *scanRound) buildSegment(ctx context.Context, members []batchMember) (scheduler.RootInput, scheduler.MessageRange, error) {
+	var root scheduler.RootInput
+	var part scheduler.MessageRange
+	part.StartNonce = members[0].item.Nonce
+	leaves := make([]common.Hash, len(members))
+	for i, m := range members {
+		part.Envelopes = append(part.Envelopes, m.raw)
+		leaves[i] = m.commit.Leaf
+	}
+	opening, err := round.openSegment(ctx, members[0].candidate, leaves)
+	if err != nil {
+		return root, part, err
+	}
+	root.Identity = opening.root
+	if opening.proof.OriginIdentity != (common.Hash{}) {
+		root.AuthenticationEvidence, err = round.method.Inputs[1:2].Pack(opening.proof)
+		if err != nil {
+			return root, part, err
+		}
+	}
+	for _, node := range opening.aux {
+		part.AuxiliaryHashes = append(part.AuxiliaryHashes, node)
+	}
+	return root, part, nil
+}
+
+func (round *scanRound) submitBatch(ctx context.Context, p scheduler.Permission, members []batchMember, data []byte) (bool, error) {
+	ids := make([]common.Hash, len(members))
+	marks := make([]scheduler.Reservation, len(members))
+	for i, m := range members {
+		ids[i] = m.commit.MessageID
+		marks[i] = scheduler.Reservation{Domain: m.root.SourceDomain, Due: m.item}
+	}
+	tx, err := round.transaction(p, data, ids)
+	if errors.Is(err, txmanager.ErrBusy) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	call := scheduler.Prepared{To: round.cfg.Dispatcher, Data: tx.Data()}
+	var messages []scheduler.Message
+	if bytes.HasPrefix(tx.Data(), round.rangeMethod.ID) {
+		messages, err = scheduler.DecodeRange(round.rangeMethod, members[0].source, round.cfg.Dispatcher, call)
+	} else {
+		messages, err = scheduler.DecodeBatch(round.batchMethod, round.sources(), round.cfg.Dispatcher, call)
+	}
+	if err != nil {
+		return false, err
+	}
+	if !slices.Equal(ids, messageIDs(messages)) {
+		return false, errors.New("batch member intents differ from selected source")
+	}
+	round.indexedMessages, round.indexedData = messages, tx.Data()
+	intent := txmanager.Intent{Purpose: purpose, Profile: round.cfg.ProtocolProfile, Authorization: p.Authorization, Messages: ids}
+	if err = round.authorize(ctx, round.view, intent, tx); errors.Is(err, errWaiting) {
+		return false, nil
+	} else if err != nil {
+		return false, err
+	}
+	revisit := round.now
+	if members[0].item.TransactionNonce != nil {
+		revisit = round.retry
+	}
+	if err = round.queue.Reserve(marks, revisit, round.nonce); err != nil {
+		return false, err
+	}
+	hash, err := round.manager.Submit(ctx, round.view, intent, tx, round.replace)
+	if err == nil {
+		fmt.Printf("messages=%d transaction nonce=%d tx=%s\n", len(ids), round.nonce, hash)
+	}
+	return err == nil, err
+}

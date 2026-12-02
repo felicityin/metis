@@ -1,0 +1,26 @@
+[
+  {
+    "count": 0,
+    "root": "0x27ae5ba08d7291c96c8cbddcc148bf48a6d68c7974b94356f53754ef6171d757"
+  },
+  {
+    "count": 1,
+    "root": "0x21db8421fb719c4d28af3cda6aeee3388f75e2cc467bfc7b950d32a425f7d355"
+  },
+  {
+    "count": 255,
+    "root": "0x2d347304053d7aff6d3ce1f0a3b0e0995288375b1fc5fe4a7d4792dd309090c7"
+  },
+  {
+    "count": 256,
+    "root": "0x6912a8b63123ee05c3c06b3d2bdc03e52f27196a5de273f46e035c214572ad85"
+  },
+  {
+    "count": 257,
+    "root": "0x4a39afd34616e73f475f7bb4fc004a771fc506de49f12e04be8912c4b49fe61d"
+  },
+  {
+    "count": 300,
+    "root": "0x097c51707efcf1e5294a5f33ca8b0b4926a4c740953bab603951ab6b8730c035"
+  }
+]

@@ -1,0 +1,57 @@
+//! Native role-state commitments.
+
+/// Hash canonical bytes for Metis custom commitments.
+pub fn keccak256(input: &[u8]) -> Hash {
+    Hash(alloy_primitives::keccak256(input).0)
+}
+
+/// A digest in its original byte order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct Hash(pub [u8; 32]);
+
+impl TryFrom<&[u8]> for Hash {
+    type Error = std::array::TryFromSliceError;
+
+    fn try_from(bytes: &[u8]) -> Result<Self, Self::Error> {
+        Ok(Self(bytes.try_into()?))
+    }
+}
+
+/// Supplied independently before Genesis roots are built.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct NetworkInstanceID(pub Hash);
+
+pub const MAX_SEQUENCERS: usize = 16;
+
+pub mod namespace {
+    pub const VALIDATOR_BID: u16 = 1;
+    pub const SEQUENCER_REWARD: u16 = 2;
+    pub const VALIDATOR: u16 = 3;
+    pub const IDENTITY: u16 = 4;
+    pub const BOND: u16 = 5;
+    pub const AUCTION: u16 = 6;
+    pub const CUSTODY: u16 = 7;
+    pub const QUEUE: u16 = 8;
+    pub const L1_ANCHOR: u16 = 9;
+    pub const LAST_INDEX: u16 = 10;
+    pub const DISCIPLINE: u16 = 11;
+    pub const NOMINATION: u16 = 12;
+    pub const HEAP_SIZE: u16 = 13;
+    pub const HUB_CONSUMPTION: u16 = 14;
+    pub const ECONOMICS: u16 = 15;
+    pub const DA: u16 = 16;
+    pub const OUTBOX: u16 = 21;
+}
+
+pub fn state_path(network: NetworkInstanceID, namespace: u16, key: &[u8]) -> [u8; 32] {
+    smt::hash(
+        b"METIS_STATE_KEY",
+        &[&network.0.0, &namespace.to_le_bytes(), key],
+    )
+}
+
+pub mod reward_state;
+
+pub mod frontier;
+pub mod qualification;
+mod smt;

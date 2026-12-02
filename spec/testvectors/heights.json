@@ -1,0 +1,42 @@
+[
+  {
+    "name": "zero_genesis",
+    "genesis": 0,
+    "start": [0, 0, 0],
+    "steps": [
+      {"result": "NORMAL", "expected": [1, 1, 1]}
+    ]
+  },
+  {
+    "name": "consensus_only_then_normal",
+    "genesis": 90,
+    "start": [0, 0, 90],
+    "steps": [
+      {"result": "NORMAL", "expected": [1, 1, 91]},
+      {"result": "INVALID_PAYLOAD", "expected": [2, 2, 91]},
+      {"result": "NO_REVEAL", "expected": [3, 3, 91]},
+      {"result": "NORMAL", "expected": [4, 4, 92]}
+    ]
+  },
+  {
+    "name": "execution_limit",
+    "genesis": 18446744073709551614,
+    "start": [0, 0, 18446744073709551614],
+    "steps": [
+      {"result": "NORMAL", "expected": [1, 1, 18446744073709551615]},
+      {"result": "NO_REVEAL", "expected": [2, 2, 18446744073709551615]},
+      {"result": "INVALID_PAYLOAD", "expected": [3, 3, 18446744073709551615]},
+      {"result": "NORMAL", "expected": null}
+    ]
+  },
+  {
+    "name": "consensus_limit",
+    "start": [18446744073709551614, 18446744073709551614, 10],
+    "steps": [
+      {"result": "NORMAL", "expected": [18446744073709551615, 18446744073709551615, 11]},
+      {"result": "NORMAL", "expected": null},
+      {"result": "NO_REVEAL", "expected": null},
+      {"result": "INVALID_PAYLOAD", "expected": null}
+    ]
+  }
+]

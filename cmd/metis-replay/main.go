@@ -1,0 +1,62 @@
+// metis-replay verifies a fixed-member history against an approved Genesis and
+// independently checks every exported witness on a fresh pair of databases.
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+
+	"github.com/spf13/cobra"
+
+	"github.com/metisl2/metis/genesis"
+	"github.com/metisl2/metis/internal/cli"
+	"github.com/metisl2/metis/internal/jsonfile"
+	metisnode "github.com/metisl2/metis/node"
+	"github.com/metisl2/metis/protocol"
+)
+
+func run(ctx context.Context, history, dir, expectedHead, sourceDir string, count uint64) error {
+	if count == 0 || history == "" || dir == "" {
+		return errors.New("history, datadir and positive count required")
+	}
+	img, err := genesis.BuildApproved(sourceDir, "contracts/out")
+	if err != nil {
+		return err
+	}
+	if err = img.Install(dir); err != nil {
+		return err
+	}
+	n, err := metisnode.OpenNode(dir, img)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = n.Close() }()
+	if err = n.ReplayDirectory(ctx, history, count, nil); err != nil {
+		return err
+	}
+	if expectedHead != "" {
+		expected, err := jsonfile.Read[protocol.Head](expectedHead)
+		if err != nil {
+			return err
+		}
+		if expected != n.Head() {
+			return errors.New("replay differs from selected final head")
+		}
+	}
+	return json.NewEncoder(os.Stdout).Encode(n.Head())
+}
+func main() {
+	cmd := &cobra.Command{Use: "metis-replay", Short: "Replay signed history against approved Genesis commitments", Args: cobra.NoArgs}
+	flags := cmd.Flags()
+	history := flags.String("history", "", "directory of numbered .ssz records and .witness.rlp files")
+	dir := flags.String("datadir", "", "new database directory")
+	count := flags.Uint64("count", 100, "number of consecutive heights to verify")
+	expected := flags.String("expected-head", "", "independently selected final head")
+	source := flags.String("network", "", "approved Genesis network directory")
+	cmd.RunE = func(cmd *cobra.Command, _ []string) error {
+		return run(cmd.Context(), *history, *dir, *expected, *source, *count)
+	}
+	cli.Execute(cmd)
+}

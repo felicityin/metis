@@ -1,0 +1,88 @@
+package snapshot
+
+import (
+	"context"
+	"errors"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/rawdb"
+	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/ethdb"
+	"github.com/ethereum/go-ethereum/rlp"
+	"github.com/ethereum/go-ethereum/triedb"
+
+	"github.com/metisl2/metis/execution"
+	"github.com/metisl2/metis/genesis"
+	"github.com/metisl2/metis/l1source/checkpoint"
+	"github.com/metisl2/metis/protocol"
+	"github.com/metisl2/metis/state"
+)
+
+// Export requires an Archive with source history retained from Genesis.
+func (a Archive) Export(ctx context.Context, trust Trust, reg checkpoint.Registration, evidence checkpoint.AcceptedEvidence) (*Snapshot, error) {
+	s := &Snapshot{Registration: reg, Evidence: evidence}
+	accepted, err := s.Accepted(a.Image, trust)
+	h := accepted.Head
+	if err != nil {
+		return nil, err
+	}
+	head, native, err := a.Replay(ctx, h.H)
+	if err != nil {
+		return nil, err
+	}
+	h.Time = head.Time
+	if h != head {
+		return nil, errors.New("archive differs from finalized record")
+	}
+	if a.Image.FrozenExecution().OutboxDomain != (common.Hash{}) && h.E != a.Image.Execution.Number {
+		s.OutboxRequests, err = a.History.ExecutionRequests(h.ExecutionHash)
+		if err != nil {
+			return nil, err
+		}
+	}
+	signed, err := a.History.SignedHeaderAt(h.H)
+	if err != nil {
+		return nil, err
+	}
+	s.Header = signed.Header
+	s.CaptureNative(native)
+	if err = a.CollectSources(&s.Base, h.H); err != nil {
+		return nil, err
+	}
+	header := a.History.GetHeader(h.ExecutionHash, h.E)
+	for range blockHashWindow {
+		if header == nil {
+			return nil, errors.New("missing BLOCKHASH ancestor")
+		}
+		s.Headers = append(s.Headers, header)
+		if header.Number.Uint64() == a.Image.Execution.Number {
+			break
+		}
+		header = a.History.GetHeader(header.ParentHash, header.Number.Uint64()-1)
+	}
+	body := rawdb.ReadBody(a.Execution, h.ExecutionHash, h.E)
+	if body == nil {
+		return nil, errors.New("missing snapshot execution body")
+	}
+	s.Body, err = rlp.EncodeToBytes(body)
+	if err != nil {
+		return nil, err
+	}
+	s.Accounts, err = execution.ExportState(a.Execution, a.Trie, h.ExecutionRoot)
+	return s, err
+}
+
+type Archive struct {
+	Image   *genesis.Image
+	History interface {
+		SignedHeaderAt(uint64) (protocol.SignedHeader, error)
+		ExecutionRequests(common.Hash) ([][]byte, error)
+		GetHeader(common.Hash, uint64) *types.Header
+	}
+	Execution      ethdb.Database
+	Trie           *triedb.Database
+	Replay         func(context.Context, uint64) (protocol.Head, state.BidState, error)
+	CollectSources func(*Base, uint64) error
+}
+
+const blockHashWindow = 256

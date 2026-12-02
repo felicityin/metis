@@ -1,0 +1,53 @@
+{
+  "Profile": "0x64ba71fe6d8b74ce9420ae0eab976e36f2821365c6fad23690dc182ca043728d",
+  "PreRoot": "0x7deff461d1f75ff457bf5cf9ab1cc84fdcd3a1a54ec8737ceff2e47260dc8ae5",
+  "ChainID": 761001,
+  "Number": 3,
+  "Slot": 4,
+  "Timestamp": 1795873898,
+  "GasLimit": 60000000,
+  "BaseFee": 941841883,
+  "ExcessBlobGas": 0,
+  "DAPrice": 18209,
+  "Coinbase": "0x0000000000000000000000000000000000000000",
+  "Treasury": "0x4200000000000000000000000000000000001102",
+  "DAVault": "0x4200000000000000000000000000000000001103",
+  "Random": "0x0000000000000000000000000000000000000000000000000000000000000000",
+  "PostRoot": "0x3f6d0a25e57afeeda5786a50e4d974e10776a3f1f9679e7e1a6044ee6541c729",
+  "Results": [
+    {
+      "TxHash": "0x5058fd221498e96a6dff3a234b1d3773242dfc470e7ada239d00a416d71331b5",
+      "PostRoot": "0x1fd232564cdd1af08687f514f780ed36b425ff18ff4c329cc7a49eaf2bf1251f",
+      "ReceiptHash": "0xb92aba6566557fc504066c13154b02803d629e7df747e6d70234bebbf5146da6",
+      "Success": false,
+      "GasUsed": 16777216,
+      "CumulativeGasUsed": 16777216
+    },
+    {
+      "TxHash": "0xd81439b2557717a321700ca5fdf429d9d79df313fd949e651f2df08febb83af5",
+      "PostRoot": "0x96e850a01cfb77ad6d7c9c12fc1ee525a89546efde72cf0262d20d278173c2af",
+      "ReceiptHash": "0xfbbc89edef4c3fda959ae712aa784773531caea125cad6c289008e03ae98e831",
+      "Success": false,
+      "GasUsed": 16777216,
+      "CumulativeGasUsed": 33554432
+    },
+    {
+      "TxHash": "0x80e1238eca8e95f888e03d86f1362a77e547da184df5eab1a7677389b411bf0a",
+      "PostRoot": "0x824fd193793d35aee0bbfe769033c6fbeb5bba8339f3f79d8e263781ac0669e1",
+      "ReceiptHash": "0x356994aad6119e930b9895cbe943ed84c9c0303efda5a110b6b9d1caf1502a2a",
+      "Success": false,
+      "GasUsed": 16777216,
+      "CumulativeGasUsed": 50331648
+    },
+    {
+      "TxHash": "0xc2139d429c6cafd8fc38b230ccf0229e22ce1863de213acf25810c91569e12a6",
+      "PostRoot": "0x3f6d0a25e57afeeda5786a50e4d974e10776a3f1f9679e7e1a6044ee6541c729",
+      "ReceiptHash": "0x2483496afb96ef0b76535f25ae41a3d47a246b42e878d50237e2c6520bf2321a",
+      "Success": false,
+      "GasUsed": 9668352,
+      "CumulativeGasUsed": 60000000
+    }
+  ],
+  "ExecutionGas": 60000000,
+  "StateGas": 0
+}

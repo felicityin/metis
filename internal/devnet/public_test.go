@@ -1,0 +1,546 @@
+package devnet
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"math/big"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/crypto"
+	pubsub "github.com/libp2p/go-libp2p-pubsub"
+	pb "github.com/libp2p/go-libp2p-pubsub/pb"
+	"github.com/libp2p/go-libp2p/core/peer"
+
+	"github.com/metisl2/metis/consensus"
+	"github.com/metisl2/metis/internal/jsonfile"
+	"github.com/metisl2/metis/p2p"
+	"github.com/metisl2/metis/protocol"
+	"github.com/metisl2/metis/storage"
+	"github.com/metisl2/metis/txpool"
+)
+
+func TestPublicHistorySources(t *testing.T) {
+	t.Chdir("../..")
+	peersAtHeightOne := archivedServices(t, "consensus", "consensus", "consensus", "normal")
+	source := peersAtHeightOne[0]
+	dir := unpackHistory(t, "consensus")
+	if err := source.bootstrap(t.Context(), dir, 2); err != nil {
+		t.Fatal(err)
+	}
+	id := source.host.ID()
+	source.host.Handle(p2p.HeadersByRange, source.headerExchange().ServeRange)
+	local := peersAtHeightOne[1]
+	before := local.node.Head()
+	if err := local.host.Connect(t.Context(), peer.AddrInfo{ID: id, Addrs: source.host.Addrs()}); err != nil {
+		t.Fatal(err)
+	}
+	// Each failure uses the normal public range + object service.
+	b, err := source.node.ExportBundle(2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.Witness = nil
+	data, err := protocol.MarshalSSZ(&b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	obj, err := source.host.HistoryObject(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source.host.Handle(p2p.History, func(peer.ID, []byte) ([]byte, error) { return protocol.MarshalSSZ(&obj.Manifest) })
+	source.host.Handle(p2p.Chunk, func(peer.ID, []byte) ([]byte, error) { return []byte{0}, nil })
+	checkStatus := func(want string, head protocol.Head, source peer.ID) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		local.nodeStatus(w, nil)
+		var status struct {
+			State, Reason string
+			Source        peer.ID
+			Head          protocol.Head
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &status); err != nil {
+			t.Fatal(err)
+		}
+		if status.State != want || status.Head != head || status.Source != source || (want != syncingHistory && status.Reason == "") {
+			t.Fatalf("unexpected sync status: %s", w.Body.Bytes())
+		}
+	}
+	check := func() {
+		t.Helper()
+		local.syncSources(t.Context(), []peer.ID{id})
+		checkStatus(blockedHistory, before, id)
+	}
+	check()
+	source.host.Handle(p2p.Chunk, func(_ peer.ID, raw []byte) ([]byte, error) {
+		var q p2p.ChunkRequest
+		if err := p2p.Decode(raw, &q); err != nil {
+			return nil, err
+		}
+		return obj.Chunk(q)
+	})
+	check()
+	source.host.Handle(p2p.HeadersByRange, func(peer.ID, []byte) ([]byte, error) {
+		return protocol.MarshalSSZ(&p2p.HeaderPage{Head: protocol.Head{H: 100}})
+	})
+	check()
+	source.host.Handle(p2p.HeadersByRange, func(id peer.ID, raw []byte) ([]byte, error) {
+		encoded, err := source.headerExchange().ServeRange(id, raw)
+		if err != nil {
+			return nil, err
+		}
+		var page p2p.HeaderPage
+		if err = p2p.Decode(encoded, &page); err != nil {
+			return nil, err
+		}
+		page.Witnesses = 0
+		return protocol.MarshalSSZ(&page)
+	})
+	check()
+	if local.progress.Reason != "peer lacks witness at required height" {
+		t.Fatalf("missing witness reason: %s", local.progress.Reason)
+	}
+	good := peersAtHeightOne[2]
+	if err := good.bootstrap(t.Context(), dir, 2); err != nil {
+		t.Fatal(err)
+	}
+	good.host.Handle(p2p.HeadersByRange, good.headerExchange().ServeRange)
+	if err := local.host.Connect(t.Context(), peer.AddrInfo{ID: good.host.ID(), Addrs: good.host.Addrs()}); err != nil {
+		t.Fatal(err)
+	}
+	local.syncSources(t.Context(), []peer.ID{id, good.host.ID()})
+	checkStatus(syncingHistory, good.node.Head(), good.host.ID())
+	fork := peersAtHeightOne[3]
+	if err := fork.node.PruneWitnesses(1, 1); err != nil {
+		t.Fatal(err)
+	}
+	fork.host.Handle(p2p.HeadersByRange, fork.headerExchange().ServeRange)
+	if err := local.host.Connect(t.Context(), peer.AddrInfo{ID: fork.host.ID(), Addrs: fork.host.Addrs()}); err != nil {
+		t.Fatal(err)
+	}
+	local.syncSources(t.Context(), []peer.ID{fork.host.ID(), good.host.ID()})
+	checkStatus(safetyHalt, good.node.Head(), fork.host.ID())
+
+}
+
+func TestSubmitAndInventory(t *testing.T) {
+	t.Chdir("../..")
+	peersAtHeightOne := archivedServices(t, "consensus", "consensus")
+	receiver := peersAtHeightOne[0]
+	sender := peersAtHeightOne[1]
+	pool, err := txpool.New(receiver.node.InstalledView, common.Address{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pool.Close() })
+	receiver.pool = pool
+	receiver.serveTransactions(t.Context())
+	v, err := jsonfile.Read[struct {
+		Envelope        string
+		TransactionHash common.Hash
+	}]("spec/testvectors/public-wire.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := common.FromHex(v.Envelope)
+	id := receiver.host.ID()
+	if err := sender.host.Connect(t.Context(), peer.AddrInfo{ID: id, Addrs: receiver.host.Addrs()}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sender.host.Call(t.Context(), id, p2p.SubmitTransaction, append(bytes.Clone(raw), 0)); err == nil {
+		t.Fatal("accepted trailing bytes")
+	}
+	if _, err := sender.host.Call(t.Context(), id, p2p.SubmitTransaction, raw); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sender.host.Call(t.Context(), id, p2p.SubmitTransaction, raw); err != nil {
+		t.Fatalf("duplicate submit: %v", err)
+	}
+	for _, after := range []common.Hash{{}, v.TransactionHash} {
+		req, _ := protocol.MarshalSSZ(&p2p.TxInventoryRequest{After: after, Limit: 1})
+		body, err := sender.host.Call(t.Context(), id, p2p.TransactionInventory, req)
+		var inv p2p.TxInventoryPage
+		if err != nil || p2p.Decode(body, &inv) != nil {
+			t.Fatal("inventory", err)
+		}
+		if after == v.TransactionHash {
+			if len(inv.Items) != 0 {
+				t.Fatal("cursor repeated transaction")
+			}
+		} else if len(inv.Items) != 1 || inv.Items[0] != (p2p.TxAnnouncement{Hash: v.TransactionHash, Size: uint32(len(raw))}) {
+			t.Fatal("inventory differs")
+		}
+	}
+	q := p2p.TxPullRequest{Hashes: []common.Hash{common.HexToHash("0x01"), v.TransactionHash}, Budget: uint32(len(raw))}
+	req, _ := protocol.MarshalSSZ(&q)
+	body, err := sender.host.Call(t.Context(), id, p2p.TransactionsByHash, req)
+	var response p2p.TxResponse
+	if err != nil || p2p.Decode(body, &response) != nil || len(response.Items) != 1 || !bytes.Equal(response.Items[0], raw) {
+		t.Fatalf("partial pull differs: %v", err)
+	}
+	if _, err := response.Decode(q); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestInstalledHeaderAnnouncement(t *testing.T) {
+	t.Chdir("../..")
+	peersAtHeightOne := archivedServices(t, "consensus", "normal")
+	local := peersAtHeightOne[0]
+	fork := peersAtHeightOne[1]
+	before := local.node.Head()
+	h, err := local.node.Records().SignedHeaderAt(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	send := func(h protocol.SignedHeader) pubsub.ValidationResult {
+		raw, err := protocol.MarshalSSZ(&h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return local.headerExchange().ValidateGossip(t.Context(), fork.host.ID(), &pubsub.Message{Message: &pb.Message{Data: raw}})
+	}
+	if send(h) != pubsub.ValidationAccept {
+		t.Fatal("installed header rejected")
+	}
+	other, err := fork.node.Records().SignedHeaderAt(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	forged := other
+	forged.Signature = h.Signature
+	if send(forged) != pubsub.ValidationReject || len(local.node.RouteAuthority().Operators) == 0 {
+		t.Fatal("unauthenticated header altered authority")
+	}
+	if send(other) != pubsub.ValidationReject || len(local.node.RouteAuthority().Operators) != 0 || local.node.Head() != before {
+		t.Fatal("authenticated conflict did not halt at installed head")
+	}
+	if send(h) != pubsub.ValidationIgnore {
+		t.Fatal("halted receiver penalized a valid header")
+	}
+}
+
+func TestPublicGossipAdmission(t *testing.T) {
+	t.Chdir("../..")
+	s := archivedServices(t, "consensus")[0]
+	pool, err := txpool.New(s.node.InstalledView, common.Address{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pool.Close() })
+	s.pool = pool
+	v, err := jsonfile.Read[struct{ Envelope string }]("spec/testvectors/public-wire.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	valid := common.FromHex(v.Envelope)
+	submit := func(data []byte) pubsub.ValidationResult {
+		return s.validateTransactionGossip(t.Context(), peer.ID("forwarder"), &pubsub.Message{Message: &pb.Message{Data: data}})
+	}
+	if got := submit(append(bytes.Clone(valid), 0)); got != pubsub.ValidationReject {
+		t.Errorf("malformed envelope: got %v", got)
+	}
+	invalidSig := bytes.Clone(valid)
+	copy(invalidSig[len(invalidSig)-32:], bytes.Repeat([]byte{0xff}, 32))
+	if got := submit(invalidSig); got != pubsub.ValidationReject {
+		t.Errorf("invalid signature: got %v", got)
+	}
+	var tx types.Transaction
+	if err := tx.UnmarshalBinary(valid); err != nil {
+		t.Fatal(err)
+	}
+	unfunded, err := crypto.HexToECDSA("0000000000000000000000000000000000000000000000000000000000000042")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name    string
+		chainID *big.Int
+		want    pubsub.ValidationResult
+	}{
+		{"insufficient balance", tx.ChainId(), pubsub.ValidationIgnore},
+		{"wrong network", new(big.Int).Add(tx.ChainId(), big.NewInt(1)), pubsub.ValidationReject},
+	} {
+		signed, err := types.SignNewTx(unfunded, types.LatestSignerForChainID(tc.chainID), &types.DynamicFeeTx{ChainID: tc.chainID, Gas: tx.Gas(), To: tx.To(), GasFeeCap: tx.GasFeeCap(), GasTipCap: tx.GasTipCap()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, err := signed.MarshalBinary()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := submit(body); got != tc.want {
+			t.Errorf("%s: got %v, want %v", tc.name, got, tc.want)
+		}
+	}
+	if got := submit(valid); got != pubsub.ValidationAccept {
+		t.Fatalf("valid envelope: got %v", got)
+	}
+}
+
+func TestInventoryBudgetCursor(t *testing.T) {
+	t.Chdir("../..")
+	peersAtHeightOne := archivedServices(t, "consensus", "consensus")
+	local := peersAtHeightOne[0]
+	pool, err := txpool.New(local.node.InstalledView, common.Address{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pool.Close() })
+	local.pool = pool
+	remote := peersAtHeightOne[1]
+	id := remote.host.ID()
+	if err := local.host.Connect(t.Context(), peer.AddrInfo{ID: id, Addrs: remote.host.Addrs()}); err != nil {
+		t.Fatal(err)
+	}
+	// The first entry can consume the entire byte budget. Its body is no longer
+	// available. A short last page must still advance to the second entry.
+	v, err := jsonfile.Read[struct {
+		Envelope        string
+		TransactionHash common.Hash
+	}]("spec/testvectors/public-wire.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := common.FromHex(v.Envelope)
+	first := common.HexToHash("0x1")
+	remote.host.Handle(p2p.TransactionInventory, func(_ peer.ID, body []byte) ([]byte, error) {
+		var q p2p.TxInventoryRequest
+		if err := p2p.Decode(body, &q); err != nil {
+			return nil, err
+		}
+		items := []p2p.TxAnnouncement{{Hash: v.TransactionHash, Size: uint32(len(raw))}}
+		if q.After == (common.Hash{}) {
+			items = append([]p2p.TxAnnouncement{{Hash: first, Size: p2p.TxLimit}}, items...)
+		}
+		return protocol.MarshalSSZ(&p2p.TxInventoryPage{Items: items})
+	})
+	remote.host.Handle(p2p.TransactionsByHash, func(_ peer.ID, body []byte) ([]byte, error) {
+		var q p2p.TxPullRequest
+		if err := p2p.Decode(body, &q); err != nil {
+			return nil, err
+		}
+		var resp p2p.TxResponse
+		if len(q.Hashes) == 1 && q.Hashes[0] == v.TransactionHash {
+			resp.Items = [][]byte{raw}
+		}
+		return protocol.MarshalSSZ(&resp)
+	})
+	cursor := local.host.PullInventory(t.Context(), id, common.Hash{}, local.pullTransactions)
+	if cursor != first {
+		t.Fatalf("inventory cursor %x", cursor)
+	}
+	if next := local.host.PullInventory(t.Context(), id, cursor, local.pullTransactions); next != (common.Hash{}) || pool.PooledTransaction(v.TransactionHash) == nil {
+		t.Fatal("second transaction never reached admission")
+	}
+}
+
+func TestPublicInventorySources(t *testing.T) {
+	t.Chdir("../..")
+	peersAtHeightOne := archivedServices(t, "consensus", "consensus", "consensus")
+	local := peersAtHeightOne[0]
+	seed := peersAtHeightOne[1]
+	seq := peersAtHeightOne[2]
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	accept := func(context.Context, peer.ID, *pubsub.Message) pubsub.ValidationResult {
+		return pubsub.ValidationAccept
+	}
+	mesh, err := local.host.JoinPublic(ctx, nil, accept, accept, accept)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = mesh.Routing.Close() }()
+	local.mesh = mesh
+	remote := peer.AddrInfo{ID: seq.host.ID(), Addrs: seq.host.Addrs()}
+	if err := local.host.Connect(ctx, remote); err != nil {
+		t.Fatal(err)
+	}
+	if err := local.host.Peerstore().AddProtocols(remote.ID, local.host.IDFor(p2p.TransactionInventory)); err != nil {
+		t.Fatal(err)
+	}
+	seeds := []peer.AddrInfo{{ID: seed.host.ID(), Addrs: seed.host.Addrs()}}
+	local.archives = []peer.ID{seed.host.ID(), seq.host.ID()}
+	configured := local.publicSources(ctx, seeds, "", time.Time{})
+	if !slices.Equal(configured[:2], local.archives) {
+		t.Fatalf("archive order %v", configured)
+	}
+	sources := local.publicSources(ctx, seeds, seq.host.ID(), time.Time{})
+	if sources[0] != seq.host.ID() {
+		t.Fatalf("lost progressing source %v", sources)
+	}
+	local.archives = nil
+	if !slices.Contains(sources, seed.host.ID()) {
+		t.Fatal("empty DHT hid configured seed")
+	}
+	sources = local.publicSources(ctx, seeds, "", time.Time{})
+	if !slices.Contains(sources, seq.host.ID()) {
+		t.Fatal("connected transaction source absent from inventory recovery")
+	}
+}
+
+func TestActiveObjectsAtInstalledParent(t *testing.T) {
+	t.Chdir("../..")
+	peersAtHeightOne := archivedServices(t, "consensus", "consensus")
+	s := peersAtHeightOne[0]
+	parent := s.node.Head()
+	archive := unpackHistory(t, "consensus")
+	raw, err := os.ReadFile(filepath.Join(archive, "2.ssz"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := protocol.DecodeRecord(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err := s.node.PublicPlan(r.Open.PublicationPlan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := protocol.PublicAuction{Open: r.Open, OpenSignature: r.OpenSignature, Plan: plan}
+	cache := func() p2p.AuctionRef {
+		t.Helper()
+		ref, err := p2p.AuctionReference(&a)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = s.cacheAuction(ref, &a); err != nil {
+			t.Fatal(err)
+		}
+		return ref
+	}
+	open := cache()
+	a.Selection, a.SelectionSignature = r.Selection, r.SelectionSignature
+	a.Bids = append([]protocol.SignedBid{{Bid: r.Bid, Signature: r.BidSignature, Descriptor: r.Descriptor}}, r.OtherBids...)
+	selected := cache()
+	// A late observer can receive the recovery snapshot as its first message.
+	// All three original references must then work without another announcement.
+	s.active = p2p.AuctionStore{}
+	s.evidence = publicEvidence{}
+	a.Recovery = r.Body.Recovery
+	notice := cache()
+	original, err := protocol.MarshalSSZ(&a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name   string
+		change func(*protocol.PublicAuction)
+	}{
+		{"plan preimage", func(a *protocol.PublicAuction) { a.Plan[len(a.Plan)-1] ^= 1 }},
+		{"parent plan", func(a *protocol.PublicAuction) { a.Plan[0] ^= 1 }},
+		{"parent role", func(a *protocol.PublicAuction) { a.OpenSignature = a.Bids[0].Signature }},
+		{"parent block", func(a *protocol.PublicAuction) { a.Open.Parent.BlockID[0] ^= 1 }},
+		{"incomplete selection", func(a *protocol.PublicAuction) { a.Bids = nil }},
+		{"bid descriptor", func(a *protocol.PublicAuction) { a.Bids[0].Descriptor.OriginalByteLength++ }},
+		{"signed Notice", func(a *protocol.PublicAuction) { a.Recovery.ActualRecoveryNotice.Notice.WindowStart++ }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var bad protocol.PublicAuction
+			if err := p2p.Decode(original, &bad); err != nil {
+				t.Fatal(err)
+			}
+			tc.change(&bad)
+			if s.node.VerifyPublicAuction(&bad) == nil {
+				t.Fatal("accepted altered signed material")
+			}
+		})
+	}
+	for _, ref := range []p2p.AuctionRef{notice, open, selected} {
+		q, _ := protocol.MarshalSSZ(&ref)
+		data, err := s.active.ServeObject("", q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var fetched protocol.PublicAuction
+		if err = p2p.Decode(data, &fetched); err != nil {
+			t.Fatal(err)
+		}
+		if err = s.node.VerifyPublicAuction(&fetched); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := p2p.AuctionReference(&fetched); err != nil || got != ref {
+			t.Fatalf("retrieved wrong auction stage %v for %v: %v", got, ref, err)
+		}
+	}
+	// The active-object service cannot address a Reveal by its private descriptor.
+	if _, err = s.active.ServeObject("", r.Descriptor.OriginalBytesHash[:]); err == nil {
+		t.Fatal("private content address accepted")
+	}
+	privateQuery, _ := protocol.MarshalSSZ(&p2p.AuctionRef{Height: notice.Height, Auction: notice.Auction, Selection: common.Hash(r.Descriptor.OriginalBytesHash), Round: notice.Round})
+	if _, err = s.active.ServeObject("", privateQuery); err == nil {
+		t.Fatal("private content served for public reference")
+	}
+	if s.node.Head() != parent || s.evidence.Recovery != notice {
+		t.Fatal("public objects modified head or round")
+	}
+
+	// A second complete Notice can have the same inventory reference. Its
+	// original signed contents must be compared before treating it as a repeat.
+	n := a.Recovery.ActualRecoveryNotice
+	n.Notice.NoticeTime++
+	n.Notice.WindowStart++
+	n.Notice.RevealDeadline++
+	if err := s.cacheAuction(notice, &a); err == nil || errors.Is(err, consensus.ErrSafetyHalt) {
+		t.Fatalf("unauthenticated changed Notice: %v", err)
+	}
+	var domain protocol.RecoveryNoticeSigningDomain
+	copy(domain[:], "METIS_RECOVERY_NOTICE_SIGN")
+	digest, err := n.Notice.SignDigest(domain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := crypto.ToECDSA(common.LeftPadBytes([]byte{1}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	n.OriginalHeightValidatorSignature, err = crypto.Sign(digest[:], key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := peersAtHeightOne[1]
+	if err := other.cacheAuction(notice, &a); err != nil {
+		t.Fatal(err)
+	}
+	var downloads atomic.Int32
+	other.host.Handle(p2p.AuctionInventory, s.active.ServeInventory)
+	other.host.Handle(p2p.AuctionObject, func(id peer.ID, query []byte) ([]byte, error) {
+		downloads.Add(1)
+		return other.active.ServeObject(id, query)
+	})
+	id := other.host.ID()
+	if err := s.host.Connect(t.Context(), peer.AddrInfo{ID: id, Addrs: other.host.Addrs()}); err != nil {
+		t.Fatal(err)
+	}
+	auctionSubscriber{node: s}.refresh(t.Context(), id)
+	if downloads.Load() != 0 {
+		t.Fatal("downloaded already verified inventory")
+	}
+	other.host.Handle(p2p.AuctionInventory, other.active.ServeInventory)
+	auctionSubscriber{node: s}.refresh(t.Context(), id)
+	if err := s.node.VerifyPublicAuction(&a); !errors.Is(err, consensus.ErrSafetyHalt) {
+		t.Fatalf("conflicting Notice under known inventory reference: %v", err)
+	}
+	// The other gateway has seen only its own Notice. Installing the archived
+	// result must detect the conflict even without a competing announcement.
+	witness, err := os.ReadFile(filepath.Join(archive, "2.witness.rlp"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := other.install(t.Context(), storage.ReplayBundle{Record: raw, Witness: witness}); !errors.Is(err, consensus.ErrSafetyHalt) {
+		t.Fatalf("final record conflicts with cached Notice: %v", err)
+	}
+	if other.node.Head() != parent || len(other.node.RouteAuthority().Operators) != 0 {
+		t.Fatal("conflicting final record changed the parent or retained route authority")
+	}
+}

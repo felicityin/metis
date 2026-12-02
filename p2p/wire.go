@@ -1,0 +1,224 @@
+// Package p2p implements the development profile's bounded Metis streams.
+package p2p
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"io"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/klauspost/compress/zstd"
+	"github.com/libp2p/go-libp2p/core/network"
+)
+
+const (
+	controlLimit        = 64 << 10
+	candidateLimit      = 1 << 20
+	historyLimit        = 16 << 20
+	frameHeader         = 10 // SSZ kind:u8, codec:u8, original_length:u32, payload offset:u32
+	requestFrame   byte = 1
+	responseFrame  byte = 2
+	terminalFrame  byte = 3
+)
+
+type method struct {
+	name                              string
+	requestLimit, responseLimit       uint32
+	compressRequest, compressResponse bool
+}
+
+var (
+	register    = method{"register", controlLimit, controlLimit, false, false}
+	lookup      = method{"lookup", controlLimit, controlLimit, false, false}
+	Status      = method{"status", controlLimit, controlLimit, false, false}
+	Open        = method{"open", controlLimit, controlLimit, false, false}
+	History     = method{"history", controlLimit, controlLimit, false, false}
+	WitnessPage = method{"witness-page", controlLimit, controlLimit, false, false}
+	Chunk       = method{"history-chunk", controlLimit, chunkBytes, false, true}
+	Publish     = method{"publish", historyLimit, controlLimit, true, false}
+	Recover     = method{"recover-decision", controlLimit, 2 * candidateLimit, false, true}
+)
+
+func writeFrame(w io.Writer, kind byte, raw []byte, maximum uint32, compress bool) error {
+	if uint64(len(raw)) > uint64(maximum) {
+		return errors.New("frame exceeds service limit")
+	}
+	payload := raw
+	var codec byte
+	if compress && len(raw) >= 1024 {
+		enc, err := zstd.NewWriter(nil, zstd.WithEncoderConcurrency(1))
+		if err != nil {
+			return err
+		}
+		compressed := enc.EncodeAll(raw, nil)
+		if err = enc.Close(); err != nil {
+			return err
+		}
+		if len(compressed) < len(raw) {
+			payload, codec = compressed, 1
+		}
+	}
+	header := binary.AppendUvarint(nil, uint64(len(payload)+frameHeader))
+	header = append(header, kind, codec)
+	header = binary.LittleEndian.AppendUint32(header, uint32(len(raw))) // #nosec G115 -- bounded by the service limit
+	header = binary.LittleEndian.AppendUint32(header, frameHeader)
+	if _, err := w.Write(header); err != nil {
+		return err
+	}
+	_, err := w.Write(payload)
+	return err
+}
+
+func readFrame(r *bufio.Reader, kind byte, maximum uint32, compress bool) ([]byte, error) {
+	return readScopedFrame(r, kind, maximum, compress, nil)
+}
+func readScopedFrame(r *bufio.Reader, kind byte, maximum uint32, compress bool, scope network.StreamScope) ([]byte, error) {
+	read, err := readObject(r, kind, maximum, compress, scope)
+	if err != nil {
+		return nil, err
+	}
+	return read.decode()
+}
+
+// Return at the complete encoded-object boundary. The receiver timestamps and
+// linearizes arrival before executing the bounded decoder.
+type encodedObject struct {
+	empty  bool
+	decode func() ([]byte, error)
+}
+
+func readObject(r *bufio.Reader, kind byte, maximum uint32, compress bool, scope network.StreamScope) (*encodedObject, error) {
+	n, err := frameLength(r, maximum)
+	if err != nil {
+		return nil, err
+	}
+	var h [frameHeader]byte
+	if _, err = io.ReadFull(r, h[:]); err != nil {
+		return nil, err
+	}
+	size := binary.LittleEndian.Uint32(h[2:])
+	if h[0] != kind || binary.LittleEndian.Uint32(h[6:]) != frameHeader || uint64(size) > uint64(maximum) {
+		return nil, errors.New("invalid wire header")
+	}
+	if (h[1] == 0 && uint64(size) != n-frameHeader) || (h[1] != 0 && (h[1] != 1 || !compress || uint64(size) <= n-frameHeader)) {
+		return nil, errors.New("invalid service codec or length")
+	}
+	if scope != nil {
+		memory := int(n - frameHeader) // #nosec G115 -- frameLength limits n to the service budget
+		if h[1] != 0 {
+			memory += int(size)
+		}
+		if err := scope.ReserveMemory(memory, network.ReservationPriorityHigh); err != nil {
+			return nil, err
+		}
+		// The stream scope releases its reservations when the request finishes.
+	}
+	payload := make([]byte, n-frameHeader)
+	if _, err = io.ReadFull(r, payload); err != nil {
+		return nil, err
+	}
+	return &encodedObject{size == 0, func() ([]byte, error) {
+		return decodePayload(h[1], payload, size, maximum)
+	}}, nil
+}
+
+type ContentRef struct {
+	Kind, Version uint16
+	Length        uint64
+	Hash          common.Hash
+}
+
+func Content(instance common.Hash, kind, version uint16, raw []byte) ContentRef {
+	h := contentHasher(instance, kind, version)
+	_, _ = h.Write(raw)
+	return ContentRef{kind, version, uint64(len(raw)), common.BytesToHash(h.Sum(nil))}
+}
+func contentHasher(instance common.Hash, kind, version uint16) crypto.KeccakState {
+	var domain [32]byte
+	copy(domain[:], "METIS_WIRE_CONTENT")
+	fields := binary.LittleEndian.AppendUint16(nil, kind)
+	fields = binary.LittleEndian.AppendUint16(fields, version)
+	h := crypto.NewKeccakState()
+	_, _ = h.Write(domain[:])
+	_, _ = h.Write(instance[:])
+	_, _ = h.Write(fields)
+	return h
+}
+func (r ContentRef) ChunkHash(position uint64, chunk []byte) common.Hash {
+	var domain [32]byte
+	copy(domain[:], "METIS_WIRE_CHUNK")
+	fields := binary.LittleEndian.AppendUint16(nil, r.Kind)
+	fields = binary.LittleEndian.AppendUint16(fields, r.Version)
+	fields = binary.LittleEndian.AppendUint64(fields, r.Length)
+	fields = append(fields, r.Hash[:]...)
+	fields = binary.LittleEndian.AppendUint64(fields, position)
+	fields = binary.LittleEndian.AppendUint64(fields, uint64(len(chunk)))
+	return crypto.Keccak256Hash(domain[:], fields, chunk)
+}
+
+func frameLength(r *bufio.Reader, maximum uint32) (uint64, error) {
+	var prefix [binary.MaxVarintLen64]byte
+	for i := range prefix {
+		b, err := r.ReadByte()
+		if err != nil {
+			return 0, err
+		}
+		prefix[i] = b
+		if b >= 128 {
+			continue
+		}
+		n, used := binary.Uvarint(prefix[:i+1])
+		if used != i+1 || !bytes.Equal(binary.AppendUvarint(nil, n), prefix[:i+1]) || n < frameHeader || n > uint64(maximum+frameHeader) {
+			return 0, errors.New("invalid frame length")
+		}
+		return n, nil
+	}
+	return 0, errors.New("overflowing frame length")
+}
+
+func decodePayload(codec byte, payload []byte, size, maximum uint32) ([]byte, error) {
+	if codec == 0 {
+		return payload, nil
+	}
+	dec, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxMemory(uint64(maximum)), zstd.WithDecodeAllCapLimit(true))
+	if err != nil {
+		return nil, err
+	}
+	defer dec.Close()
+	raw, err := dec.DecodeAll(payload, make([]byte, 0, size))
+	if err != nil || len(raw) != int(size) {
+		return nil, errors.New("invalid compressed object")
+	}
+	return raw, nil
+}
+
+// A short final data frame ends the byte stream before its terminal status.
+// This also delimits exact multiples of the chunk size with an empty frame.
+func writeTransactions(w io.Writer, data []byte) error {
+	if len(data) > TxResponseLimit {
+		return errors.New("transaction response exceeds budget")
+	}
+	for len(data) >= TxChunkSize {
+		if err := writeFrame(w, responseFrame, data[:TxChunkSize], TxChunkSize, true); err != nil {
+			return err
+		}
+		data = data[TxChunkSize:]
+	}
+	return writeFrame(w, responseFrame, data, TxChunkSize, true)
+}
+func readTransactions(r *bufio.Reader, scope network.StreamScope) ([]byte, error) {
+	var data []byte
+	for {
+		part, err := readScopedFrame(r, responseFrame, min(TxChunkSize, uint32(TxResponseLimit-len(data))), true, scope) // #nosec G115 -- each append is bounded by remaining response budget
+		if err != nil {
+			return nil, err
+		}
+		data = append(data, part...)
+		if len(part) < TxChunkSize {
+			return data, nil
+		}
+	}
+}

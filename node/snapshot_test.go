@@ -1,0 +1,346 @@
+package node
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/hexutil"
+	"github.com/ethereum/go-ethereum/core/rawdb"
+	"github.com/ethereum/go-ethereum/rpc"
+
+	"github.com/metisl2/metis/internal/jsonfile"
+	"github.com/metisl2/metis/internal/testgenesis"
+	"github.com/metisl2/metis/l1source/checkpoint"
+	"github.com/metisl2/metis/protocol"
+	metisrpc "github.com/metisl2/metis/rpc"
+	chainsnapshot "github.com/metisl2/metis/snapshot"
+	"github.com/metisl2/metis/storage"
+	"github.com/metisl2/metis/txpool"
+)
+
+// The gate supplies two independently installed nodes. recovered obtained the
+// official record bytes from Ethereum DA and replayed them from Genesis.
+func TestFinalizedSnapshot(t *testing.T) {
+	run := os.Getenv("METIS_SNAPSHOT_RUN")
+	if run == "" {
+		t.Skip("requires settlement snapshot archive")
+	}
+	img := testgenesis.Approved(t)
+	ctx := t.Context()
+	work := filepath.Dir(run)
+	full := filepath.Join(run, "full")
+	if crash := os.Getenv("METIS_SNAPSHOT_CRASH"); crash != "" {
+		err := runSnapshotJob(os.Getenv("METIS_SNAPSHOT_RETRY"), img, nil, func(stage string) {
+			if stage == crash {
+				os.Exit(73)
+			}
+		})
+		t.Fatalf("snapshot crash point unreachable: %v", err)
+	}
+	n, err := OpenNode(full, img)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if n != nil {
+			_ = n.Close()
+		}
+	}()
+	base := n.base
+	if base == nil || n.head.H != 2 {
+		t.Fatal("expected H2 snapshot")
+	}
+	checkView := func() {
+		t.Helper()
+		v, err := n.SettlementView()
+		if err != nil || v.StrictDASafe != nil || v.FinalizedID != base.Trust.AcceptedID || v.Finalized == nil || *v.Finalized != base.Head || *v.ExecutionAnchor(false) != base.Head {
+			t.Fatalf("incorrect snapshot finality %+v %v", v, err)
+		}
+		pool, err := txpool.New(n.InstalledView, common.Address{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = pool.Close() }()
+		server, err := metisrpc.NewServer(n.InstalledView, pool, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer server.Stop()
+		client := rpc.DialInProc(server)
+		defer client.Close()
+		for _, tag := range []string{"safe", "finalized"} {
+			var block struct{ Hash common.Hash }
+			if err := client.CallContext(ctx, &block, "eth_getBlockByNumber", tag, false); err != nil || block.Hash != base.Head.ExecutionHash {
+				t.Fatalf("%s block %s %v", tag, block.Hash, err)
+			}
+		}
+		var quote protocol.DAFeeConfig
+		if err := client.CallContext(ctx, &quote, "metis_getDAFeeConfig", hexutil.Uint64(base.Head.H)); err != nil || quote.Source.Head != base.Head || quote.Charged != nil {
+			t.Fatalf("fee quote at CL-only snapshot base: %+v, %v", quote, err)
+		}
+		var head protocol.Head
+		if err = client.CallContext(ctx, &head, "metis_getCommonHead", hexutil.Uint64(1)); err == nil {
+			t.Fatal("RPC served unavailable history")
+		}
+		if err = client.CallContext(ctx, &head, "metis_getCommonHead", hexutil.Uint64(2)); err != nil || head != base.Head {
+			t.Fatal("RPC anchor mismatch", err)
+		}
+
+	}
+	checkView()
+	if _, err := n.Records().InstalledHeadAt(1); err == nil {
+		t.Fatal("served unavailable pre-anchor history")
+	}
+	ref, err := OpenNode(filepath.Join(work, "recovered"), img)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ref.Close() }()
+	for e := ref.image.Execution.Number + 1; e <= ref.head.E; e++ {
+		header := ref.GetHeaderByNumber(e)
+		prefix := filepath.Join(run, fmt.Sprint(*header.SlotNumber))
+		receipts, _, err := ref.ExecutionChain().BlockReceipts(header)
+		if err != nil {
+			t.Fatal(err)
+		}
+		values := make([]hexutil.Bytes, len(receipts))
+		for i, r := range receipts {
+			values[i], err = r.MarshalBinary()
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		encoded, err := json.Marshal(values)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for ext, data := range map[string][]byte{".header.rlp": rawdb.ReadHeaderRLP(ref.el, header.Hash(), e), ".bal.rlp": rawdb.ReadAccessListRLP(ref.el, header.Hash(), e), ".receipts.json": encoded} {
+			if err = os.WriteFile(prefix+ext, data, 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	for h := n.head.H + 1; h <= ref.head.H; h++ {
+		b, w, err := ref.Export(h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		source, err := storage.ReadArchiveSource(ref.cl, h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = n.ReplayBundle(ctx, storage.ReplayBundle{Record: b, Witness: w, Source: source}, nil, nil); err != nil {
+			t.Fatal(h, err)
+		}
+		want, err := ref.Records().InstalledHeadAt(h)
+		if err != nil || n.head != want {
+			t.Fatalf("head H%d differs: %v", h, err)
+		}
+		if n.head.E > base.Head.E {
+			if n.CurrentHeader().GasUsed != ref.GetHeader(want.ExecutionHash, want.E).GasUsed || !bytes.Equal(rawdb.ReadReceiptsRLP(n.el, want.ExecutionHash, want.E), rawdb.ReadReceiptsRLP(ref.el, want.ExecutionHash, want.E)) {
+				t.Fatal("execution receipts differ")
+			}
+		}
+		t.Logf("H%d E%d BlockID %s CL %s EL %s", h, want.E, want.BlockID, want.ConsensusRoot, want.ExecutionRoot)
+	}
+	if err = n.Close(); err != nil {
+		t.Fatal(err)
+	}
+	n, err = OpenNode(full, img)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n.head != ref.head {
+		t.Fatal("cold start differs")
+	}
+	checkView()
+	raw, err := os.ReadFile(filepath.Join(run, "snapshot.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	trust := base.Trust
+	early, err := jsonfile.Read[struct {
+		ID           common.Hash
+		Registration checkpoint.Registration
+	}](filepath.Join(work, "window", "settlement-fulu.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, reason string
+		edit         func(*chainsnapshot.Snapshot, *chainsnapshot.Trust)
+	}{
+		{"accepted", "accepted identity", func(_ *chainsnapshot.Snapshot, t *chainsnapshot.Trust) { t.AcceptedID[2] ^= 1 }},
+		{"unregistered checkpoint", "registered id", func(_ *chainsnapshot.Snapshot, t *chainsnapshot.Trust) { t.RegisteredID[2] ^= 1 }},
+		{"checkpoint before acceptance", "outside supported checkpoint history", func(s *chainsnapshot.Snapshot, t *chainsnapshot.Trust) {
+			s.Registration = early.Registration
+			t.RegisteredID = early.ID
+		}},
+		{"ledger", "consensus root", func(s *chainsnapshot.Snapshot, _ *chainsnapshot.Trust) { s.Ledger[0].Data[0] ^= 1 }},
+		{"storage", "storage root", func(s *chainsnapshot.Snapshot, _ *chainsnapshot.Trust) {
+			for i := range s.Accounts {
+				if len(s.Accounts[i].Slots) > 0 {
+					s.Accounts[i].Slots = s.Accounts[i].Slots[1:]
+					return
+				}
+			}
+		}},
+		{"code", "account or code", func(s *chainsnapshot.Snapshot, _ *chainsnapshot.Trust) {
+			for i := range s.Accounts {
+				if len(s.Accounts[i].Code) > 0 {
+					s.Accounts[i].Code = nil
+					return
+				}
+			}
+		}},
+		{"ancestor", "ancestor mismatch", func(s *chainsnapshot.Snapshot, _ *chainsnapshot.Trust) { s.Headers[len(s.Headers)-1].Time++ }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var s chainsnapshot.Snapshot
+			if err := json.Unmarshal(raw, &s); err != nil {
+				t.Fatal(err)
+			}
+			selected := trust
+			tc.edit(&s, &selected)
+			dir := t.TempDir()
+			err := InstallSnapshot(dir, img, &s, selected)
+			if err == nil || !strings.Contains(err.Error(), tc.reason) {
+				t.Fatalf("expected %s: %v", tc.reason, err)
+			}
+			if _, err := os.Stat(filepath.Join(dir, "genesis")); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("published invalid checkpoint")
+			}
+		})
+	}
+	for _, existing := range []string{"signer", "genesis", "operator.json", "keystore", "operator.password"} {
+		t.Run("existing_"+existing, func(t *testing.T) {
+			var s chainsnapshot.Snapshot
+			if err := json.Unmarshal(raw, &s); err != nil {
+				t.Fatal(err)
+			}
+			dir := t.TempDir()
+			path := filepath.Join(dir, existing)
+			if err := os.WriteFile(path, []byte("prior responsibility"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := InstallSnapshot(dir, img, &s, trust); err == nil || !strings.Contains(err.Error(), "fresh Full") {
+				t.Fatal("wrong existing directory rejection", err)
+			}
+			prior, err := os.ReadFile(path)
+			if err != nil || string(prior) != "prior responsibility" {
+				t.Fatal("existing state changed", err)
+			}
+		})
+	}
+	for _, stage := range []string{"execution", "published", "installed"} {
+		t.Run(stage, func(t *testing.T) {
+			var s chainsnapshot.Snapshot
+			if err := json.Unmarshal(raw, &s); err != nil {
+				t.Fatal(err)
+			}
+			dir := t.TempDir()
+			pending := filepath.Join(dir, snapshotInstallDir)
+			if err := os.Mkdir(pending, 0700); err != nil {
+				t.Fatal(err)
+			}
+			job, err := json.Marshal(snapshotJob{Snapshot: &s, Trust: trust})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = os.WriteFile(filepath.Join(pending, "job.json"), job, 0600); err != nil {
+				t.Fatal(err)
+			}
+			child := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestFinalizedSnapshot$")
+			child.Env = append(os.Environ(), "METIS_SNAPSHOT_CRASH="+stage, "METIS_SNAPSHOT_RETRY="+dir)
+			out, err := child.CombinedOutput()
+			var exit *exec.ExitError
+			if !errors.As(err, &exit) || exit.ExitCode() != 73 {
+				t.Fatalf("crash failed %v %s", err, out)
+			}
+			if stage != "installed" {
+				if _, err := os.Stat(filepath.Join(dir, "genesis")); !errors.Is(err, os.ErrNotExist) {
+					t.Fatal("partially published databases")
+				}
+			}
+			if err = ResumeSnapshot(dir, img); err != nil {
+				t.Fatal(err)
+			}
+			after, err := OpenNode(dir, img)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = after.Close() }()
+			if after.head != base.Head {
+				t.Fatal("wrong restart head")
+			}
+		})
+	}
+}
+
+// This source history publishes a successor at H1 and applies it to L1Origin
+// at H4. The authenticated CL and EL views intentionally differ at H2.
+func TestSnapshotSourceContinuation(t *testing.T) {
+	t.Parallel()
+	dir := archivedSourceDirectory(t)
+	img := testgenesis.ApprovedFrom(t, dir)
+	archive := installed(t, t.TempDir(), img)
+	defer func() { _ = archive.Close() }()
+	if err := archive.ReplayDirectory(t.Context(), dir, 2, nil); err != nil {
+		t.Fatal(err)
+	}
+	h := archive.head
+	signed, err := archive.Records().SignedHeaderAt(h.H)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := chainsnapshot.Base{Header: signed.Header}
+	s.CaptureNative(*archive.native)
+	if err := collectSnapshotSources(&s, archive.History(), h.H); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.Sources) != 1 || archive.source.applied == archive.source.parentRoot {
+		t.Fatal("missing deferred source projection")
+	}
+	// Authenticate the component against the independent full-replay root.
+	b, err := archive.authenticateSnapshot(&s, chainsnapshot.Trust{}, checkpoint.VerifiedAccepted{Head: h}, false)
+	if err != nil || b.Source.applied != archive.source.applied || b.Source.parentRoot != archive.source.parentRoot {
+		t.Fatal("source checkpoint mismatch", err)
+	}
+	// The accepted checkpoint must reproduce the same CL root when the ledger is rebuilt.
+	box := protocol.OutboxCheckpoint{Present: true, Identity: common.Hash{1}, Root: common.Hash{2}, Count: 1}
+	withOutbox := *archive.native
+	if err := withOutbox.CommitOutbox(box); err != nil {
+		t.Fatal(err)
+	}
+	root := common.Hash(withOutbox.Tree.Root())
+	if _, err := s.NativeState(img, archive.source.parentRoot, root, box); err != nil {
+		t.Fatal("snapshot with accepted Outbox", err)
+	}
+	for _, changed := range []protocol.OutboxCheckpoint{
+		{},
+		{Present: true, Identity: box.Identity, Root: box.Root, Count: 2},
+	} {
+		if _, err := s.NativeState(img, archive.source.parentRoot, root, changed); err == nil || !strings.Contains(err.Error(), "snapshot consensus root mismatch") {
+			t.Fatal("snapshot with conflicting Outbox", err)
+		}
+	}
+	archive.useBase(b)
+	if err := archive.ReplayDirectory(t.Context(), dir, 5, nil); err != nil {
+		t.Fatal(err)
+	}
+	if archive.source.applied != b.Source.parentRoot {
+		t.Fatal("source projection did not advance")
+	}
+	s.Sources = nil
+	if _, err := archive.authenticateSnapshot(&s, chainsnapshot.Trust{}, checkpoint.VerifiedAccepted{Head: h}, false); err == nil || !strings.Contains(err.Error(), "consensus root") {
+		t.Fatal("accepted missing published source", err)
+	}
+}

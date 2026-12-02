@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+set -euo pipefail
+work=$1
+export METIS_DA_BIN="$PWD/$work/metis-da"
+export METIS_REQUEST_HISTORY_EXPORT="$PWD/$work/vectors" METIS_GENESIS_SOURCE_DIR="$PWD/$work/source"
+go test -count=1 ./node -run '^TestMaximumRecoveryRecords$'
+gzip -dc "$work/vectors/TestMaximumRecoveryRecords.json.gz" > "$work/maximum.json"
+for h in {1..6}; do
+  jq -er --argjson h "$h" '.Steps[$h-1].Witness | ltrimstr("0x")' "$work/maximum.json" | xxd -r -p > "$work/history/$h.witness.rlp"
+  jq -er --argjson h "$h" '.Steps[$h-1].Record | ltrimstr("0x")' "$work/maximum.json" | xxd -r -p > "$work/history/$h.ssz"
+done
+test "$(wc -c < "$work/history/6.ssz")" -eq 1053625
+go run ./cmd/metis-replay --network "$work/source" --datadir "$work/producer" --history "$work/history" --count 6 > "$work/head.json"
+node tools/genesis/register-checkpoint.mjs "$work" settlement-gloas
+bash tools/da/prepare-range.sh "$work" parent 5
+node tools/da/accept-local.mjs "$work" parent gloas
+bash tools/da/prepare-range.sh "$work" maximum 6 --none
+jq -e '.Manifest.startHeight==6 and .Manifest.endHeight==6 and (.Manifest.blobVersionedHashes|length)==9' "$work/maximum.batch.json" >/dev/null
+node tools/da/accept-local.mjs "$work" maximum gloas
+slot=$(jq -er '.slot|tonumber' "$work/maximum.accepted.json")
+node tools/genesis/register-checkpoint.mjs "$work" settlement-gloas "$((slot+4))"
+node tools/da/accepted-evidence.mjs "$work" gloas maximum
+node tools/da/derive.mjs "$work/route.json" "$work/source" "$work/recovered" --evidence "$work/accepted-finality" > "$work/recovered.json"
+jq -e --slurpfile head "$work/head.json" '.strictDASafe==$head[0] and .unavailable==[]' "$work/recovered.json" >/dev/null
+jq -e --slurpfile accepted "$work/maximum.accepted.json" '.FinalizedID==$accepted[0].acceptedID and .Finalized.H==6' "$work/recovered/settlement-heads.json" >/dev/null
+METIS_RECOVERY_SETTLEMENT="$PWD/$work" cargo test --locked -p metis-execution-stf --test normal maximum_recovery_settlement -- --ignored

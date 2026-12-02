@@ -1,0 +1,218 @@
+//! Manifest identity, ordered blob evaluations and batch-local canonical replay.
+use super::{BLOB_BYTES, CAPACITY, Position, decode_segment};
+use alloy_primitives::{B256, Keccak256, keccak256};
+use alloy_sol_types::{SolValue, sol};
+use anyhow::{Result, anyhow, ensure};
+use metis_protocol::{BlockIDDomain, Hash, HeaderRoot, derive_block_id, normal::ReplayRecord};
+use ssz::{Decode, Encode};
+use tree_hash::TreeHash;
+
+const DEVELOPMENT_CODEC_VERSION: u32 = 1;
+const MAX_RECORD_BYTES: u32 = 2 << 20;
+const MAX_BATCH_BYTES: usize = 16 << 20;
+const MAX_SEGMENT_BYTES: usize = 4 << 20;
+
+/// Identity of an official registration, including its actual ordered transaction hashes.
+pub fn publication_id(instance: B256, batch: B256, offset: u32, hashes: &[B256]) -> B256 {
+    keccak256(
+        (
+            keccak256(b"METIS_PUBLICATION_V1"),
+            instance,
+            batch,
+            offset,
+            hashes,
+        )
+            .abi_encode_params(),
+    )
+}
+
+sol! {
+    #[derive(Debug, serde::Deserialize)]
+    struct BatchManifest {
+        bytes32 networkInstanceId;
+        bytes32 settlementProfileId;
+        bytes32 sourceProtocolProfileId;
+        uint32 daCodecVersion;
+        uint64 startHeight;
+        uint64 endHeight;
+        bytes32 parentBlockId;
+        bytes32 lastBlockId;
+        bytes32 replayCommitment;
+        uint64 encodedLength;
+        bytes32[] blobVersionedHashes;
+    }
+}
+
+impl BatchManifest {
+    pub fn id(&self) -> B256 {
+        keccak256((keccak256(b"METIS_BATCH_V1"), self.clone()).abi_encode_params())
+    }
+
+    /// Authenticate the manifest against the caller's frozen BatchID. The returned (z,y)
+    /// in manifest order require Ethereum KZG opening verification against the listed hashes.
+    pub fn bind_replay(
+        &self,
+        expected_id: B256,
+        settlement_instance: B256,
+        block_domain: BlockIDDomain,
+        blobs: &[[u8; BLOB_BYTES]],
+        max_raw_bytes: usize,
+    ) -> Result<Vec<(B256, B256)>> {
+        ensure!(
+            self.id() == expected_id && self.daCodecVersion == DEVELOPMENT_CODEC_VERSION,
+            "unexpected batch or codec"
+        );
+        let mut replay = ReplayAccumulator::new(self, block_domain)?;
+        let length = usize::try_from(self.encodedLength)?;
+        ensure!(
+            (1..=MAX_BATCH_BYTES).contains(&length)
+                && blobs.len() == length.div_ceil(CAPACITY)
+                && blobs.len() == self.blobVersionedHashes.len(),
+            "invalid carrier length"
+        );
+        let mut stream = Vec::with_capacity(length);
+        let mut openings = Vec::with_capacity(blobs.len());
+        for (idx, (blob, hash)) in blobs.iter().zip(&self.blobVersionedHashes).enumerate() {
+            ensure!(hash[0] == 1, "invalid versioned hash");
+            let pos = Position {
+                network: self.networkInstanceId.0,
+                settlement: settlement_instance.0,
+                batch: expected_id.0,
+                index: idx.try_into()?,
+            };
+            let bound = pos.bind(blob, hash.0, (length - stream.len()).min(CAPACITY))?;
+            openings.push((bound.point.into(), bound.claim.into()));
+            stream.extend(bound.payload);
+        }
+        let mut budget = max_raw_bytes.min(MAX_BATCH_BYTES);
+        let mut segments = stream.as_slice();
+        while !segments.is_empty() {
+            let header = segments
+                .get(..22)
+                .ok_or_else(|| anyhow!("short segment header"))?;
+            let encoded = usize::try_from(u64::from_le_bytes(header[14..22].try_into()?))?;
+            let size = encoded
+                .checked_add(header.len())
+                .ok_or_else(|| anyhow!("segment size overflow"))?;
+            let (segment, tail) = segments
+                .split_at_checked(size)
+                .ok_or_else(|| anyhow!("short segment"))?;
+            let declared = usize::try_from(u64::from_le_bytes(header[6..14].try_into()?))?;
+            ensure!(declared <= budget, "batch raw byte budget exceeded");
+            let raw = decode_segment(segment, MAX_SEGMENT_BYTES)?;
+            budget -= raw.len();
+            let mut records = raw.as_slice();
+            // decode_segment has already checked every record extent and the segment count.
+            while !records.is_empty() {
+                let len = u32::from_le_bytes(records[..4].try_into()?);
+                let (bytes, rest) = records[4..].split_at(len as usize);
+                replay.push(bytes)?;
+                records = rest;
+            }
+            segments = tail;
+        }
+        replay.finish()?;
+        Ok(openings)
+    }
+}
+
+/// Per-record state shared by carrier recovery and consumers of canonical replay bytes.
+pub struct ReplayAccumulator<'a> {
+    manifest: &'a BatchManifest,
+    domain: BlockIDDomain,
+    digest: B256,
+    parent: B256,
+    count: u64,
+    execution_profile: Option<[u8; 32]>,
+    record_domain: B256,
+    step_domain: B256,
+}
+
+impl<'a> ReplayAccumulator<'a> {
+    pub fn new(manifest: &'a BatchManifest, domain: BlockIDDomain) -> Result<Self> {
+        ensure!(
+            manifest.startHeight > 0 && manifest.endHeight >= manifest.startHeight,
+            "invalid batch range"
+        );
+        let mut initial = Keccak256::new();
+        initial.update(keccak256(b"METIS_REPLAY_INIT_V1"));
+        initial.update(manifest.networkInstanceId);
+        initial.update(manifest.startHeight.to_be_bytes());
+        initial.update(manifest.endHeight.to_be_bytes());
+        initial.update(manifest.parentBlockId);
+
+        Ok(Self {
+            manifest,
+            domain,
+            digest: initial.finalize(),
+            parent: manifest.parentBlockId,
+            count: 0,
+            execution_profile: None,
+            record_domain: keccak256(b"METIS_REPLAY_RECORD_V1"),
+            step_domain: keccak256(b"METIS_REPLAY_STEP_V1"),
+        })
+    }
+
+    /// Advance only after encoding, height, profile and parent checks have succeeded.
+    pub fn push(&mut self, bytes: &[u8]) -> Result<B256> {
+        let len = u32::try_from(bytes.len())?;
+        ensure!(len <= MAX_RECORD_BYTES, "oversized record");
+        let r = ReplayRecord::from_ssz_bytes(bytes)
+            .map_err(|e| anyhow!("invalid record SSZ: {e:?}"))?;
+        ensure!(r.as_ssz_bytes() == bytes, "noncanonical record");
+        let h = &r.header;
+        let height = self
+            .manifest
+            .startHeight
+            .checked_add(self.count)
+            .ok_or_else(|| anyhow!("height overflow"))?;
+        ensure!(
+            height <= self.manifest.endHeight
+                && h.height == height
+                && h.instance == self.manifest.networkInstanceId.0
+                && h.protocol_profile == self.manifest.sourceProtocolProfileId.0
+                && h.parent_id == self.parent.0,
+            "record outside manifest history"
+        );
+        ensure!(
+            self.execution_profile
+                .is_none_or(|p| p == h.execution_profile)
+                && r.open.execution_profile == h.execution_profile
+                && r.open.protocol_profile == h.protocol_profile
+                && r.open.height == height
+                && r.open.instance == h.instance
+                && r.open.parent.block_id == h.parent_id,
+            "record context differs from batch profile or header"
+        );
+        let mut record = Keccak256::new();
+        record.update(self.record_domain);
+        record.update(height.to_be_bytes());
+        record.update(len.to_be_bytes());
+        record.update(bytes);
+
+        let mut step = Keccak256::new();
+        step.update(self.step_domain);
+        step.update(self.digest);
+        step.update(record.finalize());
+        self.digest = step.finalize();
+        self.execution_profile = Some(h.execution_profile);
+        self.parent = B256::from(
+            derive_block_id(HeaderRoot(Hash(h.tree_hash_root().0)), self.domain)
+                .0
+                .0,
+        );
+        self.count += 1;
+
+        Ok(self.digest)
+    }
+
+    pub fn finish(self) -> Result<B256> {
+        ensure!(
+            self.count == self.manifest.endHeight - self.manifest.startHeight + 1
+                && self.parent == self.manifest.lastBlockId
+                && self.digest == self.manifest.replayCommitment,
+            "batch replay commitment or terminal identity mismatch"
+        );
+        Ok(self.digest)
+    }
+}

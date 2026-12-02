@@ -1,0 +1,14 @@
+/.vscode/
+
+/build
+/contracts/dependencies
+/contracts/out
+/contracts/cache
+/bin/
+/coverage.out
+/.local/
+/.DS_Store
+node_modules/
+/cache
+
+/target/

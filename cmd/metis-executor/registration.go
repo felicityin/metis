@@ -1,0 +1,108 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"path/filepath"
+	"time"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/rpc"
+	"github.com/spf13/cobra"
+
+	"github.com/metisl2/metis/internal/jsonfile"
+	"github.com/metisl2/metis/l1source"
+	"github.com/metisl2/metis/l1source/checkpoint"
+)
+
+// Verify the approved registry's registered[id] (mapping at slot zero) in an
+// authenticated execution state. A newly mined registration may still be pending.
+func registrationCommand() *cobra.Command {
+	var work, requested string
+	var wait time.Duration
+	cmd := &cobra.Command{Use: "verify-registration", Args: cobra.NoArgs, Short: "Verify registered checkpoint storage at Beacon finality", RunE: func(cmd *cobra.Command, _ []string) error {
+		return verifyRegistration(cmd.Context(), cmd.OutOrStdout(), work, requested, wait)
+	}}
+	f := cmd.Flags()
+	f.StringVar(&work, "work", "", "Deployment route and approved L1 authority directory")
+	f.StringVar(&requested, "checkpoint", "", "CheckpointID")
+	f.DurationVar(&wait, "wait", 2*time.Minute, "Maximum wait for the registration to finalize")
+	_ = cmd.MarkFlagRequired("work")
+	_ = cmd.MarkFlagRequired("checkpoint")
+	return cmd
+}
+
+func verifyRegistration(parent context.Context, out io.Writer, work, requested string, wait time.Duration) error {
+	var id common.Hash
+	if err := id.UnmarshalText([]byte(requested)); err != nil {
+		return err
+	}
+	auth, err := jsonfile.Read[l1source.Authority](filepath.Join(work, "source", "authority.json"))
+	if err != nil {
+		return err
+	}
+	return verifyRegisteredID(parent, out, work, id, auth, wait)
+}
+
+func verifyRegisteredID(parent context.Context, out io.Writer, work string, id common.Hash, auth l1source.Authority, wait time.Duration) error {
+	r, err := jsonfile.Read[struct {
+		Beacon, Execution string
+		Registry          common.Address
+	}](filepath.Join(work, "route.json"))
+	if err != nil {
+		return err
+	}
+	if r.Registry == (common.Address{}) {
+		return errors.New("empty HistoryRegistry route")
+	}
+	reader := l1source.Reference{BeaconURL: r.Beacon, ExecutionURL: r.Execution}
+	ctx := parent
+	if wait > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(parent, wait)
+		defer cancel()
+	}
+	el, err := rpc.DialContext(ctx, r.Execution)
+	if err != nil {
+		return err
+	}
+	defer el.Close()
+	var zero, one common.Hash
+	one[31] = 1
+	key := crypto.Keccak256Hash(id[:], zero[:])
+	for {
+		a, err := reader.FinalizedExecution(ctx, auth)
+		if err != nil && !errors.Is(err, l1source.ErrReferencePending) {
+			return err
+		}
+		if err == nil {
+			registered, err := containsRegistration(ctx, el, a, r.Registry, key, one)
+			if err != nil {
+				return err
+			}
+			if registered {
+				return json.NewEncoder(out).Encode(struct{ Checkpoint, Execution, State common.Hash }{id, a.Execution, a.State})
+			}
+		}
+		if wait <= 0 {
+			return l1source.ErrReferencePending
+		}
+		select {
+		case <-ctx.Done():
+			return errors.Join(ctx.Err(), errors.New("registration not confirmed at authenticated finality"))
+		case <-time.After(2 * time.Second):
+		}
+	}
+}
+
+func containsRegistration(ctx context.Context, el *rpc.Client, a l1source.Anchor, registry common.Address, key, one common.Hash) (bool, error) {
+	var proof checkpoint.AccountOpening
+	if err := el.CallContext(ctx, &proof, "eth_getProof", registry, []common.Hash{key}, rpc.BlockNumberOrHashWithHash(a.Execution, true)); err != nil {
+		return false, err
+	}
+	account, err := proof.Open(a.State, registry)
+	return account != nil && account.Words[key] == one, err
+}

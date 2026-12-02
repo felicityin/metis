@@ -1,0 +1,85 @@
+package genesis
+
+import (
+	"encoding/json"
+	"os"
+	"reflect"
+	"testing"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/params"
+	"github.com/ethereum/go-ethereum/params/forks"
+
+	"github.com/metisl2/metis/internal/jsonfile"
+	"github.com/metisl2/metis/protocol"
+)
+
+func TestExecutionConfigurationCommitment(t *testing.T) {
+	vector, err := jsonfile.Read[struct {
+		ChainConfig                                     params.ChainConfig
+		ExecutionConfigRoot, GenesisBlockID             common.Hash
+		FutureBogotaTime                                uint64
+		FutureExecutionConfigRoot, FutureGenesisBlockID common.Hash
+	}]("../spec/testvectors/execution-config.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	img := image(t, manifestPath)
+	config := development.ExecutionConfig
+	if !reflect.DeepEqual(img.Execution.Config, &vector.ChainConfig) {
+		t.Fatalf("execution configuration differs from locked baseline: %v", img.Execution.Config)
+	}
+	if got := img.Execution.Config.BlobConfig(forks.Amsterdam); !reflect.DeepEqual(got, params.DefaultPragueBlobConfig) {
+		t.Fatalf("Amsterdam blob parameters differ from Prague: %v", got)
+	}
+	check := func(wantRoot, wantBlock common.Hash) {
+		t.Helper()
+		root, err := protocol.HashTreeRoot(&config)
+		if err != nil || root != wantRoot {
+			t.Fatalf("configuration root %s: %v", root, err)
+		}
+		block, err := headerID(img.manifest, img.Commitments, root)
+		if err != nil || block != wantBlock {
+			t.Fatalf("genesis block ID %s: %v", block, err)
+		}
+	}
+	check(vector.ExecutionConfigRoot, vector.GenesisBlockID)
+	if img.Commitments.GenesisBlockID != vector.GenesisBlockID {
+		t.Fatal("genesis builder used another configuration root")
+	}
+	config.ForkTimes.Bogota = forkActivation{Enabled: true, Activation: vector.FutureBogotaTime}
+	img.Execution.Config = config.chainConfig(img.manifest.ChainID)
+	futureFork := img.Execution.Config.LatestFork(vector.FutureBogotaTime)
+	if got := img.Execution.Config.BlobConfig(futureFork); futureFork != forks.Bogota || !reflect.DeepEqual(got, params.DefaultPragueBlobConfig) {
+		t.Fatalf("post-Amsterdam fork did not inherit Prague blob parameters: %v, %v", futureFork, got)
+	}
+	if got := img.Execution.ToBlock().Hash(); got != img.Commitments.ExecutionBlockHash {
+		t.Fatalf("future fork changed execution Genesis hash: %s", got)
+	}
+	check(vector.FutureExecutionConfigRoot, vector.FutureGenesisBlockID)
+}
+
+func TestUnsupportedExecutionProfile(t *testing.T) {
+	for name, id := range map[string]common.Hash{"missing": {}, "unknown": {1}} {
+		t.Run(name, func(t *testing.T) {
+			manifest := writeManifest(t, func(m *Manifest) { m.ExecutionProfileID = id })
+			if name == "missing" {
+				fields, err := jsonfile.Read[map[string]json.RawMessage](manifest)
+				if err != nil {
+					t.Fatal(err)
+				}
+				delete(fields, "ExecutionProfileID")
+				raw, err := json.Marshal(fields)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(manifest, raw, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := Build(manifest, authorityPath, evidencePath, "../contracts/out"); err == nil || err.Error() != "unsupported execution profile "+id.Hex() {
+				t.Fatalf("unexpected validation: %v", err)
+			}
+		})
+	}
+}

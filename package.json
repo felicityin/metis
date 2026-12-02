@@ -1,0 +1,21 @@
+{
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "lint": "pnpm dlx oxlint@latest --deny-warnings .",
+    "fmt": "pnpm dlx oxfmt@latest --write \"**/*.{js,mjs,cjs}\"",
+    "fmt:check": "pnpm dlx oxfmt@latest --check \"**/*.{js,mjs,cjs}\""
+  },
+  "devEngines": {
+    "packageManager": {
+      "name": "pnpm",
+      "version": "12.25.1",
+      "onFail": "download"
+    },
+    "runtime": {
+      "name": "node",
+      "version": ">=26.13.1",
+      "onFail": "download"
+    }
+  }
+}

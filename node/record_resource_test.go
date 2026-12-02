@@ -1,0 +1,481 @@
+package node
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"crypto/sha3"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"math/big"
+	"os"
+	"path/filepath"
+	"strconv"
+	"testing"
+
+	"github.com/consensys/gnark-crypto/ecc/bls12-381/fr"
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core"
+	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/core/vm"
+	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/crypto/kzg4844"
+	"github.com/ethereum/go-ethereum/params"
+	"github.com/ethereum/go-ethereum/rlp"
+
+	"github.com/metisl2/metis/consensus"
+	"github.com/metisl2/metis/da"
+	"github.com/metisl2/metis/internal/jsonfile"
+	"github.com/metisl2/metis/internal/testgenesis"
+	"github.com/metisl2/metis/protocol"
+)
+
+func TestMaximumEvidenceRecord(t *testing.T) {
+	t.Parallel()
+
+	f := newRequestHistory(t, testgenesis.Approved(t))
+	offers := fullResourceBidSet(t, f)
+	before := f.n.head
+	evidence := sha3.SumSHAKE256([]byte("Metis M0.8 maximum candidate"), consensus.MaxCandidateBytes)
+	// An invalid first SSZ offset leaves all original bytes attributable to the signer.
+	const transactionsOffset = common.AddressLength + common.HashLength + 8
+	copy(evidence[transactionsOffset:transactionsOffset+4], []byte{255, 255, 255, 255})
+	offers = append(offers, malformedResourceOffer(f, evidence))
+	raw, err := f.n.ProduceAuction(t.Context(), &f.clock, f.val, offers)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := protocol.DecodeRecord(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Header.Kind != uint8(protocol.InvalidPayload) || r.Body.Predicate != consensus.InvalidCandidateSSZ || len(r.OtherBids) != protocol.MaxSequencers-1 || !bytes.Equal(r.OriginalInput, evidence) {
+		t.Fatal("incorrect signed maximum evidence")
+	}
+	blobs, size, err := da.PackRecord(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recovered, err := da.UnpackRecord(blobs, size)
+	if err != nil || !bytes.Equal(recovered, raw) {
+		t.Fatal("NONE record recovery", err)
+	}
+	altered := *r
+	altered.OriginalInput = bytes.Clone(evidence)
+	altered.OriginalInput[len(evidence)/2] ^= 1
+	replaced, err := protocol.MarshalSSZ(&altered)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = f.replica.Import(t.Context(), replaced); err == nil || f.replica.Head() != before {
+		t.Fatal("replaced evidence advanced the common head", err)
+	}
+	f.installRecord(recovered)
+	if f.replica.head.E != before.E || f.replica.head.ExecutionRoot != before.ExecutionRoot || f.replica.native.Custody.PendingPenaltyGwei != f.n.native.SlashGwei {
+		t.Fatal("incorrect imported penalty or execution head")
+	}
+	domain := protocol.BlockIDDomain(f.n.profile.BlockDomain)
+	records := make([][]byte, f.replica.head.H)
+	for i := range records {
+		records[i], err = f.replica.Records().InstalledRecord(uint64(i + 1))
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	manifest, carriers, err := da.BuildBatch(records, common.HexToHash("0x04"), domain)
+	if err != nil || manifest.LastBlockID != f.replica.head.BlockID || len(carriers) != 9 {
+		t.Fatal("batch does not bind installed history", err)
+	}
+	if _, _, err := da.BuildBatch([][]byte{records[0], records[2]}, manifest.SettlementProfileID, domain); err == nil {
+		t.Fatal("accepted skipped record")
+	}
+	batch, err := manifest.ID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pos := da.Position{Network: protocol.NetworkInstanceID(r.Header.Instance), Settlement: common.HexToHash("0x02"), Batch: batch}
+	precompile := vm.PrecompiledContractsCancun[common.BytesToAddress([]byte{0x0a})]
+	count := common.BigToHash(new(big.Int).SetUint64(params.BlobTxFieldElementsPerBlob))
+	modulus := common.BigToHash(fr.Modulus())
+	want := append(count.Bytes(), modulus.Bytes()...)
+	var openings [][3]common.Hash
+	var gas uint64
+	for i := range carriers {
+		pos.Index = uint32(i)
+		commitment, proof, y, err := pos.Opening(&carriers[i])
+		if err != nil {
+			t.Fatal(err)
+		}
+		hash := kzg4844.CalcBlobHashV1(sha256.New(), &commitment)
+		z := pos.Challenge(&carriers[i], hash)
+		input := bytes.Join([][]byte{hash[:], z[:], y[:], commitment[:], proof[:]}, nil)
+		out, err := precompile.Run(input)
+		if err != nil || hash != manifest.BlobVersionedHashes[i] || !bytes.Equal(out, want) {
+			t.Fatalf("opening at position %d: %x %v", i, out, err)
+		}
+		openings = append(openings, [3]common.Hash{hash, common.Hash(z), common.Hash(y)})
+		gas += precompile.RequiredGas(input)
+	}
+	if len(carriers) != 9 || gas != 9*params.BlobTxPointEvaluationPrecompileGas {
+		t.Fatalf("maximum evidence openings: %d blobs, %d gas", len(carriers), gas)
+	}
+	// Reframe the same history in one NONE segment for an independent carrier layout.
+	var body []byte
+	for _, record := range records {
+		body = binary.LittleEndian.AppendUint32(body, uint32(len(record)))
+		body = append(body, record...)
+	}
+	joined := binary.LittleEndian.AppendUint16(nil, 0)
+	joined = binary.LittleEndian.AppendUint32(joined, uint32(len(records)))
+	joined = binary.LittleEndian.AppendUint64(joined, uint64(len(body)))
+	joined = binary.LittleEndian.AppendUint64(joined, uint64(len(body)))
+	repacked, err := da.Pack(append(joined, body...))
+	if err != nil {
+		t.Fatal(err)
+	}
+	alternate := manifest
+	alternate.EncodedLength = uint64(len(joined) + len(body))
+	alternate.BlobVersionedHashes = nil
+	for i := range repacked {
+		c, err := kzg4844.BlobToCommitment(&repacked[i])
+		if err != nil {
+			t.Fatal(err)
+		}
+		alternate.BlobVersionedHashes = append(alternate.BlobVersionedHashes, kzg4844.CalcBlobHashV1(sha256.New(), &c))
+	}
+	repackedID, err := alternate.ID()
+	if err != nil || repackedID == batch {
+		t.Fatal("reframed batch identity", err)
+	}
+	vector, err := json.MarshalIndent(struct {
+		Network, Settlement, Batch, BlockDomain common.Hash
+		Manifest, ReframedManifest              da.BatchManifest
+		Openings                                [][3]common.Hash
+	}{r.Header.Instance, pos.Settlement, pos.Batch, f.n.profile.BlockDomain, manifest, alternate, openings}, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	vector = append(vector, '\n')
+	const path = "../spec/testvectors/da/maximum-record-openings.json"
+	if output := os.Getenv("METIS_MAX_RECORD_OPENINGS"); output != "" {
+		if err := os.WriteFile(output, vector, 0600); err != nil {
+			t.Fatal(err)
+		}
+	} else if want, err := os.ReadFile(path); err != nil || !bytes.Equal(vector, want) {
+		t.Fatalf("maximum record opening vector mismatch: %v", err)
+	}
+	blobs[0][3] ^= 1
+	if _, err := da.UnpackRecord(blobs, size); err == nil {
+		t.Fatal("accepted false record count")
+	}
+	t.Logf("record=%d segment=%d blobs=%d id=%s penaltyGwei=%d", len(raw), size, len(blobs), f.replica.head.BlockID, f.replica.native.Custody.PendingPenaltyGwei)
+}
+
+// The SSZ fixed section includes offsets and the round-zero recovery union.
+func TestRecordSizeEnvelope(t *testing.T) {
+	const base = 1431
+	const signedBid = 112 + 65 + 44
+	const signedNotice = 6*32 + 5*8 + 2 + 4 + 65
+	for _, kind := range []protocol.CommitResult{protocol.Normal, protocol.NoReveal, protocol.InvalidPayload} {
+		for _, round := range []uint64{0, 1} {
+			r := protocol.Record{Header: protocol.ResultHeader{Kind: uint8(kind)}, OtherBids: make([]protocol.SignedBid, protocol.MaxSequencers-1)}
+			if kind != protocol.NoReveal {
+				r.OriginalInput = make([]byte, consensus.MaxCandidateBytes)
+			}
+			want := base + len(r.OtherBids)*signedBid + len(r.OriginalInput)
+			if round > 0 {
+				r.Body.Recovery = protocol.DecisionRecovery{DecisionRecoveryRound: round, ActualRecoveryNotice: &protocol.SignedRecoveryNotice{Notice: protocol.RecoveryNotice{RecoveryRound: round}, OriginalHeightValidatorSignature: make([]byte, 65)}}
+				want += signedNotice
+			}
+			raw, err := protocol.MarshalSSZ(&r)
+			if err != nil || len(raw) != want || want > protocol.MaxRecordBytes {
+				t.Fatalf("kind %d round %d: size %d want %d: %v", kind, round, len(raw), want, err)
+			}
+		}
+	}
+}
+
+func fullResourceBidSet(t *testing.T, f *requestHistory) []consensus.Offer {
+	t.Helper()
+	admin, err := crypto.ToECDSA(common.LeftPadBytes([]byte{4}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	setup := [][]byte{f.tx(3, crypto.PubkeyToAddress(admin.PublicKey), 40000000, "")}
+	var permissions [][]byte
+	offers := []consensus.Offer{{Index: 2, Signer: f.other, Input: protocol.Input{BidGwei: 1}}}
+	for i := 3; i <= protocol.MaxSequencers; i++ {
+		key := byte(i + 7)
+		setup = append(setup, f.createSequencer(key, f.n.native.MinBond+1))
+		permissions = append(permissions, f.tx(4, f.n.frozen.Hub, 0, "authorizeSequencer", uint64(i), true))
+		signer := sequencerSigner(t, t.TempDir(), key)
+		t.Cleanup(func() {
+			if err := signer.Close(); err != nil {
+				t.Error(err)
+			}
+		})
+		offers = append(offers, consensus.Offer{Index: uint64(i), Signer: signer, Input: protocol.Input{BidGwei: 1}})
+	}
+	f.normal(setup...)
+	f.normal(permissions...)
+	return offers
+}
+
+// Exercise full bid sets, the Amsterdam data floor and a signed recovery notice.
+func TestMaximumRecoveryRecords(t *testing.T) {
+	t.Parallel()
+
+	f := newRequestHistory(t, testgenesis.Approved(t))
+	others := fullResourceBidSet(t, f)
+	to := common.HexToAddress("0xabcd")
+	input := protocol.Input{BidGwei: 2}
+	// Fill each transaction's data floor with the largest calldata fitting its gas share.
+	const count = 8
+	perTx := f.n.CurrentHeader().GasLimit / count
+	sender, err := crypto.ToECDSA(common.LeftPadBytes([]byte{3}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := f.n.CurrentHeader()
+	rules := f.n.config.Rules(h.Number, true, h.Time)
+	base, err := core.FloorDataGas(rules, crypto.PubkeyToAddress(sender.PublicKey), &to, common.U2560, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := make([]byte, (perTx-base)/(params.TxTokenPerNonZeroByte*params.TxCostFloorPerToken7976))
+	for i := range uint64(count) {
+		tx, err := types.SignNewTx(sender, types.LatestSigner(f.n.config), &types.DynamicFeeTx{ChainID: f.n.config.ChainID, Nonce: f.nonce[3] + i, GasTipCap: big.NewInt(1), GasFeeCap: big.NewInt(2_000_000_000), Gas: perTx, To: &to, Data: data})
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := tx.MarshalBinary()
+		if err != nil {
+			t.Fatal(err)
+		}
+		input.Transactions = append(input.Transactions, raw)
+	}
+	original, err := protocol.MarshalSSZ(&input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, kind := range []protocol.CommitResult{protocol.Normal, protocol.NoReveal, protocol.InvalidPayload} {
+		winner := consensus.Offer{Index: 1, Signer: f.seq, Input: input}
+		// Jail the second sequencer on the silent height, leaving the original winner eligible.
+		offers := append([]consensus.Offer(nil), others...)
+		if kind == protocol.NoReveal {
+			offers[0] = consensus.Offer{Index: 1, Signer: f.seq, Input: protocol.Input{BidGwei: 1}}
+			winner = consensus.Offer{Index: 2, Signer: f.other, Input: protocol.Input{BidGwei: 2}}
+		}
+		if kind == protocol.InvalidPayload {
+			// Advance the parent beyond the second sequencer’s jail before collecting all bids.
+			f.clock += testClock(f.n.native.JailSeconds + 1)
+			f.normal()
+			winner = malformedResourceOffer(f, bytes.Repeat([]byte{0xff}, consensus.MaxCandidateBytes))
+		}
+		deliver := winner.Deliver
+		outage := errors.New("delivery interrupted")
+		winner.Deliver = func(context.Context, protocol.Selection, protocol.DecisionRecovery) (consensus.Delivery, error) {
+			return consensus.Delivery{}, outage
+		}
+		offers = append(offers, winner)
+		before := f.n.Head()
+		if _, err = f.n.ProduceAuction(t.Context(), &f.clock, f.val, offers); !errors.Is(err, outage) || f.n.Head() != before {
+			t.Fatal("interrupted selection", err)
+		}
+		f.clock += 10
+		offers[len(offers)-1].Deliver = deliver
+		if kind == protocol.NoReveal {
+			offers[len(offers)-1].Deliver = func(ctx context.Context, _ protocol.Selection, d protocol.DecisionRecovery) (consensus.Delivery, error) {
+				return consensus.Delivery{WindowClosed: true}, f.clock.WaitUntil(ctx, d.ActualRecoveryNotice.Notice.RevealDeadline)
+			}
+		}
+		raw, err := f.n.ProduceAuction(t.Context(), &f.clock, f.val, offers)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r, err := protocol.DecodeRecord(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := 1053625
+		if kind == protocol.Normal {
+			want = 5049 + len(original)
+		}
+		if kind == protocol.NoReveal {
+			want = 5049
+		}
+		if len(raw) != want || r.Header.Kind != uint8(kind) || r.Body.Recovery.DecisionRecoveryRound != 1 || len(r.OtherBids) != 15 {
+			t.Fatalf("kind %d: len %d bids %d round %d", kind, len(raw), len(r.OtherBids), r.Body.Recovery.DecisionRecoveryRound)
+		}
+		if kind == protocol.InvalidPayload {
+			over := *r
+			over.Descriptor.OriginalByteLength++
+			rawOver, err := protocol.MarshalSSZ(&over)
+			if err != nil {
+				t.Fatal(err)
+			}
+			parent := f.replica.Head()
+			if err := f.replica.Import(t.Context(), rawOver); err == nil || err.Error() != "invalid candidate descriptor" || f.replica.Head() != parent {
+				t.Fatalf("oversized descriptor at parent: %v", err)
+			}
+		}
+		t.Logf("kind=%d original=%d record=%d", kind, len(r.OriginalInput), len(raw))
+		f.installRecord(raw)
+		_, encoded, err := f.n.Export(f.n.head.H)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var w consensus.Witness
+		if err := rlp.DecodeBytes(encoded, &w); err != nil {
+			t.Fatal(err)
+		}
+		// Four member namespaces, five configuration leaves, custody and three cursors.
+		if kind != protocol.Normal && (len(w.Proof.Leaves) != 4*protocol.MaxSequencers+9 || w.EL != nil && len(w.EL.State) != 0) {
+			t.Fatalf("unexpected discipline witness: %d leaves", len(w.Proof.Leaves))
+		}
+		t.Logf("kind=%d nativeLeaves=%d bitmapBytes=%d helperBytes=%d witnessRLP=%d", kind, len(w.Proof.Leaves), len(w.Proof.Bitmap), len(w.Proof.Helpers), len(encoded))
+	}
+}
+
+func malformedResourceOffer(f *requestHistory, evidence []byte) consensus.Offer {
+	return consensus.Offer{Index: 1, Submit: func(ctx context.Context, o protocol.Open, _ [65]byte) (protocol.SignedBid, error) {
+		id, err := o.AuctionID()
+		if err != nil {
+			return protocol.SignedBid{}, err
+		}
+		d := protocol.DescribeObject(protocol.CandidateObject, protocol.NativeSSZ, evidence)
+		b := protocol.Bid{AuctionID: id, SequencerIndex: 1, Amount: 2, Payload: protocol.PayloadCommitment(protocol.Hash(id), d, nil)}
+		sig, err := f.seq.SignBid(ctx, &o, &b, evidence, &f.clock)
+		return protocol.SignedBid{Bid: b, Signature: sig, Descriptor: d}, err
+	}, Deliver: func(context.Context, protocol.Selection, protocol.DecisionRecovery) (consensus.Delivery, error) {
+		return consensus.Delivery{OriginalInput: evidence}, nil
+	}}
+}
+
+// Exercise the largest legal opening list with ordinary signed NORMALs. Fill each
+// of the first eighteen NONE segments just beyond seven Blob payloads, away from
+// the builder's early-seal threshold. The final record crosses position 132.
+func TestSettlementBlobCapacity(t *testing.T) {
+	dir := os.Getenv("METIS_CAPACITY_HISTORY")
+	if dir == "" {
+		t.Skip("requires a capacity archive destination")
+	}
+	f := newRequestNodes(t, testgenesis.Approved(t))
+	to := f.other.Address()
+	encoded := 0
+	// Lower the next base fee with empty installed blocks, within the actual Genesis funding.
+	const warmup = 20
+	for range warmup {
+		f.normal()
+		encoded += len(f.steps[len(f.steps)-1].Record) + 4
+	}
+	const fullRecords = 18
+	for i := 0; i <= fullRecords; i++ {
+		size := 7 * da.BlobCapacity
+		if i == fullRecords {
+			size = da.MaxBatchBytes - encoded - 8192
+		}
+		if size <= 0 || size > consensus.MaxCandidateBytes {
+			t.Fatalf("invalid final payload length %d", size)
+		}
+		var txs [][]byte
+		const txCount = 4
+		for j := range txCount {
+			amount := size / txCount
+			if j == txCount-1 {
+				amount = size - j*amount
+			}
+			data := make([]byte, amount)
+			rules := f.n.config.Rules(new(big.Int).SetUint64(f.n.head.E+1), true, f.n.head.Time+1)
+			gas, err := core.FloorDataGas(rules, to, &to, common.U2560, data, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			signed, err := types.SignNewTx(fixtureFor(f.other).key, types.LatestSigner(f.n.config), &types.DynamicFeeTx{ChainID: f.n.config.ChainID, Nonce: uint64(i*txCount + j), Gas: gas, GasFeeCap: new(big.Int).Mul(f.n.CurrentHeader().BaseFee, big.NewInt(2)), GasTipCap: big.NewInt(1), To: &to, Data: data})
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw, err := signed.MarshalBinary()
+			if err != nil {
+				t.Fatal(err)
+			}
+			txs = append(txs, raw)
+		}
+		f.normal(txs...)
+		raw := f.steps[len(f.steps)-1].Record
+		_, length, err := da.PackRecord(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		encoded += length
+	}
+	if encoded > da.MaxBatchBytes || (encoded+da.BlobCapacity-1)/da.BlobCapacity != da.MaxBatchBlobs {
+		t.Fatalf("encoded length %d", encoded)
+	}
+	exportResourceHistory(t, f, dir)
+	for i, step := range f.steps {
+		if err := os.WriteFile(filepath.Join(dir, strconv.Itoa(i+1)+".header.rlp"), step.Header, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Logf("NORMALs=%d encoded=%d blobs=%d", len(f.steps), encoded, da.MaxBatchBlobs)
+}
+
+// The publication worker has frozen the range and the proof consumer is offline.
+// Install the following NORMAL through the running chain's ordinary signed path.
+func TestNormalDuringSettlementBacklog(t *testing.T) {
+	work := os.Getenv("METIS_CAPACITY_RUN")
+	if work == "" {
+		t.Skip("requires prepared capacity range")
+	}
+	p, err := jsonfile.Read[da.Prepared](filepath.Join(work, "gloas.batch.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	img := testgenesis.Approved(t)
+	n, err := OpenNode(filepath.Join(work, "producer"), img)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := n.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	parent := n.Head()
+	if parent.BlockID != p.Manifest.LastBlockID || parent.H != p.Manifest.EndHeight {
+		t.Fatal("frozen range does not cover producer")
+	}
+	clock := testClock(parent.Time)
+	val := validatorSigner(t, t.TempDir(), 1)
+	seq := sequencerSigner(t, t.TempDir(), 2)
+	t.Cleanup(func() {
+		if err := errors.Join(val.Close(), seq.Close()); err != nil {
+			t.Error(err)
+		}
+	})
+	raw, err := n.Produce(t.Context(), &clock, val, seq, protocol.Input{BidGwei: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = n.Import(t.Context(), raw); err != nil {
+		t.Fatal(err)
+	}
+	b, err := n.ExportBundle(n.Head().H)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for ext, data := range map[string][]byte{".ssz": b.Record, ".witness.rlp": b.Witness} {
+		if err := os.WriteFile(filepath.Join(work, "history", strconv.FormatUint(n.Head().H, 10)+ext), data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	data, err := json.Marshal(n.Head())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(work, "backlog-head.json"), data, 0600); err != nil {
+		t.Fatal(err)
+	}
+}

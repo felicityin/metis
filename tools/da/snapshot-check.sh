@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# Operate on the archive and finality openings of settlement-crossfork-check.
+set -euo pipefail
+work=$(cd "${1:?settlement archive required}" && pwd)
+run=$(mktemp -d "$work/snapshot.XXXXXX")
+node="$run/metis-node"
+go build -o "$node" ./cmd/metis-node
+for role in archive full; do
+  "$node" init --dir "$run/$role" --role "$role" --network "$work/source" --listen /ip4/127.0.0.1/udp/0/quic-v1 >/dev/null
+done
+go run ./cmd/metis-replay --network "$work/source" --history "$work/history" --datadir "$run/archive" --count 5 --expected-head "$work/head.json" > "$run/reference.json"
+accepted=$(jq -er .acceptedID "$work/fulu.accepted.json")
+dir="$work/accepted-finality"
+checkpoint=$(jq -er .id "$work/window/settlement-gloas.json")
+result="$dir/$accepted.$checkpoint.result.json"
+trust=(--route "$work/route.json" --accepted-id "$accepted" --checkpoint-id "$checkpoint")
+"$node" snapshot --dir "$run/archive" export "${trust[@]}" --registration "$dir/$checkpoint.registration.json" --evidence "$dir/$accepted.$checkpoint.evidence.json" "$run/snapshot.json"
+"$node" snapshot --dir "$run/full" import "${trust[@]}" "$run/snapshot.json"
+# Start through the public node command before reopening the stores for replay.
+"$node" run --dir "$run/full" > "$run/full.log" 2>&1 &
+pid=$!
+trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true' EXIT
+for ((attempt=0;attempt<100;attempt++)); do
+  kill -0 "$pid"
+  if "$node" status --dir "$run/full" > "$run/status.json" 2>/dev/null; then break; fi
+  sleep 0.1
+done
+jq -e --slurpfile accepted "$result" '.Role=="full" and .Head.BlockID==$accepted[0].verified.BlockID' "$run/status.json" > /dev/null
+kill -TERM "$pid"
+wait "$pid"
+trap - EXIT
+jq -n --slurpfile route "$work/route.json" --arg registered "$checkpoint" --arg accepted "$accepted" '{Route:$route[0],RegisteredID:$registered,AcceptedID:$accepted}' > "$run/trust.json"
+export METIS_SNAPSHOT_RUN="$run" METIS_GENESIS_SOURCE_DIR="$work/source"
+go test -count=1 ./cmd/metis-da -run '^TestSnapshotBatchReplayCursor$'
+go test -race -count=1 -v ./node -run '^Test(FinalizedSnapshot|FinalizedStateRotation)$'
+go test -race -count=1 -v ./internal/devnet -run '^TestFinalizedAutomaticStateRotation$'
+go test -count=1 ./p2p -run '^TestSnapshotHeaderRange$'
+cp "$work/history/"*.ssz "$work/history/"*.rlp "$work/history/head.json" "$work/source/"*.json "$run/"
+cp "$result" "$run/accepted.json"
+go run ./cmd/metis-node genesis records --network "$work/source" > "$run/genesis_state.json"
+METIS_MIXED_HISTORY="$run" cargo test --locked -p metis-protocol --test consensus finalized_snapshot_interval -- --ignored
+METIS_MIXED_HISTORY="$run" cargo test --locked -p metis-execution-stf finalized_snapshot_normal -- --ignored

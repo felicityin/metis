@@ -1,0 +1,13 @@
+{
+  "name": "@metisl2/tools",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test"
+  },
+  "dependencies": {
+    "@metisl2/sdk": "workspace:*",
+    "tar": "^8.0.2",
+    "viem": "^2.58.8"
+  }
+}

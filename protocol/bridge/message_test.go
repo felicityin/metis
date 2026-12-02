@@ -1,0 +1,116 @@
+package bridge
+
+import (
+	"encoding/json"
+	"math/big"
+	"os"
+	"testing"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/hexutil"
+)
+
+func TestGenericVectors(t *testing.T) {
+	var cases []struct {
+		Canonical hexutil.Bytes
+		Commitments
+	}
+	data, err := os.ReadFile("../../spec/testvectors/bridge/generic.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = json.Unmarshal(data, &cases); err != nil {
+		t.Fatal(err)
+	}
+	if len(cases) != 2 {
+		t.Fatal("both directions required")
+	}
+	for i, v := range cases {
+		d := SourceDomain{SourceChainId: big.NewInt(1), SourceNetworkInstanceId: common.BigToHash(big.NewInt(2)), TargetChainId: big.NewInt(3), TargetNetworkInstanceId: common.BigToHash(big.NewInt(4)), OutboxInstanceId: common.BigToHash(big.NewInt(5)), MessageVersion: 1, CommitmentVersion: 1, Direction: uint8(i)}
+		e, c, ids, err := DecodeGeneric(d, v.Canonical)
+		if err != nil || ids != v.Commitments || e.SourceNonce != 7 || c.TargetGasLimit != 65537 {
+			t.Fatalf("direction %d: %+v %v", i, ids, err)
+		}
+		if _, _, _, err = DecodeGeneric(d, append(v.Canonical, 0)); err == nil {
+			t.Fatal("accepted trailing bytes")
+		}
+		d.Direction = 1 - d.Direction
+		if _, _, _, err = DecodeGeneric(d, v.Canonical); err == nil {
+			t.Fatal("accepted other domain")
+		}
+	}
+}
+
+func TestAssetVectors(t *testing.T) {
+	var cases []struct {
+		Canonical hexutil.Bytes
+		Commitments
+	}
+	data, err := os.ReadFile("../../spec/testvectors/bridge/asset.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = json.Unmarshal(data, &cases); err != nil {
+		t.Fatal(err)
+	}
+	if len(cases) != 2 {
+		t.Fatal("expected both directions")
+	}
+	for i, v := range cases {
+		d := SourceDomain{SourceChainId: big.NewInt(1), SourceNetworkInstanceId: common.BigToHash(big.NewInt(2)), TargetChainId: big.NewInt(3), TargetNetworkInstanceId: common.BigToHash(big.NewInt(4)), OutboxInstanceId: common.BigToHash(big.NewInt(5)), MessageVersion: 1, CommitmentVersion: 1, Direction: uint8(i)}
+		e, a, ids, err := DecodeAsset(d, v.Canonical, 50000)
+		if err != nil || ids != v.Commitments || a.MappingVersion != 3 || a.Amount.String() != "79228162514264337593543950337" || a.Direction != d.Direction {
+			t.Fatalf("direction %d: %+v %v", i, ids, err)
+		}
+		if _, _, _, err := DecodeGeneric(d, v.Canonical); err == nil {
+			t.Fatal("asset accepted as a generic call")
+		}
+		if _, _, _, err := DecodeAsset(d, append(v.Canonical, 0), 50000); err == nil {
+			t.Fatal("accepted trailing bytes")
+		}
+		if d.Direction == EthereumToMetis {
+			if _, _, _, err := DecodeAsset(d, v.Canonical, 50001); err == nil {
+				t.Fatal("accepted wrong historical fee basis")
+			}
+		}
+		for _, alter := range []func(*AssetTransfer){
+			func(a *AssetTransfer) { a.Direction = 1 - a.Direction },
+			func(a *AssetTransfer) { a.Amount = big.NewInt(0) },
+			func(a *AssetTransfer) { a.Recipient = common.Address{} },
+			func(a *AssetTransfer) { a.RefundRecipient = common.Address{} },
+			func(a *AssetTransfer) { a.AssetId = common.Hash{} },
+		} {
+			bad := a
+			alter(&bad)
+			e.Payload, err = assetArgs.Pack(bad)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wire, err := messageArgs.Pack(e)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, _, _, err := DecodeAsset(d, wire, 50000); err == nil || err.Error() != "invalid asset payload" {
+				t.Fatalf("bad asset accepted or wrong reason: %v", err)
+			}
+		}
+	}
+}
+
+func TestRootIdentity(t *testing.T) {
+	var v struct {
+		Identity RootIdentity
+		ID       common.Hash
+	}
+	data, err := os.ReadFile("../../spec/testvectors/bridge/root.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = json.Unmarshal(data, &v); err != nil {
+		t.Fatal(err)
+	}
+	id, err := v.Identity.ID()
+	if err != nil || id != v.ID {
+		t.Fatalf("root identity %s: %v", id, err)
+	}
+}

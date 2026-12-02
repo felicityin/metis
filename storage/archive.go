@@ -1,0 +1,276 @@
+package storage
+
+import (
+	"context"
+	"encoding/binary"
+	"errors"
+	"math"
+	"os"
+	"slices"
+	"strconv"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/ethdb"
+
+	"github.com/metisl2/metis/protocol"
+)
+
+type ReplayBundle struct {
+	Record  []byte `ssz-max:"2097152"`
+	Witness []byte `ssz-max:"8388608"`
+	Source  []byte `ssz-max:"4194304"`
+}
+
+// TransportPart selects the bounded wire payload for an in-memory archive.
+func (b ReplayBundle) TransportPart(part uint64) (ReplayBundle, WitnessIndex, error) {
+	var index WitnessIndex
+	if len(b.Witness) > WitnessSegmentBytes {
+		index = WitnessIndex{uint64(len(b.Witness)), crypto.Keccak256Hash(b.Witness)}
+	}
+	if part == 0 {
+		if index.Length != 0 {
+			b.Witness = nil
+		}
+		return b, index, nil
+	}
+	size, err := index.SizeAt(part - 1)
+	if err != nil {
+		return ReplayBundle{}, index, err
+	}
+	start := (part - 1) * WitnessSegmentBytes
+	return ReplayBundle{Witness: b.Witness[start : start+size]}, index, nil
+}
+
+// ReadReplayBundle reads the three files used by the numbered offline archive.
+func ReadReplayBundle(root *os.Root, height uint64) (ReplayBundle, error) {
+	var bundle ReplayBundle
+	name := strconv.FormatUint(height, 10)
+	var err error
+	if bundle.Record, err = root.ReadFile(name + ".ssz"); err != nil {
+		return ReplayBundle{}, err
+	}
+	if bundle.Witness, err = root.ReadFile(name + ".witness.rlp"); err != nil {
+		return ReplayBundle{}, err
+	}
+	bundle.Source, err = root.ReadFile(name + ".history.json")
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return ReplayBundle{}, err
+	}
+	if err == nil && len(bundle.Source) == 0 {
+		return ReplayBundle{}, errors.New("empty source history")
+	}
+	return bundle, nil
+}
+
+const CommonHeadKey = "common-head"
+const PendingRecordKey = "pending"
+
+const observedHeaderKey = "observed-next-header"
+const conflictEvidenceKey = "conflicting-signed-result"
+
+func HasConflictEvidence(db ethdb.KeyValueReader) (bool, error) {
+	return db.Has([]byte(conflictEvidenceKey))
+}
+func ReadConflictEvidence(db ethdb.KeyValueReader) ([]byte, error) {
+	return db.Get([]byte(conflictEvidenceKey))
+}
+func StoreConflictEvidence(db ethdb.KeyValueStore, raw []byte) error {
+	return putSynced(db, []byte(conflictEvidenceKey), raw)
+}
+func StoreObservedHeader(db ethdb.KeyValueStore, raw []byte) error {
+	return putSynced(db, []byte(observedHeaderKey), raw)
+}
+func ReadObservedHeader(db ethdb.KeyValueReader) (*protocol.SignedHeader, error) {
+	raw, err := readOptional(db, []byte(observedHeaderKey))
+	if raw == nil || err != nil {
+		return nil, err
+	}
+	var h protocol.SignedHeader
+	if err := protocol.UnmarshalSSZ(&h, raw); err != nil {
+		return nil, err
+	}
+	return &h, nil
+}
+
+func RecordKey(h uint64) []byte  { return binary.BigEndian.AppendUint64([]byte("record/"), h) }
+func WitnessKey(h uint64) []byte { return binary.BigEndian.AppendUint64([]byte("witness/"), h) }
+func CommitKey(h uint64) []byte  { return binary.BigEndian.AppendUint64([]byte("commit/"), h) }
+
+func PendingRecord(db ethdb.KeyValueReader) ([]byte, error) {
+	return readOptional(db, []byte(PendingRecordKey))
+}
+
+func PrepareRecord(db ethdb.KeyValueStore, record []byte) error {
+	if err := db.Put([]byte(PendingRecordKey), record); err != nil {
+		return err
+	}
+	return db.SyncKeyValue()
+}
+
+// PublishHead commits source rows, the joint head and height index together
+// with retirement of the pending record and any observed header.
+func PublishHead(db ethdb.KeyValueStore, rows ethdb.Batch, head []byte, h uint64, id common.Hash, clearObservation bool) error {
+	if clearObservation {
+		if err := rows.Delete([]byte(observedHeaderKey)); err != nil {
+			return err
+		}
+	}
+	if err := rows.Put([]byte(CommonHeadKey), head); err != nil {
+		return err
+	}
+	if err := rows.Put(CommitKey(h), id[:]); err != nil {
+		return err
+	}
+	if err := rows.Delete([]byte(PendingRecordKey)); err != nil {
+		return err
+	}
+	if err := rows.Write(); err != nil {
+		return err
+	}
+	return db.SyncKeyValue()
+}
+
+// WitnessSegmentBytes bounds one archive row and one replay transport segment.
+const WitnessSegmentBytes = 8 << 20
+
+type WitnessIndex struct {
+	Length uint64
+	Hash   common.Hash
+}
+
+func (w WitnessIndex) SizeAt(segment uint64) (uint64, error) {
+	if w.Length <= WitnessSegmentBytes || segment > (w.Length-1)/WitnessSegmentBytes {
+		return 0, errors.New("witness segment outside index")
+	}
+	return min(uint64(WitnessSegmentBytes), w.Length-segment*WitnessSegmentBytes), nil
+}
+
+func witnessPartKey(h, part uint64) []byte {
+	if part == 0 {
+		return WitnessKey(h)
+	}
+	return binary.BigEndian.AppendUint64(WitnessKey(h), part)
+}
+
+// PutWitness writes the index and segments in the caller's joint-install batch.
+func PutWitness(rows ethdb.Batch, h uint64, raw []byte) error {
+	if len(raw) <= WitnessSegmentBytes {
+		return rows.Put(WitnessKey(h), raw)
+	}
+	i := WitnessIndex{uint64(len(raw)), crypto.Keccak256Hash(raw)}
+	index := binary.BigEndian.AppendUint64(nil, i.Length)
+	if err := rows.Put(append(WitnessKey(h), 'i'), append(index, i.Hash[:]...)); err != nil {
+		return err
+	}
+	pos := uint64(0)
+	for part := range slices.Chunk(raw, WitnessSegmentBytes) {
+		if err := rows.Put(witnessPartKey(h, pos), part); err != nil {
+			return err
+		}
+		pos++
+	}
+	return nil
+}
+func ReadWitnessIndex(db ethdb.KeyValueReader, h uint64) (WitnessIndex, error) {
+	raw, err := readOptional(db, append(WitnessKey(h), 'i'))
+	if err != nil || raw == nil {
+		return WitnessIndex{}, err
+	}
+	if len(raw) != 8+common.HashLength || binary.BigEndian.Uint64(raw) <= WitnessSegmentBytes {
+		return WitnessIndex{}, errors.New("invalid stored witness index")
+	}
+	return WitnessIndex{binary.BigEndian.Uint64(raw), common.BytesToHash(raw[8:])}, nil
+}
+func ReadWitnessPart(db ethdb.KeyValueReader, h, part uint64) ([]byte, error) {
+	return db.Get(witnessPartKey(h, part))
+}
+
+func ReadArchive(db ethdb.KeyValueReader, h uint64) (record, witness []byte, err error) {
+	record, err = db.Get(RecordKey(h))
+	if err != nil {
+		return nil, nil, err
+	}
+	witness, err = ReadWitness(context.Background(), db, h)
+	return record, witness, err
+}
+
+// ReadWitness assembles and authenticates the local witness independently of the record.
+func ReadWitness(ctx context.Context, db ethdb.KeyValueReader, h uint64) ([]byte, error) {
+	if err := context.Cause(ctx); err != nil {
+		return nil, err
+	}
+	index, err := ReadWitnessIndex(db, h)
+	if err != nil {
+		return nil, err
+	}
+	if index.Length == 0 {
+		return ReadWitnessPart(db, h, 0)
+	}
+	if index.Length > math.MaxInt {
+		return nil, errors.New("stored witness exceeds address space")
+	}
+	// Grow from actual rows so a corrupt index cannot reserve its claimed size.
+	witness := make([]byte, 0, WitnessSegmentBytes)
+	for pos := uint64(0); uint64(len(witness)) < index.Length; pos++ {
+		if err := context.Cause(ctx); err != nil {
+			return nil, err
+		}
+		part, err := ReadWitnessPart(db, h, pos)
+		if err != nil {
+			return nil, err
+		}
+		want, err := index.SizeAt(pos)
+		if err != nil || uint64(len(part)) != want {
+			return nil, errors.New("incomplete stored witness")
+		}
+		witness = append(witness, part...)
+	}
+	if crypto.Keccak256Hash(witness) != index.Hash {
+		return nil, errors.New("stored witness hash mismatch")
+	}
+	return witness, nil
+}
+
+const witnessPruneProgressKey = "metis/witness-prune-progress"
+
+func ReadWitnessPruneProgress(db ethdb.KeyValueReader) ([]byte, error) {
+	return readOptional(db, []byte(witnessPruneProgressKey))
+}
+
+func PruneWitnesses(db ethdb.KeyValueStore, from, to uint64, progress []byte) error {
+	rows := db.NewBatch()
+	defer rows.Close()
+	end := append(WitnessKey(to), 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff)
+	if err := rows.DeleteRange(WitnessKey(from), end); err != nil {
+		return err
+	}
+	if progress != nil {
+		if err := rows.Put([]byte(witnessPruneProgressKey), progress); err != nil {
+			return err
+		}
+	}
+	if err := rows.Write(); err != nil {
+		return err
+	}
+	return db.SyncKeyValue()
+}
+
+func ArchiveSourceKey(h uint64) []byte {
+	return binary.BigEndian.AppendUint64([]byte("record-source/"), h)
+}
+
+func ReadArchiveSource(db ethdb.KeyValueReader, h uint64) ([]byte, error) {
+	key := ArchiveSourceKey(h)
+	has, err := db.Has(key)
+	if err != nil || !has {
+		return nil, err
+	}
+	ref, err := db.Get(key)
+	if err != nil {
+		return nil, err
+	}
+	return db.Get(ref)
+}
+
+func NativeSnapshotKey(root common.Hash) []byte { return append([]byte("native/"), root[:]...) }

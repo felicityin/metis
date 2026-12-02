@@ -1,0 +1,165 @@
+import { beaconPreset } from "../l1/preset.mjs";
+// Pin a native replay result on the isolated development verifier, then submit as the separate Prover.
+import { parseProtocolJSON, stringifyProtocolJSON } from "./protocol-json.mjs";
+import { publicationCover } from "./publication-cover.mjs";
+import { verifyRangeHistory } from "./range-history.mjs";
+import assert from "node:assert/strict";
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import {
+  createPublicClient,
+  createWalletClient,
+  defineChain,
+  encodeAbiParameters,
+  http,
+  keccak256,
+  parseAbiParameters,
+  stringToHex,
+} from "viem";
+import { mnemonicToAccount } from "viem/accounts";
+const [work, name, fork = name] = process.argv.slice(2);
+const json = (p) => parseProtocolJSON(readFileSync(p));
+const load = (p) => json(join(work, p));
+const { el0 } = json(process.env.METIS_L1_SOURCES ?? join(work, "sources.json"));
+const route = load("route.json");
+const chain = defineChain({
+  id: 754157,
+  name: "Settlement development",
+  nativeCurrency: { name: "ETH", symbol: "ETH", decimals: 18 },
+  rpcUrls: { default: { http: [el0] } },
+});
+const reader = createPublicClient({ chain, transport: http(el0) });
+const wallet = createWalletClient({ chain, transport: http(el0) });
+const account = (i) =>
+  mnemonicToAccount("test test test test test test test test test test test junk", {
+    addressIndex: i,
+  });
+const abi = (n) => json("contracts/out/" + n + ".sol/" + n + ".json").abi;
+const settlement = { address: route.address, abi: abi("L1Settlement") };
+const { Prepared, Parent, Post, ParentOutbox, PostOutbox, Openings } = load(name + ".inputs.json");
+const m = Prepared.Manifest;
+const anchor = (h, outbox) => ({
+  consensusHeight: BigInt(h.H),
+  consensusBlockID: h.BlockID,
+  consensusStateRoot: h.ConsensusRoot,
+  executionHeight: BigInt(h.E),
+  executionBlockHash: h.ExecutionHash,
+  executionStateRoot: h.ExecutionRoot,
+  outbox: { ...outbox, count: BigInt(outbox.count) },
+});
+const read = (functionName, args = []) =>
+  reader.readContract({ ...settlement, functionName, args });
+const registration = load("window/settlement-" + fork + ".json");
+await verifyRangeHistory(work, name, load(name + ".inputs.json").Facts, registration);
+const checkpoint = registration.id;
+const positions = Openings.map(({ Z, Y }, i) => [i, m.blobVersionedHashes[i], Z, Y]);
+const domain = (s) => keccak256(stringToHex(s));
+const values = {
+  network: m.networkInstanceId,
+  instance: route.instance,
+  profile: m.settlementProfileId,
+  batch: Prepared.ID,
+  replay: m.replayCommitment,
+  openings: keccak256(
+    encodeAbiParameters(parseAbiParameters("bytes32,(uint32,bytes32,bytes32,bytes32)[]"), [
+      domain("METIS_OPENINGS_V1"),
+      positions,
+    ]),
+  ),
+  historyCheckpointID: checkpoint,
+  parent: anchor(Parent, ParentOutbox),
+  post: anchor(Post, PostOutbox),
+};
+assert.deepEqual(await read("currentAnchor"), values.parent);
+const types = settlement.abi.find((v) => v.name === "acceptRange").inputs;
+const publicValues = encodeAbiParameters([types[3]], [values]);
+const proof = keccak256(publicValues);
+async function send(contract, signer, functionName, args) {
+  const hash = await wallet.writeContract({
+    ...contract,
+    account: account(signer),
+    functionName,
+    args,
+  });
+  const receipt = await reader.waitForTransactionReceipt({
+    hash,
+    pollingInterval: 500,
+    timeout: 120000,
+  });
+  assert.equal(receipt.status, "success");
+  return receipt;
+}
+await send({ address: route.rangeVerifier, abi: abi("DevelopmentProofFixtures") }, 0, "pin", [
+  publicValues,
+  proof,
+]);
+const openings = Openings.map(({ Z, Y, Commitment, Proof }) => ({
+  z: Z,
+  y: Y,
+  commitment: Commitment,
+  proof: Proof,
+}));
+const publications = await reader.getContractEvents({
+  ...settlement,
+  eventName: "DAPublished",
+  args: { batchID: Prepared.ID },
+  fromBlock: BigInt(route.fromBlock),
+  toBlock: "latest",
+  strict: true,
+});
+const cover = publicationCover(m.blobVersionedHashes, publications);
+assert.ok(cover, "incomplete canonical publication coverage");
+const receipt = await send(settlement, 1, "acceptRange", [
+  m,
+  cover.map((event) => event.args.versionedHashes.length),
+  openings,
+  values,
+  proof,
+]);
+const [record, id] = await read("readAcceptedRecord", [m.endHeight]);
+assert.deepEqual(record.postAnchor, values.post);
+const acceptedID = keccak256(
+  encodeAbiParameters(
+    [...parseAbiParameters("bytes32,bytes32,bytes32,bytes32,bytes32"), types[3].components.at(-1)],
+    [
+      domain("METIS_ACCEPTED_V1"),
+      values.network,
+      values.instance,
+      Prepared.ID,
+      values.profile,
+      values.post,
+    ],
+  ),
+);
+assert.equal(id, acceptedID);
+const block = await reader.getBlock({ blockHash: receipt.blockHash });
+const authority = load("source/authority.json");
+const slot =
+  (block.timestamp - BigInt(authority.beaconGenesis.genesis_time)) / BigInt(authority.slotSeconds);
+assert.equal(
+  slot >= BigInt(beaconPreset(authority.preset).slotsPerEpoch) * BigInt(authority.gloasEpoch),
+  fork === "gloas",
+);
+writeFileSync(
+  join(work, name + ".accepted.json"),
+  stringifyProtocolJSON({
+    acceptedID,
+    publicValues,
+    publications: cover.map(({ args, blockHash, transactionHash }) => ({
+      ...args,
+      blockHash,
+      transactionHash,
+    })),
+    proof,
+    checkpoint,
+    blockHash: block.hash,
+    transactionHash: receipt.transactionHash,
+    nonce: (await reader.getTransaction({ hash: receipt.transactionHash })).nonce,
+    gasUsed: receipt.gasUsed,
+    blockGasLimit: block.gasLimit,
+    openingCount: openings.length,
+    publicationCount: cover.length,
+    slot: String(slot),
+    height: m.endHeight,
+  }),
+);

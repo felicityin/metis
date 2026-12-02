@@ -1,0 +1,286 @@
+# Synchronization, Archiving, and Transaction Propagation
+
+[P2P Network Specification V1.1.6](README.md) / [Design Audit Index](../README.md)
+
+Check continuous height import, historical material availability, and normal trade pool entry boundaries.
+
+Implementation entry: [p2p/header_sync.go](../../../p2p/header_sync.go) / [p2p/history.go](../../../p2p/history.go) / [p2p/transactions.go](../../../p2p/transactions.go) / [txpool](../../../txpool). Development evidence: [M4 Public Transactions and Independent Archive Replay](../../plans/m4.md#public-transactions-and-independent-archive-playback) / [M5 Execution Tags and Official DA Recovery Progress](../../plans/m5.md#execute-tag-and-official-da-recovery-progress).
+
+## 8. SignedHeader, PBTS and continuous H synchronization
+
+### 8.1 SignedHeader and Result Propagation
+
+```text
+SignedHeader = (UnsignedNativeBlockHeader, ValidatorSignature)
+```
+
+This is the network projection of the original SignedBlock. It reuses HeaderRoot, BodyRoot, BlockID, SignDigest, and the original ValidatorSignature. No new signature, consensus fields, or Header Chain authority are added. The receiver first verifies the network, historical Profile, H/parent BlockID/authorization, original signature, and Header commitment. As needed, it obtains Body or all necessary preimages from the bidding cache, direct connection, or historical object services. It then checks BodyRoot and performs independent replay. Only when the result is complete and installed in a durable manner can the local Head be published. If Body, Sidecar, historical authorization, parent state, or authentication materials are missing, it can only wait for/sync, and SignedHeader cannot replace full verification.
+
+After successfully completing its own common Commit, the Validator completes the end-to-end Circuit and delivers the SignedHeader to the core (or the complete result if necessary), and actively provides the Gateway for public Gossip propagation. It does not pre-claim unSigned results as normally submitted Head. UnSigned results that have been signed are only processed through a clearly defined recovery path, and are restored and installed as the same result. The public announcement must include the complete SignedHeader; the BlockID reference cannot replace the observation of its receipt time.
+
+### 8.2 Real-time PBTS
+
+The real-time received `R` indicates the local observation time when the first complete acquisition of the corresponding accurate SignedHeader original bytes and original signatures is achieved. It is used after verification as an valid historical signing entity:
+
+```text
+T_cons - PRECISION <= R <= T_cons + MSGDELAY + PRECISION
+```
+
+Do not use announcements containing only the BlockID, other headers, invalid signing targets, or the posterior body verification time; re-transmission of the same preimage does not reset R. Signing variations or other messages cannot serve as a signature for the current preimage; the equivalence of identities with the same legal result cannot obscure the signing conflict between different results. The time comparison between R and T_cons is for real-time timeliness checks; historical complete proof does not independently verify R/absolute UTC.
+
+```mermaid
+flowchart LR
+    T["Actual T_cons Assignment"] --> F["Finalize / Seal"]
+    F --> S["Sign / Verify"]
+    S --> C["CL/EL Joint Commit"]
+    C --> N["Queue / Circuit or Gateway Public Forwarding / SignedHeader"]
+    N --> R["Receiver R"]
+```
+
+The production acceptance for MSGDELAY covers the end-to-end actual latency from timing assignment to final sealing, synchronous persistence, signing (including remote signers), verification, joint installation, queuing, relay forwarding within the core Circuit or public dissemination via Gateway, and complete transmission of headers—ruling out the use of only network RTT for measurement. It maintains the PacingGate/ExecutionGate/RecoveryFence, health clock, actual T_cons value, and unchanged Seal value as specified in Main Specification §2.7; when using the recovery window defined in Main Specification §2.9, it additionally requires T_cons >= actual RecoveryNotice.WindowStart, allowing pre-verification before the window starts but prohibiting final sealing of results. The Body can be retrieved later, and the arrival of headers alone cannot be used to claim that the entire Block has been verified. Out-of-window items are not automatically deemed objectively invalid or marked as Slash; legally signed results that arrive late are verified using local history recovery paths based on the original deterministic timing relationship, without re-assigning timing or signing.
+
+### 8.3 Local Synchronization Status and Production Access
+
+| Operating status | Permissions and Actions |
+| --- | --- |
+| `STARTUP_CHECK` | Read-only validation: Genesis/Manifest/Profile - applicable migration and database basic conditions; business will not be enabled if failed. |
+| `LOCAL_RECOVERY_CHECK` | Verify common Head, WAL, Signer, installation and existing responsibilities |
+| `RECOVERY_NETWORK` | Only after the startup check passes will restricted connections/discovery be enabled to obtain the required image for recovery, and services will be prepared for delivery in the same round via the original responsible entry point; no new Attempts/Bids will be initiated. |
+| `RECOVERING` | Restore the same selection/locked results; continue to receive the original candidates, verification, and adjudication in the current authorized window when it is available, without requiring LIVE or a new notice. If further modification is required, a new window shall be created in accordance with the main specification §2.9. Closed results will only be reinstalled/re-sent with the original value, and no half-installed Head will be published. |
+| `QUIESCING` | Stop new production tasks during planned shutdowns/restarts/upgrades, and try to drain existing responsibilities and preserve them durably. |
+| `STOPPED` | Service has been stopped; responsibility records, preimages, and non-rollback signer are retained. Restarting will trigger the required checks and recovery procedures. |
+| `CATCHING_UP` | Obtain/Authenticate continuous H, co-installation, re-testing based on historical time relationships |
+| `LIVE` | Real-time dissemination and local applicable production access requirements; if any gap is identified, efforts can be made to fill it. |
+| `SAFETY_HALT` | Material conflict or inability to determine established responsibilities due to actual signing/finality; retain evidence, prohibit advancing with unsafe signing |
+
+The decision on historical synchronization, real-time reception, and responsibility recovery is made by the local coordinator, and is not determined by the peer, `Historical=true`, self-report Head, quantity, or Peer Score switching. The real-time PBTS inspection results and corresponding precise R must be retained independently. If historical authentication passes, a real-time failure cannot be reclassified as timely.
+
+| Local Observation | Local processing path |
+| --- | --- |
+| LIVE, Complete SignedHeader, timely and necessary parent verifiable history | Ensuring real-time timeliness is achieved by independently replaying after adding the Body/verified preimage and Commit. |
+| Missing consecutive parent history or starting pursuit | Enter CATCHING_UP, obtain consecutive parent anchors and the actual H, authenticate according to the source history rules |
+| Real-time delayed signed objects (including disconnections, backlogs, and Validator recovery) | Record the original R, reasons for delay/local catch-up, and target parent anchor; the local synchronization coordinator shall disable the corresponding new production access to proceed with continuous historical retrieval, certification, and installation processes |
+| Local known responsibilities for signing/delivery recovery | RECOVERING: Restore the original input and all durable signing intentions; only the original values are restored for sealed results. When not sealed, continue with reliable adjudication per the current responsibility round or deliver in the same round in a reliable and available manner; the next recovery round is authorized only if the current round to be recovered cannot be reliably adjudicated and meets Main Specification §2.9. |
+| T_cons exceeds the future deviation allowed by the healthy local clock, or the clock is unhealthy | Keep the original signing parties and the independent verification results; no new real-time production should be started until the health clock and the original operating thresholds are met; falsification, rescheduling, or claims of mode switching are not allowed. |
+| True Signature/Finality Conflict | SAFETY_HALT; Preserve Evidence |
+
+If PBTS fails, historical verification is not called directly, and signing continues within the original LIVE process; the local coordinator must explicitly record the operation mode, reason, and parent anchor, perform independent and complete historical/responsibility verification, while keeping the real-time verification results unchanged. Authenticated late historical records are not invalidated due to today’s R; no new temporal predicates for historical validity are added. Before resuming LIVE, verify continuous co-installation of Head, original responsibility, valid historical permissions, healthy clock, and applicable production thresholds; if confirmation is not possible, wait or safely stop. Only when the original responsibility, current authorization window, and necessary delivery services have been reliably restored and meet network readiness conditions can LIVE be resumed, without the need to generate results for pending Selections; new Attempts, Bids, or alternative winners that conflict with the original responsibility must not be created while there are pending Selections. The originally signed value cannot be reinterpreted.
+
+Before the Validator prepares a new Attempt and the Sequencer signs a new Bid: the local parent CL/EL has been installed jointly, the responsibility for signing recovery is completed, the historical Profile is available, the current H permissions and necessary economic eligibility certifications are satisfied, the health clock and the native time/operational conditions are met, and the required approved primary relay paths and resources as specified in §2.4 and §11.4.1 are available. The Sequencer must also independently verify the L1PublicationPlan, its own Ethereum specification chain, and complete the candidate pre-execution. The remote maximum H, Mesh Size, and number of connections are only for operational reference; no new quorum or consensus veto rights are added. Legal historical synchronization and DA/proof progress can continue independently; chain shutdown does not create fake blocks.
+
+### 8.4 Continuous ConsensusHeight Synchronization
+
+```text
+H100 NORMAL -> H101 NO_REVEAL -> H102 INVALID_PAYLOAD -> H103 NORMAL
+E90            E90               E90                   E91
+```
+
+Starting from the authentication Genesis (H=0, E=G) or the jointly installed parent anchor, all real H values are continuously obtained, including three types of results. No Bid/Attempt/SAFETY_HALT results produce virtual height. Each H authentication provides real parent BlockID, historical permissions, applicable native SSZ/signature/time, and complete preimage. CL/EL can be replayed independently. NORMAL: Joint installation and advancement of E; CL-only results only install CL and inherit the execution anchor. The independent geth Downloader/EVM Head cannot be used to skip consensus-specific blocks or replace H with the E axis. Bounded parallel Header/Body/preimage prefetching and parsing are allowed; the authoritative historical role authentication is based on the real parent CL, and state transitions and Commit are completed in order of H. A separate Header Chain does not establish subsequent roles, states, or ultimate authority.
+
+#### 8.4.1 P2P / Ethereum DA Shared Replay Import Pipeline
+
+P2P retrieves the jointly installed SignedBlock, Body/Candidate, and necessary specification preimage; DA Derivation recovers the complete Batch Manifest, actual Publication, and original Blob from the Ethereum certified view and DA Archive, verifying the actual KZG commitment/versioned hash, 31-byte Packing, Segment, and Replay Commitment. Both sources are converted into the same source history specification input, without using an independent DA StateDB, and do not install unknown CL/EL states directly from L1 declarations or ZK public outputs.
+
+```mermaid
+flowchart TD
+    P["P2P: SignedBlock / Preimage restoration"] --> I["Common Replay Import"]
+    D["Ethereum DA: Complete Batch Recovery and Carrier Authentication"] --> I
+    A["DA Archive / Archive Node: Preimage and Historical Data"] --> P
+    A --> D
+    L["Independent Ethereum CL/EL / History Witness"] --> I
+    I --> V["Source Profile / Parent Anchor / Signature / Complete CL/EL STF"]
+    V --> C["CommitSignedResult: Co-durable installation"]
+    C --> H["CommonHeadUpdated"]
+    D --> F["FinalityTracker: Independent External Evidence"]
+    C --> F
+```
+
+Logical Import API (working name, not frozen Wire Schema):
+
+```text
+ImportReplay(source, authenticatedParent, record, historyEvidence):
+    resolve authenticated source Profile; require canonical signed inputs
+    verify original consensus signatures, historical roles and required L1 facts
+    authenticate body/descriptor/raw transaction commitments
+    if identical history is already installed and verified:
+        require exact BlockID, CL/EL roots, execution anchor and applicable original inputs
+        reuse previously verified full STF result; never apply economic effects twice
+    else:
+        require contiguous current parent and resolve any local signer responsibility
+        verifiedTransition = replay complete deterministic transition (CL + applicable EL)
+        CommitSignedResult(exactSignedResult, verifiedTransition)
+    return authenticated common anchor or classified failure
+```
+
+The P2P real-time path is still recorded first according to §8.2–8.3 as the actual SignedHeader R; the historical import of DA does not create real-time receipt records or new signing/delivery responsibilities. Asynchronous download, decompression, and prefetching can run in parallel, while authentication historical roles and submissions are serialized in order H; when the parent anchor changes, a recheck is required, and replaying concurrent operations that lead to partial installation is prohibited. Historical records with the same BlockID and complete STF verification evidence can reuse independent verification results, but the source must be checked for the specification preimage and authentication commitments; a normal Status or the same H is not sufficient for reuse. When not installed, the parent state/necessary materials are recovered first; missing credentials, unknown versions, insufficient resources, and objective illegality are distinguished. Invalid DA candidates or incorrect Peer data are rejected; only when there is a conflict in the native unique signing domain via independent authentication or a conflict with the local authentication history of Accepted-finalized triggers the conflict SAFETY_HALT. Invalid INVALID_PAYLOAD/Jail/Slash are not forged for bad inputs without legal signing responsibilities. The independent signer/WAL security rules, normal role rotation, and the atomicity of common Commit are all preserved.
+
+#### 8.4.2 Complete Batch Safe and External Confirmation Index
+
+The externally confirmed main definition is [DA/ZK §13](../da-settlement/finality.md#13-node-synchronization-safe-head-and-finalitytracker), in accordance with the main specification §1.4 and §8.2.2. The node local `CommonHead` only indicates joint installation; four types of progress are recorded independently:
+
+| Progress | Authentication Requirements and P2P Boundaries |
+| --- | --- |
+| Local / CommonHead | Verified and jointly installed real H/E; signed but not installed, not belonging to Head |
+| `L1_DA_SAFE` | Selected independent verified Ethereum Safe View asset has full official publication coverage; the actual Manifest/Blob can be recovered, and a complete Replay has been verified; only the continuous history will be advanced. |
+| `L1_ACCEPTED` | The specific Batch/StateAnchor accepted by the current specification L1Settlement; the corresponding local block is marked only after matching the local authentication history |
+| `L1_FINALIZED` | Specific Accepted: Obtains independently certified Ethereum Finality; does not rely on P2P announcements to replace L1 payment proof |
+
+`FinalityTracker` Maintain the BatchID, actual Publication/Accepted, as well as the Ethereum block/tx/log/authentication identity. For specific H/BlockID/CL Root/ExecutionAnchor/Outbox matching relationships, the index can be reconstructed if it is not consensus-based. CommitID, state root, signing permissions, or payment authorization must not be changed. Internal DA Safe, Accepted, and Finalized are independently authenticated; there is no fixed order between DA Safe and Accepted.
+
+**Standard EVM RPC Confirmation Mapping.** `finalized` refers to the latest actual execution anchor corresponding to the locally installed and authenticated Accepted-finalized local history. `safe` considers the locally installed internal strict DA-safe anchor and this `finalized` anchor as candidates; first, verify the specific H/BlockID, CL Root, ExecutionAnchor, and ancestral relationships in the local common history. After confirming that they belong to the same authentication history, select the newer actual execution anchor. If none are available and there is no actual conflict, use another legal candidate; if neither candidate is available, report that the confirmation has not been reached. Do not skip the verification of source, installation status, anchor, and ancestral relationships to directly take the maximum value for two Hs; unfinalized Accepted does not individually become a `safe` candidate. Pure consensus Hs inherit the latest actual E, and do not produce fake EVM blocks. This mapping does not change the internal strict DA Safe/Accepted/Finalized index, does not improve the full Batch Replay or Snapshot verification progress, and does not grant payment rights; actual conflicts are handled according to this section and §8.6 safe stop.
+
+- All necessary publications must enter the same verified Safe View. The Manifest must be fully exposed, all Blob locations must be covered, the original bytes/KZG/decoding/Replay Commitment must match, and a complete STF verification for the entire Batch must be successful before advancing to DA Safe. If there are partial releases, missing Blobs, only partial Batch or Peer claims are verified, or the process is not advanced. If a complete legal block has been independently verified and installed, this result can be reused; a separate Snapshot installation is not evidence of verification for each H STF. The Safe improvement of a Batch still requires a complete success, and legal partial regions should not be mistakenly treated as Partial Batch Safe.
+- Overlapping complete and valid Batches can reuse the same authentication prefix, be deduplicated based on the actual BlockID, and proceed from consecutive prefixes; partial Batch Settlement is not established. Errors in publishing can be rejected, while legitimate retransmissions or other publishing combinations can restore progress; the network index must not block subsequent candidates due to H being occupied by erroneous publications.
+- Accepted Super Local H is only used as an L1 observation and synchronization target; first, the missing real history is recovered. Most remote endpoints, indexes, Receipts, RPC, `safe` / `finalized` tags, or P2P Peers do not provide acknowledgments.
+- The unfinalized Ethereum reorg recalculates L1 coverage and external indexes such as Safe/Accepted, allowing corresponding derived confirmations to revert; it does not automatically rollback installed CL/ELs, signed commitments, signatures, or duplicate economic settlements. When true Accepted-finalized conflicts with locally verified history, it safely stops and preserves evidence; it does not automatically follow Ethereum DA’s Fork Choice.
+
+The formal Batch/State Task for DA Tool and Prover is based solely on the real common commit history. When retrieving data from independent nodes, DA/archive, or untrusted Witness Providers, it is necessary to independently verify the complete source history and task inputs. For formal publish/acceptRange, separate checks are performed for the L1 authorization Publisher/Prover, as well as the P2P PeerID/role ACL. The P2P network only provides bounded access and authentication inputs; it does not implement DA Guest, KZG on-chain verification, or Settlement state machines. The production access control is combined with T14/T15/T16/T17F/DZ01–DZ13.
+
+### 8.5 Minimum synchronization interface
+
+| Interface (Logic) | Input → Output |
+| --- | --- |
+| `GetStatus` | Network/Genus and Capability Context → H/E and corresponding anchor have been installed; actual service capability statement |
+| `GetHeadersByRange` | Start H, Expected Parent BlockID, Quantity/Response Byte Budget → Continuous SignedHeader Prefix and End State |
+| `GetBlockByID` | Specify BlockID/network/budget → Corresponding fully installed SignedBlock and necessary authentication artifacts/restorable references |
+| `GetBlocksByRange` | Start H, Expected Parent BlockID, Quantity/Response Byte Budget → Continuous Real SignedBlock Prefix and End State |
+| `GetObject/GetObjects` | ContentRef or target object identification, quantity/budget → original object or applicable shards/compressed response |
+| `FetchHistoryWitness` | Pending verification historical facts identity, applicable Profile, budget → independent supporting materials; call the source module for verification without altering the Plan |
+| `ImportReplay` | Verified parent anchor, specification preimage, verifiable History Witness/source fact → joint verification/replay/Commit or classification failed; Shared by P2P and DA (see §8.4 of this document) |
+
+The Range response can return a valid continuous prefix that fits within the budget, specifying the termination reason and the actual range of returns; it must not silently skip missing H, mismatched parent BlockID, or replace the specified identity with a new Head. The recipient must independently verify the statement, the actual original text, and all source commitments. The server does not read the candidate or semi-installed database as submitted data; signed but uninstalled objects are only used in the independent responsibility recovery path, without affecting the normal Status/Range. It controls parallel requests, cache windows, timeouts, retries, and multiple source replacements, maintaining independent and complete authentication.
+
+**Common Head’s atomic read and update.** After the common installer coordinator completes the durable installation and verification of all participating domains with the same CommitID in the main specification §8.2, it atomically releases an immutable `CommonHead` snapshot; the consensus-specific results advance the H/CL anchor and inherit the latest real E/EL anchor. Logical interface:
+
+```text
+CommonHead = (ConsensusHeight, ConsensusBlockID, ConsensusStateRoot,
+              ExecutionHeight, ExecutionBlockHash, ExecutionStateRoot)
+ReadCommonHead() -> immutable CommonHead
+CommonHeadUpdated(previous, current)  // local notification after publication
+```
+
+The necessary historical Profile, parent native configuration, price derivation, and CL/EL read context are resolved through the authentication root/inspected read handle corresponding to this snapshot, and the constantly changing latest field cannot be read independently; this is the existing common visibility read interface, with no new long-term consensus fields added or CommitID altered. Status reads a single snapshot; the Range service captures the common historical boundary at the start of the request and fixes the servable prefix, parent anchor, and archived access resources during bounded reads, without concatenating candidate/semi-installed data across installation points. If historical data is unavailable, a clear prefix/failure is returned. Parallel prefetching may occur, but verification, installation, and snapshot release still proceed sequentially in H order.
+
+After each valid co-install H (including NO_REVEAL and INVALID_PAYLOAD) atomic release, a notification is sent from `CommonHeadUpdated`. Consumers such as RolePeerRouter, native HeightContext/auction, TxPool context, Status/synchronization scheduling etc. process the corresponding snapshot; this is a local non-authoritative notification. When there are duplicate/lost/merged notifications, the latest authenticated snapshot is re-verified from `ReadCommonHead()`, so there is no permanent delay due to notification loss, or the notification of late submission is rolled back to the old Head or the half-installed state is exposed. Before signing/pre-execution begins, the applicable parent anchor is re-verified; frozen H/Attempt and existing signing responsibilities remain at their original values, and cannot be overwritten by notifications. The TxPool compares actual costs/execution context according to §10.1 of this document, and only necessary re-verification is triggered when the applicable state changes.
+
+### 8.6 There is no network Fork Choice
+
+| Remote/Local Status | Behavior |
+| --- | --- |
+| Legal History Prefix Obsolete | Obtain the missing consecutive successors |
+| Remote declaration is higher than H or higher than E | Only for notification purposes; for independent verification only, not automatically accepted |
+| Incorrect network/parent anchor/signature or protocol invalid | Reject corresponding data; due to majority adoption by peers |
+| Lack necessary historical authorization, parent state, or evidence | Bounded complementation shall not trigger a SAFETY_HALT due to unauthenticated conflict declarations; it shall continue to wait or safely halt according to the original rules even in the absence of necessary status or responsibility information. |
+| True conflict signature with H (independently authenticated per the original unique responsibility domain) | Signing: SAFETY_HALT – preserves the original evidence; a genuine signing conflict is only identified when both conflicting objects have completed legal execution |
+| Certified specific items have conflicts with the locally certified history | SAFETY_HALT, no coverage for history |
+
+The number of Peers, DHT routing results, maximum H/E, cumulative workload, and GossipSub propagation level are not factors in chain selection. Conflict evidence can be independently verified through restricted object services based on resource budget; no additional arbitration, evidence consensus, or automatic economic penalties are introduced. The unfinalized L1 reorg and FinalityTracker reconstruction do not affect CL/EL, CommitID, or signing responsibility; for complete Batch Safe/Accepted independent rollback rules, see §8.4.2 of this document.
+## 9. Historical Data, Archive, and Snapshot
+
+### 9.1 Data Authority and Service Scope
+
+| Data Category | Source available / Retention constraints applied |
+| --- | --- |
+| Current Open / Plan / BidSet / Selection / RecoveryNotice / Selected Reveal | Core Circuit and necessary recovery services, durable preimages, and historically certified closures; the old recovery cycles are archived by responsibility/audit, and there is no requirement for entering the Replay input for the final result |
+| SignedBlock, historical snapshots, and attribution evidence have been installed together. | Full Node actual retention scope, Archive Node, local archive or authentication Replay DA recovery; maintain all three types of real data |
+| Signed L1PublicationPlan / L1Anchor UPDATE vs. actual specification input | Precise preimage; recovered from P2P or Replay DA, non-replaceable |
+| Ethereum History: Finality/Header/Fork/Successive History: Witness | Independent sources/historical object services and verifiable archives; can reconstruct the same facts, according to DA/ZK §10 authentication; not a substitute for signed preimages |
+| It has been actually incorporated into regular transactions, MPT/IMT call data, RootIdentity, Outbox history, and system results | Complete original bytes or a deterministic recovery authentication relationship; no additional network service authority is added |
+| Replay Record / Segment / Batch Manifest / Original Blob / Publication | DA Archive, the actual implementation of Ethereum and the official source of verification; P2P can transmit precise bytes in fragments, but does not constitute an official release; keep the original Blob and KZG Commitment/Versioned Hash as they are. |
+| Accepted / FinalityTracker / History Registry Information | Independently certified Ethereum L1Settlement/History Registry facts and specific Accepted-finalized evidence; external index can be reconstructed |
+| History: Witness / Snapshot | Obtained based on actual service capabilities, with independently certified parent/child anchors and status |
+| No selected candidate | No public archiving required; retain locally and securely purge in accordance with §7.7 of this document |
+| Node Key, OperatorKey, Internal WAL, Private SafeSigner Records, Management Interface | Prohibited from being publicly accessed via standard networks; protected instance failover follows original responsibility rules |
+
+ContentHash, PeerID, Status, cache, and ordinary Receipts do not replace the original protocol signature, state, or finality proof. The same authentication preimage obtained from different data sources can be reused; the "NOT_FOUND" status does not prove that the entire network does not exist. Original invalid bytes cannot be reencoded; for objectively exceeding limits, only bounded authentication evidence required by the registered invalidity predicate is allowed; the Replay DA must preserve/recover all genuine H’s non-derivable signature preimages, candidate prevRandao, transactions, frozen Plans, culpability evidence, as well as `decisionRecoveryRound`/actual used bounded RecoveryNotice; there is no requirement that a single block carry all failed recovery rounds. Derivable State Witness and execution results can be reconstructed according to the main specification §7.2 and DA/ZK §3, §8; the auxiliary History Witness is reconstructed based on the same facts as in §5.5, without being forced to publish repeatedly or fix as signature bytes. P2P services are not formal Ethereum DA, full proof, or long-term recovery guarantee themselves; the system-level archive obligation adheres to the main specification §7.2 and §8.3, and does not disappear due to Full Node pruning or cache eviction.
+
+Full Nodes can be pruned after verifying necessary historical accessibility; Archive Nodes store data to reconstruct historical states and Witnesses; independent DA Archives preserve actual Blobs/Manifests durably prior to release in accordance with DA/ZK §14.1, append real L1 identities and authentication evidence after release, and retain historical Profiles/evidence. Merely storing decompressed Records or network ContentHashes cannot replace the recoverability of original Blobs. Independent redundant archiving and actual recovery verification precede the pruning of unique copies. HTTP/CDN/object storage/mirrors are only used for content addressing; authentication remains performed using original bytes, KZG, Ethereum authorities, and source Profiles as specified, without granting roles or payment rights. P2P data retrieval for Hidden Core remains Relay-only, with public network Peer connections not enabled for downloading DA/historical materials; access is obtained through approved Gateways or independently controlled L1/DA/archive adaptation boundaries on the same host, and external client permissions are not automatically extended to core P2P ACLs. Unverified external suggestions do not enter CommonHead.
+
+### 9.2 Snapshot and Fast Synchronization Boundaries
+
+V1 supports recovery from independent Genesis Replays, continuous H synchronization, and local Snapshots/Backups. According to DA/ZK §14.1, the trust anchor for verifiable Snapshot acceleration synchronization must be a specifically authenticated `Accepted-finalized StateAnchor`; it cannot be replaced by P2P declarations, unfinalized Accepted, DA Safe, ordinary Receipts, or self-reported Root. The source history Profile must match the identity of the actual network/Genesis/Settlement instance. The specific Wire fragments/encoding/capability negotiation and recovery performance of the Snapshot are frozen after validation in the Profile; no independent geth Snap Sync or unauthenticated state import is introduced.
+
+```text
+Fetch and authenticate concrete Accepted-finalized StateAnchor
+    -> bounded Snapshot/manifest fetch from configured sources
+    -> independently recompute CL SMT and EL MPT roots; check reachable state
+    -> verify complete H/E and execution anchor, active profiles and invariants
+    -> authenticated joint installation at snapshot H (no replayed payouts)
+    -> common Replay Import from H+1
+```
+
+The import must independently recompute the two items CL SMT and EL MPT. It includes verification of reachability, actual H/E, BlockID/execution hash, economic/permissions/bridge/paid status, as well as the necessary historical Header from real anchor authentication (including BLOCKHASH window), parent L1Anchor, Outbox, and archive closure. Snapshot can only be installed jointly when there is no conflict with authenticated history and the pending signer/CommitID responsibilities have been safely resolved. It cannot cover the submitted state or re-execute payments. Unverified historical input cannot initiate subsequent execution or signing; simply installing checkpoints does not mean the previously verified complete Batch has been verified, and it does not enhance DA Safe. Before GC, the necessary history and preimage reachability must be verified, and FinalityTracker will be rebuilt independently.
+
+### 9.3 Legacy Migration Isolation
+
+P2P only provides new independent Genesis and subsequent H;E. Starting from the new Genesis with G=sourceHeight, there is no P2P/synchronous/blocks/transactions/Receipts/Log/historical hash reading or concatenation during the operation of the old chain. Even if the ChainID is the same, network instances, caches, routing, domains, and history are strictly isolated. The offline audit of the old chain according to the main specification §11, l2state dual/three-node and old bridge cases are not replaced by the network. Old EVM signatures may still be valid under the same ChainID, and isolated network instances cannot automatically eliminate the risk of ordinary signature replay; the original G-H migration handling and read-only check startup must be satisfied.
+## 10. General transaction distribution and unified TxPool
+
+### 10.1 Single TxPool and Access Rules
+
+```mermaid
+flowchart LR
+    RPC["JSON-RPC rawtx"] --> A["Unified TxPool Admission"]
+    G["Gossip rawtx"] --> A
+    P["Direct Pull"] --> A
+    A --> T["geth TxPool + Metis DA Access"]
+    T --> B["Sequencer Candidate Builder"]
+    T --> N["Transaction Propagation"]
+```
+
+Reuse Geth’s standard transaction parsing, signing, nonce/balance, replacement, and other transaction pool mechanisms, and add a Metis DA balance qualification delta in accordance with Main Spec §3.7–3.8; use the same frozen/current applicable price and Execution Profile for re-entry checks after price, parent state, or Profile changes. RPCs, public Gossip (transmitted via Gateway in Hidden Core), and Direct Pull all enter the same TxPool on each node, without maintaining a second set of P2P transaction pools. The Sequencer independently selects genuine regular transactions, which Validators/Full Nodes can receive/disseminate based on their operational configuration; the E→M regular transactions handled by the Executor use the same mechanism as other transactions and do not enjoy network privileges; M→E uses regular transactions on Ethereum. A successful `eth_sendRawTransaction` only indicates the result of the local submission and does not guarantee that it will be received by other Sequencers/Validators or the entire network, nor that it will be forcibly included. The transaction pool/dissemination status is not a consensus status.
+
+**Local Cumulative Funding Budget.** Based on the locked standard transaction pool fees/balance and replacement rules for the geth version, it is calculated using the corresponding parent state, fee quotes, and historical Execution Profile.
+
+```text
+PoolRequiredCost(tx, context) = StandardRequiredCost(tx, context)
+                            + EstimatedDAFee(tx, context)
+```
+
+The standard sections retain the original semantics of value, fee cap/gasLimit, and the actual budget for resource costs, with no additional billing. The DA section calculates independent additional fees based on the same applicable Meter and quote (not related to the execution of Gas). For accounts with pending sequences, this cost maintains bounded cumulative overhead, balance eligibility, and the difference between Nonce replacement and the removal of the replaced item (after adding the new item), covering individual access, existing pending, Queued→Pending upgrade, eviction/replacement, account balance, price changes, and recheck after Profile updates. The actual cost/ cumulative check insertion point used by geth is only added once during RPC or a new transaction entry. Using secure integer calculations and the original pool policy, not meeting the local cumulative budget does not mean the native transaction is permanently invalid. Candidate builds and actual execution still verify the cost eligibility of each transaction by reusing frozen H/candidate context and the actual order state; the pool estimation cannot replace actual charges or introduce new consensus validity predicates.
+
+`CommonHeadUpdated` (Section 8.5 of this document) is a unified context notification that does not rely on geth and is triggered by the EL Head event when E changes. CL-only results also require refreshing the local H/parent anchor and applicable context; only when account status, the actual execution environment, applicable DA price/Meter/parameters, or related Profile affect the access inputs and change, the affected pool items are re-verified, without requiring a full pool scan for every CL-only block. Duplicate/missed notifications are recovered by reading the common Head snapshot; before the Bid, the candidate signature Bid checks the frozen Open and the actual parent state, and the preimage after signing does not replace the quote or notification.
+
+**Executor integration.** [Executor specification](../executor/README.md) §2/§9/§13 features shared Head snapshot reuse, continuous H/real NORMAL authentication history reading, complete Receipt/Envelope and necessary historical state proof interfaces; notifications only trigger replenishment, and self-reported Status/candidate/half-installed data message indices are prohibited. Executor is submitted via a regular node `eth_sendRawTransaction` or an existing publicly available rawtx entry point. The original bytes of actual IMT/MPT calldata remain unchanged, and are determined by the same TxPool/DA eligibility, network budget, and Sequencer’s independent selection; there is no requirement for mandatory inclusion or independent execution channels. Broadcast/ACK/pool status is not equivalent to actual inclusion. Public Tile/RootRef/Evidence are provided by independent HTTP Object Storage/CDN services, without adding Gossip Topic, DHT KV, Wire Schema, or core ACL permissions. T13/T25 combine authentication reading, normal transactions, historical recovery, and resource isolation evaluations; EX does not replace this specific V82–V91.
+
+### 10.2 Push + Inventory/Pull
+
+| Scenario | Processing |
+| --- | --- |
+| Within budget normal transactions | Public nodes/Gateway: Propagate a complete rawtx per message without an SSZ outer layer after verification; Hidden Core: Only retrieves/submits rawtxs within the bounds set by the Gateway |
+| Legal major purchase with ultra-high budget | TxPool access event triggers bounded behavior: `AnnounceTransactions`, connected to Peer, enables on-demand direct pull. |
+| Create new connection and retrieve necessary data periodically | Bounded `GetTransactionInventory`, no unbounded full-pool synchronization |
+| Missing transaction | `GetTransactionsByHash`, batch quantity and total byte budget |
+| Received the transaction | Recalculate Ethereum TransactionHash, actual admission, and local deduplication |
+| Local replacement/elimination/re-verification | According to TxPool strategy; not used for chain rollback |
+
+**Original transaction encoding.** `RawTransaction` uses the Ethereum standard transaction envelope with the applicable Execution Profile: Legacy uses RLP encoding; EIP-2718 typed transactions use the transaction type bytes and the payload defined by that type (current EIP-2930, EIP-1559, EIP-7702, etc., use RLP payload). There is no assumption that all future types will be RLP, and the support for a particular encoding by the network does not activate new transaction types. The same specification transaction bytes are maintained among RPC, Gossip, Direct Stream, Txpool, and candidate preimages. For standard transactions without an external Sidecar, the locked geth `types.Transaction.MarshalBinary()` / `UnmarshalBinary()` is reused, and `rlp.EncodeToBytes(tx)` is not used to replace the original envelope encoding of typed transactions; full boundary verification and specification encoding are required after receipt, and appending extra bytes or re-encoding non-specification encodings as valid input is prohibited.
+
+**Single Push and submission.** Each message in the public `tx/1` Topic contains exactly one complete rawtx in `Message.Data`, without SSZ Container, Offset, custom transaction headers, or additional hashes, and is uncompressed; the encoding of upstream messages on GossipSub remains unchanged. The business request body for `SubmitTransaction` also uses rawtx directly, bounded solely by the protocol methods and frames described in §4.3 of this document, preserving bounded requests/responses and termination states; compression is prohibited for a single Submit request body (§4.6 of this document). Hidden Core uses corresponding Direct Streams via designated Gateways and does not participate in public Topics. Both paths first check the actual byte limit, then parse and verify transaction signatures, and finally enforce unified TxPool admission.
+
+**Structured Trading Messages.** The following represents the logical SSZ Schema: precise type widths, maximum limits for List/ByteList, method identifiers, termination states, and frame mappings are defined by the Wire Profile:
+
+```text
+TransactionAnnouncement = Container(tx_hash: Bytes32, tx_size: uint32)
+AnnounceTransactions = List[TransactionAnnouncement, MAX_ANNOUNCEMENTS]
+TransactionInventory = List[TransactionAnnouncement, MAX_INVENTORY]
+GetTransactionsByHash = List[Bytes32, MAX_REQUEST_HASHES]
+TransactionsResponse = List[ByteList[MAX_TX_SIZE], MAX_RESPONSE_TXS]
+```
+
+`GetTransactionInventory` Please include the applicable bounded quantity/byte budget and necessary pagination parameters, and the response shall be a bounded Inventory. The batch request/response are organized according to the Wire Frame and termination status in §4 of this document. AnnounceTransactions, Inventory, and request control parameters are not allowed to be compressed; the independent SSZ data payload in TransactionsResponse can be compressed under the conditions in §4.6 of this document, and can be parsed according to the bounded Schema after full decompression. Each ByteList in the response is a complete rawtx, without converting transaction fields; the receiver uses geth `tx.Hash()` to recompute the Ethereum TransactionHash, matching the Hash set of this request, without relying on the response position or self-identification. Unrequested, duplicate, or incorrect preimages are rejected. Partially valid results that can be returned independently are allowed, with a clear termination status, and missing items can be retried within a bounded range. The size hint is only for scheduling purposes; the actual length and cumulative byte budget are independently verified. If the capacity of a single Frame is insufficient, a bounded multi-Frame recovery is performed according to §5.3 of this document to restore the complete object, without reducing the accessibility of the maximum legal transactions.
+
+**Hash and Sidecar boundaries.** `TransactionHash` is an Ethereum transaction identity calculated according to standard transaction rules; `GossipMessageID` is only used for deduplication of network-spreading bytes; SSZ `hash_tree_root` is only applicable to relevant native SSZ commitments, and the propagation of ordinary transactions does not add new SSZ Root or signatures, nor does it alter the execution transaction root, DA measurement, or candidate preimage authentication. If an Execution Profile is required to support transactions that require an external Sidecar (such as Blob transactions), the network representation, Sidecar acquisition, binding verification, resource limits, and full access paths must be frozen separately; the network representation with a Sidecar must not be mistakenly identified as `RawTransaction`, direct Keccak256 computation as TransactionHash without full network encapsulation is not allowed, and the transaction type cannot be implicitly enabled or disabled through this clause.
+
+Active `AnnounceTransactions` Sends a bounded TransactionHash list and necessary size hints to connected Peers that support the transaction protocol; new legal large transactions can be discovered without waiting for a new connection. The receiver only checks local missing and budget-compliant Hash values. Use `GetTransactionsByHash` to obtain the original transaction and recalculate the Ethereum TransactionHash, verify the actual length and unify the access requirements. Active announcements can be combined or limited by resource, and when missed, it can be replenished through a new connection or a periodic bounded Inventory; it does not guarantee that all Peers receive them. If acquisition is incomplete, false announcements, or temporary unavailability occur, no transaction existence or inclusion is established. The Inventory only announces the current available TransactionHash list and necessary size hints; it is not a global transaction pool snapshot, and no unlimited memory reservation is made based on self-reported Hash. Unified access events are event-driven and applicable to propagation (Hidden Core’s Push/Inventory is controlled by a designated Gateway and applies to controlled services, not public Gossip Peers). Combined with Gossip’s existing cache, the sending source, and application idempotence, it suppresses infinite repeated broadcasts. Receiving the same transaction already propagated is not published again through three different entry points; Gossip verification and TxPool notification are coordinated with bounded limits, avoiding circular waiting or double inclusion in the pool. Transactions within the legal protocol capacity cannot be implicitly classified as EVM illegal due to Gossip limits, and a Direct Pull path must be available. There is no permanent global deduplication table, and it does not guarantee consistency or timely inclusion of the global TxPool.
+
+### 10.3 Network Failure and Local Pool Policies
+
+| Scenario | Category |
+| --- | --- |
+| Objective illegal transaction codes, identifiable illegal signatures, or incorrect networks | REJECT / Corresponding controlled scoring |
+| Does the transaction type allow this? | Based on the verified application of Profile; no historical context available, thus speculation is not justified. |
+| Balance, DA fees, nonce, replacement price, capacity does not meet local pool requirements | IGNORE/Local rejection; no automatic punishment of relay nodes |
+| Repetitive, outdated, and insufficient temporary resources | Idempotent Ignoring or Local Backoff |
+
+Local status/price/TxPool policy differences do not prove the maliciousness of other peers; a normal network rejection does not alter the legitimacy of the original EVM, actual costs, or genuine receipts.

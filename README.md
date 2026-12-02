@@ -1,0 +1,24 @@
+# Metis L2
+
+Metis L2 nodes run native consensus and geth execution. The chain supports authenticated historical replay, Ethereum Blob DA and settlement, a bidirectional bridge, and the Executor. This repository contains the Go nodes, Rust libraries for replay and proof inputs, Solidity contracts, and a TypeScript SDK.
+
+## Local Quickstart
+
+Install Git, Make, Go, rustup, Foundry, Node.js, and pnpm. Run these commands from the repository root.
+
+```sh
+make bootstrap
+make core-devnet-up
+node tools/devnet/network.mjs status
+```
+
+The status output lists one Validator, two Sequencers, and two Relays. Stop the devnet with `make core-devnet-down`. Run `make check` for the [full development checks](docs/development.md).
+
+## Documentation
+
+- [Genesis and Local Ethereum L1](docs/guides/genesis-and-l1.md)
+- [Devnet, Transactions, and Archiving](docs/guides/devnet.md)
+- [Full and Archive Nodes, Snapshots, and Pruning](docs/guides/full-and-archive.md)
+- [Replay DA and Settlement](docs/guides/da-settlement.md)
+- [Bidirectional Bridge and Executor](docs/guides/bridge-executor.md)
+- [Protocol and Implementation Audit by Responsibility](docs/design/README.md) / [Development Plan](docs/plans.md) / [Release Plan](docs/release.md) / [Legacy Cutover Plan](docs/legacy-cutover.md)

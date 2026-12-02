@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Run a funded local Fulu -> Gloas network and register a finalized checkpoint.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+mkdir -p build
+work=$(mktemp -d build/checkpoint.XXXXXX)
+export COMPOSE_PROJECT_NAME="metis-checkpoint-$(basename "$work" | tr '[:upper:].' '[:lower:]-')"
+trap 'docker compose -p "$COMPOSE_PROJECT_NAME" -f tools/l1/compose.yaml down --volumes' EXIT
+generator=${ETHGEN:-.local/bin/v0.0.3/ethgen}
+if [[ ! -x "$generator" ]]; then
+  mkdir -p .local/bin/v0.0.3
+  GOBIN="$PWD/.local/bin/v0.0.3" go install github.com/islishude/eth-genesis-generator/cmd/ethgen@v0.0.3
+fi
+"$generator" init --preset-base "${L1_PRESET:-minimal}" --out "$work" --chain-id 754157 --validator-count 64 --fork fulu --fork-epoch gloas=6 \
+  --execution-contracts system,utils --consensus-param SLOT_DURATION_MS=2000 \
+  --prefund 0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266=100000000000000000000
+"$generator" generate --config "$work/genesis.yaml" --out "$work/network"
+(umask 077; openssl rand -hex 32 > "$work/jwt")
+bash tools/l1/up.sh gloas "$work"
+node tools/genesis/register-checkpoint.mjs "$work"

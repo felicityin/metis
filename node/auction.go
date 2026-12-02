@@ -1,0 +1,140 @@
+package node
+
+import (
+	"bytes"
+	"context"
+	"errors"
+
+	"github.com/ethereum/go-ethereum/common"
+
+	"github.com/metisl2/metis/consensus"
+	"github.com/metisl2/metis/protocol"
+	rolesigner "github.com/metisl2/metis/signer"
+	"github.com/metisl2/metis/storage"
+)
+
+func (n *Node) open(start, attempt uint64) (protocol.Open, error) {
+	return consensus.Open(n.head, n.image, n.CurrentHeader(), n.source.parentRoot, start, attempt)
+}
+
+func (n *Node) Produce(ctx context.Context, clock consensus.Clock, validator, sequencer *rolesigner.Signer, input protocol.Input) ([]byte, error) {
+	key := sequencer.PublicKey()
+	for index, member := range n.native.Members {
+		if bytes.Equal(member.Key[:], key) {
+			return n.ProduceAuction(ctx, clock, validator, []consensus.Offer{{Index: index, Signer: sequencer, Input: input}})
+		}
+	}
+	return nil, errors.New("unknown sequencer signer")
+}
+func (n *Node) ProduceAuction(ctx context.Context, clock consensus.Clock, validator *rolesigner.Signer, offers []consensus.Offer) ([]byte, error) {
+	if n.halted {
+		return nil, consensus.ErrSafetyHalt
+	}
+	validator.Coordinator().Lock()
+	defer validator.Coordinator().Unlock()
+	if !bytes.Equal(validator.PublicKey(), n.native.ValidatorKey[:]) {
+		return nil, errors.New("wrong validator")
+	}
+	if err := n.checkSigningHistory(validator); err != nil {
+		return nil, err
+	}
+	saved, err := n.resumeProduction(ctx, validator)
+	if err != nil || saved != nil {
+		return saved, err
+	}
+	return n.auction().Produce(ctx, clock, validator, offers)
+}
+
+func (n *Node) resumeProduction(ctx context.Context, validator *rolesigner.Signer) ([]byte, error) {
+	// A partially installed record already owns this height, including when it
+	// arrived through historical import. Resolve it before issuing any new intent.
+	raw, err := storage.PendingRecord(n.cl)
+	if err != nil {
+		return nil, err
+	}
+	if raw != nil {
+		r, err := protocol.DecodeRecord(raw)
+		if err != nil {
+			return nil, err
+		}
+		if err = validator.CheckInstalledDecision(r); err != nil {
+			return nil, err
+		}
+		sealed, err := n.RecoverResult(ctx, validator)
+		if err != nil {
+			return nil, err
+		}
+		if sealed != nil && !bytes.Equal(raw, sealed) {
+			return nil, errors.New("WAL conflicts with signed result")
+		}
+		if err = n.Import(ctx, raw); err != nil {
+			return nil, err
+		}
+		return raw, nil
+	}
+	return n.RecoverResult(ctx, validator)
+}
+
+// RecoverResult resumes the frozen production intent for the next height, including its
+// original T_cons. It never consults a clock or substitutes fresh transaction bytes.
+func (n *Node) RecoverResult(ctx context.Context, s *rolesigner.Signer) ([]byte, error) {
+	if n.halted {
+		return nil, consensus.ErrSafetyHalt
+	}
+	return n.round().RecoverResult(ctx, s)
+}
+
+// ImportLive additionally applies the receiver's PBTS window before first propagation.
+// Historical replay imports keep their original time and have no wall-clock dependency.
+func (n *Node) ImportLive(ctx context.Context, data []byte, received uint64) error {
+	r, err := protocol.DecodeRecord(data)
+	if err != nil {
+		return err
+	}
+	if err := consensus.CheckReceiptTime(r.Header.Time, received); err != nil {
+		return err
+	}
+	return n.Import(ctx, data)
+}
+
+func (n *Node) round() consensus.Round {
+	return consensus.Round{
+		Head: n.head, Native: n.native, Image: n.image, Chain: n,
+		Planned: n.planned, ParentPublication: n.source.parentRoot, Published: n.source.parent, AppliedPublication: n.source.applied,
+		Frozen: n.frozen, CollectWitness: true, OpenCandidateState: n.openCandidateState,
+	}
+}
+
+func (n *Node) verify(ctx context.Context, r *protocol.Record) (transition, error) {
+	replay := *n
+	parent := *n.native
+	parent.Tree.Track()
+	replay.native = &parent
+	result, err := replay.round().Verify(ctx, r, protocol.BlockIDDomain(n.profile.BlockDomain))
+	if err != nil {
+		return transition{}, err
+	}
+	anchor, err := n.planned(r.Open.PublicationPlan)
+	if err != nil {
+		return transition{}, err
+	}
+	return transition{anchor, r.Open.PublicationPlan, result.Head, result.Native, result.Candidate}, nil
+}
+
+func (n *Node) auction() *consensus.Auction {
+	return &consensus.Auction{
+		Round: n.round(), Halted: n.halted,
+		PrepareOpen: n.prepareOpen, PublicPlan: n.PublicPlan,
+		Publish: n.publishAuction, HaltOnConflict: n.haltOnConflict, CheckSigningHistory: n.checkSigningHistory,
+	}
+}
+
+func (n *Node) BuildPoolBid(ctx context.Context, clock consensus.Clock, s *rolesigner.Signer, p consensus.TransactionSource, o protocol.Open, sig [65]byte, index uint64, prices consensus.PoolBidPrices) (protocol.SignedBid, error) {
+	return n.auction().BuildPoolBid(ctx, clock, s, p, o, sig, index, prices)
+}
+func (n *Node) SelectedInput(s *rolesigner.Signer, r *protocol.Record, plan []byte, index uint64) ([]byte, error) {
+	return n.auction().SelectedInput(s, r, plan, index)
+}
+func (n *Node) Transactions(pool consensus.TransactionSource, o protocol.Open, beneficiary common.Address) ([][]byte, error) {
+	return n.auction().Transactions(pool, o, beneficiary)
+}

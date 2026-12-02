@@ -1,0 +1,51 @@
+package scheduler
+
+import (
+	"math/big"
+	"time"
+
+	"github.com/ethereum/go-ethereum/common"
+
+	"github.com/metisl2/metis/executor/txmanager"
+	"github.com/metisl2/metis/protocol/bridge"
+)
+
+type Configuration struct {
+	RPC, Journal, DispatcherArtifact           string
+	Domain                                     txmanager.Domain
+	Source                                     bridge.SourceDomain
+	Dispatcher, FeeLedger                      common.Address
+	DispatcherCodeHash, ProtocolProfile        common.Hash
+	KeystoreDirectory, PasswordFile, KMSKeyARN string
+	Indexed                                    *IndexConfig
+}
+
+type Task struct {
+	Call            Prepared
+	AssetServiceGas uint64
+}
+type Cancellation struct {
+	Nonce  uint64
+	Intent common.Hash
+}
+
+type Permission struct {
+	AcceptUnboundedDA                       bool
+	DAReserveMarginWei                      *big.Int
+	Cancel                                  *Cancellation
+	Authorization                           common.Hash
+	Expires                                 time.Time
+	MaxNetworkFeeWei, FeeCapWei, TipCapWei  *big.Int
+	GasLimit, MaxMessages, MaxCalldataBytes uint64
+	Indexed                                 bool
+	Tasks                                   []Task
+}
+
+type IndexConfig struct {
+	AdditionalSources []bridge.SourceDomain
+	Directory, Queue  string
+	// If set, acquire missing Ethereum history before scheduling.
+	Network, Contracts, EthereumRPC, BeaconURL string
+	ScanLimit                                  uint64
+	RetrySeconds                               uint32
+}

@@ -1,0 +1,18 @@
+{
+  "Validator": {
+    "Finalized": true,
+    "ExecutionOptimistic": false,
+    "Canonical": true,
+    "BeaconRoot": "0xff0679ffa66e4e53f69b32bcb608ab85007a3a6cc13db087f79fa0e7ebff180f",
+    "ExecutionHash": "0xb5fbcb3878135e53cc556ee8fd94ed7a5bde78caf13838cc1602ddbde8ca0e38",
+    "ExecutionNumber": 30
+  },
+  "Sequencer": {
+    "Finalized": true,
+    "ExecutionOptimistic": false,
+    "Canonical": true,
+    "BeaconRoot": "0xff0679ffa66e4e53f69b32bcb608ab85007a3a6cc13db087f79fa0e7ebff180f",
+    "ExecutionHash": "0xb5fbcb3878135e53cc556ee8fd94ed7a5bde78caf13838cc1602ddbde8ca0e38",
+    "ExecutionNumber": 30
+  }
+}

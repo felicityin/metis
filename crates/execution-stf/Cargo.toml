@@ -1,0 +1,26 @@
+[package]
+name = "metis-execution-stf"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+metis-da-fees = { path = "../da-fees" }
+alloy-consensus = { version = "2", features = ["k256"] }
+alloy-eips = { version = "2", features = ["serde"] }
+alloy-primitives = { version = "1", features = ["serde", "rlp"] }
+alloy-rlp = "0.3"
+alloy-sol-types = "1"
+alloy-trie = "0.9"
+anyhow = "1"
+eth_trie = "0.6.1"
+revm = { version = "43.0.3", default-features = false, features = ["std", "portable"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+metis-protocol = { path = "../protocol" }
+ethereum_ssz = "0.10.4"
+
+[dev-dependencies]
+flate2 = "1"
+tar = { version = "0.4", default-features = false }
+metis-da-blob = { path = "../da-blob" }

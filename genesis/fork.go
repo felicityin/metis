@@ -1,0 +1,83 @@
+package genesis
+
+import (
+	"encoding/json"
+
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/hexutil"
+	"github.com/ethereum/go-ethereum/crypto"
+
+	"github.com/metisl2/metis/execution"
+)
+
+// The compiler layout is checked independently of the on-chain release cursor.
+// All three runtimes preserve the owner, instance and original queue slots.
+type HubSchedule [2]uint64
+
+func (h *HubSchedule) UnmarshalJSON(data []byte) error {
+	var heights []uint64
+	if err := json.Unmarshal(data, &heights); err != nil {
+		return err
+	}
+	if len(heights) != len(h) {
+		return fmt.Errorf("expected two Hub activation heights, got %d", len(heights))
+	}
+	copy(h[:], heights)
+	return nil
+}
+
+type hubSlot struct {
+	Label, Slot, Type string
+	Offset            int
+}
+
+var hubSlots = []hubSlot{
+	{"_owner", "0", "t_address", 0}, {"_pendingOwner", "1", "t_address", 0}, {"instance", "2", "t_bytes32", 0},
+	{"exported", "3", "t_uint64", 0}, {"allocated", "3", "t_uint64", 8}, {"queue", "4", "t_mapping(t_uint64,t_bytes_storage)", 0},
+	{"appliedRelease", "5", "t_uint256", 0}, {"layoutID", "6", "t_bytes32", 0},
+}
+var releaseNames = [3]string{"HubInitial", "HubIntermediate", "L2RequestHub"}
+
+func loadForks(artifacts string, heights [2]uint64) (execution.HubForks, error) {
+	f := execution.HubForks{Heights: heights}
+	for stage, name := range releaseNames {
+		if heights == [2]uint64{} && stage < execution.FinalHubRelease {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(artifacts, name+".sol", name+".json")) // #nosec G304 -- fixed release table.
+		if err != nil {
+			return f, err
+		}
+		var artifact struct {
+			DeployedBytecode struct{ Object hexutil.Bytes }
+			StorageLayout    struct{ Storage []hubSlot }
+		}
+		if err = json.Unmarshal(data, &artifact); err != nil {
+			return f, err
+		}
+		hash := crypto.Keccak256Hash(artifact.DeployedBytecode.Object)
+		if !slices.Equal(artifact.StorageLayout.Storage, hubSlots) || hash != development.HubCodeHashes[stage] {
+			return f, fmt.Errorf("unapproved %s code or layout", name)
+		}
+		f.Releases[stage] = execution.HubRelease{Code: artifact.DeployedBytecode.Object, Hash: hash}
+	}
+	return f, f.Validate()
+}
+
+func (i *Image) ProfilesAt(h uint64) (common.Hash, common.Hash) {
+	return profileIDs(i.manifest.ExecutionProfileID, i.manifest.HubUpgrades, h)
+}
+func profileIDs(executionProfile common.Hash, upgrades [2]uint64, h uint64) (common.Hash, common.Hash) {
+	f := execution.HubForks{Heights: upgrades}
+	stage := f.Stage(h)
+	if stage == execution.FinalHubRelease {
+		return development.ProtocolProfileID, executionProfile
+	}
+	code := development.HubCodeHashes[stage]
+	return crypto.Keccak256Hash(development.ProtocolProfileID[:], code[:]), crypto.Keccak256Hash(executionProfile[:], code[:])
+}

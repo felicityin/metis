@@ -1,0 +1,70 @@
+name: metisl2-l1
+
+x-geth: &geth
+  image: ethereum/client-go:v1.17.10
+  ports: ["127.0.0.1::8545"]
+  entrypoint: ["/bin/sh", "-ec"]
+  command:
+    - |
+      geth --datadir "/work/$$NODE" init /work/network/execution/genesis.json
+      exec geth --datadir "/work/$$NODE" --networkid 754157 --syncmode full --nodiscover \
+        --http --http.addr 0.0.0.0 --http.api eth,net,web3 --miner.gasprice 1 \
+        --authrpc.addr 0.0.0.0 --authrpc.vhosts '*' --authrpc.jwtsecret /work/jwt
+
+x-beacon: &beacon
+  image: ${PRYSM_BEACON_IMAGE:-gcr.io/prysmaticlabs/prysm/beacon-chain:v7.3.2}
+  ports: ["127.0.0.1::3500"]
+  entrypoint:
+    - ${PRYSM_BEACON_ENTRY:-/beacon-chain}
+    - --accept-terms-of-use
+    - --chain-config-file=/work/network/consensus/config.yaml
+    - --genesis-state=/work/network/consensus/genesis.ssz
+    - --jwt-secret=/work/jwt
+    - --contract-deployment-block=0
+    - --min-sync-peers=0
+    - --minimum-peers-per-subnet=0
+    - --enable-light-client
+    - --subscribe-all-subnets
+    - --supernode
+    - --p2p-static-id
+    - --no-discovery
+    - --http-host=0.0.0.0
+    - --rpc-host=0.0.0.0
+
+services:
+  el0:
+    <<: *geth
+    volumes: ["${METIS_L1_DATA:-../../build/l1}:/work", "el0-chain:/work/el0"]
+    environment: {NODE: el0}
+  el1:
+    <<: *geth
+    volumes: ["${METIS_L1_DATA:-../../build/l1}:/work", "el1-chain:/work/el1"]
+    environment:
+      NODE: el1
+      GETH_STATE_SCHEME: ${METIS_REFERENCE_STATE_SCHEME:-path}
+      GETH_GCMODE: ${METIS_REFERENCE_GCMODE:-full}
+  bn0:
+    <<: *beacon
+    volumes: ["${METIS_L1_DATA:-../../build/l1}:/work", "bn0-chain:/beacon"]
+    command: ["--datadir=/beacon", "--execution-endpoint=http://el0:8551"]
+  bn1:
+    <<: *beacon
+    volumes: ["${METIS_L1_DATA:-../../build/l1}:/work", "bn1-chain:/beacon"]
+    command: ["--datadir=/beacon", "--execution-endpoint=http://el1:8551", "--peer=${BOOTNODE:-}"]
+  validator:
+    image: ${PRYSM_VALIDATOR_IMAGE:-gcr.io/prysmaticlabs/prysm/validator:v7.3.2}
+    volumes: ["${METIS_L1_DATA:-../../build/l1}:/work", "validator-data:/validator-data"]
+    command:
+      - --accept-terms-of-use
+      - --chain-config-file=/work/network/consensus/config.yaml
+      - --datadir=/validator-data
+      - --wallet-dir=/work/wallet
+      - --wallet-password-file=/work/wallet-password.txt
+      - --beacon-rpc-provider=bn0:4000
+      - --suggested-fee-recipient=0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266
+volumes:
+  el0-chain: {}
+  el1-chain: {}
+  bn0-chain: {}
+  bn1-chain: {}
+  validator-data: {}

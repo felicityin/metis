@@ -1,0 +1,24 @@
+# Replay DA and Settlement
+
+## Building, Publishing, and Recovering
+
+Build the tools, then run the Builder against the administrative API of a running node to read joint commits. A Publisher in a separate process can claim a particular Batch and index. The variables identify the node admin endpoint, deployment route, approved Genesis directory, Prepared service, EL, Settlement address, and publication key file.
+
+```sh
+go build -o build/metis-da ./cmd/metis-da
+build/metis-da follow --node "$NODE_ADMIN" --route "$ROUTE" --network "$SOURCE" --archive build/prepared
+build/metis-da publish "$BATCH_ID" --index 0 --prepared "$PREPARED" --el "$EL" --contract "$SETTLEMENT" --key "$KEY_FILE" --journal build/publications
+node tools/da/derive.mjs "$ROUTE" "$SOURCE" build/recovered
+```
+
+After the publication process exits, run `build/metis-da publication-status "$BATCH_ID" --journal build/publications --network "$ETH_GENESIS_HASH" --contract "$SETTLEMENT"` to read the broadcast and receipt history offline by publisher and index. `LastCheckedAt` records the most recent check.
+
+`GET /batches?after=0` lists frozen jobs. `GET /batches/{id}` and `GET /batches/{id}/blobs/{index}` return the Manifest and ordered Blob data. For offline builds, use `prepare --datadir ... --through ...`, then expose reads through a separate `serve --archive ...` process. The recovery route contains `execution`, `beacon`, `address`, `genesisHash`, `settlementProfile`, and `fromBlock`. Configure `archives` to retrieve missing Blobs. The recovery command also accepts an optional authenticated history directory and `--watch`.
+
+## Settlement Observation and Strict DA Safe
+
+Read, request, and reuse historical evidence by AcceptedID. Run `node tools/da/accepted.mjs` for the argument order. To derive tags continuously for a running node, run `node tools/da/derive.mjs ROUTE GENESIS_DIR REPLAY_DB HISTORY --watch --evidence EVIDENCE_DIR --index-dir NODE_DIR`. Use a separate replay directory for the derivation process as `REPLAY_DB`. [Settlement Design](../design/da-settlement/finality.md#13-node-synchronization-safe-head-and-finalitytracker) / [Acceptance Evidence](../plans/m5.md#continuous-settlement-and-record-specific-finality)
+
+Call `metis_getSettlementHeads` on the Full node's RPC. Applications read the `number` and `hash` in `executionTags.safe` and `executionTags.finalized` and can compare them with the corresponding `eth_getBlockByNumber` tags. Operators read `officialDARecovery.height`, the highest contiguous recovered consensus height H, and `next`. If `next` identifies H1–H2 with `reason=dataUnavailable` and `blobIndex=0`, retrieve the first Blob from the archive using the returned BatchID. For `publicationIncomplete`, check the official publications within that Safe view. For `validationFailed`, check the original copies and Replay inputs. A response with only the next height means the observer has yet to identify the blocking Batch. After recovery, query the same API to see the advanced cursor and new next height.
+
+The controlled Fulu runs cover real Blob publication, recovery against a separate CL/EL pair, continuous settlement from Fulu to Gloas, and rollback on reorg. [M5 Acceptance Evidence](../plans/m5.md#acceptance-evidence)

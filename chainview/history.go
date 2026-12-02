@@ -1,0 +1,119 @@
+package chainview
+
+import (
+	"errors"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/ethdb"
+
+	"github.com/metisl2/metis/genesis"
+	"github.com/metisl2/metis/protocol"
+	"github.com/metisl2/metis/storage"
+)
+
+type Records struct {
+	head        protocol.Head
+	image       *genesis.Image
+	historyBase *protocol.Head
+	cl          ethdb.KeyValueReader
+	anchorRoot  common.Hash
+}
+
+func NewRecords(head protocol.Head, image *genesis.Image, base *protocol.Head, cl ethdb.KeyValueReader, anchorRoot common.Hash) Records {
+	return Records{head, image, base, cl, anchorRoot}
+}
+func (r Records) Head() protocol.Head { return r.head }
+
+// FirstRecord reports the first retained signed result, or zero for an empty range.
+func (n Records) FirstRecord() uint64 {
+	if n.head.H == 0 || n.historyBase != nil && n.head.H == n.historyBase.H {
+		return 0
+	}
+	if n.historyBase != nil {
+		return n.historyBase.H + 1
+	}
+	return 1
+}
+
+// InstalledRecord reads the retained canonical bytes for a published height.
+func (n Records) InstalledRecord(height uint64) ([]byte, error) {
+	if height == 0 || height > n.head.H || (n.historyBase != nil && height <= n.historyBase.H) {
+		return nil, errors.New("height outside installed history")
+	}
+	return n.cl.Get(storage.RecordKey(height))
+}
+
+func (n Records) SignedHeaderAt(height uint64) (protocol.SignedHeader, error) {
+	raw, err := n.InstalledRecord(height)
+	if err != nil {
+		return protocol.SignedHeader{}, err
+	}
+	r, err := protocol.DecodeRecord(raw)
+	if err != nil {
+		return protocol.SignedHeader{}, err
+	}
+	return protocol.SignedHeader{Header: r.Header, Signature: r.Signature}, nil
+}
+
+// InstalledHeadAt returns the common commit identity at a published consensus height.
+func (n Records) InstalledHeadAt(height uint64) (protocol.Head, error) {
+	if n.historyBase != nil {
+		if height == n.historyBase.H {
+			return *n.historyBase, nil
+		}
+		if height < n.historyBase.H {
+			return protocol.Head{}, errors.New("consensus history before snapshot unavailable")
+		}
+	}
+	if height == n.head.H {
+		return n.head, nil
+	}
+	if height == 0 {
+		return n.GenesisHead(), nil
+	}
+	signed, err := n.SignedHeaderAt(height)
+	if err != nil {
+		return protocol.Head{}, err
+	}
+	return n.HeadAt(signed.Header)
+}
+
+// BlockIDAt returns the committed identity used to reconcile overlapping histories.
+func (n Records) BlockIDAt(height uint64) (common.Hash, error) {
+	if height > n.head.H {
+		return common.Hash{}, errors.New("unpublished height")
+	}
+	if height == n.head.H {
+		return n.head.BlockID, nil
+	}
+	if height == 0 {
+		return n.image.Commitments.GenesisBlockID, nil
+	}
+	id, err := n.cl.Get(storage.CommitKey(height))
+	return common.BytesToHash(id), err
+}
+
+// HeadAt reads a fixed published common head alongside its archived record.
+func (n Records) HeadAt(h protocol.ResultHeader) (protocol.Head, error) {
+	if h.Height > n.head.H {
+		return protocol.Head{}, errors.New("unpublished height")
+	}
+	id, err := n.BlockIDAt(h.Height)
+	if err != nil {
+		return protocol.Head{}, err
+	}
+	return protocol.Head{H: h.Height, E: h.ExecutionHeight, Time: h.Time, BlockID: id, ConsensusRoot: h.ConsensusRoot, ExecutionHash: h.ExecutionHash, ExecutionRoot: h.ExecutionRoot}, nil
+}
+
+func (n Records) GenesisHead() protocol.Head {
+	c := n.image.Commitments
+	return protocol.Head{E: n.image.Execution.Number, Time: n.image.Execution.Timestamp, BlockID: c.GenesisBlockID, ConsensusRoot: c.ConsensusStateRoot, ExecutionHash: c.ExecutionBlockHash, ExecutionRoot: c.ExecutionStateRoot}
+}
+
+// HasWitness reports availability separately from the retained signed header.
+func (n Records) HasWitness(h uint64) (bool, error) {
+	if h > n.head.H {
+		return false, nil
+	}
+	return n.cl.Has(storage.WitnessKey(h))
+}

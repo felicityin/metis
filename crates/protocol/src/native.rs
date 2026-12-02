@@ -1,0 +1,426 @@
+//! Decode bounded parent state from Go's RLP Witness and authenticate its SSZ commitments.
+use crate::{
+    Hash, NetworkInstanceID,
+    normal::{Bid, ReplayRecord, WitnessSections},
+};
+use alloy_primitives::U256;
+use alloy_rlp::{RlpDecodable, decode_exact};
+use anyhow::{Context as _, Result, ensure};
+use metis_native_state::{MAX_SEQUENCERS, frontier::Frontier, namespace, state_path as path};
+use tree_hash::TreeHash;
+use tree_hash_derive::TreeHash;
+
+mod ledger;
+mod requests;
+pub struct Effects {
+    pub root: Hash,
+    pub withdrawals: Vec<alloy_eips::eip4895::Withdrawal>,
+    pub deposit_outcomes: Vec<bool>,
+}
+
+type Root = [u8; 32];
+#[derive(Clone, Default, RlpDecodable, TreeHash)]
+struct Discipline {
+    jail_until: u64,
+    restricted: bool,
+    exiting: bool,
+    exited: bool,
+}
+#[derive(Clone, RlpDecodable, TreeHash)]
+struct Bond {
+    active: u64,
+    pending: u64,
+    qualified: bool,
+}
+#[derive(Clone, RlpDecodable, TreeHash)]
+struct Identity {
+    key: [u8; 33],
+    owner: [u8; 20],
+    beneficiary: [u8; 20],
+    permission: bool,
+    creation: u64,
+}
+#[derive(Clone, PartialEq, Eq, Default, RlpDecodable, TreeHash)]
+struct Nomination {
+    nominee: [u8; 20],
+    sequence: u64,
+}
+#[derive(Clone, RlpDecodable)]
+struct Member {
+    discipline: Discipline,
+    bond: Bond,
+    identity: Identity,
+    nomination: Nomination,
+}
+#[derive(RlpDecodable, TreeHash)]
+struct Queue {
+    head: u64,
+    tail: u64,
+    index: u64,
+}
+#[derive(RlpDecodable)]
+struct Ledger {
+    queue: Queue,
+    heap: u64,
+}
+#[derive(RlpDecodable, TreeHash)]
+struct Fees {
+    blob: u64,
+    execution: u64,
+    rate: u64,
+    minimum: u64,
+    maximum: u64,
+}
+#[derive(RlpDecodable, TreeHash)]
+struct Custody {
+    bond: u64,
+    pool: u64,
+    penalty: u64,
+    unpaid: u64,
+}
+#[derive(RlpDecodable)]
+struct Config {
+    ledger: Ledger,
+    validator: [u8; 33],
+    delay: u64,
+    da: Fees,
+    consumed: u64,
+    reward: u64,
+    slash: u64,
+    jail: u64,
+    custody: Custody,
+    minimum: u64,
+    max_bid: u64,
+    beneficiary: [u8; 20],
+}
+
+pub struct NativeParent<'a> {
+    network: NetworkInstanceID,
+    frontier: Frontier<'a>,
+    config: Config,
+    members: Vec<Member>,
+}
+
+fn container(fields: &[Root]) -> Root {
+    tree_hash::merkle_root(fields.as_flattened(), fields.len()).0
+}
+fn commit_outbox(
+    frontier: &mut Frontier,
+    network: NetworkInstanceID,
+    checkpoint: crate::bridge::Checkpoint,
+) -> Result<()> {
+    let root = container(&[
+        checkpoint.identity.0,
+        checkpoint.root.0,
+        checkpoint.count.tree_hash_root().0,
+    ]);
+    frontier
+        .write(
+            path(network, namespace::OUTBOX, &[]),
+            namespace::OUTBOX,
+            Some(root),
+        )
+        .map_err(anyhow::Error::msg)
+}
+
+impl<'a> NativeParent<'a> {
+    pub fn open(
+        network: NetworkInstanceID,
+        parent: Hash,
+        witness: &'a [u8],
+    ) -> Result<NativeParent<'a>> {
+        Self::open_sections(network, parent, WitnessSections::decode(witness)?)
+    }
+
+    pub fn open_sections(
+        network: NetworkInstanceID,
+        parent: Hash,
+        witness: WitnessSections<'a>,
+    ) -> Result<NativeParent<'a>> {
+        let mut encoded = witness.native_table;
+        let mut rows = alloy_rlp::Header::decode_bytes(&mut encoded, true)?;
+        let config = decode_exact(alloy_rlp::Header::decode_bytes(&mut rows, false)?)?;
+        let mut members = Vec::new();
+        while !rows.is_empty() {
+            ensure!(members.len() < MAX_SEQUENCERS, "invalid native table size");
+            members.push(decode_exact(alloy_rlp::Header::decode_bytes(
+                &mut rows, false,
+            )?)?);
+        }
+        ensure!(!members.is_empty(), "empty native member table");
+        let mut state = NativeParent {
+            network,
+            frontier: Frontier::open(network, parent, witness.native_frontier)
+                .map_err(anyhow::Error::msg)?,
+            config,
+            members,
+        };
+        state.commit_table()?;
+        ensure!(state.root()? == parent, "native table commitment mismatch");
+        Ok(state)
+    }
+    fn commit_table(&mut self) -> Result<()> {
+        let mut put = |ns, key: &[u8], value| {
+            self.frontier
+                .write(path(self.network, ns, key), ns, Some(value))
+                .map_err(anyhow::Error::msg)
+        };
+        for (i, m) in self.members.iter().enumerate() {
+            let k = (i as u64 + 1).to_le_bytes();
+            for (ns, root) in [
+                (namespace::IDENTITY, m.identity.tree_hash_root()),
+                (namespace::BOND, m.bond.tree_hash_root()),
+                (namespace::DISCIPLINE, m.discipline.tree_hash_root()),
+                (namespace::NOMINATION, m.nomination.tree_hash_root()),
+            ] {
+                put(ns, &k, root.0)?;
+            }
+        }
+        let c = &self.config;
+        put(
+            namespace::VALIDATOR,
+            &[],
+            container(&[
+                c.validator.tree_hash_root().0,
+                c.beneficiary.tree_hash_root().0,
+            ]),
+        )?;
+        put(
+            namespace::AUCTION,
+            &[],
+            container(&[c.minimum.tree_hash_root().0, c.max_bid.tree_hash_root().0]),
+        )?;
+        put(
+            namespace::ECONOMICS,
+            &[],
+            container(&[
+                c.slash.tree_hash_root().0,
+                c.reward.tree_hash_root().0,
+                c.jail.tree_hash_root().0,
+                c.delay.tree_hash_root().0,
+            ]),
+        )?;
+        for (ns, root) in [
+            (namespace::CUSTODY, c.custody.tree_hash_root()),
+            (namespace::QUEUE, c.ledger.queue.tree_hash_root()),
+            (
+                namespace::LAST_INDEX,
+                (self.members.len() as u64).tree_hash_root(),
+            ),
+            (namespace::HEAP_SIZE, c.ledger.heap.tree_hash_root()),
+            (namespace::HUB_CONSUMPTION, c.consumed.tree_hash_root()),
+            (namespace::DA, c.da.tree_hash_root()),
+        ] {
+            put(ns, &[], root.0)?;
+        }
+        Ok(())
+    }
+    pub fn root(&self) -> Result<Hash> {
+        self.frontier.root().map_err(anyhow::Error::msg)
+    }
+    pub fn validator(&self) -> &[u8; 33] {
+        &self.config.validator
+    }
+    pub fn penalty_gwei(&self) -> u64 {
+        self.config.custody.penalty
+    }
+    pub fn price(&self, anchor: &crate::l1::Anchor) -> num_bigint::BigUint {
+        let f = &self.config.da;
+        crate::fees::price(
+            &anchor.base_fee,
+            &anchor.blob_fee,
+            [f.blob, f.execution],
+            f.rate,
+            f.minimum,
+            f.maximum,
+        )
+    }
+    pub fn bidder(&self, b: &Bid, open: u64) -> Result<[u8; 33]> {
+        let index = b.sequencer_index.checked_sub(1).context("zero bidder")?;
+        let m = self
+            .members
+            .get(usize::try_from(index)?)
+            .context("unknown bidder")?;
+        ensure!(
+            m.identity.permission
+                && !m.discipline.restricted
+                && !m.discipline.exiting
+                && m.discipline.jail_until <= open
+                && b.amount > 0
+                && b.amount <= self.config.max_bid
+                && m.bond
+                    .active
+                    .checked_sub(self.config.minimum)
+                    .is_some_and(|budget| b.amount <= budget),
+            "ineligible bid"
+        );
+        Ok(m.identity.key)
+    }
+    /// Apply the signed outcome using the prefix reproduced by the EVM and the authenticated source plan.
+    pub fn apply(
+        mut self,
+        r: &ReplayRecord,
+        requests: &[crate::hub::HubRequest],
+        hub: [u8; 20],
+        updated_source: Option<Root>,
+        outbox: Option<crate::bridge::Checkpoint>,
+    ) -> Result<Effects> {
+        self.bidder(&r.bid, r.open.open_time)?;
+        let parents = self.members.clone();
+        for m in &mut self.members {
+            m.qualify(self.config.minimum);
+        }
+        let index = usize::try_from(r.bid.sequencer_index - 1)?;
+        let mut withdrawals = vec![];
+        let mut deposit_outcomes = vec![];
+        if r.header.kind == 1 {
+            withdrawals = self.payments(r.header.execution_height)?;
+            let winner = &mut self.members[index];
+            winner.bond.active = winner
+                .bond
+                .active
+                .checked_sub(r.bid.amount)
+                .context("bid exceeds active bond")?;
+            let c = &mut self.config;
+            c.custody.bond = c
+                .custody
+                .bond
+                .checked_sub(r.bid.amount)
+                .context("invalid bond custody")?;
+            c.custody.penalty = 0;
+            let reward = if c.custody.pool >= c.reward {
+                c.reward
+            } else {
+                0
+            };
+            c.custody.pool -= reward;
+            let key = [
+                &r.bid.sequencer_index.to_le_bytes()[..],
+                &winner.identity.beneficiary,
+            ]
+            .concat();
+            for (ns, key, amount) in [
+                (
+                    namespace::VALIDATOR_BID,
+                    c.beneficiary.to_vec(),
+                    r.bid.amount,
+                ),
+                (namespace::SEQUENCER_REWARD, key, reward),
+            ] {
+                if amount > 0 {
+                    let (total, reserved) = self.reward(ns, &key)?;
+                    self.set_reward(
+                        ns,
+                        &key,
+                        total
+                            .checked_add(U256::from(amount))
+                            .context("reward overflow")?,
+                        reserved,
+                    )?;
+                }
+            }
+            self.mature(r.open.execution_time, r.header.execution_height)?;
+            deposit_outcomes = self.consume(&parents, r, hub, requests)?;
+            if let Some(checkpoint) = outbox {
+                commit_outbox(&mut self.frontier, self.network, checkpoint)?;
+            }
+            if let Some(root) = updated_source {
+                self.frontier
+                    .write(
+                        path(self.network, namespace::L1_ANCHOR, &[]),
+                        namespace::L1_ANCHOR,
+                        Some(root),
+                    )
+                    .map_err(anyhow::Error::msg)?;
+            }
+        } else {
+            ensure!(
+                requests.is_empty() && updated_source.is_none() && outbox.is_none(),
+                "CL-only result has execution effects"
+            );
+            let c = &mut self.config;
+            let winner = &mut self.members[index];
+            match r.header.kind {
+                2 => {
+                    winner.discipline.jail_until =
+                        r.header.time.checked_add(c.jail).context("jail overflow")?;
+                }
+                3 => {
+                    winner.bond.active = winner
+                        .bond
+                        .active
+                        .checked_sub(c.slash)
+                        .context("insufficient slash liability")?;
+                    c.custody.bond = c
+                        .custody
+                        .bond
+                        .checked_sub(c.slash)
+                        .context("insufficient custody")?;
+                    c.custody.penalty = c
+                        .custody
+                        .penalty
+                        .checked_add(c.slash)
+                        .context("penalty overflow")?;
+                    winner.discipline.restricted = true;
+                    winner.qualify(c.minimum);
+                }
+                _ => anyhow::bail!("unsupported result kind"),
+            }
+        }
+        self.commit_table()?;
+        Ok(Effects {
+            root: self.root()?,
+            withdrawals,
+            deposit_outcomes,
+        })
+    }
+}
+impl Member {
+    fn qualify(&mut self, minimum: u64) {
+        if self.bond.active >= minimum {
+            self.bond.qualified = true;
+        } else if self.bond.qualified {
+            self.discipline.exiting = true;
+        }
+        self.discipline.exited =
+            self.discipline.exiting && self.bond.active == 0 && self.bond.pending == 0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bridge::Checkpoint;
+    use alloy_primitives::{B256, hex};
+
+    #[test]
+    fn outbox_state_vectors() -> Result<()> {
+        let vector: serde_json::Value =
+            serde_json::from_str(include_str!("../../../spec/testvectors/outbox-state.json"))?;
+        let hash = |v: &serde_json::Value| -> Result<B256> { Ok(v.as_str().unwrap().parse()?) };
+        let network = NetworkInstanceID(Hash(hash(&vector["network"])?.0));
+        let parent = Hash(hash(&vector["absent"])?.0);
+        let raw = hex::decode(vector["frontier"].as_str().unwrap())?;
+        let mut frontier = Frontier::open(network, parent, &raw).map_err(anyhow::Error::msg)?;
+        assert_eq!(
+            path(network, namespace::OUTBOX, &[]),
+            hash(&vector["path"])?.0
+        );
+        for row in vector["cases"].as_array().unwrap() {
+            commit_outbox(
+                &mut frontier,
+                network,
+                Checkpoint {
+                    identity: hash(&row["identity"])?,
+                    root: hash(&row["root"])?,
+                    count: row["count"].as_u64().unwrap(),
+                },
+            )?;
+            assert_eq!(
+                frontier.root().map_err(anyhow::Error::msg)?.0,
+                hash(&row["treeRoot"])?.0
+            );
+        }
+        Ok(())
+    }
+}

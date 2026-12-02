@@ -1,0 +1,118 @@
+package storage
+
+import (
+	"bytes"
+	"encoding/binary"
+	"errors"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/ethdb"
+)
+
+const publishedSourcePrefix = "l1-published-slot/"
+
+func SourceInputKey(root common.Hash) []byte {
+	return append([]byte("l1-input/"), root[:]...)
+}
+
+func observedSourceKey(parent common.Hash) []byte {
+	return append([]byte("l1-proposal/"), parent[:]...)
+}
+
+const (
+	sourceWitnessPrefix = "l1-history/"
+	sourceRefPrefix     = "l1-history-ref/"
+)
+
+func sourceKey(prefix string, parent, child common.Hash) []byte {
+	key := append([]byte(prefix), parent[:]...)
+	return append(key, child[:]...)
+}
+
+func SourceWitnessKey(parent, child common.Hash) []byte {
+	return sourceKey(sourceWitnessPrefix, parent, child)
+}
+
+func ReplaySourceKey(parent, child common.Hash) []byte {
+	return sourceKey("replay-source/", parent, child)
+}
+
+func LatestObservedSource(db ethdb.KeyValueReader, parent common.Hash) (common.Hash, bool, error) {
+	key := observedSourceKey(parent)
+	exists, err := db.Has(key)
+	if err != nil || !exists {
+		return common.Hash{}, false, err
+	}
+	raw, err := db.Get(key)
+	return common.BytesToHash(raw), true, err
+}
+
+func StoreSource(db ethdb.KeyValueStore, parent, root, newest common.Hash, input, history []byte) error {
+	b := db.NewBatch()
+	defer b.Close()
+	if err := b.Put(SourceInputKey(root), input); err != nil {
+		return err
+	}
+	witnessKey := SourceWitnessKey(parent, root)
+	if err := b.Put(witnessKey, history); err != nil {
+		return err
+	}
+	if err := b.Put(sourceKey(sourceRefPrefix, parent, root), witnessKey); err != nil {
+		return err
+	}
+	if err := b.Put(observedSourceKey(parent), newest[:]); err != nil {
+		return err
+	}
+	if err := b.Write(); err != nil {
+		return err
+	}
+	return db.SyncKeyValue()
+}
+
+func PublishedSource(db ethdb.KeyValueStore, slot uint64) ([]byte, error) {
+	interval := db.NewIterator([]byte(publishedSourcePrefix), binary.BigEndian.AppendUint64(nil, slot))
+	defer interval.Release()
+	if !interval.Next() {
+		if err := interval.Error(); err != nil {
+			return nil, err
+		}
+		return nil, errors.New("missing published source interval")
+	}
+	return db.Get(interval.Value())
+}
+
+func ReadSourceHistory(db ethdb.KeyValueReader, parent, child common.Hash) (history []byte, carried bool, err error) {
+	ref, err := db.Get(sourceKey(sourceRefPrefix, parent, child))
+	if err != nil {
+		return nil, false, err
+	}
+	history, err = db.Get(ref)
+	return history, !bytes.Equal(ref, SourceWitnessKey(parent, child)), err
+}
+
+func IndexPublishedSource(db ethdb.KeyValueReader, batch ethdb.Batch, parent, child common.Hash, slot uint64) error {
+	slotKey := binary.BigEndian.AppendUint64([]byte(publishedSourcePrefix), slot)
+	installed, err := db.Get(sourceKey(sourceRefPrefix, parent, child))
+	if err != nil {
+		return err
+	}
+	if err := batch.Put(slotKey, installed); err != nil {
+		return err
+	}
+	raw, err := db.Get(observedSourceKey(parent))
+	if err != nil {
+		return err
+	}
+	tip := common.BytesToHash(raw)
+	if tip == child {
+		return nil
+	}
+	ref, err := db.Get(sourceKey(sourceRefPrefix, parent, tip))
+	if err != nil {
+		return err
+	}
+	if err = batch.Put(sourceKey(sourceRefPrefix, child, tip), ref); err != nil {
+		return err
+	}
+	return batch.Put(observedSourceKey(child), tip[:])
+}

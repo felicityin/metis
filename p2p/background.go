@@ -1,0 +1,85 @@
+package p2p
+
+import (
+	"errors"
+	"sync"
+)
+
+// Development profile. Both directions draw from the same per-host pool.
+// Bytes are reservations for wire payloads and decoded frames, not process RSS.
+const (
+	backgroundStreams     = 4
+	backgroundConnections = 3
+	backgroundObjectBytes = 2 * historyLimit
+	backgroundBytes       = 4 * (controlLimit + TxResponseLimit)
+)
+
+type BackgroundUsage struct {
+	Streams, Connections, Bytes                   int
+	PeakStreams, PeakConnections, PeakBytes       int
+	StreamLimit, ConnectionLimit, ByteLimit       int
+	ObjectBytes, PeakObjectBytes, ObjectByteLimit int
+	Rejected                                      uint64
+}
+
+type backgroundBudget struct {
+	mu          sync.Mutex
+	connections map[string]int
+	usage       BackgroundUsage
+}
+
+func (h *Host) BackgroundUsage() BackgroundUsage {
+	b := &h.background
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	u := b.usage
+	u.StreamLimit, u.ConnectionLimit, u.ByteLimit = backgroundStreams, backgroundConnections, backgroundBytes
+	u.ObjectByteLimit = backgroundObjectBytes
+	return u
+}
+
+var errBackgroundBusy = errors.New("background service budget exhausted")
+
+func (h *Host) admitBackground(id string, m method) (func(), error) {
+	switch m {
+	case History, WitnessPage, Chunk, HeadersByRange, SubmitTransaction, AnnounceTransactions, TransactionsByHash, TransactionInventory:
+	default:
+		return nil, nil
+	}
+	cost := int(m.requestLimit + m.responseLimit)
+	if m.compressRequest {
+		cost += int(m.requestLimit)
+	}
+	if m.compressResponse {
+		cost += int(m.responseLimit)
+	}
+	b := &h.background
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	u := &b.usage
+	if u.Streams >= backgroundStreams || u.Bytes+cost > backgroundBytes || b.connections[id] == 0 && len(b.connections) >= backgroundConnections {
+		u.Rejected++
+		return nil, errBackgroundBusy
+	}
+	if b.connections == nil {
+		b.connections = make(map[string]int)
+	}
+	b.connections[id]++
+	u.Streams++
+	u.Bytes += cost
+	u.Connections = len(b.connections)
+	u.PeakConnections = max(u.PeakConnections, u.Connections)
+	u.PeakStreams = max(u.PeakStreams, u.Streams)
+	u.PeakBytes = max(u.PeakBytes, u.Bytes)
+	return func() {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		b.connections[id]--
+		if b.connections[id] == 0 {
+			delete(b.connections, id)
+		}
+		u.Connections = len(b.connections)
+		u.Streams--
+		u.Bytes -= cost
+	}, nil
+}

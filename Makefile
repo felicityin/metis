@@ -1,0 +1,112 @@
+LINT := .local/bin/golangci-lint
+
+.PHONY: bootstrap bootstrap-go bootstrap-rust bootstrap-js bootstrap-contracts
+.PHONY: build build-go build-rust contracts-build
+.PHONY: lint lint-go lint-rust lint-js lint-contracts
+.PHONY: test test-go test-rust test-js test-contracts
+.PHONY: check check-blob check-blob-go check-blob-rust check-blob-solidity check-replay
+.PHONY: metis-node-build devnet-fixture-build core-devnet-up core-devnet-down integration-check
+
+bootstrap: bootstrap-rust bootstrap-js bootstrap-go bootstrap-contracts
+
+bootstrap-go:
+	GOBIN="$(CURDIR)/.local/bin" go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@latest
+
+bootstrap-rust:
+	rustup update stable --no-self-update
+	cargo fetch --locked
+
+bootstrap-js:
+	pnpm install --frozen-lockfile
+
+bootstrap-contracts:
+	cd contracts && forge soldeer install --config-location foundry
+
+build: contracts-build build-go build-rust
+
+build-go:
+	go build ./...
+
+build-rust:
+	cargo build --workspace --locked
+
+contracts-build:
+	go run ./cmd/metis-node genesis system-addresses --check
+	cd contracts && forge build
+
+lint: lint-js lint-go lint-rust lint-contracts
+
+lint-go:
+	$(LINT) fmt --diff
+	$(LINT) run
+
+lint-rust:
+	cargo fmt --all --check
+	cargo clippy --workspace --all-targets --locked -- -D warnings
+
+lint-js:
+	pnpm --filter @metisl2/sdk run typecheck
+	pnpm run lint
+	pnpm run fmt:check
+
+lint-contracts:
+	cd contracts && forge fmt --check
+
+test: test-js integration-check test-go test-rust test-contracts
+
+test-go: contracts-build
+	go test ./...
+
+test-rust:
+	cargo test --workspace --locked
+
+test-js: contracts-build
+	pnpm -r --filter '!@metisl2/integration' run test
+
+test-contracts: contracts-build
+	cd contracts && forge test
+
+check: build lint test check-blob check-replay
+
+check-blob: check-blob-go check-blob-solidity check-blob-rust
+
+check-blob-go: contracts-build
+	go test -count=1 ./da
+	go test -count=1 ./node -run '^TestMaximumEvidenceRecord$$'
+
+check-blob-rust:
+	cargo test --locked -p metis-da-blob
+
+check-blob-solidity: contracts-build
+	cd contracts && forge test --match-contract BatchManifestTest
+
+check-replay: contracts-build check-blob-go check-blob-rust
+	bash tools/replay/reward-state.sh
+	bash tools/replay/archive.sh normal
+	bash tools/replay/archive.sh consensus
+	bash tools/replay/archive.sh source
+	bash tools/replay/archive.sh gloas
+	bash tools/replay/archive.sh distributed
+	bash tools/replay/archive.sh funds
+	go test -count=1 ./rpc -run '^TestArchivedWitnessRPC$$'
+	bash tools/replay/queue.sh
+
+metis-node-build: contracts-build
+	go build -o build/metis-node ./cmd/metis-node
+
+devnet-fixture-build: metis-node-build
+	go test -c -o build/metis-auction-peer ./internal/devnet
+
+core-devnet-up: metis-node-build
+	node tools/devnet/network.mjs start
+
+core-devnet-down:
+	node tools/devnet/network.mjs stop
+
+integration-check: devnet-fixture-build
+	node integration/devnet/check.mjs
+	node integration/devnet/public-check.mjs
+	node integration/devnet/auction-check.mjs
+	node integration/devnet/background-check.mjs
+	node integration/devnet/funds-check.mjs
+	node integration/devnet/wallet-check.mjs

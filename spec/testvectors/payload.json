@@ -1,0 +1,26 @@
+[
+  {
+    "auction": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+    "candidate": "000102ff00",
+    "sidecars": [],
+    "commitment": "4d13feb193163de546e8d3402e3b80692cc5733ab07a1df4abae16f42c6aff46"
+  },
+  {
+    "auction": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+    "candidate": "000102ff00",
+    "sidecars": [
+      "ff",
+      "0011"
+    ],
+    "commitment": "a9de7e4d28e06e2c7d7c04d3433cac24485885553c356f353cf60b54c44fd82b"
+  },
+  {
+    "auction": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+    "candidate": "000102ff00",
+    "sidecars": [
+      "0011",
+      "ff"
+    ],
+    "commitment": "af057c830585d1831c010945687c5ba2c30db938e895826593685a3416106685"
+  }
+]

@@ -1,0 +1,172 @@
+# Persistent KV and CL/EL Storage Design
+
+This document describes the custom persistent KV data in each database in the repository. The key layout helps explain the local databases and recovery procedures. The relevant specifications define protocol state keys, roots, signatures, and network encodings. The contracts specification defines Solidity slots, and the Executor specification defines the paths for objects the Executor publishes. [Main Specification §8.2](../docs/design/protocol/node.md#82-cross-domain-atomic-storage-and-local-state-progress) / [Contract Specification](../docs/design/contracts/README.md) / [Executor Static Objects](../docs/design/executor/indexing.md#develop-static-object-encoding)
+
+## Node Databases and geth Reuse
+
+| Path in the node data directory | Content | Source Code |
+| --- | --- | --- |
+| `genesis/cl` | CL history database. Pebble v2 stores the Genesis preimages, signed history, Witness data, CommonHead, recovery records, and Metis indexes. | [Genesis](../genesis/build.go) / [Node Database Opening](../node/node.go) |
+| `genesis/el` | EL history database. geth `rawdb` stores the Genesis configuration, execution headers and bodies, raw receipts, BAL, contract code, canonical chain mappings, execution head pointers, and transaction indexes. geth FilterMaps maintains a derived log search index in the same database. | [Execution Genesis](../genesis/nonzero.go) / [Block Installation](execution.go) / [Log Index](../node/log_index.go) / [Transaction Index Retention](../node/retention.go) |
+| `genesis/<state directory>/kv` | Rotatable state database. geth PathDB stores the path-based MPT, flat state, and historical read indexes. Metis stores native CL snapshots under `native/` in the same Pebble instance. | [PathDB Opening](state.go) / [Native Snapshot](../node/witness.go) |
+| `genesis/<state directory>/ancient` | geth state diff and trie node history freezers serve historical state and proofs. | [State Directory and Freezers](state.go) |
+| `signer` | Separate signer log used by node roles. It persists signing intents, signature responses, and records of bids and receipts. Signing obligations survive node state recovery and rotation. | [Node Role Assembly](../internal/devnet/node.go) / [Signer](../signer/signer.go) |
+
+The node starts with `genesis/state`. After state rotation, `metis/state-generation` in the CL database selects a `genesis/state-checkpoint-*` directory. Both history databases persist across rotations. Keeping them separate from the state directory allows state reclamation to preserve signed records, execution blocks, and receipts. Execution state and history reuse the keys and encodings of pinned geth v1.17.10, maintained by `rawdb`, `triedb`, `pathdb`, and `filtermaps`. The node enables only the state-related freezers. The geth chain history freezer expects contiguous history starting at height zero. Metis supports starting from Genesis at a nonzero E or from a snapshot with limited history, so it manages execution block history through `rawdb`. FilterMaps builds from the locally available receipt range and updates its target with CommonHead. Log queries outside index coverage scan receipts in the same view. [Pinned Dependency](../go.mod) / [geth Key Definitions](https://github.com/ethereum/go-ethereum/blob/v1.17.10/core/rawdb/schema.go) / [geth freezer](https://github.com/ethereum/go-ethereum/blob/v1.17.10/core/rawdb/ancient_scheme.go) / [geth PathDB](https://github.com/ethereum/go-ethereum/tree/v1.17.10/triedb/pathdb) / [geth FilterMaps](https://github.com/ethereum/go-ethereum/tree/v1.17.10/core/filtermaps) / [Retention Policy](../node/state_rotation.go)
+
+CL height H counts signed results. EL height E is the actual execution block height. Metis stores raw execution requests, historical DA unit prices, and Vault fund flows in CL from verified joint transitions and links them to geth blocks by execution block hash. This supports recovering the requests, historical fee parameters, and fund flows for each inclusion block and allows multiple CL heights to inherit one execution anchor. EL block headers store the standard request commitment. geth defines the EL history database keys. [Execution History Access](execution.go) / [Vault Funding Flow](../chainview/vault.go)
+
+### Joint Installation, Recovery, and Reads
+
+1. Verify the signed Record, replay the transition, and write and sync the original Record as `pending` in CL. For NORMAL, commit geth state. Sync EL contract code before state paths reference it, then batch and sync the execution block, receipts, BAL, indexes, and head pointers in EL using geth formats. Consensus-only results verify and inherit the parent execution anchor and write only CL data, including the native snapshot in the shared state database.
+2. Sync the new native snapshot in the state database and the CL history archive. Check the installed execution head and state, then commit `common-head`, the `commit/` height entry, and source indexes committed with the head in one CL batch. Clear `pending` and the applicable next-header observation in that batch, then sync the CL database. Publish the complete in-memory CommonHead and native state handle together. This durability order establishes joint visibility across the databases.
+3. On restart, rebuild from Genesis or the state baseline to the durable CommonHead. If `pending` exists, finish installation idempotently from the original signed bytes. If PathDB has already advanced to the pending result root, use geth historical diffs to recover the published execution root before retrying. Startup fails if the execution head is ahead and the pending record cannot recover it.
+4. Each RPC request pins one published view. H bounds consensus history and E bounds canonical execution history. During installation, reads can still use the previous view. Successor blocks already persisted in EL become visible only after joint publication. L1 DA Safe, Accepted, and Finalized advance on their respective external evidence.
+
+[Installation and Restart](../node/node.go) / [CL Batches and Synchronization](archive.go) / [Pinned RPC View](../docs/design/protocol/node.md#822-report-local-state-and-external-settlement-progress-separately) / [M2 / T12 Interruption Recovery and Common Visibility Evidence](../docs/plans/m2.md#acceptance-evidence)
+
+## Key Encoding
+
+In the tables, `+` denotes byte concatenation, double quotes enclose literal ASCII bytes, and slashes take a byte only inside literals. `BE64`, `BE32`, `LE64`, and `LE16` denote fixed-width unsigned integers in the indicated byte order. `u8` takes one byte. Hashes, roots, IDs, source domains, and other fixed-length fields are stored directly as 32 bytes, and addresses as 20 bytes. `hex(x)` denotes lowercase hexadecimal text with a `0x` prefix, `dec(x)` denotes decimal text, and `dec20(x)` pads decimal text with leading zeros to 20 digits. `SSZ(T)`, `RLP(T)`, and `JSON(T)` denote the serialized bytes of the corresponding type.
+
+### CL History Database / `genesis/cl`
+
+| Key Bytes | Value Encoding and Use | Source Code |
+| --- | --- | --- |
+| `"genesis"` | `JSON(genesis.Commitments)`. Stores the Genesis dual roots, BlockID, and execution block hash for verification at startup. | [Genesis](../genesis/build.go) |
+| `StateKey` | 32-byte native SMT path `Keccak256(pad32("METIS_STATE_KEY") + NetworkInstanceID + LE16(namespace) + logicalKey)`. `pad32` pads with zeros on the right. The value is the SSZ preimage of its Genesis type. Genesis construction and verification read and write these values individually. | [Genesis Preimage](../genesis/native.go) / [Tree Path](../state/tree.go) / [Domain](../state/reward.go) |
+| `"common-head"` | `SSZ(protocol.Head)`, containing H, E, Time, BlockID, ConsensusRoot, ExecutionHash, and ExecutionRoot. Published during joint installation and verified at startup. | [Archive](archive.go) / [Head](../protocol/auction.go) |
+| `"pending"` | Verified canonical SSZ Record bytes. Synced before installation and removed after successful publication. Restart reads the same bytes. | [Archive](archive.go) / [Recovery](../node/node.go) |
+| `"commit/" + BE64(H)` | 32-byte `BlockID` at H. Written during joint publication. Reads identify the installed result and allow comparison against replay. | [Archive](archive.go) / [Install](../node/node.go) |
+| `"record/" + BE64(H)` | Original signed `SSZ(protocol.Record)` for installed history queries, archiving, and replay. | [Archive](archive.go) / [Install](../node/node.go) |
+| `"observed-next-header"` | `SSZ(protocol.SignedHeader)`. The first authenticated header at the next height, used for conflict detection and restart recovery. Cleared when that height is installed. | [Archive](archive.go) / [Head Observation](../node/history.go) |
+| `"conflicting-signed-result"` | Original conflict evidence. Signing conflicts store the SSZ Record or SignedHeader. Source and settlement conflicts store the corresponding History or SettlementView as JSON. Startup checks this entry to restore the safety halt. | [Archive](archive.go) / [Signing Conflict](../node/history.go) / [Source](../node/source.go) / [Settlement](../node/settlement.go) |
+| `"witness/" + BE64(H)` | The whole Witness if at most 8 MiB, or segment 0 otherwise. The whole Witness is `RLP(witness)`, containing the parent Head, native values, SMT Frontier, and geth execution Witness. | [Segmentation](archive.go) / [Witness Encoding](../node/witness.go) |
+| `"witness/" + BE64(H) + BE64(part)`, `part ≥ 1` | Subsequent raw byte segments, with a maximum size of 8 MiB per segment, are concatenated using zero-based segment numbers. | [Segmentation](archive.go) |
+| `"witness/" + BE64(H) + "i"` | `BE64(total byte length) + Keccak256(complete Witness)`. Written only for segmented Witnesses to determine segment boundaries and verify the original bytes. | [Segmentation](archive.go) |
+| `"metis/witness-prune-progress"` | `JSON(WitnessPruneProgress)`. Stores Genesis, the contiguous pruning endpoint, and two Archive cursors in the same batch that deletes the first segment, index, and subsequent segments of Witnesses in the range. | [Pruning Batch](archive.go) / [Dual Archive Cursors](../node/witness_prune.go) |
+| `"metis/finalized-snapshot"` | `JSON(durableSnapshot)`, containing the snapshot baseline and trust material that determine the history boundary when starting from a snapshot. | [Snapshot Installation](../node/snapshot.go) |
+| `"metis/state-generation"` | `JSON(stateGeneration)`. Stores the current state directory name and the authenticated snapshot baseline. Startup uses it to open the state database after rotation. | [State Rotation](../node/state_rotation.go) |
+| `"metis/state-accepted/commit/" + BE64(H)` | 32-byte `AcceptedID`, published in the same batch as the state directory selection. Used to verify the settlement identity of the rotated checkpoint. | [State Rotation](../node/state_rotation.go) / [Settlement Verification](../node/settlement.go) |
+| `"l1-input/" + anchorRoot` | `SSZ(anchorValue)`, the canonical signing preimage of the L1 Anchor. Retrieved by root to verify and construct public Open messages. | [Source Storage](source.go) / [Anchor Encoding](../genesis/build.go) |
+| `"l1-history/" + parentRoot + childRoot` | `JSON(l1source.History)`, the original history evidence from the authenticated parent source to the observed successor. | [Source Storage](source.go) / [Source Import](../node/source.go) |
+| `"l1-history-ref/" + parentRoot + childRoot` | Full key bytes of the target `l1-history/` entry. Advancing the source can let the new parent reuse verified evidence while the roots in the target key retain their original values. | [Source Storage](source.go) |
+| `"l1-proposal/" + parentRoot` | 32-byte Anchor root of the preferred observation under the current parent source. Used for the next proposal, conflict checks within the same interval, and resuming source capture. | [Source Storage](source.go) / [Source Selection](../node/source.go) |
+| `"l1-published-slot/" + BE64(beaconSlot)` | Full key bytes of the target `l1-history/` entry. Select the first published endpoint at or after the queried slot and read the evidence covering that slot. | [Source Storage](source.go) / [Historical Verification](../node/source.go) |
+| `"replay-source/" + parentRoot + childRoot` | `JSON(l1source.History)`, replay evidence for an installed source change, reused by parent and child roots. | [Source Storage](source.go) / [Common Archive](../node/node.go) |
+| `"record-source/" + BE64(H)` | Full key bytes of the target `replay-source/` entry. Written only when the source root changes and retrieved by H during archive export. | [Archive Read](archive.go) / [Common Archive](../node/node.go) |
+| `"metis/requests/" + executionHash` | `RLP([][]byte)`, the original execution request bytes. NORMAL writes these requests, and a snapshot can install the requests the Outbox needs. Reads check the canonical execution chain and published E. | [Execution Archive](execution.go) / [Snapshot Installation](../node/snapshot.go) |
+| `"metis/da-price/" + executionHash` | `BE64(historical DA unit price)`. Written for NORMAL blocks with transactions and used for historical receipts and fund flow accounting. | [Execution Archive](execution.go) |
+| `"vault-flow/" + executionHash` | `RLP(execution.VaultFlows)`. Archived when installing NORMAL. Queries recompute missing entries from authenticated history. | [Common Archive](../node/node.go) / [Fund Flow Index](../chainview/vault.go) |
+
+### Shared State Database / `genesis/<state directory>/kv`
+
+| Key Bytes | Value Encoding and Use | Source Code |
+| --- | --- | --- |
+| `"native/" + consensusRoot` | `RLP(nativeSnapshot)`, containing a list of RLP bytes for the native configuration and ordered members, plus the SMT Frontier. Written at installation and rotation. Open and verify historical native state by CL root. | [Key](archive.go) / [Snapshot Encoding](../node/witness.go) / [Historical Reads](../node/node.go) |
+
+### Independent Signer Log / `signer`
+
+The signing-slot key starts with `u8(purpose) + BE64(H) + scope`. Each scope field is `BE64`, concatenated in table order. Within a slot, `0x00` stores the intent as `LE64(body byte count) + SSZ(body) + original recovery material`. `0x01` stores the 65-byte geth signature `R[32] + S[32] + V[1]`. Sync the intent before signing. On restart, use the same slot to restore the original input or retrieve the signature. [Signing Slot](signing.go) / [Signing Process](../signer/signer.go)
+
+| Purpose Byte | scope | SSZ signing object | Recovery Material | Source Code |
+| --- | --- | --- | --- | --- |
+| `0x01` Open | `attempt` | `Open` | Original public L1 PublicationPlan bytes. | [Signing Purpose IDs](../protocol/signing.go) / [Signing Call Site](../node/auction.go) |
+| `0x02` Bid | `attempt + quoteGwei` | `Bid` | Original candidate input bytes. Scan intent keys for the same Attempt to recover reserved quote revisions. | [Signing Call Site](../node/auction.go) / [Quote Iteration](signing.go) |
+| `0x03` Selection | Empty | `Selection` | SSZ Record used for recovery. | [Signing Call Site](../node/auction.go) |
+| `0x04` Result | Empty | `ResultHeader` | SSZ Record for recovery. All result types share one signing obligation at H. | [Signing Call Site](../node/auction.go) |
+| `0x05` Notice | `recoveryRound` | `RecoveryNotice` | Empty. | [Signing Call Site](../consensus/recovery.go) |
+
+The table entry `deliveryKey` is expanded to `"received/" + BE64(H) + 0x03 + BE64(recoveryRound)`, where `0x03` corresponds to `SelectionSigning`. In the table, `gatewayBytes` represents the original bytes of the relay `peer.ID`.
+
+| Key Bytes | Value Encoding and Use | Source Code |
+| --- | --- | --- |
+| `"attempt/" + BE64(H)` | `BE64(activeAttempt)`. Persists the current auction round. Advancing through the signing workflow can delete a Selection intent confirmed to be unsigned in the same batch. | [Auction Log](auction.go) |
+| `"bids/" + BE64(H) + BE64(attempt) + BE64(sequence)` | `LE64(receipt time) + SSZ(protocol.SignedBid)`. Iterate by receipt sequence. | [Auction Log](auction.go) |
+| `"bid-work/" + BE64(H) + BE64(attempt) + BE64(memberIndex)` | `BE64(used)`. Restores the used proposal quota after signer restart. | [Auction Log](auction.go) |
+| `"delivery-authorization/" + BE64(H) + BE64(^recoveryRound)` | `SSZ(protocol.DeliveryAuthorization)`. Complementing the uint64 round puts the highest round first in prefix iteration. | [Delivery Authorization](authorization.go) |
+| `"prepared-delivery/" + BE64(H)` | `LE64(local observation time) + original candidate input`. The receiver stages input it already has that has yet to be recorded in an effective delivery round. | [Delivery Log](delivery.go) |
+| `deliveryKey` | `LE64(local observation time) + original input`. An existing key with zero-length input represents a sealed empty window. A missing key means the round left no receipt. | [Delivery Log](delivery.go) |
+| `"circuit-start/" + deliveryKey` | `SSZ({Auction, Selection, Recovery, At})`. Records the beginning of the service window so restart can identify interrupted windows. | [Delivery Log](delivery.go) |
+| `"circuit/" + deliveryKey` | `SSZ(CircuitJudgment)`. Stores evidence of an empty window bound to the signing obligation, committed in the same batch as the empty receipt. | [Delivery Log](delivery.go) |
+| `"circuit-transmission/" + deliveryKey + gatewayBytes` | SSZ-encoded time of first transmission, counts of transmissions and interruptions, and latest `CircuitWindow`. Records transmission attempts per relay. | [Delivery Log](delivery.go) / [Timing Structure](../protocol/delivery_window.go) / [Relay Identifier](../p2p/delivery.go) |
+
+### DA Preparation Archive / Directory Opened by `da.OpenArchive`
+
+| Key Bytes | Value Encoding and Use | Source Code |
+| --- | --- | --- |
+| `"deployment"` | `networkHash + instanceHash`, the Ethereum deployment domain associated with this archive. | [Archive](../da/archive.go) |
+| `"active"` | `JSON(collection)`, containing the collection start point, end point, deadline, and compression settings for recovery after interruption. | [Collect](../da/collect.go) |
+| `"r" + BE64(H)` | Original signed Record being collected. Synced with `active` and cleared after publishing the prepared job. | [Collect](../da/collect.go) / [Archive](../da/archive.go) |
+| `"sealing"` | `JSON(Prepared)`, the sealing intent synced with the frozen Blobs and removed after publishing the index. | [Archive](../da/archive.go) |
+| `"b" + batchID + BE32(blobIndex)` | 131,072 raw Blob bytes, indexed from zero. Written when frozen and read by batch and shard when preparing submission material. | [Archive](../da/archive.go) |
+| `"m" + batchID` | `JSON(Prepared)`, contains the batch metadata for the locally published read API. | [Archive](../da/archive.go) |
+| `"s" + BE64(startH)` | 32-byte `BatchID` of the selected prepared batch for the given starting height. | [Archive](../da/archive.go) |
+| `"sequence"` | `BE64(seq)`, the last allocated local publication sequence number. | [Archive](../da/archive.go) |
+| `"l" + BE64(seq)` | 32-byte `BatchID`. Consumers resume reading pages in local publication order. | [Archive](../da/archive.go) |
+
+Sync the Blobs and sealing intent first. A later batch publishes the batch metadata, pagination entry, and selected starting point, while clearing the collected Records, `active`, and `sealing`. After restart, publication can resume from the sealing intent. [Archive Publication](../da/archive.go)
+
+### DA Submission Log / `<journal>/<L1 Genesis hash>/<contract address>/<sender address>`
+
+All three directory components use geth `Hex()` text. Address directories preserve its checksum casing. The transaction and its first corresponding observation can be synced in one batch. Retries read the saved transaction and verify actual submission status. [Submission Command](../cmd/metis-da/publish.go)
+
+| Key Bytes | Value Encoding and Use | Source Code |
+| --- | --- | --- |
+| `hex(batchID) + "/" + dec(blobIndex)` | geth `Transaction.MarshalBinary` bytes. Persists a signed L1 Blob transaction for recovery, resending, or replacement. | [Submission Command](../cmd/metis-da/publish.go) |
+| `"observation/" + hex(batchID) + "/" + dec(blobIndex)` | `JSON(publicationObservation)`, containing preparation time and broadcast and inclusion observations. The status command reads by Batch prefix. | [Publication Observation](../cmd/metis-da/publication_status.go) |
+
+### Executor Index Database / Directory Opened by `indexer.Open`
+
+The tree index uses a 32-byte SourceDomain ID for `sourceDomain`. On the Metis→Ethereum path, `sourceHeight` is Metis H. On the Ethereum→Metis path, it is the Ethereum execution block height. Each side advances its position with its processed block materials and derived indexes. [Metis Index](../executor/indexer/index.go) / [Ethereum Index](../executor/indexer/ethereum.go)
+
+| Key Bytes | Value Encoding and Use | Source Code |
+| --- | --- | --- |
+| `"m2e/cursor"` | `JSON(position)`, containing the Metis Snapshot and IMT Frontier for resuming indexing. | [Metis Index](../executor/indexer/index.go) |
+| `"m2e/height/" + BE64(H)` | `JSON(Snapshot)`, storing the CommonHead, Outbox checkpoint, and RootIdentity at H. | [Metis Index](../executor/indexer/index.go) |
+| `"m2e/block/" + executionHash` | `RLP({Header, Receipts, Transactions, Requests})`, storing authenticated Metis execution materials. Receipts, transactions, and requests retain their original bytes. | [Metis Index](../executor/indexer/index.go) |
+| `"e2m/cursor"` | `JSON(ethereumPosition)`, containing EthereumSnapshot, Genesis, finalized source, and IMT Frontier. | [Ethereum Index](../executor/indexer/ethereum.go) |
+| `"e2m/height/" + BE64(ethereumNumber)` | `JSON(EthereumSnapshot)`, used to select the historical Outbox anchor based on height. | [Ethereum Index](../executor/indexer/ethereum.go) |
+| `"e2m/block/" + ethereumHash` | `JSON(ethereumBlock)`, storing the authenticated Ethereum execution header, receipts, required transactions, and contract proof material. | [Ethereum Index](../executor/indexer/ethereum.go) |
+| `"e2m/finality/" + ethereumHash` | `JSON(l1source.History)`, storing Ethereum finalized history evidence by execution block hash at the authenticated endpoint. | [Ethereum Index](../executor/indexer/ethereum.go) |
+| `"e2m/opening/" + sourceDomain + BE64(epoch) + ethereumHash` | `JSON(HubOpening)`, caching authenticated Hub root opening material at that historical anchor. | [Historical Root Opening](../executor/indexer/opening.go) |
+| `"e2m/deployment/" + metisGenesisBlockID + proxyAddress + BE64(ethereumNumber)` | `JSON(DeploymentUpgrade)`, a locally approved historical deployment change queried by Genesis, proxy address, and effective height. | [Deployment Index](../executor/indexer/deployment.go) |
+| `"tree/epoch/" + sourceDomain + BE64(epoch) + BE64(sourceHeight)` | `JSON(bridge.RootIdentity)`, storing the Epoch’s append result at the specified height for historical root queries. | [Tree Index](../executor/indexer/index.go) |
+| `"tree/envelope/" + sourceDomain + BE64(sourceNonce)` | Original Envelope bytes from the Outbox event, for reading messages and proof material. | [Tree Index](../executor/indexer/index.go) |
+| `"tree/message-id/" + messageID` | `sourceDomain + BE64(sourceNonce)`, locating a `tree/envelope/` entry by MessageID. | [Tree Index](../executor/indexer/index.go) / [Refund Reads](../executor/indexer/refund.go) |
+| `"tree/tile/" + sourceDomain + BE64(epoch) + u8(level) + BE64(tileIndex)` | Concatenated 32-byte IMT nodes in order. Pebble Merge appends nodes. Historical reads take the prefix matching the authenticated count. | [Tree Index](../executor/indexer/index.go) |
+| `"bridge/refund/" + messageID` | `JSON(RefundCandidate)`, storing refund events and their transaction and log positions from successful receipts in authenticated execution blocks. | [Refund Index](../executor/indexer/refund.go) |
+
+### Executor Scheduling Database and Transaction Log
+
+The scheduling database uses the account directory `<queue>/<Genesis.Hex()>/<decimal ChainID>/<Sender.Hex()>`. The transaction log directory comes from configuration. Opening it binds the account and initial nonce through `domain`. The databases retain scheduling obligations and actual signed transactions, respectively. [Scheduler Initialization](../executor/scheduler/queue.go) / [Transaction Log Initialization](../executor/txmanager/manager.go)
+
+| Database | Key Bytes | Value Encoding and Use | Source Code |
+| --- | --- | --- | --- |
+| Scheduling | `"discovered/" + sourceDomain` | `BE64(nextSourceNonce)`, the next unregistered message. Registers a bounded prefix from the authenticated source count. | [Scheduling](../executor/scheduler/queue.go) |
+| Scheduling | `"due/" + sourceDomain + BE64(unixMillis) + BE64(sourceNonce)` | Empty bytes or `BE64(transactionNonce)`. Iterate by due time. Once bound to a transaction, store its account nonce. | [Scheduling](../executor/scheduler/queue.go) |
+| Scheduling | `"receipt/" + transactionHash + messageID` | `JSON(Settlement)`, recording the outcome, execution fees, DA fees, and revenue by destination transaction and message. | [Scheduling](../executor/scheduler/queue.go) |
+| Scheduling | `"reserved-batch"` | `JSON([]Reservation)`, storing ordered scheduling items bound to the same pending transaction. Written in the same batch as the pending item bindings. | [Scheduling](../executor/scheduler/queue.go) |
+| Transaction | `"domain"` | `JSON(txmanager.Domain)`, persisting the log identity including its chain, account, and initial nonce. | [Transaction Log](../executor/txmanager/manager.go) |
+| Transaction | `"next"` | `BE64(nextNonce)`, updated in the same batch as the transaction log advances. | [Transaction Log](../executor/txmanager/manager.go) |
+| Transaction | `"nonce/" + BE64(nonce)` | `JSON(txmanager.Record)`, containing transaction intent, signed versions, and inclusion facts, for recovery and replacement purposes. | [Transaction Log](../executor/txmanager/manager.go) |
+| Transaction | `"da-overrun/" + authorizationID + BE64(nonce)` | 32-byte hash of the included transaction. Records transactions whose DA spending exceeds the reservation under an authorization. | [Transaction Log](../executor/txmanager/manager.go) / [Fee Authorization](../executor/txmanager/fees.go) |
+| Transaction | `"ethereum-finalized"` | `BE64(ethereumNumber) + ethereumHash`, the Ethereum finalized checkpoint durably checked by the transaction log. | [Transaction Log](../executor/txmanager/manager.go) |
+
+### Executor Publication Ledger / `<index directory>.publication`
+
+Publication progress keys share the prefix `P`, defined as `hex(profile) + "/" + hex(tree) + "/" + dec(epoch) + "/"`. The ledger stores contiguous progress through complete Tiles and the exact widths of published partial Tiles separately. The static object specification defines public paths and the dual-replica discovery catalog. [Publication Cursor](../executor/publication/publish.go) / [Static Object Layout](../docs/design/executor/indexing.md#develop-static-object-encoding)
+
+| Key Bytes | Value Encoding and Use | Source Code |
+| --- | --- | --- |
+| `"stores"` | `JSON([2][2]string)`, binding the endpoint and bucket of both publication targets in order. | [Open Database](../cmd/metis-executor/publish.go) |
+| `"collect/" + hex(profile) + "/" + hex(tree) + "/" + dec20(epoch)` | `JSON(candidate)`, containing the mergeable Task and freeze deadline. | [Publication Queue](../executor/publication/queue.go) |
+| `"frozen/" + hex(rootRef)` | `JSON(Task)` for an exact, frozen RootRef awaiting processing. | [Publication Queue](../executor/publication/queue.go) |
+| `"done/" + hex(rootRef)` | `JSON(Task)`, persisted once discovery indexes are complete on both replicas. Used to skip completed jobs after restart and to rebuild publication. | [Publication Queue](../executor/publication/queue.go) / [Rebuild](../executor/publication/rebuild.go) |
+| `"superseded-unpublished/" + hex(rootRef)` | `JSON(retiredTask)`, containing the retired job, retirement evidence, and observations that the reference remained unpublished on both replicas. | [Publication Queue](../executor/publication/queue.go) / [Route](../executor/publication/route.go) |
+| `"root-write/" + hex(rootRef)` | 32-byte RootRef. Visibility intent synced before writing the public reference remotely. | [Route](../executor/publication/route.go) |
+| `"public-root/" + hex(rootRef)` | 32-byte RootRef, used to record confirmed public references for identification during recovery. | [Route](../executor/publication/route.go) |
+| `"staged-epochs/" + sourceDomain` | `BE64(nextEpoch)`, the staging cursor for sealed Epochs. It can roll back when a retired task must be retried. | [Staging](../cmd/metis-executor/demands.go) / [Publication Queue](../executor/publication/queue.go) |
+| `P + "envelopes"` | `BE64(nextIndex)`, the contiguous prefix of replicated messages in this Epoch. | [Publication Cursor](../executor/publication/publish.go) |
+| `P + "level/" + dec(level)` | `BE64(nextTileIndex)`, the contiguous prefix of complete replicated Tiles at this level. | [Publication Cursor](../executor/publication/publish.go) |
+| `P + "v1/tiles/" + hex(profile) + "/" + hex(tree) + "/" + dec(epoch) + "/" + dec(level) + "/" + dec(tileIndex) + ".p/" + dec(width)` | `BE64(width)`, the exact width of this partial Tile. The full object path follows `P`, so profile, tree, and Epoch each appear twice. | [Publication Cursor](../executor/publication/publish.go) / [Tile Path](../executor/imt/tiles.go) |
