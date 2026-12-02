@@ -55,7 +55,7 @@ contract GenericCaller {
     /// @param messageID Authenticated message identifier.
     /// @param target Destination account.
     /// @param data Exact destination calldata.
-    /// @param targetGasLimit Gas delivered to the target call.
+    /// @param targetGasLimit Execution gas delivered at CALL entry. State gas follows the transaction reservoir.
     /// @return EVM success status of the target call.
     function execute(bytes32 messageID, address target, bytes calldata data, uint64 targetGasLimit)
         external

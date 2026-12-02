@@ -4,7 +4,8 @@ pragma solidity 0.8.39;
 import {InstanceTransition} from "../contracts/shared/bridge/OutboxInstances.sol";
 import {AssetDisposition} from "../contracts/shared/bridge/AssetDisposition.sol";
 import {AssetMappingRegistry} from "../contracts/shared/bridge/AssetMappingRegistry.sol";
-import {Test} from "forge-std/Test.sol";
+import {SignedTransaction} from "./SignedTransaction.sol";
+import {BridgedERC20} from "../contracts/l2/assets/BridgedERC20.sol";
 import {Vm} from "forge-std/Vm.sol";
 import {Hashes} from "@openzeppelin/contracts/utils/cryptography/Hashes.sol";
 import {BridgeCodec as B} from "../contracts/shared/bridge/BridgeCodec.sol";
@@ -29,8 +30,8 @@ contract SourceFixture is GenericOutbox {
     uint256 public locked;
 
     /// @dev Deploy a source that accepts Generic messages under the test's configured domains.
-    constructor(B.SourceDomain memory source, InstanceTransition memory transition)
-        GenericOutbox(source, 100000, 4096, transition)
+    constructor(B.SourceDomain memory source, InstanceTransition memory transition, uint64 maxGas)
+        GenericOutbox(source, maxGas, 4096, transition)
     {
         _initializeTrees(3);
         _setFee(10, 2, 3);
@@ -97,7 +98,7 @@ contract DeliveryFixture is GenericDelivery {
 }
 
 /// @dev Covers epoch transitions, ordered execution, batched roots and permanent call outcomes.
-contract GenericDeliveryTest is Test {
+contract GenericDeliveryTest is SignedTransaction {
     SourceFixture private source;
     DeliveryFixture private delivery;
     GenericCallerFactory private factory;
@@ -106,7 +107,7 @@ contract GenericDeliveryTest is Test {
     uint256 private fee;
     uint64 private version;
     uint64 private size;
-    uint64 private constant budget = 100000;
+    uint64 private constant budget = 160_000;
     bytes32 private constant outbox = bytes32(uint256(4));
 
     function setUp() external {
@@ -121,7 +122,7 @@ contract GenericDeliveryTest is Test {
             B.Direction.EthereumToMetis
         );
         InstanceTransition memory transition = InstanceTransition(bytes32(uint256(9)), 2, 100);
-        source = new SourceFixture(d, transition);
+        source = new SourceFixture(d, transition, budget);
         domain = B.domain(d);
         d.outboxInstanceId = transition.successorInstance;
         bytes32 next = B.domain(d);
@@ -345,11 +346,63 @@ contract GenericDeliveryTest is Test {
         assertEq(delivery.earned(), 2 * fee);
     }
 
+    function testHistoricCallbackBudget() external {
+        uint64 historicBudget = 100_000;
+        BridgedERC20 token =
+            BridgedERC20(deployCode("BridgedERC20.sol:BridgedERC20", abi.encode(target, "Bridge", "BRG", uint8(18))));
+        bytes memory data = abi.encodeCall(token.approve, (target, 1));
+        (domain, fee, version, size,) = source.quoteGenericFee(address(token), data, historicBudget);
+        bytes32 id = source.sendGeneric{value: fee}(address(token), data, historicBudget, domain, version);
+        bytes memory raw = abi.encode(
+            B.Envelope(
+                domain,
+                0,
+                address(this),
+                B.MessageType.GenericCall,
+                B.SourceFee(version, fee, size, historicBudget),
+                abi.encode(B.GenericCall(address(token), data, historicBudget))
+            )
+        );
+        (bytes32 root,) = source.checkpoint();
+        GenericDelivery.RootIdentity memory r = GenericDelivery.RootIdentity(domain, outbox, 1, 3, 0, 0, 1, 1, root);
+        bytes32[] memory aux = new bytes32[](32);
+        for (uint256 i = 1; i < aux.length; ++i) aux[i] = Hashes.efficientKeccak256(aux[i - 1], aux[i - 1]);
+        bytes memory input = abi.encodeCall(delivery.execute, (r, raw, aux));
+        address caller = factory.callerAddress(domain, address(this));
+        (bool delivered,) = address(delivery).call{gas: historicBudget}(input);
+        assertFalse(delivered);
+        assertEq(uint8(delivery.outcomes(id)), uint8(Outcome.None));
+        assertEq(caller.code.length, 0);
+        assertEq(token.allowance(caller, target), 0);
+        assertEq(delivery.earned(), 0);
+
+        vm.deal(vm.addr(1), 1 ether);
+        vm.fee(0);
+        uint256 beforeDelivery = vm.snapshotState();
+        uint256 fundedGasLimit = 20_000_000;
+        for (uint256 i; i < 2; ++i) {
+            // A funded replay must preserve the terminal failure from the empty-reservoir transaction.
+            executeSigned(1, address(delivery), input, i == 0 ? 8_000_000 : fundedGasLimit);
+            assertEq(uint8(delivery.outcomes(id)), uint8(Outcome.GenericFailedFinal));
+            assertEq(delivery.earned(), fee);
+            assertEq(token.allowance(caller, target), 0);
+        }
+
+        // Submit the identical envelope with state gas available before it has a terminal outcome.
+        assertTrue(vm.revertToStateAndDelete(beforeDelivery));
+        executeSigned(1, address(delivery), input, fundedGasLimit);
+        assertEq(uint8(delivery.outcomes(id)), uint8(Outcome.Succeeded));
+        assertEq(token.allowance(caller, target), 1);
+        assertEq(delivery.earned(), fee);
+    }
+
     function testMaxGenericAndPermanentFailure() external {
         // A standard CALL returns success even if the target ABI returns false.
         vm.etch(target, hex"5f5f5260205ff3");
         bytes memory data = new bytes(4096);
         for (uint256 i; i < data.length; ++i) data[i] = 0xff;
+        vm.expectRevert(GenericOutbox.InvalidSend.selector);
+        source.quoteGenericFee(target, data, budget + 1);
         (domain, fee, version, size,) = source.quoteGenericFee(target, data, budget);
         assertEq(fee, 10 + 2 * uint256(size) + 3 * uint256(budget));
         vm.expectRevert(GenericOutbox.InvalidSend.selector);

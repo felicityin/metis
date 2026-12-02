@@ -190,8 +190,11 @@ contract ProofFeasibilityTest is Test {
         assertEq(uint256(vm.load(authority, 0)), budget - 2);
         assertTrue(harness.exact(authority, "", budget + 1, 3000));
         assertEq(uint256(vm.load(authority, 0)), budget - 1);
+        // This outer budget can cover one cold lookup plus EIP-150, but not two.
+        vm.cool(authority);
+        vm.cool(delegate);
         (bool outer, bytes memory data) =
-            address(harness).call{gas: budget}(abi.encodeCall(harness.exact, (authority, "", budget, 3000)));
+            address(harness).call{gas: budget + 7000}(abi.encodeCall(harness.exact, (authority, "", budget, 1000)));
         assertFalse(outer);
         assertEq(bytes4(data), GasEnvelope.InsufficientCallGas.selector);
         assertEq(uint256(vm.load(authority, 0)), budget - 1);

@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.39;
 
-import {Test} from "forge-std/Test.sol";
+import {SignedTransaction} from "./SignedTransaction.sol";
 import {TransparentUpgradeableProxy} from "@openzeppelin/contracts/proxy/transparent/TransparentUpgradeableProxy.sol";
-import {RLP} from "@openzeppelin/contracts/utils/RLP.sol";
 import {L1Settlement} from "../contracts/l1/L1Settlement.sol";
 import {HistoryRegistry} from "../contracts/l1/HistoryRegistry.sol";
 import {DevelopmentProofFixtures} from "../contracts/dev/l1/DevelopmentProofFixtures.sol";
@@ -17,7 +16,7 @@ import {
 } from "../contracts/l1/SettlementRange.sol";
 
 /// @dev Checks settlement gas limits under Osaka and Amsterdam, including Outbox domain cutover.
-contract SettlementGasEnvelopeTest is Test {
+contract SettlementGasEnvelopeTest is SignedTransaction {
     bytes32 private constant NETWORK = keccak256("network");
     bytes32 private constant INSTANCE = keccak256("instance");
     bytes32 private constant PROFILE = keccak256("profile");
@@ -216,21 +215,7 @@ contract SettlementGasEnvelopeTest is Test {
     }
 
     function _execute(bytes memory data) private returns (uint64) {
-        bytes[] memory fields = new bytes[](9);
-        fields[0] = RLP.encode(uint256(vm.getNonce(vm.addr(PROVER_KEY))));
-        fields[1] = RLP.encode(uint256(1));
-        fields[2] = RLP.encode(CALL_GAS);
-        fields[3] = RLP.encode(address(registry));
-        fields[4] = RLP.encode(uint256(0));
-        fields[5] = RLP.encode(data);
-        fields[6] = RLP.encode(block.chainid);
-        fields[7] = RLP.encode(uint256(0));
-        fields[8] = RLP.encode(uint256(0));
-        (uint8 v, bytes32 r, bytes32 s) = vm.sign(PROVER_KEY, keccak256(RLP.encode(fields)));
-        fields[6] = RLP.encode(block.chainid * 2 + 35 + v - 27);
-        fields[7] = RLP.encode(uint256(r));
-        fields[8] = RLP.encode(uint256(s));
-        vm.executeTransaction(RLP.encode(fields));
+        executeSigned(PROVER_KEY, address(registry), data, CALL_GAS);
         return vm.lastFrameGas().gasTotalUsed;
     }
 }

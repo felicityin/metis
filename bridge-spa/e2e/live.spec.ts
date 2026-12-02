@@ -180,7 +180,7 @@ test("browser transfers all fresh assets and generic calls through the persisten
     } else {
       await page.getByLabel("Target contract").fill(targetToken);
       await page.getByLabel("Calldata").fill(genericData);
-      await page.getByLabel("Target gas limit").fill("100000");
+      await page.getByLabel("Target execution gas").fill("100000");
     }
     const review = page.getByRole("button", { name: "Review transaction", exact: true });
     await review.click();
@@ -268,8 +268,7 @@ test("browser transfers all fresh assets and generic calls through the persisten
         beforeL2[i] + a.deposit,
       );
   });
-  // A fresh allowance slot exceeds the devnet Generic target gas cap. Authorize its
-  // source-scoped caller first, then exercise a bounded transferFrom on the target.
+  // Verify that a source-scoped Caller can spend an explicit allowance with a smaller frozen budget.
   for (const inbound of [true, false]) {
     const src = inbound ? l1 : l2,
       dst = inbound ? l2 : l1,

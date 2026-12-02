@@ -180,7 +180,7 @@ export function Generic({
         </>
       )}
       <label>
-        {t("Target gas limit", "目标 gas 上限")}
+        {t("Target execution gas", "目标执行 gas")}
         <input inputMode="numeric" value={gas} onChange={(e) => setGas(e.target.value)} />
       </label>
       {error && (

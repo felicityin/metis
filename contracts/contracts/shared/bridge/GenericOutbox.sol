@@ -80,7 +80,7 @@ abstract contract GenericOutbox is OutboxInstances, ReentrancyGuardTransient, As
 
     /// @notice Configure the local source domain and Generic message limits.
     /// @param descriptor Primary source descriptor.
-    /// @param maxTargetGas_ Maximum gas in a Generic target call.
+    /// @param maxTargetGas_ Maximum execution gas a new Generic envelope may request at target CALL entry.
     /// @param maxDataBytes_ Maximum length of Generic target calldata.
     /// @param transition Optional successor Outbox schedule.
     constructor(

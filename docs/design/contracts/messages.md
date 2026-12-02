@@ -47,7 +47,7 @@ struct Envelope {
 | Payload | Required fields and their behaviors |
 | --- | --- |
 | AssetTransfer | AssetID, MappingVersion, applicable direction, amount (minimum unit), recipient, refundRecipient. The original Lock/Burn type that can be refunded is uniquely derived from the direction and freezing configuration; no additional business calls are required. |
-| GenericCall | target, complete calldata, frozen targetGasLimit; fixed zero value, no arbitrary native value field provided |
+| GenericCall | Target, complete calldata, frozen execution gas at CALL entry (targetGasLimit), and fixed zero call value. State gas follows the destination fork. |
 
 `CanonicalEnvelope = abi.encode(Envelope)` ;The inner Payload also uses the standard ABI encoding based on its type. Unknown types, invalid domains/addresses/currencies, non-canonical dynamic offsets/trailing bytes, resource overruns, and non-canonical re-encoding of the inner layer are rejected. Source fees, FeeVersion, and required pricing fields use fixed-width ABI fields; the full encoding length for E→M remains unchanged regardless of the fee value (§15). Pricing fields where M→E is not applicable are uniquely standardized by the Codec, and ambiguous encoding is prohibited. The complete Envelope and recomputable pricing basis are recovered from event and historical state; a mandatory historical rate Mapping is not required. The Schema, actual enum, bit width, strict parsing rules, and domain constants in Appendix E are frozen.
 

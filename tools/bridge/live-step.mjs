@@ -1,3 +1,4 @@
+import { parseWalletMessage } from "@metisl2/sdk/wallet";
 import { prepareFeeClaim } from "@metisl2/sdk/claim";
 // Local ceremony for the signed Fulu bridge run. Both wallet CLIs produce ordinary calldata.
 import { acceptedSlots, implementationSlot as implSlot } from "../da/accepted-layout.mjs";
@@ -131,7 +132,28 @@ const originID = await read(l2, "L1Origin", a.L1Origin, "identity", [origin]);
 const maxData = (name, fn, args) =>
   calldata(name, fn, args).padEnd(2 + 2 * m.GenericBridge.MaxDataBytes, "f");
 const gas = String(m.GenericBridge.MaxTargetGas);
+const historicalTargetGas = "100000";
 const vaultRecipient = privateKeyToAccount(toHex(10, { size: 32 })).address;
+async function assertCallerApprovals(client, name, token, caller) {
+  assert.equal(await read(client, name, token, "allowance", [caller, m.LiquidRecipient]), 2n);
+  const approvals = await client.getContractEvents({
+    address: token,
+    abi: abi(name),
+    eventName: "Approval",
+    args: { owner: caller, spender: m.LiquidRecipient },
+    fromBlock: 0n,
+    strict: true,
+  });
+  assert.deepEqual(
+    approvals.map((log) => log.args.value),
+    [1n, 2n],
+  );
+  assert.equal(
+    await client.getCode({ address: caller, blockNumber: approvals[0].blockNumber - 1n }),
+    undefined,
+  );
+  assert.ok(await client.getCode({ address: caller, blockNumber: approvals[0].blockNumber }));
+}
 if (action.startsWith("asset-")) {
   const asset = process.env.METIS_BRIDGE_ASSET;
   if (action === "asset-prepare-l1" && (asset === "eth" || asset === "metis")) {
@@ -208,11 +230,20 @@ if (action.startsWith("asset-")) {
     ]),
   );
   if (action === "activate") {
-    const targetData = maxData("GenericCallerFactory", "callerAddress", [
-      domain,
-      m.LiquidRecipient,
-    ]);
-    const send = cli("prepare-send", "m2e", cfg.l1Factory, targetData, gas);
+    assert.equal(m.GenericBridge.MaxTargetGas, 160_000);
+    for (const [client, name, address] of [
+      [l1, "L1BridgeHub", cfg.l1Hub],
+      [l2, "L2Outbox", a.L2Outbox],
+    ]) {
+      assert.equal(await read(client, name, address, "maxTargetGas"), BigInt(gas));
+      await read(client, name, address, "quoteGenericFee", [m.LiquidRecipient, "0x", BigInt(gas)]);
+      await assert.rejects(
+        read(client, name, address, "quoteGenericFee", [m.LiquidRecipient, "0x", BigInt(gas) + 1n]),
+        /InvalidSend/,
+      );
+    }
+    const targetData = maxData("DevelopmentERC20", "approve", [m.LiquidRecipient, 1n]);
+    const send = cli("prepare-send", "m2e", cfg.l1Token, targetData, gas);
     await sign(3, send.to, send.data, BigInt(send.value));
     for (const address of [m.Operator, m.ExecutorOwner])
       await sign(3, address, "0x", 80000000000000000n);
@@ -237,6 +268,14 @@ if (action.startsWith("asset-")) {
     await read(l1, "L1BridgeDispatcher", cfg.l1Dispatcher, "outcomes", [msg.args.messageID]),
     1,
   );
+  const caller = await read(l1, "GenericCallerFactory", cfg.l1Factory, "callerAddress", [
+    msg.args.sourceDomain,
+    parseWalletMessage(msg.args.envelope).sourceSender,
+  ]);
+  assert.equal(
+    await read(l1, "DevelopmentERC20", cfg.l1Token, "allowance", [caller, m.LiquidRecipient]),
+    1n,
+  );
   const [record] = await read(l1, "L1Settlement", cfg.settlement, "readAcceptedRecord", [
     BigInt(height),
   ]);
@@ -259,12 +298,24 @@ if (action.startsWith("asset-")) {
   assert.equal(await l2.getCode({ address: m.Operator }), undefined);
   const waiting = cli("prepare-send", "e2m", m.Operator, "0x", gas);
   await txL1(waiting);
-  const send = cli("prepare-send", "e2m", a.L1Origin, maxData("L1Origin", "latest", []), gas);
+  const send = cli(
+    "prepare-send",
+    "e2m",
+    a.L2ETH,
+    maxData("L2BridgeETH", "approve", [m.LiquidRecipient, 1n]),
+    gas,
+  );
   await txL1(send);
   // A real Generic target revert consumes the adjacent message permanently.
   const failed = cli("prepare-send", "e2m", a.L1Origin, "0xffffffff", gas);
   await txL1(failed);
-  const nextEpoch = cli("prepare-send", "e2m", a.L1Origin, calldata("L1Origin", "latest", []), gas);
+  const nextEpoch = cli(
+    "prepare-send",
+    "e2m",
+    a.L2ETH,
+    calldata("L2BridgeETH", "approve", [m.LiquidRecipient, 2n]),
+    historicalTargetGas,
+  );
   const receipt = await txL1(nextEpoch);
   assert.equal(
     await read(l1, "L1BridgeEscrow", cfg.l1Escrow, "totalLockedFeeWei"),
@@ -304,16 +355,33 @@ if (action.startsWith("asset-")) {
     calldata("L2BridgeFeeVault", "withdraw", [vaultRecipient, BigInt(m.GenericBridge.FixedFeeWei)]),
   );
 } else if (action === "extend-outbox") {
-  const data = calldata("GenericCallerFactory", "callerAddress", [
-    cfg.outboxInstances.m2e[0].domain,
-    m.LiquidRecipient,
-  ]);
-  const tx = cli("prepare-send", "m2e", cfg.l1Factory, data, gas);
+  const data = calldata("DevelopmentERC20", "approve", [m.LiquidRecipient, 2n]);
+  const tx = cli("prepare-send", "m2e", cfg.l1Token, data, historicalTargetGas);
   await sign(3, tx.to, tx.data, BigInt(tx.value));
 } else if (action === "static-history-audit") {
   execFileSync("bash", ["tools/bridge/static-delivery.sh", work, l2RPC, "static-history"], {
     stdio: ["ignore", "ignore", "inherit"],
   });
+  const messages = await l2.getContractEvents({
+    address: a.L2Outbox,
+    abi: abi("L2Outbox"),
+    eventName: "MessageAppended",
+    fromBlock: 0n,
+    strict: true,
+  });
+  const [first, update] = messages.map((msg) => parseWalletMessage(msg.args.envelope));
+  assert.equal(first.generic.targetGasLimit, BigInt(gas));
+  assert.equal(update.generic.targetGasLimit, BigInt(historicalTargetGas));
+  assert.equal(first.sourceSender, update.sourceSender);
+  const caller = await read(l1, "GenericCallerFactory", cfg.l1Factory, "callerAddress", [
+    first.sourceDomain,
+    first.sourceSender,
+  ]);
+  await assertCallerApprovals(l1, "DevelopmentERC20", cfg.l1Token, caller);
+  assert.equal(
+    await l2.getBalance({ address: a.L2BridgeFeeVault }),
+    BigInt(m.GenericBridge.FixedFeeWei),
+  );
 } else if (action === "audit") {
   const { fee, block, waiting, batch, multi } = load(file("l1-send.json"));
   assert.equal(await read(l2, "L2BridgeETH", a.L2ETH, "balanceOf", [m.ExecutorOwner]), BigInt(fee));
@@ -358,6 +426,18 @@ if (action.startsWith("asset-")) {
     await read(l2, "L2BridgeDispatcher", a.L2BridgeDispatcher, "outcomes", [delivered.messageID]),
     1,
   );
+  const first = parseWalletMessage(delivered.envelope);
+  assert.equal(first.generic.targetGasLimit, BigInt(gas));
+  if (multi)
+    assert.equal(
+      parseWalletMessage(logs[3].args.envelope).generic.targetGasLimit,
+      BigInt(historicalTargetGas),
+    );
+  const caller = await read(l2, "GenericCallerFactory", a.L2CallerFactory, "callerAddress", [
+    delivered.sourceDomain,
+    first.sourceSender,
+  ]);
+  await assertCallerApprovals(l2, "L2BridgeETH", a.L2ETH, caller);
   const cached = cli("prepare-execution", "e2m", String(delivered.sourceNonce), "cached", block);
   await l2.call({ account: m.Operator, to: cached.to, data: cached.data });
   save("cache-vector.json", {

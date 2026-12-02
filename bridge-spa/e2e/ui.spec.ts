@@ -1,9 +1,11 @@
 import { expect, test } from "@playwright/test";
 import { readFileSync } from "node:fs";
 import {
+  decodeAbiParameters,
   encodeAbiParameters,
   encodeEventTopics,
   parseAbiParameters,
+  slice,
   toFunctionSelector,
   toHex,
 } from "viem";
@@ -228,15 +230,29 @@ test("re-quotes Generic on changed tariff, verifies wallet genesis, then saves t
         result = "0x0";
         break;
       case "eth_call":
-        if (params[0].data.startsWith(toFunctionSelector("quoteGenericFee(address,bytes,uint64)")))
+        if (params[0].data === toFunctionSelector("maxTargetGas()")) {
+          expect(chain).toBe(config.l1.chainId);
+          expect(params[0].to).toBe(config.l1.outbox);
+          result = toHex(160000, { size: 32 });
+        } else if (
+          params[0].data.startsWith(toFunctionSelector("quoteGenericFee(address,bytes,uint64)"))
+        ) {
+          expect(chain).toBe(config.l1.chainId);
+          expect(params[0].to).toBe(config.l1.outbox);
+          const [target, data, gas] = decodeAbiParameters(
+            parseAbiParameters("address,bytes,uint64"),
+            slice(params[0].data, 4),
+          );
+          expect(target.toLowerCase()).toBe(addr(171));
+          expect(data).toBe("0xaabbcc");
           result = encodeAbiParameters(parseAbiParameters("bytes32,uint256,uint64,uint64,uint64"), [
             instance.domain,
-            42n,
+            gas + 1n,
             BigInt(feeVersion),
             544n,
-            90000n,
+            gas,
           ]);
-        else if (params[0].data.startsWith(toFunctionSelector("callerAddress(bytes32,address)")))
+        } else if (params[0].data.startsWith(toFunctionSelector("callerAddress(bytes32,address)")))
           result = h(10);
         else if (params[0].data.startsWith(toFunctionSelector("outcomes(bytes32)"))) result = h(2);
         else result = "0x";
@@ -339,9 +355,20 @@ test("re-quotes Generic on changed tariff, verifies wallet genesis, then saves t
   await page.getByRole("button", { name: "Messages", exact: true }).click();
   await page.locator("header").getByRole("button", { name: "Connect wallet" }).click();
   await page.getByRole("button", { name: "Signing wallet" }).click();
-  await page.getByLabel("Target contract").fill(addr(19));
+  const review = page.getByRole("button", { name: "Review transaction" });
+  await page.getByLabel("Target contract").fill("0x00000000000000000000000000000000000000Ab");
   await page.getByLabel("Calldata", { exact: true }).fill("0xaabbcc");
-  await page.getByLabel("Target gas limit").fill("90000");
+  await page.getByLabel("Target execution gas").fill("160000");
+  await expect(page.getByRole("alert")).toContainText("address or its checksum");
+  await expect(review).toBeDisabled();
+  await page.getByLabel("Target contract").fill(addr(171));
+  await expect(page.getByText("Quoted service fee · 0.000000000000160001 ETH")).toBeVisible();
+  await expect(page.getByText("Source Outbox maximum · 160000 gas")).toBeVisible();
+  await page.getByLabel("Target execution gas").fill("160001");
+  await expect(page.getByRole("alert")).toContainText("exceeds the source Outbox maximum");
+  await expect(review).toBeDisabled();
+  await page.getByLabel("Target execution gas").fill("90000");
+  await expect(page.getByText("Quoted service fee · 0.000000000000090001 ETH")).toBeVisible();
   await page.getByRole("button", { name: "Review transaction" }).click();
   const confirm = page.getByRole("button", { name: "Confirm in wallet" });
   await expect(confirm).toBeVisible();
@@ -362,7 +389,8 @@ test("re-quotes Generic on changed tariff, verifies wallet genesis, then saves t
   expect(await page.evaluate(() => sessionStorage.getItem("switched"))).toBe("0x1");
   const sent = await page.evaluate(() => JSON.parse(sessionStorage.getItem("sent")!));
   expect(sent.to.toLowerCase()).toBe(addr(1));
-  expect(sent.value).toBe("0x2a");
+  expect(sent.value).toBe(toHex(90001));
+  expect(sent.data.slice(10 + 2 * 64, 10 + 3 * 64)).toBe(toHex(90000, { size: 32 }).slice(2));
   expect(sent.data.slice(10 + 4 * 64, 10 + 5 * 64)).toBe(toHex(2, { size: 32 }).slice(2));
   receiptReady = true;
   await page.reload();
@@ -494,7 +522,8 @@ test("refund confirmation simulates the reviewed opening after a newer Accepted 
         result = null;
         break;
       case "eth_getTransactionReceipt":
-        result = params[0] === source ? receipt : { ...receipt, transactionHash: params[0], logs: [] };
+        result =
+          params[0] === source ? receipt : { ...receipt, transactionHash: params[0], logs: [] };
         break;
       case "eth_blockNumber":
         result = "0x2a";

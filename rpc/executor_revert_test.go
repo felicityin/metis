@@ -237,7 +237,7 @@ func TestArchivedBatchGasRollback(t *testing.T) {
 	messageIDs := make(map[common.Hash]bool)
 	for _, part := range batch.Ranges {
 		for _, wire := range part.Envelopes {
-			env, id, err := bridge.DecodeAppended(config.Source, wire)
+			env, call, id, err := bridge.DecodeGeneric(config.Source, wire)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -245,6 +245,9 @@ func TestArchivedBatchGasRollback(t *testing.T) {
 			actual := good.State.GetState(config.Dispatcher, slot).Big().Uint64()
 			if actual != uint64(scheduler.Succeeded) && actual != uint64(scheduler.GenericFailedFinal) || before.GetState(config.Dispatcher, slot) != (common.Hash{}) || bad.State.GetState(config.Dispatcher, slot) != (common.Hash{}) {
 				t.Fatal("message did not roll back", id.MessageID, actual)
+			}
+			if bad.State.GetStorageRoot(call.Target) != before.GetStorageRoot(call.Target) {
+				t.Fatal("callback storage changed in reverted batch", call.Target)
 			}
 			messageIDs[id.MessageID] = true
 			earned.Add(earned, env.SourceFee.AmountWei)
