@@ -106,7 +106,7 @@ func followCommand(db, source *string) *cobra.Command {
 	return cmd
 }
 
-func follow(parent context.Context, dir, source, node, route, addr string, duration time.Duration, output io.Writer) error {
+func follow(parent context.Context, dir, source, node, route, addr string, duration time.Duration, output io.Writer) (result error) {
 	ctx, cancel := context.WithCancelCause(parent)
 	defer cancel(nil)
 	if dir == "" || node == "" {
@@ -135,26 +135,48 @@ func follow(parent context.Context, dir, source, node, route, addr string, durat
 	routeHead := func(ctx context.Context) (common.Hash, protocol.Head, error) {
 		return settlementRoute(ctx, route, source, img.ConsensusProfile().Instance, a, src.installed(ctx))
 	}
-	done := make(chan struct{})
-	go func() { defer close(done); cancel(serve(ctx, a, addr, output)) }()
-	defer func() { cancel(nil); <-done }()
-	if err = src.awaitUpstream(ctx, a, func(check context.Context) error { return src.verifyGenesis(check, img) }); err != nil {
+	done := make(chan error, 1)
+	go func() {
+		err := serve(ctx, a, addr, output)
+		cancel(err)
+		done <- err
+	}()
+	defer func() {
+		cancel(nil)
+		serveErr := <-done
+		if parent.Err() == context.Canceled {
+			if errors.Is(result, context.Canceled) {
+				result = nil
+			}
+			if errors.Is(serveErr, context.Canceled) {
+				serveErr = nil
+			}
+		}
+		if serveErr != nil && !errors.Is(result, serveErr) {
+			result = errors.Join(result, serveErr)
+		}
+	}()
+	return src.followCollections(ctx, a, img, duration, routeHead)
+}
+
+func (s commitSource) followCollections(ctx context.Context, a *da.Archive, img *genesis.Image, duration time.Duration, routeHead func(context.Context) (common.Hash, protocol.Head, error)) error {
+	if err := s.awaitUpstream(ctx, a, func(check context.Context) error { return s.verifyGenesis(check, img) }); err != nil {
 		return err
 	}
 	for ctx.Err() == nil {
 		var profile common.Hash
 		var accepted, head protocol.Head
-		if err := src.awaitUpstream(ctx, a, func(check context.Context) error {
+		if err := s.awaitUpstream(ctx, a, func(check context.Context) error {
 			var err error
 			profile, accepted, err = routeHead(check)
 			if err == nil {
-				head, err = a.CoveredHead(accepted, profile, src.domain, src.installed(check))
+				head, err = a.CoveredHead(accepted, profile, s.domain, s.installed(check))
 			}
 			return err
 		}); err != nil {
 			return err
 		}
-		if err := collectWhileCurrent(ctx, a, src, duration, head, profile, accepted, routeHead); err != nil {
+		if err := collectWhileCurrent(ctx, a, s, duration, head, profile, accepted, routeHead); err != nil {
 			return err
 		}
 	}

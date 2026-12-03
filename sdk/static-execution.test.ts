@@ -8,6 +8,7 @@ import {
   custom,
   decodeAbiParameters,
   stringToHex,
+  sliceHex,
   encodeAbiParameters,
   getFunctionSelector,
   hexToBytes,
@@ -72,6 +73,7 @@ test("static wallet discovery and execution", async (t) => {
     settlementProfile: zeroHash,
   };
   let cold = false;
+  const finalized = new Set<Hash>();
   const settlementReplies = new Map<bigint, Hash>();
   let settlementReads = 0;
   const client = createPublicClient({
@@ -98,7 +100,9 @@ test("static wallet discovery and execution", async (t) => {
             )
           )
             return "0x";
-          return toHex(0, { size: 32 }); // route addresses and finalized flag
+          if (params[0].data.startsWith(getFunctionSelector("isAcceptedFinalized(bytes32)")))
+            return toHex(finalized.has(sliceHex(params[0].data, 4)) ? 1 : 0, { size: 32 });
+          return toHex(0, { size: 32 }); // route addresses
         }
         return "0x";
       },
@@ -135,6 +139,19 @@ test("static wallet discovery and execution", async (t) => {
     });
     assert.equal(selected.rootRef, v.first);
     assert.equal(selected.transactions.length, 1);
+    const protectedPlan = await discoverStaticExecution(origin, client, config, {
+      ...wanted,
+      expectedMessageID,
+      requireGenericSuccess: true,
+    });
+    const protectedTx = protectedPlan.transactions[0];
+    assert.equal(
+      protectedTx.data.slice(0, 10),
+      getFunctionSelector(
+        "executeGenericOrRevert((bytes32,bytes32,uint32,uint64,uint64,uint64,uint64,uint64,bytes32),(uint64,bytes32,bytes[],(bytes[],bytes[])),bytes,bytes32[])",
+      ),
+    );
+    assert.equal(protectedTx.data.slice(10), selected.transactions[0].data.slice(10));
     objects.set(
       "v1/rootrefs/" + v.next + ".bin",
       hexToBytes(v.objects["v1/rootrefs/" + v.next + ".bin"]),
@@ -255,6 +272,22 @@ test("static wallet discovery and execution", async (t) => {
       ]);
       assert.equal(sharedRoot.transactions.length, 2);
       assert.deepEqual(sharedRoot.transactions[0], firstUse[0]);
+
+      // Both IDs have finality. Only the older evidence can be read at its claimed settlement height.
+      finalized.add(first.acceptedID);
+      finalized.add(second.acceptedID);
+      settlementReplies.set(3n, second.recordReply(zeroHash));
+      const protectedRequest = {
+        ...wanted,
+        expectedMessageID: bridgeMessageID(v.objects[dir + "/messages/0"]),
+        requireGenericSuccess: true,
+      };
+      objects.set(dir + "/latest.json", json({ rootRef: second.ref, rootIdentity: v.nextRoot }));
+      catalog("v1/root-evidence/" + v.nextRoot, first.ref);
+      const fallback = await discoverStaticExecution(origin, client, config, protectedRequest);
+      assert.equal(fallback.rootRef, first.ref);
+      assert.equal(fallback.transactions.length, 1);
+      assert.equal(fallback.transactions[0].data.slice(10), firstUse[1].data.slice(10));
     },
   );
 });

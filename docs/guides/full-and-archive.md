@@ -43,6 +43,26 @@ See [Node logs, metrics and traces](node-observability.md) for the metric dictio
 
 The local `GET /status` endpoint returns the role, PeerID, installed `Head`, and sync status. `L1Source` reports the published and applied source roots, Beacon slot, execution block number, and timestamp. `GET /metrics` reports H/S/E, source time, sync status, background stream and byte budgets, and cumulative rejections. `Head.H` and `Head.E` are the last successfully installed native and execution heights. `checking_source` indicates that source checks are in progress. `syncing` means local replay has advanced, and `waiting_header` means a responding source supplied no height that can be installed next. For `waiting_source`, check seed nodes, advertised addresses, and reachability. For `blocked_history`, check `Source` and `Reason` and inspect the signed record and Witness at the next height on that source. `safety_halt` indicates that consensus recorded an authenticated conflict. `Source` identifies the history source tried during synchronization. The last Common Head is still available after restart, with an empty source. Pruning requires exactly two independent archives. Once both replays succeed, the command returns the range and the Common Head at its end.
 
+## Run a Node in Docker
+
+Set `METIS_IMAGE_TAG` to the published tag and `SOURCE` to the absolute path of the approved network directory. This example publishes QUIC on UDP port 24900. Set `ANNOUNCE` to the reachable QUIC multiaddr and `SEED` to a public peer on the same network.
+
+```sh
+image="ghcr.io/metisl2/metis/metis-node:$METIS_IMAGE_TAG"
+docker pull "$image"
+docker volume create metis-node-data
+docker run --rm --mount type=volume,src=metis-node-data,dst=/data \
+  --mount "type=bind,src=$SOURCE,dst=/network,readonly" "$image" \
+  init --role archive --dir /data/node --network /network \
+  --listen /ip4/0.0.0.0/udp/24900/quic-v1 --announce "$ANNOUNCE" --seed "$SEED"
+docker run -d --name metis-node --mount type=volume,src=metis-node-data,dst=/data \
+  --mount "type=bind,src=$SOURCE,dst=/network,readonly" \
+  --publish 24900:24900/udp "$image" run --dir /data/node
+docker exec metis-node metis-node status --dir /data/node
+```
+
+Use [Docker Images](../development.md#docker-images) to build a local image and substitute its tag above.
+
 ## Start a Full Node from a Finalized Snapshot
 
 Stop the exporting Archive node. Transfer the snapshot after the new Full node completes `init` and before its first `run`. On both sides, use the locally approved Settlement route, the independently verified HistoryRegistry registration ID, and the selected AcceptedID.

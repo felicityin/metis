@@ -215,6 +215,11 @@ async function run() {
     });
     assert.equal(steps.failed, false);
     assert.equal(steps.gas, Number(raw.gasUsed));
+    assert.equal(steps.regularGasUsed, Number(frame.regularGasUsed));
+    assert.equal(steps.stateGasUsed, Number(frame.stateGasUsed));
+    assert.equal(steps.gasRefund, Number(frame.gasRefund));
+    assert.ok(steps.stateGasUsed > 0);
+    assert.ok(steps.structLogs.some((step) => step.op === "SSTORE" && step.stateGasCost > 0));
     assert.ok(steps.structLogs.some((step) => step.op === "LOG3"));
     const units = 128n + BigInt((row.input.length - 2) / 2);
     const fee = units * 5n; // Installed Fulu source prefix fixes the live DA price at 5 wei.

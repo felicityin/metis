@@ -7,6 +7,7 @@ import {
   encodeAbiParameters,
   encodeEventTopics,
   fromRlp,
+  toFunctionSelector,
   parseAbiItem,
   parseAbiParameters,
   toHex,
@@ -19,6 +20,8 @@ import {
   waitingForDelivery,
   parseWalletMessage,
 } from "@metisl2/sdk/wallet";
+
+import { description } from "../src/shared.ts";
 
 const asset = parseWalletMessage(
   JSON.parse(
@@ -131,4 +134,38 @@ test("Metis fee request includes all twelve dynamic transaction fields and separ
   assert.equal(quote.gas, 0x5300n);
   assert.equal(quote.execution, 0xa600n);
   assert.equal(quote.da, 256n);
+});
+
+test("wallet distinguishes target failure and skipped delivery", async () => {
+  let data: Hex = toFunctionSelector("GenericTargetFailed()");
+  let estimateSucceeds = false;
+  const client = createPublicClient({
+    transport: custom(
+      {
+        async request({ method }) {
+          if (method === "eth_getBlockByNumber") return { baseFeePerGas: "0x1" };
+          if (method === "eth_maxPriorityFeePerGas") return "0x1";
+          if (method === "eth_estimateGas" && estimateSucceeds) return "0x45678";
+          throw Object.assign(Error("execution reverted"), { code: 3, data });
+        },
+      },
+      { retryCount: 0 },
+    ),
+  });
+  const english = (text: string) => text;
+  const estimate = () =>
+    estimateWalletTransaction(client, 1, false, zeroAddress, {
+      to: net.dispatcher,
+      data: "0x1234",
+      value: 0n,
+    });
+  await assert.rejects(estimate, (err) =>
+    description(err, english).includes("target call would fail"),
+  );
+  // Delivery can become unavailable between estimation and the exact transaction simulation.
+  estimateSucceeds = true;
+  data = toFunctionSelector("GenericNotDelivered()");
+  await assert.rejects(estimate, (err) =>
+    description(err, english).includes("waiting or already terminal"),
+  );
 });

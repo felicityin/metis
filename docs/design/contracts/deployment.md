@@ -40,6 +40,8 @@ The Foundry generates real build artifacts and Genesis installation descriptions
 
 The node starts with a read-only verification of the actual Genesis, Profile, system account codes/Storage/permissions, and the native initial state; any mismatch results in a fail closed state before signing/service. The bridge is Disabled, but it does not prevent the legitimate management of the core DA and the two Registries. SC16, T02/T04/T24, V15/V26/V60/V68–V72; legacy: additionally SC17, V62–V67, G-H.
 
+The release tool refuses online replacement of the L1 Bridge Hub. The L2 Dispatcher pins the Hub implementation at Genesis, including before send activation and during a pause. An independent ProxyAdmin owner retains on-chain authority under external governance. Replacing a bound Hub requires a separately approved protocol change that preserves the historical proof route.
+
 ### 19.3 L2 Hard Fork Code Upgrade (without Proxy)
 
 The only code change path for L2 fixed system Predeploy is a hard fork of an approved Protocol/Execution Profile. Common business Owners, EVM CALLs, or ProxyAdmin do not have any rights to modify code/Storage. The upgrade description must include at least:

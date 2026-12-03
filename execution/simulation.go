@@ -57,8 +57,8 @@ func (n Chain) simulate(ctx context.Context, h *types.Header, db *state.StateDB,
 	if lookupErr := missingBlockHash(); lookupErr != nil {
 		return nil, lookupErr
 	}
-	if err == nil && hooks != nil && hooks.OnTxEnd != nil {
-		hooks.OnTxEnd(&types.Receipt{GasUsed: res.UsedGas}, nil)
+	if err == nil && hooks.HasTxEndHook() {
+		hooks.EmitTxEnd(&types.Receipt{GasUsed: res.UsedGas}, res.GasUsage, nil)
 	}
 	return res, err
 }
@@ -78,7 +78,7 @@ func (n Chain) CreateAccessList(ctx context.Context, h *types.Header, db *state.
 		msg.AccessList = previous.AccessList()
 		current := logger.NewAccessListTracer(msg.AccessList, excluded)
 		hooks := current.Hooks()
-		hooks.OnOpcode = func(pc uint64, op byte, gas, cost uint64, scope tracing.OpContext, data []byte, depth int, err error) {
+		hooks.OnOpcodeV2 = func(pc uint64, op byte, gas tracing.Gas, cost tracing.OpCost, scope tracing.OpContext, data []byte, depth int, err error) {
 			if ctx.Err() == nil {
 				current.OnOpcode(pc, op, gas, cost, scope, data, depth, err)
 			}

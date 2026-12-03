@@ -189,11 +189,19 @@ abstract contract GenericDelivery is OutboxInstances, IGenericDispatcher, Reentr
         internal
         returns (bool earned, uint256 fee)
     {
-        B.Envelope memory e = B.decodeEnvelope(raw, r.sourceDomain);
+        return _deliverVerified(_verifyMessage(r, raw, aux), raw.length);
+    }
+
+    /// @dev Bind the canonical envelope to its occupied position under the authenticated root.
+    function _verifyMessage(RootIdentity calldata r, bytes calldata raw, bytes32[] calldata aux)
+        internal
+        pure
+        returns (B.Envelope memory e)
+    {
+        e = B.decodeEnvelope(raw, r.sourceDomain);
         bytes32[] memory leaves = new bytes32[](1);
         leaves[0] = B.leaf(raw);
         EpochIMT.verifyRange(r.root, r.epochCount, e.sourceNonce - r.epochStartNonce, leaves, aux);
-        return _deliverVerified(e, raw.length);
     }
 
     /// @dev Verify consecutive source positions and attempt delivery in order.
@@ -273,7 +281,7 @@ abstract contract GenericDelivery is OutboxInstances, IGenericDispatcher, Reentr
     function _authenticateBatchRoot(RootInput calldata input) internal virtual;
 
     /// @dev Enforce receive preparation and apply the authenticated envelope under its action-specific rules.
-    function _deliverVerified(B.Envelope memory e, uint256 size) private returns (bool, uint256) {
+    function _deliverVerified(B.Envelope memory e, uint256 size) internal returns (bool, uint256) {
         bytes32 id = B.messageID(e);
         if (e.messageType == B.MessageType.AssetTransfer) {
             B.AssetTransfer memory a = B.assetAction(e, sourceDirection);

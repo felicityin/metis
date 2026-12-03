@@ -4,8 +4,9 @@ LINT := .local/bin/golangci-lint
 .PHONY: build build-go build-rust contracts-build
 .PHONY: lint lint-go lint-rust lint-js lint-contracts
 .PHONY: test test-go test-rust test-js test-contracts test-bridge-browser
-.PHONY: check check-blob check-blob-go check-blob-rust check-blob-solidity check-replay
+.PHONY: check check-docker check-blob check-blob-go check-blob-rust check-blob-solidity check-replay
 .PHONY: metis-node-build devnet-fixture-build core-devnet-up core-devnet-down integration-check
+.PHONY: recovery-check check-operator-rotation check-network-isolation test-go-recovery-race
 
 bootstrap: bootstrap-rust bootstrap-js bootstrap-go bootstrap-contracts
 
@@ -73,6 +74,13 @@ test-contracts: contracts-build
 
 check: build lint test check-blob check-replay
 
+check-docker:
+	bash tools/docker/release-tags-test.sh
+	set -e; for image in metis-node metis-da metis-executor; do \
+		docker build --load --target "$$image" --tag "$$image:docker-check" .; \
+		bash tools/docker/check.sh "$$image" "$$image:docker-check"; \
+	done
+
 check-blob: check-blob-go check-blob-solidity check-blob-rust
 
 check-blob-go: contracts-build
@@ -115,6 +123,20 @@ integration-check: devnet-fixture-build
 	node integration/devnet/background-check.mjs
 	node integration/devnet/funds-check.mjs
 	node integration/devnet/wallet-check.mjs
+	node integration/devnet/node-recovery.mjs
+
+recovery-check: check-operator-rotation check-network-isolation test-go-recovery-race
+
+check-operator-rotation: metis-node-build
+	node integration/devnet/rotation-check.mjs
+
+check-network-isolation: metis-node-build
+	node integration/devnet/network-isolation.mjs
+
+test-go-recovery-race: contracts-build
+	go test -race -count=1 -v ./signer -run '^TestInterruptedBid$$'
+	go test -race -count=1 -v ./node -run '^Test(InterruptedCommit|InterruptedConsensusOnlyInstall|InterruptedRecovery|PreparedDeliveryRestart|RecoveryConflictsWithDurableJudgment|SourceInstallRecovery|CommonHeadRPCVisibility|ConcurrentCommonHeadRPC)$$'
+	go test -race -count=1 -v ./internal/devnet -run '^Test(CrossNetworkHistory|PublicHistorySources)$$'
 
 .PHONY: bridge-devnet-up bridge-devnet-down bridge-devnet-status bridge-devnet-fund
 bridge-devnet-up: metis-node-build

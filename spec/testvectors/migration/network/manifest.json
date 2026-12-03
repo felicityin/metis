@@ -62,8 +62,8 @@
     "SourceChainID": 761001,
     "SourceFinalTimestamp": 1795873882,
     "ToolCommit": "8c4faa6cc955b39f56189df893afdda2f93443da",
-    "TargetExecutionGenesisRoot": "0xca1eb780bc936c6f0c4cd766f61fc3261144587149d02c9541b94827b93bd118",
-    "StateDeltaReceipt": "0x6b910aab0dc7275ded456842cc835df04ea916c05f7dd092932a65d2026ad5f4",
+    "TargetExecutionGenesisRoot": "0x82a7c8d1994be296fb4bc03a35f335d0b9e7fa24db59f6345d5a30580e673e00",
+    "StateDeltaReceipt": "0xd0a2f3a405b77fdfa6bc32d0e1c6f026602465ca1c375c7ff32b91ae54a7adf2",
     "ApprovedMappings": "0x0000000000000000000000000000000000000000000000000000000000000000",
     "WrappedMetisCodeHash": "0xcea5a3b6288194aea4394940c1c8078185ab163d286655da2f9b391eeb37a5b3"
   },

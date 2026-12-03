@@ -34,7 +34,8 @@ contract SourceFixture is GenericOutbox {
         GenericOutbox(source, maxGas, 4096, transition)
     {
         _initializeTrees(3);
-        _setFee(10, 2, 3);
+        if (source.direction == B.Direction.EthereumToMetis) _setFee(10, 2, 3);
+        else _setFee(10, 0, 0);
     }
 
     /// @dev Enable the test's Generic send path for the supplied domain.
@@ -136,6 +137,35 @@ contract GenericDeliveryTest is SignedTransaction {
         delivery = new DeliveryFixture(d, factory, transition);
         assertEq(address(delivery), expectedDispatcher);
         target = makeAddr("target");
+    }
+
+    function testDirectPrecompilesAcceptedAtSource() external {
+        address[3] memory targets = [address(1), address(0x11), address(0x100)];
+        for (uint8 direction; direction <= uint8(B.Direction.MetisToEthereum); ++direction) {
+            B.SourceDomain memory d = B.SourceDomain(
+                block.chainid,
+                bytes32(uint256(2)),
+                block.chainid,
+                bytes32(uint256(3)),
+                outbox,
+                1,
+                1,
+                B.Direction(direction)
+            );
+            SourceFixture sender = new SourceFixture(d, InstanceTransition(0, 0, 0), budget);
+            bytes32 sendDomain = B.domain(d);
+            sender.enable(sendDomain);
+            uint256 totalFees;
+            for (uint256 i; i < targets.length; ++i) {
+                (bytes32 quotedDomain, uint256 price, uint64 tariff,,) = sender.quoteGenericFee(targets[i], "", budget);
+                assertEq(quotedDomain, sendDomain);
+                sender.sendGeneric{value: price}(targets[i], "", budget, quotedDomain, tariff);
+                totalFees += price;
+            }
+            (, uint64 count) = sender.checkpoint();
+            assertEq(count, targets.length);
+            assertEq(sender.locked(), totalFees);
+        }
     }
 
     function testFrozenPartialEpochAndSuccessorNonceZero() external {

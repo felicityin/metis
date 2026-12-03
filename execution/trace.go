@@ -65,7 +65,7 @@ func (candidate *Candidate) replayTransaction(ctx context.Context, evm *vm.EVM, 
 			return err
 		}
 	}
-	err := candidate.applyReplayTransaction(ctx, evm, signer, tx, fees, gas, index, hooks)
+	usage, err := candidate.applyReplayTransaction(ctx, evm, signer, tx, fees, gas, index, hooks)
 	if cause := context.Cause(ctx); cause != nil {
 		return cause
 	}
@@ -87,16 +87,14 @@ func (candidate *Candidate) replayTransaction(ctx context.Context, evm *vm.EVM, 
 	if !bytes.Equal(a, b) {
 		return fmt.Errorf("trace replay differs from installed transaction receipt at index %d", index)
 	}
-	if hooks != nil && hooks.OnTxEnd != nil {
-		hooks.OnTxEnd(got, nil)
-	}
+	hooks.EmitTxEnd(got, usage, nil)
 	if finish != nil {
 		return finish()
 	}
 	return nil
 }
 
-func (candidate *Candidate) applyReplayTransaction(ctx context.Context, evm *vm.EVM, signer types.Signer, tx *types.Transaction, fees Fees, gas *core.GasPool, index int, hooks *tracing.Hooks) error {
+func (candidate *Candidate) applyReplayTransaction(ctx context.Context, evm *vm.EVM, signer types.Signer, tx *types.Transaction, fees Fees, gas *core.GasPool, index int, hooks *tracing.Hooks) (*tracing.TxGasUsage, error) {
 	if hooks == nil {
 		return candidate.applyTransaction(evm, signer, tx, fees, gas, index)
 	}
@@ -106,7 +104,7 @@ func (candidate *Candidate) applyReplayTransaction(ctx context.Context, evm *vm.
 	if hooks.OnTxStart != nil {
 		from, err := types.Sender(signer, tx)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		hooks.OnTxStart(traced.GetVMContext(), tx, from)
 	}

@@ -19,6 +19,23 @@ The deployment obtains its source height table with `go run ./cmd/metis-node gen
 
 On restart, `follow` checks the configured network and settlement instance against the archive before opening the listener. During a source or route outage it keeps serving frozen batches. A collecting batch with at least one record seals at its original deadline. An empty batch waits for its first record. Before continuing a new batch, the Builder checks the Accepted parent against the installed source again. A conflicting record or route identity stops collection.
 
+## Run DA in Docker
+
+Set `METIS_IMAGE_TAG` to the published tag, and set `SOURCE` and `ROUTE` to the absolute paths of the approved network directory and Settlement route file. To follow a [node container](full-and-archive.md#run-a-node-in-docker), share its network namespace so the Builder can reach the loopback admin API. Set `NODE_ADMIN` to the node's loopback admin URL as seen inside that namespace.
+
+```sh
+image="ghcr.io/metisl2/metis/metis-da:$METIS_IMAGE_TAG"
+docker pull "$image"
+docker volume create metis-da-data
+docker run -d --name metis-da --network container:metis-node --stop-timeout 20 \
+  --mount type=volume,src=metis-da-data,dst=/data \
+  --mount "type=bind,src=$SOURCE,dst=/network,readonly" \
+  --mount "type=bind,src=$ROUTE,dst=/route.json,readonly" "$image" \
+  follow --node "$NODE_ADMIN" --route /route.json --network /network --archive /data/prepared
+```
+
+Run a Publisher with `publish` as its container command. With the Builder configuration above, use `--network container:metis-node` and pass `--prepared http://127.0.0.1:8080` to `publish`. Mount the publication key read-only and put the journal on a persistent volume. For settlement observation or Accepted evidence requests, use `--entrypoint node` and pass `tools/da/derive.mjs` or `tools/da/accepted.mjs` and its arguments after the image name. Use container paths for all mounted inputs and output directories. [Local image builds](../development.md#docker-images)
+
 ## Settlement Observation and Strict DA Safe
 
 Read, request, and reuse historical evidence by AcceptedID. Run `node tools/da/accepted.mjs` for the argument order. To derive tags continuously for a running node, run `node tools/da/derive.mjs ROUTE GENESIS_DIR REPLAY_DB HISTORY --watch --evidence EVIDENCE_DIR --index-dir NODE_DIR`. Use a separate replay directory for the derivation process as `REPLAY_DB`. [Settlement Design](../design/da-settlement/finality.md#13-node-synchronization-safe-head-and-finalitytracker) / [Acceptance Evidence](../plans/m5.md#continuous-settlement-and-record-specific-finality)

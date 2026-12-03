@@ -1,6 +1,7 @@
 // Permissionless evidence reader for an approved development Settlement deployment.
 import { acceptedSlots, implementationSlot } from "./accepted-layout.mjs";
 import { parseProtocolJSON, stringifyProtocolJSON } from "./protocol-json.mjs";
+import { checkpointRecoveryCommand } from "../go-command.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import {
@@ -161,10 +162,7 @@ export async function requestAcceptedFinalityEvidence(
     writeFileSync(candidate, stringifyProtocolJSON(evidence));
     verified = parseProtocolJSON(
       execFileSync(
-        "go",
-        [
-          "run",
-          "./cmd/metis-checkpoint-recovery",
+        ...checkpointRecoveryCommand([
           "verify-accepted",
           "--registration",
           inputReg,
@@ -177,7 +175,7 @@ export async function requestAcceptedFinalityEvidence(
           routePath,
           id,
           candidate,
-        ],
+        ]),
         { encoding: "utf8" },
       ),
     );

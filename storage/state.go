@@ -36,8 +36,8 @@ func OpenPathState(dir string, readOnly bool) (ethdb.Database, *triedb.Database,
 	// Geth treats a freezer open failure as fatal. Create the freezer files
 	// for a fresh directory through its error-returning constructors first.
 	if !readOnly && rawdb.ReadSnapshotRoot(db) == (common.Hash{}) {
-		for _, open := range []func(string, bool, bool) (ethdb.ResettableAncientStore, error){rawdb.NewStateFreezer, rawdb.NewTrienodeFreezer} {
-			freezer, err := open(db.dir, false, false)
+		for _, open := range []func(string, bool) (ethdb.ResettableAncientStore, error){rawdb.NewStateFreezer, rawdb.NewTrienodeFreezer} {
+			freezer, err := open(db.dir, false)
 			if err != nil {
 				return nil, nil, errors.Join(err, db.Close())
 			}

@@ -21,8 +21,8 @@ const bytesType = { type: "bytes" } as const;
 const addressType = { type: "address" } as const;
 const nonceType = { type: "uint64" } as const;
 const kindType = { type: "uint8" } as const;
-const assetKind = 1;
-const genericKind = 2;
+export const assetKind = 1;
+export const genericKind = 2;
 export const assetType = parseAbiParameters(
   "(bytes32 assetId, uint32 mappingVersion, uint8 direction, uint256 amount, address recipient, address refundRecipient)",
 );

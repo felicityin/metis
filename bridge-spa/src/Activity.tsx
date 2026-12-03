@@ -164,7 +164,7 @@ export function MessageDetail({
     item.hash,
     selected,
   ].join("/");
-  const [pending, setPending] = useState("");
+  const [attempt, setAttempt] = useState<{ hash: Hash; reverted: boolean }>();
   const message = messages.find((m) => m.messageID === selected);
   async function resolve(m: WalletMessage, reviewedRefund?: BridgeTx): Promise<State> {
     const result = await outcome(r, m.messageID);
@@ -215,7 +215,7 @@ export function MessageDetail({
           return;
         }
         let value: State;
-        if (receipt.status === "reverted") value = { status: "reverted" };
+        if (receipt.status !== "success") value = { status: "reverted" };
         else if (!m) value = { status: "none" };
         else {
           await verifyNetwork(r.target, r.to);
@@ -263,21 +263,22 @@ export function MessageDetail({
   useEffect(() => {
     const raw = localStorage.getItem(pendingKey);
     if (!raw) {
-      setPending("");
+      setAttempt(undefined);
       return;
     }
     const { hash, action } = JSON.parse(raw) as { hash: Hash; action: Action["action"] };
-    setPending(hash);
+    setAttempt({ hash, reverted: false });
     let current = true;
     (action === "refund" ? r.source : r.target)
       .waitForTransactionReceipt({ hash })
       .then((receipt) => {
-        localStorage.removeItem(pendingKey);
-        if (current) {
-          setPending("");
-          setVersion((v) => v + 1);
-          if (receipt.status !== "success") setError(t("Transaction reverted", "交易已回滚"));
+        if (!current) return;
+        if (receipt.status !== "success") {
+          setAttempt({ hash, reverted: true });
+          return;
         }
+        if (localStorage.getItem(pendingKey) === raw) localStorage.removeItem(pendingKey);
+        setVersion((v) => v + 1);
       })
       .catch((e) => {
         if (current) setError(description(e, t));
@@ -285,7 +286,7 @@ export function MessageDetail({
     return () => {
       current = false;
     };
-  }, [pendingKey, pending, r, t, version]);
+  }, [pendingKey, r, t, version]);
   const labels = {
     unavailable: t("Status temporarily unavailable", "暂时无法查询状态"),
     paused: t("Destination delivery is paused", "目标链已暂停投递"),
@@ -381,8 +382,11 @@ export function MessageDetail({
           {error}
         </p>
       )}
-      {pending ? (
-        <Row label={t("Submitted transaction", "已提交交易")}>{pending}</Row>
+      {attempt?.reverted && (
+        <Row label={t("Reverted transaction", "已回滚交易")}>{attempt.hash}</Row>
+      )}
+      {attempt && !attempt.reverted ? (
+        <Row label={t("Submitted transaction", "已提交交易")}>{attempt.hash}</Row>
       ) : (
         state.action && (
           <Button className="primary" onClick={() => (account ? setReview(true) : connect())}>
@@ -418,12 +422,24 @@ export function MessageDetail({
             return {
               transaction: latest.action.tx,
               action: latest.action.action,
-              summary: <Row label={t("Action", "操作")}>{actionLabel(latest.action.action)}</Row>,
+              summary: (
+                <>
+                  <Row label={t("Action", "操作")}>{actionLabel(latest.action.action)}</Row>
+                  {latest.action.action === "execute" && m.kind === "generic" && (
+                    <p>
+                      {t(
+                        "This transaction commits only if the target call succeeds. A mined revert still costs Ethereum gas.",
+                        "仅在目标调用成功时提交投递结果。交易上链后若回滚，仍会消耗 Ethereum gas。",
+                      )}
+                    </p>
+                  )}
+                </>
+              ),
             };
           }}
           submitted={(hash, action) => {
             localStorage.setItem(pendingKey, JSON.stringify({ hash, action }));
-            setPending(hash);
+            setVersion((v) => v + 1);
             setReview(false);
           }}
         />

@@ -449,7 +449,10 @@ test("browser transfers all fresh assets and generic calls through the persisten
       const receipt = await l1.waitForTransactionReceipt({ hash: tx.hash });
       expect(receipt.status).toBe("success");
       const relay = decodeFunctionData({ abi: relayABI, data: tx.data });
-      expect(relay.functionName).toBe("execute");
+      expect(relay.functionName).toBe(
+        entry.message.kind === "generic" ? "executeGenericOrRevert" : "execute",
+      );
+      expect((await l1.getTransaction({ hash: tx.hash })).gas).toBe(tx.gas);
       const [identity, opening, canonical] = relay.args as [
         RootIdentity,
         { acceptedID: Hash },
@@ -537,6 +540,8 @@ test("browser transfers all fresh assets and generic calls through the persisten
         chainId: tx.chainId,
         to: tx.to,
         selector: tx.data.slice(0, 10),
+        gasLimit: tx.gas.toString(),
+        gasUsed: r.gasUsed.toString(),
         status: r.status,
       };
     }),

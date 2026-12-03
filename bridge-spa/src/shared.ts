@@ -1,9 +1,26 @@
 import { useState } from "react";
-import { isHash, type Hash } from "viem";
+import { BaseError, isHash, toFunctionSelector, type Hash } from "viem";
 import type { Direction } from "@metisl2/sdk/wallet";
 export type Translate = (english: string, chinese: string) => string;
 export const short = (value: string) => value.slice(0, 7) + "…" + value.slice(-5);
 export function description(err: unknown, t: Translate) {
+  if (err instanceof BaseError) {
+    const raw = err.walk(
+      (e) => typeof e === "object" && e !== null && "data" in e && typeof e.data === "string",
+    );
+    if (raw && "data" in raw) {
+      if (raw.data === toFunctionSelector("GenericTargetFailed()"))
+        return t(
+          "The target call would fail. This delivery can be retried.",
+          "目标调用预计失败，消息仍可重试。",
+        );
+      if (raw.data === toFunctionSelector("GenericNotDelivered()"))
+        return t(
+          "The message is waiting or already terminal. Refresh its status.",
+          "消息正在等待或已到达终态，请刷新状态。",
+        );
+    }
+  }
   const reason =
     err && typeof err === "object" && "shortMessage" in err
       ? String(err.shortMessage)

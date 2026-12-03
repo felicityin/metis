@@ -46,8 +46,8 @@ contract ProofHarness {
     }
 
     /// @dev Append a leaf and expose the resulting current root.
-    function append(bytes32 leaf) external returns (bytes32) {
-        tree.append(leaf);
+    function append(bytes32 leafHash) external returns (bytes32) {
+        tree.append(leafHash);
         return tree.root;
     }
 

@@ -4,6 +4,7 @@ import {InstanceTransition} from "../shared/bridge/OutboxInstances.sol";
 import {AssetMappingRegistry} from "../shared/bridge/AssetMappingRegistry.sol";
 import {AssetDisposition} from "../shared/bridge/AssetDisposition.sol";
 import {
+    Outcome,
     RetirementBoundary,
     RefundEntitlement,
     EntitlementProof,
@@ -159,6 +160,30 @@ contract L1BridgeDispatcher is GenericDelivery, Ownable2StepUpgradeable {
     ) external nonReentrant {
         _authenticate(r, proof);
         _deliver(r, canonical, aux);
+    }
+
+    /// @notice The Generic message was already terminal or cannot currently be delivered.
+    error GenericNotDelivered();
+    /// @notice The target CALL failed and the protected delivery was rolled back.
+    error GenericTargetFailed();
+
+    /// @notice Commit a single Generic delivery only when this invocation successfully calls the target.
+    /// @param r Source root identity and tree shape.
+    /// @param proof Evidence required on the first authentication of this root.
+    /// @param canonical Canonical Generic message envelope.
+    /// @param aux Merkle siblings for the message position.
+    function executeGenericOrRevert(
+        RootIdentity calldata r,
+        RootProof calldata proof,
+        bytes calldata canonical,
+        bytes32[] calldata aux
+    ) external nonReentrant {
+        _authenticate(r, proof);
+        B.Envelope memory e = _verifyMessage(r, canonical, aux);
+        require(e.messageType == B.MessageType.GenericCall, InvalidDelivery());
+        (bool delivered,) = _deliverVerified(e, canonical.length);
+        require(delivered, GenericNotDelivered());
+        require(outcomes(B.messageID(e)) == Outcome.Succeeded, GenericTargetFailed());
     }
 
     /// @notice Authenticate a root and attempt delivery of a contiguous range of Metis messages in order.

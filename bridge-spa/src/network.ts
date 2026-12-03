@@ -128,6 +128,7 @@ export async function withdrawal(p: Pair, r: Route, m: WalletMessage) {
       nonce: m.sourceNonce,
       epoch: m.sourceNonce / capacity,
       expectedMessageID: m.messageID,
+      requireGenericSuccess: m.kind === "generic",
     },
   );
   return { tx: plan.transactions[0], authenticate: plan.transactions.length > 1 };

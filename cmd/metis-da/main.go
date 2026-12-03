@@ -12,8 +12,10 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strconv"
+	"syscall"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -86,12 +88,26 @@ func serve(ctx context.Context, a *da.Archive, addr string, output io.Writer) er
 		_ = ln.Close()
 		return err
 	}
-	stop := context.AfterFunc(ctx, func() { _ = s.Close() })
-	defer stop()
-	return s.Serve(ln)
+	shutdown := make(chan error, 1)
+	stop := context.AfterFunc(ctx, func() {
+		drain, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		defer cancel()
+		shutdown <- errors.Join(s.Shutdown(drain), s.Close())
+	})
+	err = s.Serve(ln)
+	if errors.Is(err, http.ErrServerClosed) {
+		err = nil
+	}
+	if !stop() {
+		err = errors.Join(err, <-shutdown)
+	}
+	return err
 }
 func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 	root := &cobra.Command{Use: "metis-da"}
+	root.SetContext(ctx)
 	flags := root.PersistentFlags()
 	db := flags.String("archive", "", "Prepared archive directory")
 	source := flags.String("network", "", "approved Genesis network directory")

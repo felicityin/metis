@@ -272,6 +272,8 @@ A single batch supports multiple Root and multiple Range values; each Range cont
 
 The development ABI’s `executeMessages` is limited to 32 segments and 256 messages; RootInput must be referenced by at least one segment. The uncached root's authenticationEvidence is direction-specific `abi.encode(RootProof)`, while the cached root can provide empty bytes. `executeRange` is a convenience entry point for a single root with continuous segments. Contract limitations include the remaining leaf nodes of this Epoch, up to 64 auxiliary hashes with a depth of 32, as well as the actual transaction and block resource limits. The Executor uniformly adopts an operational limit of 256 messages for the above automatic submissions, which can be further reduced based on the Gas, DA, and byte budget of the work account.
 
+The Ethereum Dispatcher also exposes `executeGenericOrRevert(RootIdentity, RootProof, bytes, bytes32[])` for single-message wallet delivery. It uses the same finality, member proof and activity lock as `execute`. Only a fresh, successful Generic target CALL commits. A skipped delivery reverts with `GenericNotDelivered()`. A failed target CALL reverts with `GenericTargetFailed()`. The revert unwinds first-use root authentication, Caller creation, target effects and outcome writes. Another submitter can independently use the ordinary public entry points.
+
 ### 11.3 Terminal States and Current Business Conditions
 
 ```solidity

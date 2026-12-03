@@ -30,7 +30,7 @@ peer_route() {
   for local_service in bn1 el1; do
     for remote in bn0 el0; do
       remote_addr=$(docker inspect "$("${compose[@]}" ps -q "$remote")" | jq -er --arg n "$METIS_PEER_NETWORK" '.[0].NetworkSettings.Networks[$n].IPAddress')
-      docker run --rm --network "container:$("${compose[@]}" ps -q "$local_service")" --cap-add NET_ADMIN --entrypoint ip ethereum/client-go:v1.17.10 route "$action" blackhole "$remote_addr/32"
+      docker run --rm --network "container:$("${compose[@]}" ps -q "$local_service")" --cap-add NET_ADMIN --entrypoint ip ethereum/client-go:v1.17.11 route "$action" blackhole "$remote_addr/32"
     done
   done
 }

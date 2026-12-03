@@ -16,6 +16,8 @@ Open the site URL printed by the startup command. Connect an injected Ethereum w
 - **Deposit.** Choose an asset, amount and destination recipient. For tokens, review the exact allowance for the L1 Escrow, wait for its receipt, then review the send. The registered executor delivers the message on Metis.
 - **Withdraw.** Select Withdraw, switch to Metis and confirm the source transaction. Token allowances on this side go to the Outbox. Open the transaction under Activity. When a verified proof is available, switch to Ethereum. If prompted, authenticate finality, wait for its receipt, then execute. Keep ETH on Ethereum for both operations.
 - **Contract messages.** Open Messages, choose a direction, and enter the target contract, calldata and gas limit. The ABI form accepts a pasted JSON ABI or the configured explorer's verified ABI for the target chain and address. Supply tuples and arrays as ordered JSON arrays and quote large integers inside JSON. Choose the target execution gas within the source Outbox maximum shown by the wallet. The displayed service fee uses the selected budget. Size the budget for the target’s first write with an empty state-gas reservoir. New controlled deployments permit up to 160,000 for standard ERC-20 callbacks. Check the actual token if it implements additional logic. Review the destination Caller and the zero call value. The target Dispatcher records either success or permanent call failure.
+- **Generic delivery on Ethereum.** The wallet uses `executeGenericOrRevert` and simulates the final account, calldata, gas limit and fee terms. A waiting or failed call leaves this transaction unsigned. If execution conditions change after signing, an included revert costs Ethereum gas and leaves the message available unless someone else already consumed it. Activity retains the reverted transaction hash across reloads. Reopen the message to review a retry when it is eligible. Other submitters can use ordinary public delivery and commit a permanent target failure. The CALL success bit determines success, including when a token returns an ABI boolean of false.
+- **Direct precompile targets.** Both source Outboxes accept these messages and charge the quoted service fee. On the current deployment a precompile with empty bytecode stays pending at the destination.
 - **Recovery and refunds.** The app records the source transaction hash when the wallet submits it. Import that hash in Activity on any device using the same deployment and direction. Choose the individual message if the receipt contains more than one. For a retired asset route, the app checks for a refund entitlement against authenticated destination state. Once eligible, anyone can submit the source-chain refund, which pays the recipient fixed at send time. For assets sent by this app, that address is the original sender.
 
 The review dialog separates principal, service fee, execution fee budget and the Metis DA estimate. Changing account, amount, recipient or deployment requires a fresh review. A successful source receipt means the bridge accepted the message. Message details use the destination Dispatcher outcome to report delivery and the source Dispatcher paid bit to report a refund.
@@ -54,6 +56,23 @@ For E→M Generic calls to a target awaiting deployment, operators can set `Inde
 
 The AWS SDK default credential chain supplies runtime credentials for both KMS worker accounts and S3 publication. It supports temporary credentials from the environment, shared AWS profiles, and deployment roles. To use the current identity, run the command above directly. To use a named profile, run `AWS_PROFILE=executor go run ./cmd/metis-executor serve --config run/service.json`. The transaction key's region comes from `KMSKeyARN`. Object storage uses the region, bucket, and endpoint in the publication configuration.
 
+## Run the Executor in Docker
+
+Set `METIS_IMAGE_TAG` to the published tag, `CONFIG_DIR` to the absolute path containing `service.json` and its referenced configuration files, and `SOURCE` to the absolute path of the approved network directory. Use paths under `/config` and `/network` for these inputs, `contracts/out` for the bundled artifacts, and `/data` for the databases, publication ledger, and other writable paths.
+
+```sh
+image="ghcr.io/metisl2/metis/metis-executor:$METIS_IMAGE_TAG"
+docker pull "$image"
+docker volume create metis-executor-data
+docker run -d --name metis-executor \
+  --mount type=volume,src=metis-executor-data,dst=/data \
+  --mount "type=bind,src=$CONFIG_DIR,dst=/config,readonly" \
+  --mount "type=bind,src=$SOURCE,dst=/network,readonly" "$image" \
+  serve --config /config/service.json
+```
+
+When using a shared AWS profile, mount its files read-only and make them readable by the container user. Set `AWS_PROFILE` and point `AWS_CONFIG_FILE` and `AWS_SHARED_CREDENTIALS_FILE` to the mounted files inside the container. [Local image builds](../development.md#docker-images)
+
 ## Recover an E→M Reserve Incident
 
 Set `ReserveDirectory` to the persistent incident directory shared across working-account rotations on the target deployment. When a native principal release reports insufficient reserve, list the affected mappings and amounts. After replenishing the reserve, supply the exact key printed by the list command.
@@ -72,3 +91,5 @@ Recovery checks the target chain, dispatcher, installed head, current outcomes, 
 `node tools/bridge/prepare-refund.mjs "$ROUTE" e2m "$MESSAGE_ID" "$HEIGHT" "$ACCEPTED_ID"` checks the Metis destination state against the specified Accepted record. For the reverse direction, use `m2e "$MESSAGE_ID" "$ORIGIN_ID"` to check Ethereum destination state. Both forms accept a verified refund index directory as the final argument. When eligible, the wallet returns a transaction that any account can submit. The contract pays the principal to the recipient fixed by the source message.
 
 See the controlled deployment and message and asset reproduction steps in [M6](../plans/m6.md#acceptance-evidence) and [M7](../plans/m7.md#acceptance-evidence).
+
+The L2 Dispatcher binds the Ethereum Hub implementation at Genesis. The repository upgrade command refuses online Hub replacement, including when sending is paused. Use the receiver upgrade exercise for L1 Dispatcher upgrades.

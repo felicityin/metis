@@ -462,22 +462,8 @@ func (round *scanRound) process(ctx context.Context, job candidate) (bool, error
 		return false, errors.New("indexed submission requires an explicit indexed-stream spending permission")
 	}
 
-	// The wait policy is local queue work and is independent of transaction spending limits.
-	if env.MessageType == bridge.GenericCallKind && round.waitForTarget(item) {
-		msg, _, err := scheduler.DecodeMessage(job.source, raw, env.SourceFee.ServiceGasUnits)
-		if err != nil {
-			return false, err
-		}
-		err = round.indexedMessageReady(ctx, &job, msg, commit.Leaf)
-		if job.deferred {
-			return false, nil
-		}
-		if errors.Is(err, errWaiting) && !retryableIO(err) {
-			return false, q.Update(domain, item, &retry, item.TransactionNonce, nil)
-		}
-		if err != nil {
-			return false, err
-		}
+	if ready, err := round.singleTargetReady(ctx, &job, env, raw, commit.Leaf); !ready || err != nil {
+		return false, err
 	}
 
 	data, err := round.calldata(ctx, job, [][]byte{raw}, []common.Hash{commit.Leaf})
@@ -496,6 +482,26 @@ func (round *scanRound) process(ctx context.Context, job candidate) (bool, error
 		return false, err
 	}
 	return round.submitMessage(ctx, item, job.source, domain, env, commit, p, tx)
+}
+
+// singleTargetReady applies the local wait policy before preparing a transaction.
+func (round *scanRound) singleTargetReady(ctx context.Context, job *candidate, env bridge.Envelope, raw []byte, leaf common.Hash) (bool, error) {
+	item := job.item
+	if env.MessageType != bridge.GenericCallKind || !round.waitForTarget(item) {
+		return true, nil
+	}
+	msg, _, err := scheduler.DecodeMessage(job.source, raw, env.SourceFee.ServiceGasUnits)
+	if err != nil {
+		return false, err
+	}
+	err = round.indexedMessageReady(ctx, job, msg, leaf)
+	if job.deferred {
+		return false, nil
+	}
+	if errors.Is(err, errWaiting) && !retryableIO(err) {
+		return false, round.queue.Update(job.root.SourceDomain, item, &round.retry, item.TransactionNonce, nil)
+	}
+	return err == nil, err
 }
 
 func (round *scanRound) waitForTarget(item scheduler.Due) bool {

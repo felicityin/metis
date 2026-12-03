@@ -64,7 +64,8 @@ func TestSegmentedReplayTransport(t *testing.T) {
 		}
 		return data, err
 	})
-	if _, err := client.FetchBundle(t.Context(), server.ID(), 1); err == nil || err.Error() != "history chunk differs from manifest" {
+	if _, err := client.FetchBundle(t.Context(), server.ID(), 1); !errors.Is(err, ErrInvalidBundle) ||
+		err.Error() != ErrInvalidBundle.Error()+": history chunk differs from manifest" {
 		t.Fatalf("bad chunk: %v", err)
 	}
 	// Fresh client recreates the transfer state from its durable prefix.

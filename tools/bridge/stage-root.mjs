@@ -16,6 +16,7 @@ import { createPublicClient, http, hexToBytes, zeroHash } from "viem";
 import { bridgeTreeSlot } from "@metisl2/sdk/bridge";
 import { verifyOutboxOpening, outboxRootSlot } from "@metisl2/sdk/outbox-opening";
 import { staticRootObjects } from "@metisl2/sdk/static-execution";
+import { checkpointRecoveryCommand, goCommand } from "../go-command.mjs";
 import { saveTask } from "../genesis/registration-task.mjs";
 import { finalityValues } from "../da/accepted.mjs";
 import { parseProtocolJSON } from "../da/protocol-json.mjs";
@@ -35,37 +36,37 @@ const acceptedID = /^0x[0-9a-f]{64}$/.test(name) ? name : load(name + ".accepted
 const evidenceDir = join(work, "accepted-finality");
 const prefix = join(evidenceDir, acceptedID + "." + checkpoint);
 const verified = parseProtocolJSON(
-  execFileSync("go", [
-    "run",
-    "./cmd/metis-checkpoint-recovery",
-    "verify-accepted",
-    "--registration",
-    join(evidenceDir, checkpoint + ".registration.json"),
-    "--id",
-    checkpoint,
-    "--preset",
-    auth.preset ?? "mainnet",
-    "--gloas-epoch",
-    String(auth.gloasEpoch),
-    join(work, "route.json"),
-    acceptedID,
-    prefix + ".evidence.json",
-  ]),
+  execFileSync(
+    ...checkpointRecoveryCommand([
+      "verify-accepted",
+      "--registration",
+      join(evidenceDir, checkpoint + ".registration.json"),
+      "--id",
+      checkpoint,
+      "--preset",
+      auth.preset ?? "mainnet",
+      "--gloas-epoch",
+      String(auth.gloasEpoch),
+      join(work, "route.json"),
+      acceptedID,
+      prefix + ".evidence.json",
+    ]),
+  ),
 );
 const height = verified.H;
 const l1 = createPublicClient({ transport: http(route.execution) });
 const read = (address, contract, functionName, args) =>
   l1.readContract({ address, abi: abi(contract), functionName, args });
 const registered = parseProtocolJSON(
-  execFileSync("go", [
-    "run",
-    "./cmd/metis-executor",
-    "verify-registration",
-    "--work",
-    work,
-    "--checkpoint",
-    checkpoint,
-  ]),
+  execFileSync(
+    ...goCommand(process.env.METIS_EXECUTOR_BIN, "./cmd/metis-executor", [
+      "verify-registration",
+      "--work",
+      work,
+      "--checkpoint",
+      checkpoint,
+    ]),
+  ),
 );
 assert.equal(registered.Checkpoint, checkpoint);
 const [record, id] = await read(route.address, "L1Settlement", "readAcceptedRecord", [

@@ -21,7 +21,14 @@ import {
   type PublicClient,
   type TransactionReceipt,
 } from "viem";
-import { actionType, assetType, bridgeEnvelope, bridgeMessageID } from "./bridge.ts";
+import {
+  actionType,
+  assetKind,
+  assetType,
+  bridgeEnvelope,
+  bridgeMessageID,
+  genericKind,
+} from "./bridge.ts";
 
 export type Direction = "e2m" | "m2e";
 export type BridgeTx = { to: Address; value: bigint; data: Hex };
@@ -225,13 +232,13 @@ export function parseWalletMessage(envelope: Hex) {
     sourceSender,
     fee,
   };
-  if (kind === 1) {
+  if (kind === assetKind) {
     const [asset] = decodeAbiParameters(assetType, payload);
     if (encodeAbiParameters(assetType, [asset]) !== payload || asset.direction > 1)
       throw Error("invalid asset payload");
     return { ...base, kind: "asset" as const, asset };
   }
-  if (kind === 2) {
+  if (kind === genericKind) {
     const generic = decodeAbiParameters(actionType, payload);
     if (encodeAbiParameters(actionType, generic) !== payload)
       throw Error("invalid generic payload");
@@ -286,19 +293,20 @@ export async function estimateWalletTransaction(
   account: Address,
   tx: BridgeTx,
 ) {
-  await client.call({ ...tx, account });
-  const [gas, fee, nonce] = await Promise.all([
-    client.estimateGas({ ...tx, account }),
-    client.estimateFeesPerGas({ type: "eip1559", chain: null }),
-    client.getTransactionCount({ address: account, blockTag: "pending" }),
-  ]);
+  if (onMetis) await client.call({ ...tx, account });
+  const fee = await client.estimateFeesPerGas({ type: "eip1559", chain: null });
+  const gas = await client.estimateGas({ ...tx, account, ...fee });
   const priced = {
     gas,
     maxFeePerGas: fee.maxFeePerGas,
     maxPriorityFeePerGas: fee.maxPriorityFeePerGas,
   };
-  if (!onMetis) return { ...priced, execution: gas * priced.maxFeePerGas, da: 0n };
+  if (!onMetis) {
+    await client.call({ ...tx, account, ...priced });
+    return { ...priced, execution: gas * priced.maxFeePerGas, da: 0n };
+  }
   // The sequencer decodes the full typed envelope, including its three signature fields.
+  const nonce = await client.getTransactionCount({ address: account, blockTag: "pending" });
   const raw = serializeTransaction(
     { ...tx, ...priced, type: "eip1559", chainId, nonce },
     { r: zeroHash, s: zeroHash, yParity: 0 },

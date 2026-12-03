@@ -340,7 +340,7 @@ func (candidate *Candidate) applyTransactions(evm *vm.EVM, txs types.Transaction
 	pool := core.NewGasPool(candidate.Header.GasLimit)
 	signer := types.MakeSigner(evm.ChainConfig(), candidate.Header.Number, candidate.Header.Time)
 	for index, tx := range txs {
-		if err := candidate.applyTransaction(evm, signer, tx, fees, pool, index); err != nil {
+		if _, err := candidate.applyTransaction(evm, signer, tx, fees, pool, index); err != nil {
 			return err
 		}
 	}
@@ -348,34 +348,34 @@ func (candidate *Candidate) applyTransactions(evm *vm.EVM, txs types.Transaction
 	return nil
 }
 
-func (candidate *Candidate) applyTransaction(evm *vm.EVM, signer types.Signer, tx *types.Transaction, fees Fees, pool *core.GasPool, index int) error {
+func (candidate *Candidate) applyTransaction(evm *vm.EVM, signer types.Signer, tx *types.Transaction, fees Fees, pool *core.GasPool, index int) (*tracing.TxGasUsage, error) {
 	db, h := candidate.State, candidate.Header
 	msg, err := core.TransactionToMessage(tx, signer, h.BaseFee)
 	if err != nil {
-		return &TransactionError{index, err}
+		return nil, &TransactionError{index, err}
 	}
 	units, err := MeterDA(tx)
 	if err != nil {
-		return &TransactionError{index, err}
+		return nil, &TransactionError{index, err}
 	}
 	charge, overflow := new(uint256.Int).MulOverflow(uint256.NewInt(units), fees.Price)
 	accessIndex := uint32(index + 1) // #nosec G115 -- block transaction count is bounded by the gas limit.
 	db.SetTxContext(tx.Hash(), index, accessIndex)
 	if overflow || db.GetBalance(msg.From).Lt(charge) {
-		return &TransactionError{index, errors.New("insufficient DA balance")}
+		return nil, &TransactionError{index, errors.New("insufficient DA balance")}
 	}
 	db.SubBalance(msg.From, charge, tracing.BalanceChangeTransfer)
 	db.AddBalance(fees.DAVault, charge, tracing.BalanceChangeTransfer)
 	result, err := core.ApplyMessage(evm, msg, pool)
 	if err != nil {
-		return &TransactionError{index, err}
+		return nil, &TransactionError{index, err}
 	}
 	base := new(big.Int).Mul(new(big.Int).SetUint64(result.UsedGas), h.BaseFee)
 	db.AddBalance(fees.Treasury, uint256.MustFromBig(base), tracing.BalanceIncreaseRewardTransactionFee)
 	candidate.Accesses.Merge(db.Finalise(evm.GetRules()))
 	receipt := core.MakeReceipt(evm, result, db, h.Number, common.Hash{}, h.Time, tx, pool.CumulativeUsed(), nil)
 	candidate.Receipts = append(candidate.Receipts, receipt)
-	return nil
+	return result.GasUsage, nil
 }
 
 func (candidate *Candidate) applyOrigin(evm *vm.EVM, frozen NormalContext) (vm.GasBudget, error) {

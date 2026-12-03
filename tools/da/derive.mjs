@@ -3,6 +3,7 @@
 // configuration and the approved Metis Genesis.
 import { parseProtocolJSON } from "./protocol-json.mjs";
 import { publicationCover } from "./publication-cover.mjs";
+import { checkpointRecoveryCommand } from "../go-command.mjs";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import {
@@ -491,10 +492,7 @@ async function publishHeads(view, derived) {
           true,
         );
         const verify = spawnSync(
-          "go",
-          [
-            "run",
-            "./cmd/metis-checkpoint-recovery",
+          ...checkpointRecoveryCommand([
             "verify-accepted",
             "--registration",
             join(dir, checkpoint + ".registration.json"),
@@ -507,7 +505,7 @@ async function publishHeads(view, derived) {
             routeFile,
             id,
             join(dir, id + "." + checkpoint + ".evidence.json"),
-          ],
+          ]),
           { encoding: "utf8" },
         );
         if (verify.status !== 0) throw Error(verify.stderr);

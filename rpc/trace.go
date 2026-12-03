@@ -127,7 +127,7 @@ func newOpcodeTracer(ctx context.Context, conf logger.Config, remaining int, sto
 	l := logger.NewStructLogger(&conf)
 	capturedMin := 0
 	hooks := l.Hooks()
-	hooks.OnOpcode = func(pc uint64, op byte, gas, cost uint64, scope tracing.OpContext, data []byte, depth int, err error) {
+	hooks.OnOpcodeV2 = func(pc uint64, op byte, gas tracing.Gas, cost tracing.OpCost, scope tracing.OpContext, data []byte, depth int, err error) {
 		if ctx.Err() != nil || !serviceLimit && capturedMin > conf.Limit {
 			return
 		}
@@ -141,7 +141,7 @@ func newOpcodeTracer(ctx context.Context, conf logger.Config, remaining int, sto
 		}
 		l.OnOpcode(pc, op, gas, cost, scope, data, depth, err)
 	}
-	hooks.OnExit = func(depth int, output []byte, gas uint64, err error, reverted bool) {
+	hooks.OnExitV2 = func(depth int, output []byte, gasLeft tracing.Gas, err error, reverted bool) {
 		if depth != 0 || ctx.Err() != nil {
 			return
 		}
@@ -150,7 +150,7 @@ func newOpcodeTracer(ctx context.Context, conf logger.Config, remaining int, sto
 			stop(errTraceTooLarge)
 			return
 		}
-		l.OnExit(depth, output, gas, err, reverted)
+		l.OnExit(depth, output, gasLeft, err, reverted)
 	}
 	return &tracers.Tracer{Hooks: hooks, GetResult: l.GetResult}
 }
@@ -191,9 +191,9 @@ func limitCallTracer(ctx context.Context, t *tracers.Tracer, options callTracerO
 	const addressBytes = 2 + 2*common.AddressLength
 	const frameFields = len(`{"type":"","from":"","gas":"0x0","gasUsed":"0x0","input":"0x"}`) + addressBytes
 	const logFields = len(`{"address":"","topics":[],"data":"0x","index":"0x0","position":"0x0"}`) + addressBytes
-	enter, exit, log := t.OnEnter, t.OnExit, t.OnLog
+	enter, exit, log := t.OnEnterV2, t.OnExitV2, t.OnLog
 	depth := 0
-	t.OnEnter = func(d int, op byte, from, to common.Address, input []byte, gas uint64, value *big.Int) {
+	t.OnEnterV2 = func(d int, op byte, from, to common.Address, input []byte, gas tracing.Gas, value *big.Int) {
 		depth = d
 		size := frameFields + 2*len(input)
 		if options.OnlyTopCall && d > 0 {
@@ -203,14 +203,14 @@ func limitCallTracer(ctx context.Context, t *tracers.Tracer, options callTracerO
 			enter(d, op, from, to, input, gas, value)
 		}
 	}
-	t.OnExit = func(d int, output []byte, gas uint64, err error, reverted bool) {
+	t.OnExitV2 = func(d int, output []byte, gasLeft tracing.Gas, err error, reverted bool) {
 		depth = max(0, d-1)
 		size := 2 * len(output)
 		if options.OnlyTopCall && d > 0 {
 			size = 0
 		}
 		if spend(size) {
-			exit(d, output, gas, err, reverted)
+			exit(d, output, gasLeft, err, reverted)
 		}
 	}
 	t.OnLog = func(entry *types.Log) {

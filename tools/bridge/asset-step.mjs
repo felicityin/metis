@@ -99,7 +99,7 @@ export async function assetStep({
     execFileSync("go", ["run", "./cmd/metis-executor", "index", "--rpc", l2RPC, ...flags]);
     const upgrades =
       kind === "asset"
-        ? ["hub-upgrade.json", "dispatcher-upgrade.json"]
+        ? ["dispatcher-upgrade.json"]
             .map(file)
             .filter((name) => existsSync(name))
             .flatMap((name) => ["--deployment-upgrade", name])

@@ -268,7 +268,15 @@ func TestFollowServesPreparedDuringStartupOutage(t *testing.T) {
 		}
 	}
 	cancel()
-	if err = <-done; !errors.Is(err, context.Canceled) {
+	if err = <-done; err != nil {
 		t.Fatal(err)
+	}
+	reopened, err := da.OpenArchive(dir, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = reopened.Close() }()
+	if got, err = reopened.Get(id); err != nil || got.Manifest.LastBlockID != prepared.Manifest.LastBlockID {
+		t.Fatal("frozen batch changed after shutdown", got.Manifest, err)
 	}
 }

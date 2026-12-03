@@ -20,6 +20,7 @@ import {
   bridgeLeaf,
   bridgeMessageID,
   bridgeRootIdentityID,
+  genericKind,
   rootIdentityType,
   type RootIdentity,
 } from "./bridge.ts";
@@ -82,6 +83,7 @@ const contracts = parseAbi([
   "struct ExecutionBatch { RootInput[] roots; MessageSpan[] ranges; }",
   "function executeMessages(ExecutionBatch batch)",
   "function execute(RootIdentity r,RootProof proof,bytes canonical,bytes32[] aux)",
+  "function executeGenericOrRevert(RootIdentity r,RootProof proof,bytes canonical,bytes32[] aux)",
   "function executeRange(RootIdentity r,RootProof proof,bytes[] canonicals,bytes32[] aux)",
   "function authenticatedRoots(bytes32) view returns (bool,bytes32)",
   "function isAcceptedFinalized(bytes32) view returns (bool)",
@@ -174,7 +176,7 @@ export async function staticExecution(
   origin: URL,
   client: PublicClient,
   route: StaticExecutionRoute,
-  wanted: MessageRange,
+  wanted: MessageRange & { requireGenericSuccess?: boolean },
   rootRef: Hash,
   expectedRoot?: Hash,
   reader = new StaticReader(),
@@ -213,6 +215,8 @@ export async function staticExecution(
   if (width < 1n || width > r.epochCount - index) throw Error("range outside authenticated epoch");
   if (wanted.expectedMessageID !== undefined && width !== 1n)
     throw Error("receipt must identify a single message");
+  if (wanted.requireGenericSuccess && width !== 1n)
+    throw Error("protected delivery requires one Generic message");
   const canonicals: Hex[] = [];
   let remaining = 2 * 1024 * 1024;
   for (let offset = 0n; offset < width; offset++) {
@@ -220,7 +224,9 @@ export async function staticExecution(
       `v1/trees/${tree}/epochs/${r.epoch}/messages/${index + offset}`,
       remaining,
     );
-    const [sourceDomain, sourceNonce] = bridgeEnvelope(canonical);
+    const [sourceDomain, sourceNonce, , kind] = bridgeEnvelope(canonical);
+    if (wanted.requireGenericSuccess && kind !== genericKind)
+      throw Error("protected delivery requires a Generic envelope");
     if (sourceDomain !== r.sourceDomain || sourceNonce !== wanted.nonce + offset)
       throw Error("Envelope differs from requested source position");
     if (
@@ -332,6 +338,14 @@ export async function staticExecution(
         roots,
       );
     }
+    // The finality verifier can accept an ID before the Dispatcher can read it at this height.
+    const [, installedID] = await client.readContract({
+      address: route.settlement,
+      abi: settlementRecord,
+      functionName: "readAcceptedRecord",
+      args: [height],
+    });
+    if (installedID !== acceptedID) throw Error("AcceptedRecord differs from target settlement");
     if (
       !(await client.readContract({
         address: route.finality,
@@ -340,14 +354,6 @@ export async function staticExecution(
         args: [acceptedID],
       }))
     ) {
-      // The finality verifier can accept an ID before the Dispatcher can read it at this height.
-      const [, installedID] = await client.readContract({
-        address: route.settlement,
-        abi: settlementRecord,
-        functionName: "readAcceptedRecord",
-        args: [height],
-      });
-      if (installedID !== acceptedID) throw Error("AcceptedRecord differs from target settlement");
       const final = await binary(`v1/finality/${acceptedID}/${evidenceID}.bin`);
       if (keccak256(final) !== finalityDigest) throw Error("finality evidence digest mismatch");
       const [checkpoint, publicValues, bytes] = decodeAbiParameters(finalityCodec, final);
@@ -387,7 +393,7 @@ export async function staticExecution(
     width === 1n
       ? encodeFunctionData({
           abi: contracts,
-          functionName: "execute",
+          functionName: wanted.requireGenericSuccess ? "executeGenericOrRevert" : "execute",
           args: [r, proof, canonicals[0], aux],
         })
       : encodeFunctionData({
@@ -395,7 +401,9 @@ export async function staticExecution(
           functionName: "executeRange",
           args: [r, proof, canonicals, aux],
         });
-  if (txs.length === 0) await client.call({ to: route.dispatcher, data });
+  // The wallet simulates protected business execution with the actual payer and fee terms.
+  if (txs.length === 0 && !wanted.requireGenericSuccess)
+    await client.call({ to: route.dispatcher, data });
   txs.push({ to: route.dispatcher, data, value: 0n });
   return txs;
 }
@@ -405,7 +413,7 @@ export async function discoverStaticExecution(
   origin: URL,
   client: PublicClient,
   route: StaticExecutionRoute,
-  wanted: MessageRange,
+  wanted: MessageRange & { requireGenericSuccess?: boolean },
   reader = new StaticReader(),
 ) {
   if (!isHash(wanted.tree) || wanted.epoch < 0n || wanted.nonce < 0n)

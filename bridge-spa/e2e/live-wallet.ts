@@ -11,7 +11,14 @@ import {
 } from "viem";
 import type { LocalAccount } from "viem";
 
-export type Sent = { hash: Hash; chainId: number; to: Address; data: Hex; value: bigint };
+export type Sent = {
+  hash: Hash;
+  chainId: number;
+  to: Address;
+  data: Hex;
+  value: bigint;
+  gas: bigint;
+};
 const walletName = "Local acceptance wallet";
 
 export async function connect(page: Page) {
@@ -96,7 +103,7 @@ export async function installLiveWallet(
           maxFeePerGas: BigInt(tx.maxFeePerGas),
           maxPriorityFeePerGas: BigInt(tx.maxPriorityFeePerGas),
         });
-        sent.push({ hash, to, data, value, chainId });
+        sent.push({ hash, to, data, value, chainId, gas: BigInt(tx.gas) });
         return hash;
       }
       // Wallet network checks go through the same actual RPC as the chain writes.

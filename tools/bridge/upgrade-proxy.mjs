@@ -1,4 +1,4 @@
-// Upgrade the L1 source or receiver while a real message from its previous deployment is outstanding.
+// Upgrade the L1 receiver while a real message from its previous deployment is outstanding.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
@@ -21,6 +21,12 @@ import { businessOwner as account, upgradeOwner } from "./accounts.mjs";
 import { implementationSlot } from "../da/accepted-layout.mjs";
 import { parseProtocolJSON, stringifyProtocolJSON } from "../da/protocol-json.mjs";
 
+const role = process.argv[3] ?? "dispatcher";
+if (role === "hub") {
+  console.error("L1 Hub upgrade refused: the L2 Dispatcher pins its implementation at Genesis.");
+  process.exit(1);
+}
+assert.equal(role, "dispatcher");
 const work = resolve(process.argv[2]);
 const json = (dir, name) => parseProtocolJSON(readFileSync(join(dir, name)));
 const cfg = json(work, "bridge.json");
@@ -34,12 +40,9 @@ const chain = defineChain({
 });
 const client = createPublicClient({ chain, transport: http(el1) });
 const wallet = createWalletClient({ account, chain, transport: http(el0) });
-const role = process.argv[3] ?? "dispatcher";
-assert(["hub", "dispatcher"].includes(role));
-const source = role === "hub";
-const contract = source ? "L1BridgeHub" : "L1BridgeDispatcher";
-const proxy = source ? cfg.l1Hub : cfg.l1Dispatcher;
-const old = (source ? cfg.Hub : cfg.Receiver).Implementation;
+const contract = "L1BridgeDispatcher";
+const proxy = cfg.l1Dispatcher;
+const old = cfg.Receiver.Implementation;
 const adminSlot = toHex(BigInt(keccak256(stringToHex("eip1967.proxy.admin"))) - 1n, { size: 32 });
 const slotAddress = async (slot, blockNumber) =>
   getAddress(slice(await client.getStorageAt({ address: proxy, slot, blockNumber }), 12));
@@ -51,16 +54,7 @@ assert.equal(
   await client.readContract({ address: admin, abi: adminABI, functionName: "owner" }),
   upgradeOwner.address,
 );
-const accepted = json(work, source ? "asset-enabled.accepted.json" : "asset-return.accepted.json");
-if (source) {
-  const origin = json(work, "current-origin.json");
-  const block = await client.getBlock({ blockHash: json(work, "asset-locked.json").block });
-  assert(block.number <= BigInt(origin.Number));
-  assert.equal(
-    await slotAddress(implementationSlot, BigInt(origin.Number)),
-    getAddress(old.Account),
-  );
-}
+const accepted = json(work, "asset-return.accepted.json");
 const setABI = json("contracts/out", "L1Settlement.sol/L1Settlement.json").abi;
 const [, acceptedID] = await client.readContract({
   address: cfg.settlement,
@@ -94,9 +88,9 @@ execFileSync(
   [
     "build",
     `contracts/l1/${contract}.sol`,
-    ...(source ? [] : ["--via-ir"]),
+    "--via-ir",
     "--optimizer-runs",
-    source ? "1" : "50",
+    "50",
     "--out",
     out,
     "--cache-path",

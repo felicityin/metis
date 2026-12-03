@@ -20,6 +20,7 @@ import {
   type Hex,
 } from "viem";
 import {
+  estimateWalletTransaction,
   messageAppended,
   parseBridgeReceipt,
   prepareAssetSend,
@@ -256,4 +257,45 @@ test("source receipts bind canonical append fields, keep all matching messages a
     );
   }
   assert.throws(() => parseBridgeReceipt({ status: "reverted", logs }, outbox), /reverted/);
+});
+
+test("Ethereum wallet simulates the exact gas and fee terms before returning a quote", async () => {
+  const payer = address(91);
+  const to = address(92);
+  let simulated = false;
+  const client = createPublicClient({
+    transport: custom({
+      async request({ method, params }) {
+        switch (method) {
+          case "eth_getBlockByNumber":
+            return { baseFeePerGas: "0x64" };
+          case "eth_maxPriorityFeePerGas":
+            return "0x3";
+          case "eth_estimateGas":
+            return "0x45678";
+          case "eth_call":
+            assert.deepEqual(params[0], {
+              from: payer,
+              to,
+              data: "0x1234",
+              value: "0x0",
+              gas: "0x45678",
+              maxPriorityFeePerGas: "0x3",
+              maxFeePerGas: "0x7b",
+            });
+            simulated = true;
+            return "0x";
+          default:
+            throw Error(method);
+        }
+      },
+    }),
+  });
+  const quote = await estimateWalletTransaction(client, 1, false, payer, {
+    to,
+    data: "0x1234",
+    value: 0n,
+  });
+  assert.equal(quote.gas, 0x45678n);
+  assert.equal(simulated, true);
 });

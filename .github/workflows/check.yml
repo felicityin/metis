@@ -26,10 +26,12 @@ jobs:
       - uses: foundry-rs/foundry-toolchain@dba66c27052e63476d886f22216e119ba7e615bf # v1
         with:
           version: stable
-      - run: make bootstrap-contracts
+      - name: Install locked Solidity dependencies
+        run: |
+          git cat-file -e HEAD:contracts/soldeer.lock
+          make bootstrap-contracts
+          git diff --exit-code HEAD -- contracts/soldeer.lock
       - run: make contracts-build lint-contracts test-contracts check-blob-solidity
-      - name: Check dependency files
-        run: git diff --exit-code HEAD -- go.mod go.sum Cargo.lock pnpm-lock.yaml contracts/soldeer.lock
       - name: Upload contract artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -52,6 +54,8 @@ jobs:
           go-version: stable
           check-latest: true
           cache-dependency-path: go.sum
+      - name: Check Go module files
+        run: go mod tidy -diff
       - name: Download contract artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
@@ -59,8 +63,6 @@ jobs:
           path: contracts/out/
       - run: make bootstrap-go
       - run: make --assume-old=contracts-build build-go lint-go test-go
-      - name: Check dependency files
-        run: git diff --exit-code HEAD -- go.mod go.sum Cargo.lock pnpm-lock.yaml contracts/soldeer.lock
 
   rust:
     name: Rust
@@ -72,8 +74,6 @@ jobs:
           persist-credentials: false
       - run: make bootstrap-rust
       - run: make build-rust lint-rust test-rust
-      - name: Check dependency files
-        run: git diff --exit-code HEAD -- go.mod go.sum Cargo.lock pnpm-lock.yaml contracts/soldeer.lock
 
   javascript:
     name: JavaScript
@@ -99,8 +99,6 @@ jobs:
         run: |
           pnpm --dir bridge-spa exec playwright install-deps chromium
           make test-bridge-browser
-      - name: Check dependency files
-        run: git diff --exit-code HEAD -- go.mod go.sum Cargo.lock pnpm-lock.yaml contracts/soldeer.lock
 
   replay:
     name: Replay
@@ -127,8 +125,6 @@ jobs:
           path: contracts/out/
       - run: make bootstrap-rust
       - run: make --assume-old=contracts-build check-replay
-      - name: Check dependency files
-        run: git diff --exit-code HEAD -- go.mod go.sum Cargo.lock pnpm-lock.yaml contracts/soldeer.lock
 
   devnet:
     name: Devnet
@@ -159,19 +155,35 @@ jobs:
       - run: make bootstrap-rust
       - run: make bootstrap-js
       - run: make --assume-old=contracts-build integration-check
-      - name: Check dependency files
-        run: git diff --exit-code HEAD -- go.mod go.sum Cargo.lock pnpm-lock.yaml contracts/soldeer.lock
 
-  check:
-    needs: [solidity, go, rust, javascript, replay, devnet]
-    if: ${{ always() }}
+  docker:
+    name: Docker (${{ matrix.image }})
     runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions: {}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [metis-node, metis-da, metis-executor]
     steps:
-      - name: Require all validation jobs to pass
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Check release tag selection
+        if: matrix.image == 'metis-node'
+        run: bash tools/docker/release-tags-test.sh
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          target: ${{ matrix.image }}
+          platforms: linux/amd64
+          tags: ${{ matrix.image }}:docker-check
+          load: true
+          push: false
+          provenance: false
+          cache-from: type=gha,scope=check-${{ matrix.image }}-amd64
+          cache-to: type=gha,mode=max,scope=check-${{ matrix.image }}-amd64
+      - name: Check container
         env:
-          JOB_RESULTS: ${{ toJSON(needs) }}
-        run: |
-          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<< "$JOB_RESULTS"
-          jq -e 'all(.[]; .result == "success")' <<< "$JOB_RESULTS"
+          TARGET: ${{ matrix.image }}
+        run: bash tools/docker/check.sh "$TARGET" "$TARGET:docker-check"

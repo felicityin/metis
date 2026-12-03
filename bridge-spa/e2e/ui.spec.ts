@@ -506,6 +506,7 @@ test("refund confirmation simulates the reviewed opening after a newer Accepted 
     logsBloom: "0x",
   };
   let accepted = h(50);
+  let refunded = false;
   const simulations: string[] = [];
   await page.route("**/bridge-config.json", (route) =>
     route.fulfill({ json: { pairs: [config] } }),
@@ -522,8 +523,16 @@ test("refund confirmation simulates the reviewed opening after a newer Accepted 
         result = null;
         break;
       case "eth_getTransactionReceipt":
+        if (params[0] === h(74)) refunded = true;
         result =
-          params[0] === source ? receipt : { ...receipt, transactionHash: params[0], logs: [] };
+          params[0] === source
+            ? receipt
+            : {
+                ...receipt,
+                transactionHash: params[0],
+                logs: [],
+                status: params[0] === h(74) ? "0x1" : "0x0",
+              };
         break;
       case "eth_blockNumber":
         result = "0x2a";
@@ -586,7 +595,8 @@ test("refund confirmation simulates the reviewed opening after a newer Accepted 
       case "eth_call": {
         const data = params[0].data as string;
         if (data.startsWith(toFunctionSelector("outcomes(bytes32)"))) result = h(3);
-        else if (data.startsWith(toFunctionSelector("refundPaid(bytes32)"))) result = h(0);
+        else if (data.startsWith(toFunctionSelector("refundPaid(bytes32)")))
+          result = h(refunded ? 1 : 0);
         else if (data.startsWith(toFunctionSelector("isAcceptedFinalized(bytes32)"))) result = h(1);
         else if (data.startsWith(toFunctionSelector("readAcceptedRecord(uint64)")))
           result = encodeAbiParameters(
@@ -605,7 +615,7 @@ test("refund confirmation simulates the reviewed opening after a newer Accepted 
     return route.fulfill({ json: { jsonrpc: "2.0", id, result } });
   });
   await page.addInitScript(
-    ({ account, genesis, tx }) => {
+    ({ account, genesis, tx, retry }) => {
       const provider = {
         request: async ({ method, params }: { method: string; params?: { data: string }[] }) => {
           if (method === "eth_accounts" || method === "eth_requestAccounts") return [account];
@@ -613,8 +623,9 @@ test("refund confirmation simulates the reviewed opening after a newer Accepted 
           if (method === "eth_getBlockByNumber")
             return { number: "0x0", hash: genesis, transactions: [] };
           if (method === "eth_sendTransaction") {
+            const next = sessionStorage.getItem("signedRefund") ? retry : tx;
             sessionStorage.setItem("signedRefund", params![0].data);
-            return tx;
+            return next;
           }
           throw Error(method);
         },
@@ -627,7 +638,7 @@ test("refund confirmation simulates the reviewed opening after a newer Accepted 
         ),
       );
     },
-    { account, genesis: h(1), tx: h(73) },
+    { account, genesis: h(1), tx: h(73), retry: h(74) },
   );
   await page.goto("/");
   await page.locator("header").getByRole("button", { name: "Connect wallet" }).click();
@@ -647,4 +658,14 @@ test("refund confirmation simulates the reviewed opening after a newer Accepted 
     .poll(() => page.evaluate(() => sessionStorage.getItem("signedRefund")))
     .toBe(reviewed);
   expect(simulations).toContain(reviewed);
+  await expect(page.getByText("Reverted transaction", { exact: true })).toBeVisible();
+  await page.reload();
+  await expect(page.getByText("Reverted transaction", { exact: true })).toBeVisible();
+  await expect(page.getByText(h(73), { exact: true })).toBeVisible();
+  await page.locator("header").getByRole("button", { name: "Connect wallet" }).click();
+  await page.getByRole("button", { name: "Refund wallet" }).click();
+  await page.getByRole("button", { name: "Refund principal" }).click();
+  await page.getByRole("button", { name: "Confirm in wallet" }).click();
+  await expect(page.getByText("Principal refunded", { exact: true })).toBeVisible();
+  await expect(page.getByText(h(73), { exact: true })).toBeHidden();
 });

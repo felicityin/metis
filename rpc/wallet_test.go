@@ -185,6 +185,7 @@ func TestWalletEstimateAgainstGeth(t *testing.T) {
 		{"debug_traceCall", []any{map[string]any{"to": to}, h.Hash(), map[string]string{"tracer": "callTracer"}}},
 		{"debug_traceCall", []any{map[string]any{"data": "0x602a5f5260205ffd"}, "latest", nil}},
 		{"debug_traceCall", []any{map[string]any{"data": "0x602a5f555f5ff3"}, "latest", nil}},
+		{"debug_traceCall", []any{map[string]any{"data": "0x602a5f555f5f555f5ff3"}, "latest", nil}}, // Create and reset a storage slot in one call.
 		{"debug_traceCall", []any{map[string]any{"gas": "0xd2f0", "data": "0x602a5f555f5ff3"}, "latest", nil}},
 		{"eth_createAccessList", []any{map[string]any{"from": from, "data": "0x602a5f555f5ff3"}, "latest"}},
 		{"eth_createAccessList", []any{map[string]any{"from": from, "data": "0x602a5f5260205ffd"}, "latest"}},

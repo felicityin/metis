@@ -87,7 +87,7 @@ type forkTimes struct {
 	BPO5      forkActivation
 	Amsterdam forkActivation
 	Bogota    forkActivation
-	UBT       forkActivation
+	UBT       forkActivation // Retained as a disabled entry in the SSZ commitment.
 }
 type blobSchedule struct {
 	Cancun, Prague blobParameters
@@ -141,7 +141,6 @@ func (c executionConfig) chainConfig(chainID uint64) *params.ChainConfig {
 		BPO5Time:                t.BPO5.timestamp(),
 		AmsterdamTime:           t.Amsterdam.timestamp(),
 		BogotaTime:              t.Bogota.timestamp(),
-		UBTTime:                 t.UBT.timestamp(),
 		BlobScheduleConfig: &params.BlobScheduleConfig{
 			Cancun: c.BlobSchedule.Cancun.geth(),
 			Prague: c.BlobSchedule.Prague.geth(),

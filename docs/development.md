@@ -19,33 +19,73 @@ Run `pnpm install --frozen-lockfile` from the repository root to restore depende
 | `make lint` | Check Go, Rust, Solidity, and JavaScript formatting and run the Go linter, Clippy, and Oxlint |
 | `pnpm run fmt` | Format JavaScript files with Oxfmt |
 | `pnpm --filter @metisl2/sdk run typecheck` | Type-check the SDK and its unit tests |
-| `make contracts-build && pnpm -r run test` | Run every pnpm workspace that defines `test`, including the SDK, repository tools, and six devnet integration suites |
+| `make contracts-build && pnpm -r run test` | Run every pnpm workspace that defines `test`, including the SDK, repository tools, and seven devnet integration scenarios |
 | `pnpm --filter @metisl2/sdk test` | Run SDK wallet and bridge proof vector tests |
 | `make contracts-build && pnpm --filter @metisl2/tools test` | Build the contracts and run the tools' Outbox proof and checkpoint registration tests |
 | `pnpm --filter @metisl2/integration test` | Run the devnet integration tests used by `make integration-check` |
 | `make test` | Build the contracts and run pnpm workspace, Go, Rust, and Solidity tests |
-| `make check` | Run the same development checks as the PR gate |
+| `make check` | Run the source, integration, and devnet checks used in PR validation |
+| `make check-docker` | Build and test the three container images locally with Docker and jq |
 | `make check-blob` | Build contracts and run the Go, Rust, and Solidity Blob checks |
 | `make check-replay` | Build contracts and run the Go and Rust Blob checks, cross-language claim proofs, six archive replays, interval Witness checks, and queue checks |
+| `make -k recovery-check` | Run the scheduled operator rotation, network isolation, and targeted Go race checks |
 
 ## GitHub Actions
 
-The [Check workflow](../.github/workflows/check.yml) runs on pushes, pull requests, merge groups, and manual requests. Its `check` job succeeds when Solidity, Go, Rust, JavaScript, Replay, and Devnet all succeed. A new run for the same pull request cancels the previous run.
+The [Check workflow](../.github/workflows/check.yml) runs on pushes, pull requests, merge groups, and manual requests. Solidity, Go, Rust, JavaScript, Replay, Devnet, and each Docker image job report their own results. A new run for the same pull request cancels the previous run.
 
-Solidity verifies the Genesis system addresses and uploads `contracts/out` as `contracts-out`. The Go, JavaScript, Replay, and Devnet jobs download the artifact from that run. They use `make --assume-old=contracts-build` to reuse it. Rust starts independently. Each validation job checks that tracked dependency files remain unchanged.
+Solidity verifies the Genesis system addresses and uploads `contracts/out` as `contracts-out`. The Go, JavaScript, Replay, and Devnet jobs download the artifact from that run. They use `make --assume-old=contracts-build` to reuse it. Rust starts independently.
 
-Run `make bootstrap && make check` to reproduce the gate locally. To reproduce a single job, use its Make targets listed below after `make bootstrap`. The local commands build the contracts where required.
+Go checks `go.mod` and `go.sum` with `go mod tidy -diff` before building. Rust and JavaScript use Cargo `--locked` and pnpm `--frozen-lockfile` in their Make targets. Solidity and Recovery require a committed `contracts/soldeer.lock` and check that Soldeer leaves it unchanged during installation.
+
+Reproduce the Solidity dependency installation from the checkout with:
+
+```sh
+git cat-file -e HEAD:contracts/soldeer.lock &&
+  make bootstrap-contracts &&
+  git diff --exit-code HEAD -- contracts/soldeer.lock
+```
+
+Then run `make bootstrap-go bootstrap-rust bootstrap-js && go mod tidy -diff && make check && make check-docker` to reproduce the workflow checks locally. After the dependency checks above, use the commands below to reproduce an individual job. The local commands build the contracts where required.
 
 | Job | Local command |
 | --- | --- |
 | Solidity | `make contracts-build lint-contracts test-contracts check-blob-solidity` |
-| Go | `make build-go lint-go test-go` |
+| Go | `go mod tidy -diff && make build-go lint-go test-go` |
 | Rust | `make build-rust lint-rust test-rust` |
 | JavaScript | `make lint-js test-js test-bridge-browser` (on Linux, install browser system dependencies with `pnpm --dir bridge-spa exec playwright install-deps chromium`) |
 | Replay | `make check-replay` |
 | Devnet | `make integration-check` |
+| Docker | `make check-docker` |
 
 Rerun failed jobs to reuse an available Solidity artifact. If the artifact has expired, rerun the entire workflow.
+
+Devnet runs `node-recovery.mjs` as part of `make integration-check`. It verifies a standalone Full restart with the same identity, history source failover, the Common Head and pruning boundary after interruption, and independent Go and Rust replay.
+
+The [Recovery Regression workflow](../.github/workflows/recovery.yml) runs daily at 20:17 UTC on the default branch and supports manual runs. It checks on-chain Sequencer key rotation and backup relay recovery, independent network instances sharing a ChainID, and Go signing, installation, history source, and RPC tests with the race detector. Reproduce it by running the Solidity dependency installation above, then `make bootstrap-rust bootstrap-js && make -k recovery-check`. The individual targets are `check-operator-rotation`, `check-network-isolation`, and `test-go-recovery-race`.
+
+## Docker Images
+
+Build and load a single target on the local Docker platform. The available targets are `metis-node`, `metis-da`, and `metis-executor`.
+
+```sh
+docker build --load --target metis-node --tag metis-node:local .
+bash tools/docker/check.sh metis-node metis-node:local
+```
+
+All images run as UID 10001. Keep persistent data in a named volume mounted at `/data`, or grant that UID write access to the data bind mount. Provide the approved network directory, deployment configuration, and any required credentials at runtime. The images include the matching contract artifacts under `/opt/metis/contracts/out`.
+
+Check builds each target for `linux/amd64` and tests it on the runner's Docker engine. The separate [Publish Docker images workflow](../.github/workflows/docker.yml) runs on Git tag pushes and manual dispatch. It tests the published digests on native `linux/amd64` and `linux/arm64` runners before assigning image tags. The two workflows use independent BuildKit cache scopes per image and architecture.
+
+Manual runs publish `main` as `:main` and other branches as `:branch-<name>`. Git tags, including tags selected for a manual run, publish the corresponding image tag. Stable versions such as `v1.2.3` also update `:latest`. Names that need escaping or begin with `_git-` use the `_git-` prefix and hexadecimal byte escapes. For example, `feature/docker` publishes as `:branch-_git-feature_2fdocker`. The tags `main`, `latest`, and the `branch-` prefix are reserved. The resulting tag must fit Docker's 128-character limit.
+
+Set `METIS_IMAGE_TAG` to the published tag and select the image for the service.
+
+```sh
+docker pull "ghcr.io/metisl2/metis/metis-node:$METIS_IMAGE_TAG"
+```
+
+See the runtime examples for [nodes](guides/full-and-archive.md#run-a-node-in-docker), [Replay DA](guides/da-settlement.md#run-da-in-docker), and the [Executor](guides/bridge-executor.md#run-the-executor-in-docker).
 
 ## Running Individual Acceptance Checks
 

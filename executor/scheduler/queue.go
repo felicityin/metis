@@ -171,20 +171,7 @@ func (q *Queue) ObserveNoCode(domain common.Hash, due Due, message, block common
 	if err := batch.Delete(dueKey(domain, due), nil); err != nil {
 		return nil, err
 	}
-	var stopped *LocalStop
-	if blockTime >= first && blockTime-first >= uint64(wait) {
-		stopped = &LocalStop{Message: message, Reason: "NoExecutableTarget", FirstObserved: first, BlockTime: blockTime, Block: block}
-		record, err := json.Marshal(stopped)
-		if err != nil {
-			return nil, err
-		}
-		if err = batch.Set(append([]byte(localStopPrefix), message[:]...), record, nil); err != nil {
-			return nil, err
-		}
-		if err = batch.Delete(sinceKey, nil); err != nil {
-			return nil, err
-		}
-	} else {
+	if blockTime < first || blockTime-first < uint64(wait) {
 		if newObservation {
 			if err = batch.Set(sinceKey, binary.BigEndian.AppendUint64(nil, first), nil); err != nil {
 				return nil, err
@@ -194,6 +181,19 @@ func (q *Queue) ObserveNoCode(domain common.Hash, due Due, message, block common
 		if err = batch.Set(dueKey(domain, due), nil, nil); err != nil {
 			return nil, err
 		}
+		return nil, batch.Commit(pebble.Sync)
+	}
+
+	stopped := &LocalStop{Message: message, Reason: "NoExecutableTarget", FirstObserved: first, BlockTime: blockTime, Block: block}
+	record, err := json.Marshal(stopped)
+	if err != nil {
+		return nil, err
+	}
+	if err = batch.Set(append([]byte(localStopPrefix), message[:]...), record, nil); err != nil {
+		return nil, err
+	}
+	if err = batch.Delete(sinceKey, nil); err != nil {
+		return nil, err
 	}
 	return stopped, batch.Commit(pebble.Sync)
 }
