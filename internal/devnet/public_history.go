@@ -3,13 +3,14 @@ package devnet
 import (
 	"context"
 	"errors"
-	"log"
+	"log/slog"
 
 	"github.com/ethereum/go-ethereum/common"
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
 	"github.com/libp2p/go-libp2p/core/peer"
 
 	"github.com/metisl2/metis/consensus"
+	"github.com/metisl2/metis/internal/telemetry"
 	"github.com/metisl2/metis/p2p"
 	"github.com/metisl2/metis/protocol"
 	"github.com/metisl2/metis/storage"
@@ -95,11 +96,10 @@ func (s *service) installPublicHeader(ctx context.Context, id peer.ID, h protoco
 	err := s.install(ctx, b)
 	if err == nil {
 		if s.evidence.HistoryPeer != id.String() {
-			log.Printf("history source %s at height %d", id, h.Header.Height)
+			telemetry.Log(ctx, slog.LevelInfo, "history source changed", "height", h.Header.Height)
 		}
-		s.progress = syncProgress{syncingHistory, id, ""}
-		head, source := s.node.Head(), s.node.SourceStatus()
-		log.Printf("installed history H=%d S=%d E=%d block=%s L1_slot=%d L1_execution=%d published=%s applied=%s", head.H, h.Header.Slot, head.E, head.BlockID, source.BeaconSlot, source.ExecutionNumber, source.Published, source.Applied)
+		s.setProgress(syncProgress{syncingHistory, id, ""})
+
 		s.evidence.HistoryPeer = id.String()
 		if h.Header.Height == 1 {
 			s.evidence.FirstSource = id.String()

@@ -1,0 +1,262 @@
+// Package telemetry records local node diagnostics. Protocol decisions never read these values.
+package telemetry
+
+import (
+	"context"
+	"errors"
+	"io"
+	"log/slog"
+	"math"
+	"net"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/collectors"
+	"github.com/prometheus/client_golang/prometheus/promauto"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp"
+	"go.opentelemetry.io/otel/sdk/resource"
+	sdk "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/trace"
+	"go.opentelemetry.io/otel/trace/noop"
+
+	"github.com/metisl2/metis/protocol"
+)
+
+type Config struct {
+	Format, Level, Endpoint string
+	SampleRatio             float64
+}
+
+type Node struct {
+	Registry *prometheus.Registry
+	Logger   *slog.Logger
+	tracer   trace.Tracer
+	provider *sdk.TracerProvider
+	remote   atomic.Pointer[RemoteHead]
+
+	Installed, Publications, Failures        *prometheus.CounterVec
+	Signed, Delivery, Deadlines, Recovery    *prometheus.CounterVec
+	Reservations, Fallbacks, Payload, Gossip *prometheus.CounterVec
+	Calls, Admissions, Attempts, Dropped     *prometheus.CounterVec
+
+	LastAdvance, RecoveryRound, Usable, InFlight    *prometheus.GaugeVec
+	SyncStage, AuctionStage, P2P, Maintenance, HTTP *prometheus.HistogramVec
+}
+
+type RemoteHead struct {
+	H, E     uint64
+	Observed time.Time
+}
+
+func (n *Node) ObserveRemote(h, e uint64) {
+	if n != nil {
+		n.remote.Store(&RemoteHead{h, e, time.Now()})
+	}
+}
+func (n *Node) Remote() *RemoteHead { return n.remote.Load() }
+
+type contextKey struct{}
+
+func (n *Node) Context(ctx context.Context) context.Context {
+	return context.WithValue(ctx, contextKey{}, n)
+}
+func From(ctx context.Context) *Node { n, _ := ctx.Value(contextKey{}).(*Node); return n }
+
+func New(ctx context.Context, c Config, role string, output io.Writer) (*Node, error) {
+	var level slog.Level
+	if c.Level != "" {
+		switch strings.ToLower(c.Level) {
+		case "debug", "info", "warn", "error":
+		default:
+			return nil, errors.New("invalid log level")
+		}
+		if err := level.UnmarshalText([]byte(c.Level)); err != nil {
+			return nil, err
+		}
+	}
+	opts := &slog.HandlerOptions{Level: level}
+	var handler slog.Handler
+	switch c.Format {
+	case "", "text":
+		handler = slog.NewTextHandler(output, opts)
+	case "json":
+		handler = slog.NewJSONHandler(output, opts)
+	default:
+		return nil, errors.New("invalid log format")
+	}
+	if math.IsNaN(c.SampleRatio) || c.SampleRatio < 0 || c.SampleRatio > 1 {
+		return nil, errors.New("trace sample ratio outside [0,1]")
+	}
+	n := &Node{Registry: prometheus.NewRegistry(), Logger: slog.New(handler).With("role", role), tracer: noop.NewTracerProvider().Tracer("metis-node")}
+	if c.Endpoint != "" {
+		u, err := url.Parse(c.Endpoint)
+		if err != nil || u.Hostname() == "" || (u.Scheme != "https" && u.Scheme != "http") || u.User != nil || u.Fragment != "" || u.RawQuery != "" {
+			return nil, errors.New("trace endpoint must be an HTTP(S) collector URL")
+		}
+		if u.Path == "" || u.Path == "/" {
+			u.Path = "/v1/traces"
+		}
+		exp, err := otlptracehttp.New(ctx, otlptracehttp.WithEndpointURL(u.String()))
+		if err != nil {
+			return nil, err
+		}
+		n.provider = sdk.NewTracerProvider(sdk.WithSampler(sdk.ParentBased(sdk.TraceIDRatioBased(c.SampleRatio))), sdk.WithResource(resource.NewSchemaless(attribute.String("service.name", "metis-node"), attribute.String("metis.role", role))), sdk.WithBatcher(exp, sdk.WithMaxQueueSize(2048), sdk.WithExportTimeout(3*time.Second)))
+		n.tracer = n.provider.Tracer("metis-node")
+	}
+	n.register(role)
+	return n, nil
+}
+
+// InstallProcessHooks directs Geth dispatch and asynchronous SDK errors to this node.
+func (n *Node) InstallProcessHooks() {
+	otel.SetTracerProvider(RPCProvider{})
+	otel.SetErrorHandler(otel.ErrorHandlerFunc(func(error) { n.Logger.Warn("telemetry SDK operation failed") }))
+}
+
+func (n *Node) Close() {
+	if n.provider != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		if err := n.provider.Shutdown(ctx); err != nil {
+			n.Logger.Warn("trace export did not finish")
+		}
+	}
+}
+
+func Result(err error) string {
+	var timeout net.Error
+	switch {
+	case err == nil:
+		return "ok"
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	case errors.Is(err, context.DeadlineExceeded) || errors.As(err, &timeout) && timeout.Timeout():
+		return "timeout"
+	default:
+		return "error"
+	}
+}
+func Log(ctx context.Context, level slog.Level, msg string, args ...any) {
+	n := From(ctx)
+	if n == nil {
+		return
+	}
+	sc := trace.SpanContextFromContext(ctx)
+	if sc.IsSampled() {
+		args = append(args, "trace_id", sc.TraceID().String(), "span_id", sc.SpanID().String())
+	}
+	n.Logger.Log(ctx, level, msg, args...)
+}
+
+// Start measures a bounded operation, preserving its parent span and local cancellation.
+func Start(ctx context.Context, group, stage string) (context.Context, func(string)) {
+	n := From(ctx)
+	if n == nil {
+		return ctx, func(string) {}
+	}
+	ctx, span := n.tracer.Start(ctx, group+"."+stage)
+	start := time.Now()
+	return ctx, func(result string) {
+		elapsed := time.Since(start).Seconds()
+		switch group {
+		case "sync":
+			n.SyncStage.WithLabelValues(stage, result).Observe(elapsed)
+		case "auction":
+			n.AuctionStage.WithLabelValues(stage, result).Observe(elapsed)
+		case "maintenance":
+			n.Maintenance.WithLabelValues(stage, result).Observe(elapsed)
+		}
+		span.SetAttributes(attribute.String("result", result))
+		if result == "error" || result == "timeout" || result == "rejected" || result == "unavailable" {
+			span.SetStatus(codes.Error, result)
+		}
+		Log(ctx, slog.LevelDebug, "operation finished", "operation", group+"."+stage, "result", result, "duration_seconds", elapsed)
+		span.End()
+	}
+}
+func Kind(kind uint8) string {
+	switch protocol.CommitResult(kind) {
+	case protocol.Normal:
+		return "normal"
+	case protocol.NoReveal:
+		return "no_reveal"
+	case protocol.InvalidPayload:
+		return "invalid_payload"
+	default:
+		return "unknown"
+	}
+}
+
+func (n *Node) register(role string) {
+	r := promauto.With(n.Registry)
+	counter := func(name, help string, labels ...string) *prometheus.CounterVec {
+		return r.NewCounterVec(prometheus.CounterOpts{Name: "metis_" + name, Help: help}, labels)
+	}
+	gauge := func(name, help string, labels ...string) *prometheus.GaugeVec {
+		return r.NewGaugeVec(prometheus.GaugeOpts{Name: "metis_" + name, Help: help}, labels)
+	}
+	buckets := []float64{.001, .005, .01, .025, .05, .1, .25, .5, 1, 2.5, 5, 10, 30, 60}
+	hist := func(name, help string, bounds []float64, labels ...string) *prometheus.HistogramVec {
+		return r.NewHistogramVec(prometheus.HistogramOpts{Name: "metis_" + name + "_duration_seconds", Help: help, Buckets: bounds}, labels)
+	}
+	gauge("node_info", "Configured node role.", "role").WithLabelValues(role).Set(1)
+	n.Installed = counter("blocks_installed_total", "New heights installed by this process.", "kind")
+	n.Publications = counter("l1_publications_total", "Installed CL publications on execution advances.", "mode")
+	n.Failures = counter("sync_failures_total", "Failed attempts to synchronize from a source.", "reason")
+	n.Signed = counter("results_signed_total", "Fresh result signatures durably recorded.", "kind")
+	n.Delivery = counter("auction_delivery_events_total", "Local Reveal delivery milestones.", "event")
+	n.Deadlines = counter("auction_deadline_misses_total", "Late arrivals or signing operations.", "window")
+	n.Recovery = counter("recovery_events_total", "Observed recovery transitions.", "event")
+	n.Reservations = counter("relay_reservations_total", "Actual relay reservation requests.", "action", "result")
+	n.Fallbacks = counter("relay_fallbacks_total", "Successful operations through a fallback gateway.", "operation")
+	n.Payload = counter("p2p_payload_bytes_total", "Encoded application payload bytes transferred, excluding frame headers.", "direction")
+	n.Gossip = counter("p2p_gossip_validation_total", "Local gossip validator decisions.", "topic", "decision")
+	n.Calls = counter("rpc_calls_total", "Dispatched JSON-RPC calls including batch items.", "method_group", "result")
+	n.Admissions = counter("txpool_admissions_total", "Transaction pool admission outcomes.", "result")
+	n.Attempts = counter("auction_attempts_total", "New auction open intents.")
+	n.Dropped = counter("tx_announcement_dropped_total", "Pool admissions with a full local announcement queue.")
+	n.LastAdvance = gauge("head_last_advance_timestamp_seconds", "Local time when this process last advanced the common head.")
+	n.RecoveryRound = gauge("recovery_round", "Current active recovery round.")
+	n.Usable = gauge("relay_usable_gateways", "Gateways reserved and synchronized during the latest maintenance pass.")
+	n.InFlight = gauge("rpc_http_requests_in_flight", "JSON-RPC HTTP requests being processed.")
+	n.SyncStage = hist("sync_stage", "Duration of one synchronization stage.", buckets, "stage", "result")
+	n.AuctionStage = hist("auction_stage", "Duration of one auction stage.", buckets, "stage", "result")
+	n.P2P = hist("p2p_request", "Local application protocol request duration.", buckets, "operation", "direction", "result")
+	n.Maintenance = hist("history_maintenance", "History maintenance pass duration.", append(buckets, 120, 300, 600), "task", "result")
+	n.HTTP = hist("rpc_http_request", "JSON-RPC HTTP request duration including history lock wait.", buckets, "status_class")
+	n.Registry.MustRegister(collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
+}
+
+func Height(ctx context.Context, height uint64) {
+	trace.SpanFromContext(ctx).SetAttributes(attribute.String("metis.height", strconv.FormatUint(height, 10)))
+}
+func Auction(ctx context.Context, height, attempt uint64) {
+	Height(ctx, height)
+	trace.SpanFromContext(ctx).SetAttributes(attribute.String("metis.attempt", strconv.FormatUint(attempt, 10)))
+	Log(ctx, slog.LevelDebug, "auction opened", "height", height, "attempt", attempt)
+}
+
+func (n *Node) InstalledHead(ctx context.Context, h *protocol.ResultHeader, updated bool) {
+	if n == nil {
+		return
+	}
+	kind := Kind(h.Kind)
+	n.Installed.WithLabelValues(kind).Inc()
+	n.LastAdvance.WithLabelValues().SetToCurrentTime()
+	if protocol.CommitResult(h.Kind) == protocol.Normal {
+		mode := "inherit"
+		if updated {
+			mode = "update"
+		}
+		n.Publications.WithLabelValues(mode).Inc()
+	}
+	n.RecoveryRound.DeleteLabelValues()
+	Log(ctx, slog.LevelInfo, "head installed", "height", h.Height, "slot", h.Slot, "execution_height", h.ExecutionHeight, "kind", kind)
+}

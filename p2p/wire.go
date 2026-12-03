@@ -68,7 +68,10 @@ func writeFrame(w io.Writer, kind byte, raw []byte, maximum uint32, compress boo
 	if _, err := w.Write(header); err != nil {
 		return err
 	}
-	_, err := w.Write(payload)
+	n, err := w.Write(payload)
+	if s, ok := w.(observedStream); ok {
+		s.metrics.Payload.WithLabelValues("outbound").Add(float64(n))
+	}
 	return err
 }
 
@@ -117,12 +120,36 @@ func readObject(r *bufio.Reader, kind byte, maximum uint32, compress bool, scope
 		// The stream scope releases its reservations when the request finishes.
 	}
 	payload := make([]byte, n-frameHeader)
-	if _, err = io.ReadFull(r, payload); err != nil {
+	if obs, ok := scope.(observedScope); ok {
+		err = obs.readPayload(r, kind, payload)
+	} else {
+		_, err = io.ReadFull(r, payload)
+	}
+	if err != nil {
 		return nil, err
 	}
 	return &encodedObject{size == 0, func() ([]byte, error) {
 		return decodePayload(h[1], payload, size, maximum)
 	}}, nil
+}
+
+func (obs observedScope) readPayload(r *bufio.Reader, kind byte, payload []byte) error {
+	reveal := obs.reveal && len(payload) > 0 && (kind == responseFrame || kind == windowClosedFrame)
+	if reveal {
+		if _, err := r.Peek(1); err != nil {
+			return err
+		}
+		obs.metrics.Delivery.WithLabelValues("first_byte").Inc()
+	}
+	received, err := io.ReadFull(r, payload)
+	obs.metrics.Payload.WithLabelValues("inbound").Add(float64(received))
+	if err != nil {
+		return err
+	}
+	if reveal {
+		obs.metrics.Delivery.WithLabelValues("body_complete").Inc()
+	}
+	return nil
 }
 
 type ContentRef struct {

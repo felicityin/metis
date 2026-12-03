@@ -30,6 +30,7 @@ import (
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/execution"
 	"github.com/metisl2/metis/genesis"
+	"github.com/metisl2/metis/internal/telemetry"
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/protocol"
 	"github.com/metisl2/metis/state"
@@ -64,7 +65,9 @@ type installedBackend struct {
 type History struct {
 	installedState
 	*installedBackend
-	logIndex *filtermaps.FilterMaps
+	logIndex     *filtermaps.FilterMaps
+	sourceStatus SourceStatus
+	halted       bool
 }
 
 // The live node reuses the same readers against its private working state.
@@ -87,7 +90,6 @@ type Node struct {
 	OnPublicAuction func(protocol.PublicAuction)
 	verified        map[common.Hash]l1source.Anchor
 	observed        *protocol.SignedHeader
-	halted          bool
 	afterSync       func(string)
 }
 
@@ -105,7 +107,7 @@ func (n *Node) History() *History {
 
 func (n *Node) publishInstalledView() {
 	if n.runtime != nil {
-		view := History{installedState: n.installedState, installedBackend: n.installedBackend}
+		view := History{installedState: n.installedState, installedBackend: n.installedBackend, sourceStatus: n.SourceStatus(), halted: n.halted}
 		previous := n.runtime.published.Swap(&view)
 		if index := n.runtime.logIndex.Load(); index != nil && !n.runtime.logDisabled.Load() &&
 			(previous == nil || previous.head.ExecutionHash != view.head.ExecutionHash) {
@@ -132,7 +134,7 @@ func (n *History) openExecutionStateContext(ctx context.Context, root common.Has
 }
 
 // Halted reports a durable authenticated history conflict.
-func (n *Node) Halted() bool { return n.halted }
+func (n *History) Halted() bool { return n.halted }
 
 func (n *History) Head() protocol.Head          { return n.head }
 func (n *History) Config() *params.ChainConfig  { return n.config }
@@ -170,10 +172,15 @@ func (n *Node) Close() error {
 
 // OpenNode opens an installed Genesis, then rebuilds the native working tree up to the durable common head.
 func OpenNode(dir string, image *genesis.Image) (*Node, error) {
-	return openNode(dir, image, false)
+	return OpenNodeContext(context.Background(), dir, image)
 }
 
-func openNode(dir string, image *genesis.Image, readOnlyExecution bool) (*Node, error) {
+// OpenNodeContext includes startup WAL replay in the caller's cancellation and telemetry scope.
+func OpenNodeContext(ctx context.Context, dir string, image *genesis.Image) (*Node, error) {
+	return openNode(ctx, dir, image, false)
+}
+
+func openNode(ctx context.Context, dir string, image *genesis.Image, readOnlyExecution bool) (*Node, error) {
 	if err := image.VerifyBase(dir); err != nil {
 		return nil, err
 	}
@@ -199,14 +206,14 @@ func openNode(dir string, image *genesis.Image, readOnlyExecution bool) (*Node, 
 	if err != nil {
 		return nil, errors.Join(err, el.Close(), cl.Close())
 	}
-	n, err := loadNodeState(image, cl, el, dir, stateDB, trieDB, stateDir)
+	n, err := loadNodeState(ctx, image, cl, el, dir, stateDB, trieDB, stateDir)
 	if err == nil {
 		n.discardInactiveStateDirectories()
 	}
 	return n, err
 }
 
-func loadNodeState(image *genesis.Image, cl *pebble.Database, el ethdb.Database, dir string, stateDB ethdb.Database, trieDB *triedb.Database, stateDir string) (*Node, error) {
+func loadNodeState(ctx context.Context, image *genesis.Image, cl *pebble.Database, el ethdb.Database, dir string, stateDB ethdb.Database, trieDB *triedb.Database, stateDir string) (*Node, error) {
 	frozen := image.FrozenExecution()
 	backend := &installedBackend{
 		cl: cl, el: el, stateDB: stateDB, trie: trieDB, stateDir: stateDir, image: image, profile: image.ConsensusProfile(), config: image.Execution.Config, outbox: frozen.OutboxSchedule,
@@ -227,14 +234,14 @@ func loadNodeState(image *genesis.Image, cl *pebble.Database, el ethdb.Database,
 	if n.halted, err = storage.HasConflictEvidence(n.cl); err != nil {
 		return nil, errors.Join(err, n.Close())
 	}
-	if err = n.restore(); err != nil {
+	if err = n.restore(ctx); err != nil {
 		return nil, errors.Join(err, n.Close())
 	}
 	n.publishInstalledView()
 	return n, nil
 }
 
-func (n *Node) restore() error {
+func (n *Node) restore(ctx context.Context) error {
 	n.head = n.Records().GenesisHead()
 	if parent := n.CurrentHeader(); parent == nil || parent.Root != n.head.ExecutionRoot {
 		return errors.New("missing approved execution genesis")
@@ -260,7 +267,7 @@ func (n *Node) restore() error {
 		return err
 	}
 	if pending {
-		if err := n.restorePending(); err != nil || n.halted {
+		if err := n.restorePending(ctx); err != nil || n.halted {
 			return err // Halted readers stay at the last published common head.
 		}
 	}
@@ -275,18 +282,18 @@ func (n *Node) restore() error {
 	return nil
 }
 
-func (n *Node) restorePending() error {
+func (n *Node) restorePending(ctx context.Context) error {
 	data, err := n.cl.Get([]byte(storage.PendingRecordKey))
 	if err != nil {
 		return err
 	}
-	if err := n.rewindPendingPathState(data); err != nil || n.halted {
+	if err := n.rewindPendingPathState(ctx, data); err != nil || n.halted {
 		return err
 	}
-	return n.Import(context.Background(), data)
+	return n.Import(ctx, data)
 }
 
-func (n *Node) rewindPendingPathState(data []byte) error {
+func (n *Node) rewindPendingPathState(ctx context.Context, data []byte) error {
 	record, err := protocol.DecodeRecord(data)
 	if err != nil {
 		return err
@@ -298,7 +305,7 @@ func (n *Node) rewindPendingPathState(data []byte) error {
 	if record.Open.Parent != n.head || record.Header.ExecutionRoot != durableRoot {
 		return errors.New("path state ahead of recoverable common head")
 	}
-	if err := storage.WaitPathHistory(context.Background(), n.trie); err != nil {
+	if err := storage.WaitPathHistory(ctx, n.trie); err != nil {
 		return err
 	}
 	if err := n.trie.Recover(n.head.ExecutionRoot); err != nil {
@@ -333,7 +340,7 @@ func (n *Node) Import(ctx context.Context, data []byte) error {
 	return n.importRecord(ctx, data, r, nil)
 }
 
-func (n *Node) importRecord(ctx context.Context, data []byte, r *protocol.Record, expected *protocol.Head) error {
+func (n *Node) importRecord(ctx context.Context, data []byte, r *protocol.Record, expected *protocol.Head) (retErr error) {
 	if r.Header.Height <= n.head.H {
 		saved, err := n.cl.Get(storage.RecordKey(r.Header.Height))
 		if err != nil {
@@ -347,6 +354,8 @@ func (n *Node) importRecord(ctx context.Context, data []byte, r *protocol.Record
 	if n.observed != nil && r.Header != n.observed.Header {
 		return n.ObserveNextHeader(protocol.SignedHeader{Header: r.Header, Signature: r.Signature})
 	}
+	ctx, end := telemetry.Start(ctx, "sync", "install")
+	defer func() { end(telemetry.Result(retErr)) }()
 	// A retry may only install the record which owns the outstanding commit.
 	saved, err := storage.PendingRecord(n.cl)
 	if err != nil {
@@ -371,7 +380,13 @@ func (n *Node) importRecord(ctx context.Context, data []byte, r *protocol.Record
 	if err = n.installExecution(next); err != nil {
 		return err
 	}
-	return n.publish(next, data)
+	telemetry.Height(ctx, next.head.H)
+	previousPublication := n.source.parentRoot
+	if err = n.publish(next, data); err != nil {
+		return err
+	}
+	telemetry.From(ctx).InstalledHead(ctx, &r.Header, n.source.parentRoot != previousPublication)
+	return nil
 }
 
 func (n *Node) installExecution(next transition) error {

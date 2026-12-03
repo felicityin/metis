@@ -126,7 +126,7 @@ func (f *witnessFile) pullPage(ctx context.Context, h *Host, id peer.ID, height,
 		if err := f.Truncate(fileStart); err != nil {
 			return err
 		}
-		return errors.New("reassembled witness segment differs from manifest")
+		return fmt.Errorf("%w: reassembled witness segment differs from manifest", ErrInvalidBundle)
 	}
 	return nil
 }
@@ -157,7 +157,7 @@ func (f *witnessFile) complete() ([]byte, error) {
 		if err := f.Truncate(0); err != nil {
 			return nil, err
 		}
-		return nil, errors.New("reassembled witness differs from archive commitment")
+		return nil, fmt.Errorf("%w: reassembled witness differs from archive commitment", ErrInvalidBundle)
 	}
 	if err := f.Close(); err != nil {
 		return nil, err

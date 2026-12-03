@@ -273,9 +273,9 @@ func (n *Node) prepareOpen(ctx context.Context, clock consensus.Clock, s *rolesi
 }
 
 func (n *Node) haltSource(h *l1source.History) error {
-	n.halted = true
 	raw, err := json.Marshal(h)
 	if err != nil {
+		n.markHalted()
 		return errors.Join(consensus.ErrSafetyHalt, err)
 	}
 	return n.haltOnConflict(raw)
@@ -286,6 +286,8 @@ type SourceStatus struct {
 	Published, Applied                         common.Hash
 	BeaconSlot, ExecutionNumber, ExecutionTime uint64
 }
+
+func (n *History) SourceStatus() SourceStatus { return n.sourceStatus }
 
 func (n *Node) SourceStatus() SourceStatus {
 	a := n.source.parent

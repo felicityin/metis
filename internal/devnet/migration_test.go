@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/metisl2/metis/internal/telemetry"
 	"github.com/metisl2/metis/internal/testgenesis"
 )
 
@@ -14,14 +15,16 @@ func TestMigrationNodeStartup(t *testing.T) {
 	img, network := testgenesis.Migrated(t)
 	const artifacts = "../contracts/out"
 	dir := t.TempDir()
-	start := func() error { return run(t.Context(), dir, network, 0, config{Artifacts: artifacts}) }
+	start := func() error {
+		return run(t.Context(), dir, network, 0, config{Artifacts: artifacts}, telemetry.Config{})
+	}
 	if err := start(); err == nil || !strings.Contains(err.Error(), "install verified migration Genesis offline") {
 		t.Fatalf("uninstalled network: %v", err)
 	}
 	if err := img.Install(dir); err != nil {
 		t.Fatal(err)
 	}
-	node, _, err := openNodeWithMaterials(dir, network, artifacts)
+	node, _, err := openNodeWithMaterials(t.Context(), dir, network, artifacts)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -33,12 +33,13 @@ func devnetCommand() *cobra.Command {
 	}
 
 	run := &cobra.Command{Use: "run", Short: "Start a development network member", Args: cobra.NoArgs}
+	obs := observationFlags(run)
 	runDir, runPublic := devnetModeFlags(run, "member directory", "use the public default directory when --dir is omitted")
 	source := run.Flags().String("network", "", "approved Genesis network directory")
 	_ = run.MarkFlagRequired("network")
 	bootstrap := run.Flags().Uint64("bootstrap", 0, "validator imports this archive prefix before live production")
 	run.RunE = func(cmd *cobra.Command, _ []string) error {
-		return devnet.Run(cmd.Context(), devnetDir(*runDir, *runPublic), *source, *bootstrap)
+		return devnet.Run(cmd.Context(), devnetDir(*runDir, *runPublic), *source, *bootstrap, *obs)
 	}
 
 	manifest := &cobra.Command{Use: "manifest", Short: "Assign a Genesis manifest to a development network", Args: cobra.NoArgs}

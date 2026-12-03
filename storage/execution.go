@@ -12,6 +12,21 @@ import (
 	"github.com/ethereum/go-ethereum/rlp"
 )
 
+const HistoryUnavailableCode = -32001
+
+type historyError string
+
+func (e historyError) Error() string { return string(e) }
+func (historyError) ErrorCode() int  { return HistoryUnavailableCode }
+
+const (
+	ErrHeaderUnavailable          historyError = "execution header unavailable"
+	ErrBodyUnavailable            historyError = "execution body unavailable"
+	ErrInstalledHeaderUnavailable historyError = "installed execution header unavailable"
+	ErrReceiptsUnavailable        historyError = "installed execution receipts unavailable"
+	ErrIndexedTxUnavailable       historyError = "indexed transaction unavailable"
+)
+
 type Execution struct {
 	el ethdb.Reader
 	cl ethdb.KeyValueReader
@@ -40,7 +55,7 @@ func (s Execution) CanonicalHeaderByHash(hash common.Hash, published uint64) (*t
 	}
 	h := rawdb.ReadHeader(s.el, hash, height)
 	if h == nil {
-		return nil, errors.New("execution header unavailable")
+		return nil, ErrHeaderUnavailable
 	}
 	return h, nil
 }
@@ -85,7 +100,7 @@ func (s Execution) Transaction(hash common.Hash, published uint64) (*types.Trans
 		if indexed := rawdb.ReadTxLookupEntry(s.el, hash); indexed != nil && *indexed <= published {
 			canonical := rawdb.ReadCanonicalHash(s.el, *indexed)
 			if rawdb.ReadBody(s.el, canonical, *indexed) == nil {
-				return nil, nil, 0, errors.New("indexed transaction unavailable")
+				return nil, nil, 0, ErrIndexedTxUnavailable
 			}
 			// A retained lookup entry can point to a height whose canonical body omits this hash.
 		}
@@ -96,7 +111,7 @@ func (s Execution) Transaction(hash common.Hash, published uint64) (*types.Trans
 	}
 	header := rawdb.ReadHeader(s.el, block, height)
 	if header == nil {
-		return nil, nil, 0, errors.New("indexed transaction unavailable")
+		return nil, nil, 0, ErrIndexedTxUnavailable
 	}
 	return tx, header, index, nil
 }

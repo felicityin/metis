@@ -1,12 +1,11 @@
 package rpc
 
 import (
-	"errors"
-
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core/types"
 
 	"github.com/metisl2/metis/protocol"
+	"github.com/metisl2/metis/storage"
 )
 
 // OutboxBlock identifies the common commit and supplies the header and full
@@ -42,7 +41,7 @@ func (a *nativeAPI) GetOutboxBlock(height hexutil.Uint64) (*OutboxBlock, error) 
 	chain := node.ExecutionChain()
 	out.Header = chain.GetHeader(h.ExecutionHash, h.E)
 	if out.Header == nil {
-		return nil, errors.New("installed execution header unavailable")
+		return nil, storage.ErrInstalledHeaderUnavailable
 	}
 	out.Requests, err = node.ExecutionRequests(h.ExecutionHash)
 	if err != nil {

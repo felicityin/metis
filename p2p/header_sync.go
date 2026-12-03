@@ -8,6 +8,7 @@ import (
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
 	"github.com/libp2p/go-libp2p/core/peer"
 
+	"github.com/metisl2/metis/internal/telemetry"
 	"github.com/metisl2/metis/protocol"
 	"github.com/metisl2/metis/storage"
 )
@@ -30,15 +31,20 @@ func (s HeaderExchange) SyncPage(ctx context.Context, id peer.ID) error {
 	if err != nil {
 		return err
 	}
-	data, err := s.Host.Call(ctx, id, HeadersByRange, q)
+	fetchCtx, end := telemetry.Start(ctx, "sync", "header_fetch")
+	data, err := s.Host.Call(fetchCtx, id, HeadersByRange, q)
+	var page HeaderPage
+	if err == nil {
+		if decodeErr := Decode(data, &page); decodeErr != nil {
+			err = errors.Join(ErrInvalidHeaderPage, decodeErr)
+		}
+	}
+	end(telemetry.Result(err))
 	if err != nil {
 		return err
 	}
-	var page HeaderPage
-	if err = Decode(data, &page); err != nil {
-		return err
-	}
 
+	telemetry.From(ctx).ObserveRemote(page.Head.H, page.Head.E)
 	overlap := min(parent.H, page.Head.H)
 	var known common.Hash
 	if len(page.Headers) == 1 && overlap > 0 && page.Headers[0].Header.Height == overlap {
@@ -54,12 +60,12 @@ func (s HeaderExchange) SyncPage(ctx context.Context, id peer.ID) error {
 	if page.Head.H <= parent.H && known == page.Head.BlockID {
 		return nil
 	}
-	return errors.New("range unavailable at local parent")
+	return ErrMissingHistory
 }
 
 func (s HeaderExchange) importPage(ctx context.Context, id peer.ID, parent protocol.Head, page HeaderPage) error {
 	if page.First == 0 || page.First > parent.H+1 || page.Head.H <= parent.H || uint64(len(page.Headers)) > page.Head.H-parent.H {
-		return errors.New("invalid served range")
+		return ErrInvalidHeaderPage
 	}
 	for i, h := range page.Headers {
 		if err := s.importHeader(ctx, id, h, page.Witnesses&(1<<i) != 0); err != nil {
@@ -68,7 +74,7 @@ func (s HeaderExchange) importPage(ctx context.Context, id peer.ID, parent proto
 	}
 	installed := s.Head()
 	if installed.H == page.Head.H && installed != page.Head {
-		return errors.New("advertised head differs from verified range")
+		return errors.Join(ErrInvalidHeaderPage, errors.New("advertised head differs from verified range"))
 	}
 	return nil
 }
@@ -78,7 +84,7 @@ func (s HeaderExchange) importHeader(ctx context.Context, id peer.ID, h protocol
 		return err
 	}
 	if !available {
-		return errors.New("peer lacks witness at required height")
+		return ErrMissingWitness
 	}
 	b, err := s.Host.FetchBundle(ctx, id, h.Header.Height)
 	if err != nil {
@@ -86,7 +92,7 @@ func (s HeaderExchange) importHeader(ctx context.Context, id peer.ID, h protocol
 	}
 	r, err := protocol.DecodeRecord(b.Record)
 	if err != nil || r.Header != h.Header || r.Signature != h.Signature {
-		return errors.New("bundle differs from announced header")
+		return ErrInvalidBundle
 	}
 	return s.Install(ctx, id, h, b)
 }
@@ -96,6 +102,9 @@ func (h *Host) PeerHead(ctx context.Context, id peer.ID) (protocol.Head, error) 
 	raw, err := h.Call(ctx, id, Status, nil)
 	if err == nil {
 		err = Decode(raw, &remote)
+	}
+	if err == nil {
+		telemetry.From(ctx).ObserveRemote(remote.H, remote.E)
 	}
 	return remote, err
 }
@@ -195,3 +204,11 @@ func (m *PublicMesh) PublishHeader(ctx context.Context, header protocol.SignedHe
 	}
 	return m.Blocks.Publish(ctx, raw)
 }
+
+var ErrInvalidHeaderPage = errors.New("invalid served header range")
+
+var ErrMissingWitness = errors.New("peer lacks witness at required height")
+
+var ErrMissingHistory = errors.New("range unavailable at local parent")
+
+var ErrInvalidBundle = errors.New("invalid replay bundle")

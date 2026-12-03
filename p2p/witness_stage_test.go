@@ -2,6 +2,7 @@ package p2p
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"errors"
 	"sync/atomic"
@@ -78,7 +79,7 @@ func TestSegmentedReplayTransport(t *testing.T) {
 	// Production publication protocol sends bounded segments and only installs after the full digest agrees.
 	var accepted atomic.Int32
 	server.ConfigureWitnessStore(t.TempDir(), uint64(len(b.Witness)))
-	server.ServePublication(func(peer.ID, *ReplayPublication) error { return nil }, func(_ peer.ID, m *ReplayPublication) error {
+	server.ServePublication(t.Context(), func(peer.ID, *ReplayPublication) error { return nil }, func(_ context.Context, _ peer.ID, m *ReplayPublication) error {
 		if !bytes.Equal(m.Bundle.Record, b.Record) || !bytes.Equal(m.Bundle.Source, b.Source) || !bytes.Equal(m.Bundle.Witness, b.Witness) {
 			return errors.New("unexpected assembled publication")
 		}

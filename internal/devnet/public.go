@@ -3,7 +3,7 @@ package devnet
 import (
 	"context"
 	"errors"
-	"log"
+	"log/slog"
 	"slices"
 	"time"
 
@@ -11,6 +11,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/peer"
 
 	"github.com/metisl2/metis/consensus"
+	"github.com/metisl2/metis/internal/telemetry"
 	"github.com/metisl2/metis/p2p"
 	"github.com/metisl2/metis/protocol"
 )
@@ -38,6 +39,9 @@ func (s *service) startPublic(ctx context.Context, c config) error {
 		select {
 		case s.events <- h:
 		default:
+			if s.metrics != nil {
+				s.metrics.Dropped.WithLabelValues().Inc()
+			}
 		}
 	}
 	var seeds []peer.AddrInfo
@@ -109,7 +113,7 @@ func (s *service) discover(ctx context.Context, seeds []peer.AddrInfo, auctions 
 		if s.role != "" {
 			result := s.syncSources(ctx, sources)
 			if result.State == safetyHalt {
-				log.Printf("history synchronization halted: %s", result.Reason)
+				telemetry.Log(ctx, slog.LevelError, "history synchronization halted")
 				return
 			}
 			if result.State == syncingHistory && slices.Contains(s.archives, result.Source) {
@@ -178,24 +182,45 @@ choose:
 	if result.State != safetyHalt && s.node.Halted() {
 		result = syncProgress{State: safetyHalt, Reason: consensus.ErrSafetyHalt.Error()}
 	}
-	s.progress = result
+	if s.lastSyncState != result.State {
+		telemetry.Log(ctx, slog.LevelInfo, "sync state changed", "state", result.State)
+	}
+	s.lastSyncState = result.State
+	s.setProgress(result)
 	return result
 }
 
-func (s *service) syncFrom(ctx context.Context, id peer.ID) syncProgress {
+func (s *service) syncFrom(ctx context.Context, id peer.ID) (out syncProgress) {
+	ctx, end := telemetry.Start(ctx, "node", "sync")
+	defer func() {
+		result := "ok"
+		switch out.State {
+		case blockedHistory, safetyHalt:
+			result = "error"
+		case waitingSource:
+			result = "unavailable"
+		}
+		end(result)
+	}()
 	s.mu.Lock()
 	if s.node.Halted() {
 		s.mu.Unlock()
 		return syncProgress{State: safetyHalt, Reason: consensus.ErrSafetyHalt.Error()}
 	}
-	s.progress = syncProgress{State: "checking_source", Source: id}
+	s.setProgress(syncProgress{State: "checking_source", Source: id})
 	s.mu.Unlock()
 	if slices.Contains(s.archives, id) {
 		if err := s.mesh.ConnectArchive(ctx, s.host, id); err != nil {
+			if s.metrics != nil && !errors.Is(ctx.Err(), context.Canceled) {
+				s.metrics.Failures.WithLabelValues(syncFailure(err, false)).Inc()
+			}
 			return syncProgress{waitingSource, id, err.Error()}
 		}
 	}
 	advanced, err := s.refreshPublicHistory(ctx, id)
+	if s.metrics != nil && err != nil && !errors.Is(ctx.Err(), context.Canceled) {
+		s.metrics.Failures.WithLabelValues(syncFailure(err, len(s.host.Network().ConnsToPeer(id)) != 0)).Inc()
+	}
 	switch {
 	case errors.Is(err, consensus.ErrSafetyHalt):
 		return syncProgress{safetyHalt, id, err.Error()}
@@ -246,4 +271,25 @@ func (s *service) publicSources(ctx context.Context, seeds []peer.AddrInfo, pref
 		}
 	}
 	return sources
+}
+
+func syncFailure(err error, connected bool) string {
+	switch {
+	case errors.Is(err, consensus.ErrSafetyHalt):
+		return "conflict"
+	case telemetry.Result(err) == "timeout":
+		return "timeout"
+	case errors.Is(err, p2p.ErrMissingWitness):
+		return "missing_witness"
+	case errors.Is(err, p2p.ErrMissingHistory):
+		return "missing_history"
+	case errors.Is(err, consensus.ErrInvalidSignedHeader), errors.Is(err, p2p.ErrInvalidHeaderPage):
+		return "invalid_header"
+	case errors.Is(err, p2p.ErrInvalidBundle):
+		return "invalid_bundle"
+	case !connected:
+		return "source_unavailable"
+	default:
+		return "other"
+	}
 }

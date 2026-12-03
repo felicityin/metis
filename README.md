@@ -19,6 +19,7 @@ The status output lists one Validator, two Sequencers, and two Relays. Stop the 
 - [Genesis and Local Ethereum L1](docs/guides/genesis-and-l1.md)
 - [Devnet, Transactions, and Archiving](docs/guides/devnet.md)
 - [Full and Archive Nodes, Snapshots, and Pruning](docs/guides/full-and-archive.md)
+- [Node Logs, Metrics and Traces](docs/guides/node-observability.md)
 - [Replay DA and Settlement](docs/guides/da-settlement.md)
 - [Browser Bridge, Dual-Chain Devnet and Executor](docs/guides/bridge-executor.md)
 - [Protocol and Implementation Audit by Responsibility](docs/design/README.md) / [Development Plan](docs/plans.md) / [Release Plan](docs/release.md) / [Legacy Cutover Plan](docs/legacy-cutover.md)

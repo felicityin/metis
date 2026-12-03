@@ -4,6 +4,8 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"fmt"
+	"io/fs"
 	"path/filepath"
 	"slices"
 
@@ -24,7 +26,7 @@ func (s *service) maintainState(ctx context.Context) error {
 		return errPruneArchives
 	}
 	if s.retention.FinalityEvidence == "" {
-		return errors.New("waiting for configured checkpoint evidence and settlement route")
+		return fmt.Errorf("%w: waiting for configured checkpoint evidence and settlement route", errMaintenanceWaiting)
 	}
 	view := s.node.History()
 	head := view.Head()
@@ -40,7 +42,7 @@ func (s *service) maintainState(ctx context.Context) error {
 		return err
 	}
 	if settlement.StrictDASafe == nil {
-		return errors.New("waiting for verified DA coverage")
+		return fmt.Errorf("%w: waiting for verified DA coverage", errMaintenanceWaiting)
 	}
 	progress, err := view.WitnessPruneProgress()
 	if err != nil {
@@ -51,6 +53,14 @@ func (s *service) maintainState(ctx context.Context) error {
 	hLimit := min(head.H-s.retention.CLState, settlement.StrictDASafe.H, progress.Through)
 	eLimit := head.E - s.retention.State
 	return s.rotateFinalizedState(ctx, view, progress, settlement.FinalizedRecords, hLimit, eLimit)
+}
+
+// Configured evidence can arrive after the node starts.
+func evidenceReadError(err error) error {
+	if errors.Is(err, fs.ErrNotExist) {
+		return errors.Join(errMaintenanceWaiting, err)
+	}
+	return err
 }
 
 func (s *service) rotateFinalizedState(ctx context.Context, view *metisnode.History, progress metisnode.WitnessPruneProgress, records []protocol.FinalizedRange, hLimit, eLimit uint64) error {
@@ -67,21 +77,21 @@ func (s *service) rotateFinalizedState(ctx context.Context, view *metisnode.Hist
 			continue
 		}
 		if item.RegisteredID == (common.Hash{}) {
-			blocked = errors.New("waiting for independently verified registry checkpoint ID")
+			blocked = fmt.Errorf("%w: waiting for independently verified registry checkpoint ID", errMaintenanceWaiting)
 			continue
 		}
 		route, err := jsonfile.Read[checkpoint.AcceptedRoute](s.retention.SettlementRoute)
 		if err != nil {
-			return err
+			return evidenceReadError(err)
 		}
 		reg, err := jsonfile.Read[checkpoint.Registration](filepath.Join(s.retention.FinalityEvidence, item.RegisteredID.Hex()+".registration.json"))
 		if err != nil {
-			blocked = err
+			blocked = evidenceReadError(err)
 			continue
 		}
 		evidence, err := jsonfile.Read[checkpoint.AcceptedEvidence](filepath.Join(s.retention.FinalityEvidence, item.ID.Hex()+"."+item.RegisteredID.Hex()+".evidence.json"))
 		if err != nil {
-			blocked = err
+			blocked = evidenceReadError(err)
 			continue
 		}
 		trust := chainsnapshot.Trust{Route: route, RegisteredID: item.RegisteredID, AcceptedID: item.ID}
@@ -103,7 +113,7 @@ func (s *service) rotateFinalizedState(ctx context.Context, view *metisnode.Hist
 	if blocked != nil {
 		return blocked
 	}
-	return errors.New("waiting for an eligible finalized checkpoint and dual-archive Witness coverage")
+	return fmt.Errorf("%w: waiting for an eligible finalized checkpoint and dual-archive Witness coverage", errMaintenanceWaiting)
 }
 
 func (s *service) publishStateRotation(ctx context.Context, job *metisnode.StateRotation) error {

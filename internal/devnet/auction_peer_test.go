@@ -20,6 +20,7 @@ import (
 	dynssz "github.com/pk910/dynamic-ssz"
 
 	"github.com/metisl2/metis/internal/jsonfile"
+	"github.com/metisl2/metis/internal/telemetry"
 	"github.com/metisl2/metis/p2p"
 	"github.com/metisl2/metis/protocol"
 )
@@ -47,6 +48,11 @@ func TestAuctionPeer(t *testing.T) {
 	}
 	defer func() { _ = n.Close() }()
 	s := &service{node: n, mu: n.Coordinator(), index: cfg.Index}
+	s.metrics, err = telemetry.New(ctx, telemetry.Config{}, "sequencer", os.Stderr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx = s.metrics.Context(ctx)
 	if err = s.openHost(cfg, dir); err != nil {
 		t.Fatal(err)
 	}
@@ -54,6 +60,7 @@ func TestAuctionPeer(t *testing.T) {
 	if err = s.openRole(ctx, cfg, dir, source, img, 0); err != nil {
 		t.Fatal(err)
 	}
+	s.pool.Telemetry = s.metrics
 	if cfg.Public {
 		if err := s.startPublic(ctx, cfg); err != nil {
 			t.Fatal(err)
@@ -107,7 +114,7 @@ func TestAuctionPeer(t *testing.T) {
 		b.Signature = sig
 		return b, nil
 	})
-	s.host.ServeSelections(ctx, func(id peer.ID, route protocol.SignedRoute, pkt *p2p.SelectionPacket) (<-chan []byte, error) {
+	s.host.ServeSelections(ctx, func(ctx context.Context, id peer.ID, route protocol.SignedRoute, pkt *p2p.SelectionPacket) (<-chan []byte, error) {
 		r := pkt.Record
 		h := r.Open.Height
 		var input []byte
@@ -124,7 +131,7 @@ func TestAuctionPeer(t *testing.T) {
 			input = bytes.Repeat([]byte{0xff}, int(r.Open.MaxCandidateBytes))
 		} else {
 			var err error
-			input, err = s.receiveSelection(id, route, pkt)
+			input, err = s.receiveSelection(ctx, id, route, pkt)
 			if err != nil {
 				return nil, err
 			}

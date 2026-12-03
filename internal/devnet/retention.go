@@ -3,7 +3,10 @@ package devnet
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"time"
+
+	"github.com/metisl2/metis/internal/telemetry"
 )
 
 const (
@@ -94,7 +97,9 @@ func (s *service) maintainHistory(ctx context.Context) {
 		case <-s.historyWake:
 		}
 		s.mu.Lock()
-		more, err := s.node.MaintainTransactionIndex(s.retention.Transactions)
+		taskCtx, end := telemetry.Start(ctx, "maintenance", "tx_index")
+		changed, more, err := s.node.MaintainTransactionIndex(s.retention.Transactions)
+		finishMaintenance(taskCtx, "tx_index", changed, err, end)
 		s.historyStatus.IndexError = errorText(err)
 		s.mu.Unlock()
 		if more && err == nil {
@@ -104,11 +109,17 @@ func (s *service) maintainHistory(ctx context.Context) {
 			s.autoPruneWitnesses(ctx)
 		}
 		if s.retention.CLState > 0 {
-			err := s.maintainState(ctx)
+			taskCtx, end := telemetry.Start(ctx, "maintenance", "state_prune")
+			before := s.node.History().StateAnchor()
+			err := s.maintainState(taskCtx)
+			finishMaintenance(taskCtx, "state_prune", s.node.History().StateAnchor() != before, err, end)
 			s.mu.Lock()
 			s.historyStatus.StateWaiting = errorText(err)
 			s.mu.Unlock()
 		}
+		s.mu.Lock()
+		s.refreshHistoryRanges()
+		s.mu.Unlock()
 	}
 }
 
@@ -121,4 +132,20 @@ func errorText(err error) string {
 
 type historyProgress struct {
 	IndexError, WitnessWaiting, StateWaiting string
+}
+
+var errMaintenanceWaiting = errors.New("history maintenance waiting")
+
+func finishMaintenance(ctx context.Context, task string, changed bool, err error, end func(string)) {
+	result := "no_work"
+	switch {
+	case errors.Is(err, errMaintenanceWaiting), errors.Is(err, errPruneBusy), errors.Is(err, errPruneArchives), errors.Is(err, errArchiveUnavailable):
+		result = "waiting"
+	case err != nil:
+		result = "error"
+		telemetry.Log(ctx, slog.LevelWarn, "history maintenance failed", "task", task, "result", telemetry.Result(err))
+	case changed:
+		result = "advanced"
+	}
+	end(result)
 }

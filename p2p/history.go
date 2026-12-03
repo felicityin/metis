@@ -3,6 +3,7 @@ package p2p
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 
 	"github.com/metisl2/metis/storage"
@@ -86,10 +87,13 @@ func (h *Host) historyManifest(ctx context.Context, from peer.ID, height, part u
 		return m, err
 	}
 	raw, err := h.Call(ctx, from, method, request)
-	if err == nil {
-		err = Decode(raw, &m)
+	if err != nil {
+		return m, err
 	}
-	return m, err
+	if err = Decode(raw, &m); err != nil {
+		return m, errors.Join(ErrInvalidBundle, err)
+	}
+	return m, nil
 }
 func (h *Host) fetchObject(ctx context.Context, from peer.ID, height, part uint64, kind uint16, m HistoryManifest) ([]byte, error) {
 	ref := m.Content
@@ -119,7 +123,7 @@ func (h *Host) fetchObject(ctx context.Context, from peer.ID, height, part uint6
 		data = append(data, chunk...)
 	}
 	if Content(h.instance, kind, bundleSSZ, data) != ref {
-		return nil, errors.New("history content hash mismatch")
+		return nil, fmt.Errorf("%w: history content hash mismatch", ErrInvalidBundle)
 	}
 	return data, nil
 }
@@ -127,7 +131,7 @@ func (h *Host) fetchObject(ctx context.Context, from peer.ID, height, part uint6
 func (m HistoryManifest) validate(kind uint16) error {
 	ref := m.Content
 	if ref.Kind != kind || ref.Version != bundleSSZ || ref.Length == 0 || ref.Length > historyLimit || uint64(len(m.Chunks)) != (ref.Length+chunkBytes-1)/chunkBytes {
-		return errors.New("invalid history manifest")
+		return fmt.Errorf("%w: invalid history manifest", ErrInvalidBundle)
 	}
 	return nil
 }
@@ -142,7 +146,7 @@ func (h *Host) fetchChunk(ctx context.Context, from peer.ID, height, part, pos u
 	}
 	size := min(uint64(chunkBytes), m.Content.Length-pos*chunkBytes)
 	if uint64(len(chunk)) != size || m.Content.ChunkHash(pos, chunk) != m.Chunks[pos] {
-		return nil, errors.New("history chunk differs from manifest")
+		return nil, fmt.Errorf("%w: history chunk differs from manifest", ErrInvalidBundle)
 	}
 	return chunk, nil
 }

@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -13,8 +13,10 @@ import (
 	"time"
 
 	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 
 	"github.com/metisl2/metis/consensus"
+	"github.com/metisl2/metis/internal/telemetry"
 	"github.com/metisl2/metis/l1source"
 	metisnode "github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/protocol"
@@ -32,7 +34,9 @@ func (s *service) serveAdmin(ctx context.Context, port int) (func(), error) {
 		mux.HandleFunc("GET /status", s.nodeStatus)
 	}
 	mux.HandleFunc("GET /public", s.publicStatus)
-	mux.HandleFunc("GET /metrics", s.metrics)
+	metrics := s.metrics
+	metrics.Registry.MustRegister(nodeCollector{s, metrics})
+	mux.Handle("GET /metrics", promhttp.HandlerFor(metrics.Registry, promhttp.HandlerOpts{}))
 	mux.Handle("POST /source", http.NewCrossOriginProtection().Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var history l1source.History
 		if err := json.NewDecoder(r.Body).Decode(&history); err != nil {
@@ -74,19 +78,22 @@ func (s *service) serveAdmin(ctx context.Context, port int) (func(), error) {
 		_ = json.NewEncoder(w).Encode(archive)
 	})
 	if s.pool != nil {
-		n.ConfigureLogIndex(s.retention.Logs, s.retention.DisableLogs)
+		n.ConfigureLogIndex(ctx, s.retention.Logs, s.retention.DisableLogs)
 		rpc, err := metisrpc.NewServer(s.node.InstalledView, s.pool, wallClock{})
 		if err != nil {
 			return nil, err
 		}
 		closeRPC = rpc.Stop
-		mux.Handle("POST /", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mux.Handle("POST /", metrics.ObserveHTTP(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			s.historyReaders.RLock()
 			defer s.historyReaders.RUnlock()
 			rpc.ServeHTTP(w, r)
-		}))
+		})))
 	}
 	// Bind CLI requests to the directory's peer identity when a local port is reused.
+	s.mu.Lock()
+	s.refreshHistoryRanges()
+	s.mu.Unlock()
 	local := http.NewServeMux()
 	prefix := "/node/" + s.host.ID().String()
 	local.Handle(prefix+"/", http.StripPrefix(prefix, mux))
@@ -101,7 +108,7 @@ func (s *service) serveAdmin(ctx context.Context, port int) (func(), error) {
 
 	go func() {
 		if err := httpd.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			log.Print(err)
+			telemetry.Log(ctx, slog.LevelError, "admin server stopped unexpectedly")
 		}
 	}()
 	return func() {
@@ -152,25 +159,6 @@ func (s *service) nodeStatus(w http.ResponseWriter, _ *http.Request) {
 		Ranges      metisnode.HistoryRanges
 		syncProgress
 	}{s.role, s.host.ID(), s.node.Head(), s.node.SourceStatus(), s.node.Head().H, s.node.StateScheme(), s.retention, s.historyStatus, s.node.HistoryRanges(), progress})
-}
-
-// metrics snapshots protocol gauges under the same publication lock as RPC.
-func (s *service) metrics(w http.ResponseWriter, _ *http.Request) {
-	s.mu.Lock()
-	head, source, halted := s.node.Head(), s.node.SourceStatus(), s.node.Halted()
-	progress := s.progress.State
-	s.mu.Unlock()
-	usage := s.host.BackgroundUsage()
-	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
-	_, _ = fmt.Fprintf(w, "metis_consensus_height %d\nmetis_slot_number %d\nmetis_execution_height %d\nmetis_common_head_timestamp_seconds %d\nmetis_l1_published_slot %d\nmetis_l1_published_execution_height %d\nmetis_l1_published_timestamp_seconds %d\n", head.H, head.H, head.E, head.Time, source.BeaconSlot, source.ExecutionNumber, source.ExecutionTime)
-	if halted {
-		progress = safetyHalt
-	}
-	_, _ = fmt.Fprintf(w, "metis_l1_lag_at_common_head_seconds %d\n", head.Time-min(head.Time, source.ExecutionTime))
-	if progress != "" {
-		_, _ = fmt.Fprintf(w, "metis_sync_state{state=%q} 1\n", progress)
-	}
-	_, _ = fmt.Fprintf(w, "metis_background_streams %d\nmetis_background_stream_limit %d\nmetis_background_bytes %d\nmetis_background_byte_limit %d\n# TYPE metis_background_rejections_total counter\nmetis_background_rejections_total %d\n", usage.Streams, usage.StreamLimit, usage.Bytes, usage.ByteLimit, usage.Rejected)
 }
 
 func (s *service) committed(w http.ResponseWriter, r *http.Request) {

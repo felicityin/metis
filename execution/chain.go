@@ -42,7 +42,7 @@ func (c Chain) GenesisHeight() uint64 { return c.genesis }
 func (c Chain) InstalledHeader(height uint64) (*types.Header, error) {
 	header := c.GetHeaderByNumber(height)
 	if header == nil && height >= c.genesis && height <= c.ExecutionHeight() {
-		return nil, errors.New("execution header unavailable")
+		return nil, storage.ErrHeaderUnavailable
 	}
 	return header, nil
 }
@@ -107,7 +107,7 @@ func (e unavailableHistory) Error() string {
 	return fmt.Sprintf("%s history unavailable before %s %d", e.kind, e.unit, e.from)
 }
 
-func (e unavailableHistory) ErrorCode() int { return -32001 }
+func (e unavailableHistory) ErrorCode() int { return storage.HistoryUnavailableCode }
 func (e unavailableHistory) ErrorData() any {
 	return struct {
 		Unit     string `json:"unit"`
@@ -124,7 +124,7 @@ type MissingHistory struct {
 func (e MissingHistory) Error() string {
 	return fmt.Sprintf("%s history unavailable at %s %d", e.Kind, e.Unit, e.Height)
 }
-func (MissingHistory) ErrorCode() int { return -32001 }
+func (MissingHistory) ErrorCode() int { return storage.HistoryUnavailableCode }
 
 func HistoryUnavailable(kind, unit string, from uint64) error {
 	return unavailableHistory{kind, unit, from}

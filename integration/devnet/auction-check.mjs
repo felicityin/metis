@@ -190,6 +190,19 @@ try {
     if (to === 4)
       assert.deepEqual((await read("full", "/archive/5")).Head, await read("full", "/head"));
   }
+  const { AdminPort } = JSON.parse(readFileSync(join(root, "validator", "network.json")));
+  const metrics = (await (await fetch("http://127.0.0.1:" + AdminPort + "/metrics")).text()).split(
+    "\n",
+  );
+  for (const kind of ["normal", "invalid_payload", "no_reveal"]) {
+    // The validator restarted after H2 and then signed and installed H3-H5.
+    assert.ok(metrics.includes(`metis_results_signed_total{kind="${kind}"} 1`), kind);
+    assert.ok(metrics.includes(`metis_blocks_installed_total{kind="${kind}"} 1`), kind);
+  }
+  assert.ok(metrics.includes('metis_node_info{role="validator"} 1'));
+  assert.ok(
+    metrics.some((line) => line.startsWith('metis_relay_fallbacks_total{operation="reveal"} ')),
+  );
   const archive = join(root, "export");
   await exportHistory(root, "archive", 5, archive);
   writeFileSync(join(archive, "observed-auctions.json"), JSON.stringify(rounds));

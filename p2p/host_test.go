@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"io"
 	"testing"
 	"time"
 
@@ -11,8 +12,10 @@ import (
 	lpcrypto "github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/peer"
 	ma "github.com/multiformats/go-multiaddr"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 
 	"github.com/metisl2/metis/consensus"
+	"github.com/metisl2/metis/internal/telemetry"
 	"github.com/metisl2/metis/internal/testsigner"
 	"github.com/metisl2/metis/l1source"
 	rolesigner "github.com/metisl2/metis/signer"
@@ -68,14 +71,28 @@ func TestDedicatedRelays(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		metrics, err := telemetry.New(ctx, telemetry.Config{}, "sequencer", io.Discard)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.SetTelemetry(metrics)
+		held := make(Reservations)
+		invalid := r
+		invalid.Record.Peer = nil
+		if err := held.Ensure(ctx, h, gs[0], invalid); err == nil || testutil.CollectAndCount(metrics.Reservations) != 0 {
+			t.Fatal("failed route registration counted as a reservation")
+		}
 		for _, g := range gs {
-			if err = h.Reserve(ctx, g, r); err != nil {
+			if err = held.Ensure(ctx, h, g, r); err != nil {
 				t.Fatal(err)
 			}
 		}
+		if testutil.ToFloat64(metrics.Reservations.WithLabelValues("create", "ok")) != 2 {
+			t.Fatal("missing relay reservations")
+		}
 	}
 	payload := bytes.Repeat([]byte{23}, 4096)
-	cores[1].HandleDelivery(ctx, func(peer.ID, []byte) (<-chan []byte, error) {
+	cores[1].HandleDelivery(ctx, func(context.Context, peer.ID, []byte) (<-chan []byte, error) {
 		ready := make(chan []byte, 1)
 		ready <- payload
 		return ready, nil

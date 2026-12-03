@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"io/fs"
-	"log"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sync"
@@ -20,6 +20,7 @@ import (
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/internal/signing"
+	"github.com/metisl2/metis/internal/telemetry"
 	"github.com/metisl2/metis/l1source"
 	metisnode "github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/p2p"
@@ -28,7 +29,7 @@ import (
 	"github.com/metisl2/metis/txpool"
 )
 
-func Run(ctx context.Context, dir, sourceDir string, bootstrap uint64) error {
+func Run(ctx context.Context, dir, sourceDir string, bootstrap uint64, obs telemetry.Config) error {
 	cfg, err := readDevnetConfig(filepath.Join(dir, "network.json"))
 	if err != nil {
 		return err
@@ -40,10 +41,20 @@ func Run(ctx context.Context, dir, sourceDir string, bootstrap uint64) error {
 		}
 	}
 	cfg.Artifacts = DevelopmentArtifacts
-	return run(ctx, dir, sourceDir, bootstrap, cfg)
+	return run(ctx, dir, sourceDir, bootstrap, cfg, obs)
 }
 
-func run(ctx context.Context, dir, sourceDir string, bootstrap uint64, cfg config) error {
+func run(ctx context.Context, dir, sourceDir string, bootstrap uint64, cfg config, obs telemetry.Config) error {
+	metrics, err := telemetry.New(ctx, obs, cfg.nodeRole(), os.Stderr)
+	if err != nil {
+		return err
+	}
+	metrics.InstallProcessHooks()
+	defer metrics.Close()
+	ctx = metrics.Context(ctx)
+
+	defer telemetry.Log(ctx, slog.LevelInfo, "node stopped")
+
 	archives, err := cfg.archiveIDs()
 	if err != nil {
 		return err
@@ -52,14 +63,14 @@ func run(ctx context.Context, dir, sourceDir string, bootstrap uint64, cfg confi
 	if err != nil {
 		return err
 	}
-	n, img, err := openNodeWithMaterials(dir, sourceDir, cfg.Artifacts)
+	n, img, err := openNodeWithMaterials(ctx, dir, sourceDir, cfg.Artifacts)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = n.Close() }()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	s := &service{node: n, mu: n.Coordinator(), index: cfg.Index, role: cfg.Role, archives: archives, image: img, retention: retention, historyWake: make(chan struct{}, 1)}
+	s := &service{metrics: metrics, node: n, mu: n.Coordinator(), index: cfg.Index, role: cfg.Role, archives: archives, image: img, retention: retention, historyWake: make(chan struct{}, 1)}
 	if err := s.openHost(cfg, dir); err != nil {
 		return err
 	}
@@ -71,6 +82,9 @@ func run(ctx context.Context, dir, sourceDir string, bootstrap uint64, cfg confi
 	}
 	if err := s.openRole(ctx, cfg, dir, sourceDir, img, bootstrap); err != nil {
 		return err
+	}
+	if s.pool != nil {
+		s.pool.Telemetry = metrics
 	}
 	gateway := cfg.Listen != "" && cfg.Role == ""
 	if cfg.Public {
@@ -91,6 +105,7 @@ func run(ctx context.Context, dir, sourceDir string, bootstrap uint64, cfg confi
 		return err
 	}
 	defer closeAdmin()
+	telemetry.Log(ctx, slog.LevelInfo, "node ready")
 	var historyWorkers sync.WaitGroup
 	historyWorkers.Go(func() { s.maintainHistory(ctx) })
 	s.signalHistory()
@@ -136,6 +151,7 @@ func (s *service) openHost(cfg config, dir string) error {
 		s.host, err = p2p.New(key, s.node.RouteAuthority(), listen, s.gateways)
 	}
 	if err == nil {
+		s.host.SetTelemetry(s.metrics)
 		s.host.ConfigureWitnessStore(filepath.Join(dir, "witness-transfer"), cfg.ReplayWitnessBytes)
 	}
 	return err
@@ -166,16 +182,18 @@ func (s *service) openSigner(ctx context.Context, dir, sourceDir string, img *ge
 	if err != nil {
 		return nil, err
 	}
+	resolve := func(path string) string {
+		if filepath.IsAbs(path) {
+			return path
+		}
+		return filepath.Join(dir, path)
+	}
 	var source rolesigner.FinalizedSource
 	if cfg.L1References == "" {
 		source, err = signerFinalizedSource(sourceDir, img)
 	} else {
 		var validator, sequencer l1source.Reference
-		references := cfg.L1References
-		if !filepath.IsAbs(references) {
-			references = filepath.Join(dir, references)
-		}
-		validator, sequencer, err = l1source.ReadReferences(references)
+		validator, sequencer, err = l1source.ReadReferences(resolve(cfg.L1References))
 		source = sequencer
 		if s.index == 0 {
 			source = validator
@@ -198,12 +216,6 @@ func (s *service) openSigner(ctx context.Context, dir, sourceDir string, img *ge
 	} else {
 		if cfg.KeystoreDirectory == "" || cfg.PasswordFile == "" {
 			return nil, errors.New("operator Keystore requires directory and password file")
-		}
-		resolve := func(path string) string {
-			if filepath.IsAbs(path) {
-				return path
-			}
-			return filepath.Join(dir, path)
 		}
 		s.localKey, err = signing.OpenKeystore(resolve(cfg.KeystoreDirectory), resolve(cfg.PasswordFile), address)
 		backend = s.localKey
@@ -246,7 +258,7 @@ func (s *service) operate(ctx context.Context, gateway bool) error {
 			if errors.Is(err, consensus.ErrRouteSignerUnauthorized) {
 				s.reconcileRetired(ctx)
 			} else if ctx.Err() == nil {
-				log.Printf("sign operator route: %v", err)
+				telemetry.Log(ctx, slog.LevelWarn, "route signing failed", "result", telemetry.Result(err))
 			}
 			select {
 			case <-ctx.Done():
@@ -256,9 +268,7 @@ func (s *service) operate(ctx context.Context, gateway bool) error {
 		}
 		available := s.maintainGateways(ctx, renew, r)
 		if available && s.index == 0 {
-			if err := s.produce(ctx, auth, r); err != nil && ctx.Err() == nil {
-				log.Printf("auction: %v", err)
-			}
+			_ = s.produce(ctx, auth, r)
 		}
 		select {
 		case <-ctx.Done():
@@ -278,7 +288,7 @@ func (s *service) reconcileRetired(ctx context.Context) {
 }
 
 func (s *service) maintainGateways(ctx context.Context, renew p2p.Reservations, r protocol.SignedRoute) bool {
-	available := false
+	usable := 0
 	for _, g := range s.gateways {
 		err := renew.Ensure(ctx, s.host, g, r)
 		if err == nil {
@@ -291,11 +301,20 @@ func (s *service) maintainGateways(ctx context.Context, renew p2p.Reservations, 
 			delete(renew, g.ID)
 			continue
 		}
-		available = true
+		usable++
 	}
-	return available
+	if s.metrics != nil {
+		if usable != s.usableGateways {
+			telemetry.Log(ctx, slog.LevelInfo, "usable gateway count changed", "usable", usable)
+			s.usableGateways = usable
+		}
+		s.metrics.Usable.WithLabelValues().Set(float64(usable))
+	}
+	return usable > 0
 }
-func (s *service) produce(ctx context.Context, auth consensus.RouteAuthority, r protocol.SignedRoute) error {
+func (s *service) produce(ctx context.Context, auth consensus.RouteAuthority, r protocol.SignedRoute) (retErr error) {
+	ctx, end := telemetry.Start(ctx, "node", "produce")
+	defer func() { end(telemetry.Result(retErr)) }()
 	var offers []consensus.Offer
 	for idx := range auth.Operators {
 		if idx > 0 {
@@ -317,6 +336,17 @@ func (s *service) produce(ctx context.Context, auth consensus.RouteAuthority, r 
 		}
 		_ = s.auctionOut.Publish(ref, &p2p.AuctionEnvelope{Route: r, Auction: a})
 	}
+	height := s.node.Head().H + 1
+	telemetry.Height(ctx, height)
+	defer func() {
+		if retErr != nil && ctx.Err() == nil {
+			result := telemetry.Result(retErr)
+			if errors.Is(retErr, rolesigner.ErrAttemptClosed) {
+				result = "closed_without_selection"
+			}
+			telemetry.Log(ctx, slog.LevelWarn, "auction failed", "height", height, "result", result)
+		}
+	}()
 	raw, err := s.node.ProduceAuction(ctx, wallClock{}, s.signer, offers)
 	if err != nil {
 		return err
@@ -346,9 +376,9 @@ func (s *service) close() {
 }
 
 func openNode(dir, sourceDir string) (*metisnode.Node, *genesis.Image, error) {
-	return openNodeWithMaterials(dir, sourceDir, DevelopmentArtifacts)
+	return openNodeWithMaterials(context.Background(), dir, sourceDir, DevelopmentArtifacts)
 }
-func openNodeWithMaterials(dir, sourceDir, artifacts string) (*metisnode.Node, *genesis.Image, error) {
+func openNodeWithMaterials(ctx context.Context, dir, sourceDir, artifacts string) (*metisnode.Node, *genesis.Image, error) {
 	img, err := genesis.BuildInstalled(sourceDir, artifacts)
 	if err != nil {
 		return nil, nil, err
@@ -364,7 +394,7 @@ func openNodeWithMaterials(dir, sourceDir, artifacts string) (*metisnode.Node, *
 			return nil, nil, err
 		}
 	}
-	n, err := metisnode.OpenNode(dir, img)
+	n, err := metisnode.OpenNodeContext(ctx, dir, img)
 	if err != nil {
 		return nil, nil, err
 	}

@@ -3,12 +3,14 @@ package p2p
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"time"
 
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 
 	"github.com/metisl2/metis/consensus"
+	"github.com/metisl2/metis/internal/telemetry"
 	"github.com/metisl2/metis/protocol"
 )
 
@@ -32,7 +34,7 @@ func (d AuctionCircuit) Bid(ctx context.Context, o protocol.Open, sig [65]byte, 
 		return err
 	}
 	last := errors.New("no connected gateway")
-	for _, g := range d.Gateways {
+	for i, g := range d.Gateways {
 		if d.Host.Network().Connectedness(g.ID) != network.Connected {
 			continue
 		}
@@ -51,6 +53,10 @@ func (d AuctionCircuit) Bid(ctx context.Context, o protocol.Open, sig [65]byte, 
 			})
 		}
 		if err == nil {
+			if t := d.Host.metrics.Load(); t != nil && i > 0 {
+				t.Fallbacks.WithLabelValues("bid").Inc()
+				telemetry.Log(ctx, slog.LevelInfo, "fallback gateway served auction", "operation", "bid")
+			}
 			return nil
 		}
 		last = err
@@ -78,7 +84,7 @@ func (d AuctionCircuit) Reveal(ctx context.Context, delivery consensus.DirectDel
 		return nil, err
 	}
 	var last error
-	for _, g := range d.Gateways {
+	for i, g := range d.Gateways {
 		if d.Host.Network().Connectedness(g.ID) != network.Connected {
 			continue
 		}
@@ -94,6 +100,10 @@ func (d AuctionCircuit) Reveal(ctx context.Context, delivery consensus.DirectDel
 			last = err
 			continue
 		}
+		if t := d.Host.metrics.Load(); t != nil && i > 0 {
+			t.Fallbacks.WithLabelValues("reveal").Inc()
+			telemetry.Log(ctx, slog.LevelInfo, "fallback gateway served auction", "operation", "reveal")
+		}
 		return window, nil
 	}
 	if last == nil {
@@ -103,7 +113,7 @@ func (d AuctionCircuit) Reveal(ctx context.Context, delivery consensus.DirectDel
 }
 
 func (h *Host) ServeBids(ctx context.Context, bid func(context.Context, peer.ID, protocol.SignedRoute, *protocol.SignedOpen) (protocol.SignedBid, error)) {
-	h.Handle(Open, func(id peer.ID, data []byte) ([]byte, error) {
+	h.handle(ctx, Open, func(ctx context.Context, id peer.ID, data []byte) ([]byte, error) {
 		var req RoleRequest
 		if err := Decode(data, &req); err != nil {
 			return nil, err
@@ -120,8 +130,8 @@ func (h *Host) ServeBids(ctx context.Context, bid func(context.Context, peer.ID,
 	})
 }
 
-func (h *Host) ServeSelections(ctx context.Context, selected func(peer.ID, protocol.SignedRoute, *SelectionPacket) (<-chan []byte, error)) {
-	h.HandleDelivery(ctx, func(id peer.ID, data []byte) (<-chan []byte, error) {
+func (h *Host) ServeSelections(ctx context.Context, selected func(context.Context, peer.ID, protocol.SignedRoute, *SelectionPacket) (<-chan []byte, error)) {
+	h.HandleDelivery(ctx, func(ctx context.Context, id peer.ID, data []byte) (<-chan []byte, error) {
 		var req RoleRequest
 		if err := Decode(data, &req); err != nil {
 			return nil, err
@@ -130,7 +140,7 @@ func (h *Host) ServeSelections(ctx context.Context, selected func(peer.ID, proto
 		if err := Decode(req.Body, &packet); err != nil {
 			return nil, err
 		}
-		return selected(id, req.Route, &packet)
+		return selected(ctx, id, req.Route, &packet)
 	})
 }
 

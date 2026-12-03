@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"math/big"
 	"net/http/httptest"
 	"os"
@@ -20,9 +21,11 @@ import (
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
 	pb "github.com/libp2p/go-libp2p-pubsub/pb"
 	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/internal/jsonfile"
+	"github.com/metisl2/metis/internal/telemetry"
 	"github.com/metisl2/metis/p2p"
 	"github.com/metisl2/metis/protocol"
 	"github.com/metisl2/metis/storage"
@@ -81,7 +84,35 @@ func TestPublicHistorySources(t *testing.T) {
 		local.syncSources(t.Context(), []peer.ID{id})
 		checkStatus(blockedHistory, before, id)
 	}
+	metrics, err := telemetry.New(t.Context(), telemetry.Config{}, "full", io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	local.metrics = metrics
+	source.host.Handle(p2p.HeadersByRange, func(peer.ID, []byte) ([]byte, error) { return []byte{0}, nil })
+	local.syncSources(metrics.Context(t.Context()), []peer.ID{id})
+	if testutil.ToFloat64(metrics.Failures.WithLabelValues("invalid_header")) != 1 || testutil.CollectAndCount(metrics.SyncStage) != 1 {
+		t.Fatal("missing malformed header fetch observation")
+	}
+	families, err := metrics.Registry.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, family := range families {
+		if family.GetName() == "metis_sync_stage_duration_seconds" {
+			sample := family.Metric[0]
+			found = sample.Label[0].GetValue() == "error" && sample.Label[1].GetValue() == "header_fetch" && sample.GetHistogram().GetSampleCount() == 1
+		}
+	}
+	if !found {
+		t.Fatal("expected one failed header fetch")
+	}
+	source.host.Handle(p2p.HeadersByRange, source.headerExchange().ServeRange)
 	check()
+	if testutil.ToFloat64(metrics.Failures.WithLabelValues("invalid_bundle")) != 1 {
+		t.Fatal("bad chunk was not classified as an invalid bundle")
+	}
 	source.host.Handle(p2p.Chunk, func(_ peer.ID, raw []byte) ([]byte, error) {
 		var q p2p.ChunkRequest
 		if err := p2p.Decode(raw, &q); err != nil {

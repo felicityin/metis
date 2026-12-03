@@ -7,6 +7,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/libp2p/go-libp2p/core/peer"
 
+	"github.com/metisl2/metis/internal/telemetry"
 	"github.com/metisl2/metis/protocol"
 	"github.com/metisl2/metis/storage"
 )
@@ -32,8 +33,9 @@ type ReplayPublication struct {
 	Bundle       storage.ReplayBundle
 }
 
-func (h *Host) FetchBundle(ctx context.Context, id peer.ID, height uint64) (storage.ReplayBundle, error) {
-	var b storage.ReplayBundle
+func (h *Host) FetchBundle(ctx context.Context, id peer.ID, height uint64) (b storage.ReplayBundle, retErr error) {
+	ctx, end := telemetry.Start(ctx, "sync", "bundle_fetch")
+	defer func() { end(telemetry.Result(retErr)) }()
 	m, err := h.historyManifest(ctx, id, height, 0, storage.WitnessIndex{})
 	if err != nil {
 		return b, err
@@ -43,14 +45,16 @@ func (h *Host) FetchBundle(ctx context.Context, id peer.ID, height uint64) (stor
 		return b, err
 	}
 	if err = Decode(raw, &b); err != nil {
-		return b, err
+		return b, errors.Join(ErrInvalidBundle, err)
 	}
 	if m.Witness == (storage.WitnessIndex{}) {
 		return b, nil
 	}
 	if len(b.Witness) != 0 {
-		return b, errors.New("inline and segmented witness supplied together")
+		return b, errors.Join(ErrInvalidBundle, errors.New("inline and segmented witness supplied together"))
 	}
+	ctx, endWitness := telemetry.Start(ctx, "sync", "witness_fetch")
+	defer func() { endWitness(telemetry.Result(retErr)) }()
 	stage := &h.witnesses
 	if !stage.mu.TryLock() {
 		return b, errBackgroundBusy
@@ -69,7 +73,7 @@ func (h *Host) FetchBundle(ctx context.Context, id peer.ID, height uint64) (stor
 		}
 		size, err := m.Witness.SizeAt(part - 1)
 		if err != nil || page.Witness != m.Witness || page.Content.Length != size {
-			return b, errors.New("witness page differs from archive index")
+			return b, errors.Join(ErrInvalidBundle, errors.New("witness page differs from archive index"))
 		}
 		if err = f.pullPage(ctx, h, id, height, part, page); err != nil {
 			return b, err
@@ -179,8 +183,8 @@ func (h *Host) ServeStatus(head func() protocol.Head) {
 	})
 }
 
-func (h *Host) ServePublication(authorize func(peer.ID, *ReplayPublication) error, accept func(peer.ID, *ReplayPublication) error) {
-	h.Handle(Publish, func(p peer.ID, raw []byte) ([]byte, error) {
+func (h *Host) ServePublication(ctx context.Context, authorize func(peer.ID, *ReplayPublication) error, accept func(context.Context, peer.ID, *ReplayPublication) error) {
+	h.handle(ctx, Publish, func(ctx context.Context, p peer.ID, raw []byte) ([]byte, error) {
 		var msg ReplayPublication
 		if err := Decode(raw, &msg); err != nil {
 			return nil, err
@@ -192,9 +196,9 @@ func (h *Host) ServePublication(authorize func(peer.ID, *ReplayPublication) erro
 			if msg.Part != 0 {
 				return nil, errors.New("missing published witness index")
 			}
-			return nil, accept(p, &msg)
+			return nil, accept(ctx, p, &msg)
 		}
-		return h.receiveWitness(p, &msg, accept)
+		return h.receiveWitness(p, &msg, func(id peer.ID, m *ReplayPublication) error { return accept(ctx, id, m) })
 	})
 }
 

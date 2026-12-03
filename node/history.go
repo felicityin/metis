@@ -45,8 +45,20 @@ func (n *Node) checkConflict(known, incoming []byte, r *protocol.Record) error {
 }
 
 func (n *Node) haltOnConflict(incoming []byte) error {
-	n.halted = true
+	n.markHalted()
 	return errors.Join(consensus.ErrSafetyHalt, storage.StoreConflictEvidence(n.cl, incoming))
+}
+
+// Mark the published snapshot without exposing any in-progress working state.
+func (n *Node) markHalted() {
+	n.halted = true
+	if n.runtime != nil {
+		if previous := n.runtime.published.Load(); previous != nil {
+			view := *previous
+			view.halted = true
+			n.runtime.published.Store(&view)
+		}
+	}
 }
 
 // CheckInstalledHeader persists authenticated evidence of a second signed result.

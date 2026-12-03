@@ -10,6 +10,7 @@ import (
 	"os"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -28,6 +29,7 @@ import (
 	ma "github.com/multiformats/go-multiaddr"
 
 	"github.com/metisl2/metis/consensus"
+	"github.com/metisl2/metis/internal/telemetry"
 	"github.com/metisl2/metis/protocol"
 )
 
@@ -75,6 +77,7 @@ func (g coreGate) InterceptUpgraded(c network.Conn) (bool, control.DisconnectRea
 
 // Host's relay ACL is derived only from the local node's independently installed head.
 type Host struct {
+	metrics                            atomic.Pointer[telemetry.Node]
 	publishing                         sync.Mutex
 	witnesses                          witnessStage
 	background                         backgroundBudget
@@ -187,10 +190,17 @@ func (h *Host) IDFor(m method) libprotocol.ID {
 	return libprotocol.ID(fmt.Sprintf("/metis/%x/%x/%x/dev/1/%s", h.instance[:], h.consensusGenesis[:], h.executionGenesis[:], m.name))
 }
 func (h *Host) Handle(m method, fn func(peer.ID, []byte) ([]byte, error)) {
-	h.handleStream(m, func(s network.Stream) bool { return h.serve(s, m, fn) })
+	h.handle(context.Background(), m, func(_ context.Context, id peer.ID, raw []byte) ([]byte, error) { return fn(id, raw) })
 }
-func (h *Host) handleStream(m method, fn func(network.Stream) bool) {
+func (h *Host) handle(parent context.Context, m method, fn func(context.Context, peer.ID, []byte) ([]byte, error)) {
+	h.handleStream(parent, m, func(ctx context.Context, s network.Stream) error { return h.serve(ctx, s, m, fn) })
+}
+func (h *Host) handleStream(parent context.Context, m method, fn func(context.Context, network.Stream) error) {
 	h.SetStreamHandler(h.IDFor(m), func(s network.Stream) {
+		ctx, finish := h.request(parent, m, "inbound")
+		result := "rejected"
+		defer func() { finish(result) }()
+		s = h.observeStream(s, false)
 		h.lock.Lock()
 		if h.closing {
 			h.lock.Unlock()
@@ -219,17 +229,34 @@ func (h *Host) handleStream(m method, fn func(network.Stream) bool) {
 		if release != nil {
 			defer release()
 		}
-		if s.SetDeadline(time.Now().Add(10*time.Second)) != nil || !fn(s) {
+		if err = s.SetDeadline(time.Now().Add(10 * time.Second)); err == nil {
+			err = fn(ctx, s)
+		}
+		if err != nil {
+			result = telemetry.Result(err)
+			if errors.Is(err, errBackgroundBusy) {
+				result = "rejected"
+			}
+			telemetry.Log(ctx, slog.LevelDebug, "stream handling failed", "operation", m.name)
 			_ = s.Reset()
 			return
 		}
+		result = "ok"
 		_ = s.Close()
 	})
 }
 func (h *Host) Call(ctx context.Context, to peer.ID, m method, body []byte) ([]byte, error) {
 	return h.Exchange(ctx, to, m, body, nil)
 }
-func (h *Host) Exchange(ctx context.Context, to peer.ID, m method, body []byte, receive func(func() ([]byte, error)) error) ([]byte, error) {
+func (h *Host) Exchange(ctx context.Context, to peer.ID, m method, body []byte, receive func(func() ([]byte, error)) error) (reply []byte, retErr error) {
+	ctx, finish := h.request(ctx, m, "outbound")
+	defer func() {
+		res := telemetry.Result(retErr)
+		if errors.Is(retErr, errBackgroundBusy) {
+			res = "rejected"
+		}
+		finish(res)
+	}()
 	if m == Open && receive == nil {
 		return nil, errors.New("auction response requires a durable receiver")
 	}
@@ -239,6 +266,7 @@ func (h *Host) Exchange(ctx context.Context, to peer.ID, m method, body []byte, 
 	if err != nil {
 		return nil, err
 	}
+	s = h.observeStream(s, false)
 	defer func() { _ = s.Close() }()
 	release, err := h.admitBackground(s.Conn().ID(), m)
 	if err != nil {
@@ -283,7 +311,7 @@ func (h *Host) Exchange(ctx context.Context, to peer.ID, m method, body []byte, 
 	_, err = readFrame(r, terminalFrame, 0, false)
 	return resp, err
 }
-func (h *Host) Reserve(ctx context.Context, g peer.AddrInfo, r protocol.SignedRoute) error {
+func (h *Host) reserve(ctx context.Context, g peer.AddrInfo, r protocol.SignedRoute, action string) error {
 	if err := h.Connect(ctx, g); err != nil {
 		return err
 	}
@@ -295,6 +323,9 @@ func (h *Host) Reserve(ctx context.Context, g peer.AddrInfo, r protocol.SignedRo
 		return err
 	}
 	_, err = client.Reserve(ctx, h.Host, g)
+	if t := h.metrics.Load(); t != nil {
+		t.Reservations.WithLabelValues(action, telemetry.Result(err)).Inc()
+	}
 	return err
 }
 func (h *Host) Resolve(ctx context.Context, g peer.AddrInfo, index uint64) (peer.ID, error) {
@@ -378,15 +409,14 @@ func (h *Host) lookupRoute(p peer.ID, data []byte) ([]byte, error) {
 	return nil, errors.New("route unavailable")
 }
 
-func (h *Host) serve(s network.Stream, m method, fn func(peer.ID, []byte) ([]byte, error)) bool {
+func (h *Host) serve(ctx context.Context, s network.Stream, m method, fn func(context.Context, peer.ID, []byte) ([]byte, error)) error {
 	raw, err := readScopedFrame(bufio.NewReader(s), requestFrame, m.requestLimit, m.compressRequest, s.Scope())
 	if err != nil {
-		return false
+		return err
 	}
-	resp, err := fn(s.Conn().RemotePeer(), raw)
+	resp, err := fn(ctx, s.Conn().RemotePeer(), raw)
 	if err != nil {
-		slog.Warn("stream handler rejected request", "method", m.name, "err", err)
-		return false
+		return err
 	}
 	if m == TransactionsByHash {
 		err = writeTransactions(s, resp)
@@ -394,17 +424,14 @@ func (h *Host) serve(s network.Stream, m method, fn func(peer.ID, []byte) ([]byt
 		err = writeFrame(s, responseFrame, resp, m.responseLimit, m.compressResponse)
 	}
 	if err != nil {
-		return false
+		return err
 	}
 	if m == Open {
 		if _, err := readFrame(bufio.NewReader(s), terminalFrame, 0, false); err != nil {
-			return false
+			return err
 		}
 	}
-	if err = writeFrame(s, terminalFrame, nil, 0, false); err != nil {
-		return false
-	}
-	return true
+	return writeFrame(s, terminalFrame, nil, 0, false)
 }
 
 func routeTime() uint64 { return uint64(time.Now().Unix()) } // #nosec G115 -- development routing uses current Unix seconds
@@ -437,11 +464,52 @@ func (held Reservations) Ensure(ctx context.Context, h *Host, g peer.AddrInfo, r
 	}
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	if err := h.Reserve(ctx, g, route); err != nil {
+	action := "create"
+	if prev.connection != "" {
+		action = "renew"
+	}
+	err := h.reserve(ctx, g, route, action)
+	if err != nil {
 		return err
 	}
 	if conns := h.Network().ConnsToPeer(g.ID); len(conns) > 0 {
 		held[g.ID] = reservation{time.Now().Add(30 * time.Second), conns[0].ID()}
 	}
 	return nil
+}
+
+func (h *Host) SetTelemetry(n *telemetry.Node) { h.metrics.Store(n) }
+
+// observedStream carries local frame accounting without changing wire framing.
+type observedStream struct {
+	network.Stream
+	metrics *telemetry.Node
+	reveal  bool
+}
+type observedScope struct {
+	network.StreamScope
+	metrics *telemetry.Node
+	reveal  bool
+}
+
+func (s observedStream) Scope() network.StreamScope {
+	return observedScope{s.Stream.Scope(), s.metrics, s.reveal}
+}
+func (h *Host) observeStream(s network.Stream, reveal bool) network.Stream {
+	if n := h.metrics.Load(); n != nil {
+		return observedStream{s, n, reveal}
+	}
+	return s
+}
+func (h *Host) request(ctx context.Context, m method, direction string) (context.Context, func(string)) {
+	n := h.metrics.Load()
+	if n == nil {
+		return ctx, func(string) {}
+	}
+	ctx, finish := telemetry.Start(n.Context(ctx), "p2p", m.name)
+	started := time.Now()
+	return ctx, func(result string) {
+		n.P2P.WithLabelValues(m.name, direction, result).Observe(time.Since(started).Seconds())
+		finish(result)
+	}
 }

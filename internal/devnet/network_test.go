@@ -25,6 +25,7 @@ import (
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/internal/signing"
+	"github.com/metisl2/metis/internal/telemetry"
 	"github.com/metisl2/metis/internal/testarchive"
 	"github.com/metisl2/metis/internal/testsigner"
 	"github.com/metisl2/metis/l1source"
@@ -107,7 +108,7 @@ func serviceAtGenesis(t *testing.T, sourceDir, role string) *service {
 
 func serviceAtDataDir(t *testing.T, dir, sourceDir, role string) *service {
 	t.Helper()
-	n, img, err := openNodeWithMaterials(dir, sourceDir, DevelopmentArtifacts)
+	n, img, err := openNodeWithMaterials(t.Context(), dir, sourceDir, DevelopmentArtifacts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -260,7 +261,7 @@ func TestDevnetRejectsStandaloneDirectory(t *testing.T) {
 	if _, err = os.Stat(filepath.Join(root, "relay-a")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("devnet initialized another member", err)
 	}
-	if err = Run(t.Context(), dir, "", 0); err == nil || !strings.Contains(err.Error(), "standalone") {
+	if err = Run(t.Context(), dir, "", 0, telemetry.Config{}); err == nil || !strings.Contains(err.Error(), "standalone") {
 		t.Fatalf("expected standalone directory rejection, got %v", err)
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 
 	"github.com/metisl2/metis/consensus"
+	"github.com/metisl2/metis/internal/telemetry"
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/protocol"
 	rolesigner "github.com/metisl2/metis/signer"
@@ -37,7 +38,9 @@ func (n *Node) ReplayBundle(ctx context.Context, b storage.ReplayBundle, signer 
 }
 
 func (n *Node) replayNext(ctx context.Context, b storage.ReplayBundle, r *protocol.Record, signer *rolesigner.Signer, observed *protocol.PublicAuction) error {
-	expected, err := n.verifyReplayBundle(ctx, b, r, signer, observed)
+	verifyCtx, end := telemetry.Start(ctx, "sync", "replay_verify")
+	expected, err := n.verifyReplayBundle(verifyCtx, b, r, signer, observed)
+	end(telemetry.Result(err))
 	if err != nil {
 		return err
 	}

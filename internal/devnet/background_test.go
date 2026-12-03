@@ -22,6 +22,7 @@ import (
 	ma "github.com/multiformats/go-multiaddr"
 
 	"github.com/metisl2/metis/internal/jsonfile"
+	"github.com/metisl2/metis/internal/telemetry"
 	"github.com/metisl2/metis/p2p"
 	"github.com/metisl2/metis/protocol"
 )
@@ -46,12 +47,20 @@ func TestLoadedGateway(t *testing.T) {
 	}
 	defer func() { _ = n.Close() }()
 	s := service{node: n, mu: n.Coordinator()}
+	s.metrics, err = telemetry.New(ctx, telemetry.Config{}, "gateway", os.Stderr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx = s.metrics.Context(ctx)
 	if err = s.openHost(cfg, dir); err != nil {
 		t.Fatal(err)
 	}
 	defer s.close()
 	if err = s.openRole(ctx, cfg, dir, filepath.Join(root, "source"), img, 0); err != nil {
 		t.Fatal(err)
+	}
+	if s.pool != nil {
+		s.pool.Telemetry = s.metrics
 	}
 	if err = s.startPublic(ctx, cfg); err != nil {
 		t.Fatal(err)

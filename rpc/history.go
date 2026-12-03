@@ -20,6 +20,7 @@ import (
 
 	"github.com/metisl2/metis/execution"
 	"github.com/metisl2/metis/protocol"
+	"github.com/metisl2/metis/storage"
 )
 
 func (a *ethAPI) ChainId() *hexutil.Big {
@@ -41,7 +42,7 @@ func rpcHeader(n execution.Chain, ref rpc.BlockNumberOrHash) (*types.Header, err
 	case num == rpc.LatestBlockNumber:
 		h := n.CurrentHeader()
 		if h == nil {
-			return nil, errors.New("execution header unavailable")
+			return nil, storage.ErrHeaderUnavailable
 		}
 		return h, nil
 	case num == rpc.EarliestBlockNumber:
@@ -269,7 +270,7 @@ func publishedBlock(n execution.Chain, ref rpc.BlockNumberOrHash) (*types.Block,
 	}
 	b := n.GetBlock(h.Hash(), h.Number.Uint64())
 	if b == nil {
-		return nil, errors.New("execution body unavailable")
+		return nil, storage.ErrBodyUnavailable
 	}
 	return b, nil
 }

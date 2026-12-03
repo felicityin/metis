@@ -1,0 +1,95 @@
+# Node logs, metrics and traces
+
+Use the same flags with `metis-node run` and `metis-node devnet run`. For example, use an existing Full node directory and a local OTLP/HTTP collector:
+
+```sh
+build/metis-node run --dir "$NODE_DIR" --log-format=json --log-level=info \
+  --trace-endpoint=http://127.0.0.1:4318/v1/traces --trace-sample-ratio=1
+```
+
+The defaults are text logs on stderr, level `info`, and tracing disabled. Levels are `debug`, `info`, `warn` and `error`. Setting an endpoint enables trace export with a default root sampling probability of 0.01. Set it to 1 for a short diagnostic run or 0 to keep metrics without sampled spans. A bare HTTP(S) origin uses the path `/v1/traces`. Start the collector separately. Export uses a bounded asynchronous queue and a three-second shutdown budget. An unavailable collector can lose spans while the node continues processing.
+
+Scrape the loopback admin listener with `GET /metrics` or `GET /node/{peerID}/metrics`. The latter binds requests to the expected local node identity. Add deployment, network and instance labels in the scrape configuration. The endpoint shares its listener with privileged administrative operations. Use a local scraper or an authenticated proxy restricted to the metrics route for remote collection.
+
+## Reading the metrics
+
+Counters accumulate within one process lifetime. Histograms record one completed operation per observation and expose `_count`, `_sum` and cumulative `_bucket` series. Time measurements use seconds. A failed attempt and its successful retry each contribute an observation. Scraping snapshots node state and in-memory telemetry. The history maintenance worker refreshes index coverage after installation and on periodic maintenance. A scrape reads the published CommonHead and L1 origin together and can complete while the validator holds the coordinator through a recovery round.
+
+### Common head and L1
+
+| Metric | Type | Meaning |
+| --- | --- | --- |
+| `metis_node_info{role}` | Gauge | One active series with value 1. Roles are `full`, `archive`, `validator`, `sequencer`, `gateway`. |
+| `metis_consensus_height`, `metis_slot_number`, `metis_execution_height` | Gauges | H, S and E from the installed CommonHead. A CL-only result advances H and S and preserves E. |
+| `metis_common_head_timestamp_seconds` | Gauge | Protocol timestamp of the installed head. |
+| `metis_head_last_advance_timestamp_seconds` | Gauge | Local Unix time of the last new installation in this process. Absent until this process first advances the head. Completing an interrupted WAL installation during startup counts as an advance. |
+| `metis_blocks_installed_total{kind}` | Counter | One per successfully published new height. Kinds are `normal`, `no_reveal`, `invalid_payload`. Duplicate imports and failed verification contribute zero. |
+| `metis_safety_halted` | Gauge | Local authenticated conflict halt, 0 or 1. |
+| `metis_l1_published_slot`, `metis_l1_published_execution_height`, `metis_l1_published_timestamp_seconds` | Gauges | Beacon slot, execution block number and execution timestamp of the CL-published L1 anchor. |
+| `metis_l1_lag_at_common_head_seconds` | Gauge | CommonHead protocol time minus published L1 execution time, floored at zero. |
+| `metis_l1_applied_matches_published` | Gauge | 1 when the locally applied EL projection matches the current CL publication. A new CL anchor can legitimately precede its EL projection. |
+| `metis_l1_publications_total{mode}` | Counter | One per installed NORMAL result. A changed publication is `update`, a carried publication is `inherit`. |
+
+### Synchronization, storage and historical queries
+
+| Metric | Type | Meaning |
+| --- | --- | --- |
+| `metis_sync_state{state}` | Gauge | Active observer sync state or safety halt. States are `checking_source`, `waiting_source`, `waiting_header`, `blocked_history`, `syncing`, `safety_halt`. A responding source at the local head can yield `waiting_header`. |
+| `metis_sync_remote_consensus_height`, `metis_sync_remote_execution_height`, `metis_sync_remote_observed_timestamp_seconds` | Gauges | H and E declared by the most recently decoded source response and local receipt time. The three fields come from the same response. Absent before a response, and allowed to decrease on a source switch. |
+| `metis_sync_stage_duration_seconds{stage,result}` | Histogram | `header_fetch` fetches a header page, `bundle_fetch` fetches the bundle including any segmented witness, `witness_fetch` handles the segmented portion, `replay_verify` verifies the bundle, and `install` verifies and installs the new record. Nested durations overlap. |
+| `metis_sync_failures_total{reason}` | Counter | Failed source attempts, classified as `source_unavailable`, `missing_history`, `missing_witness`, `invalid_header`, `invalid_bundle`, `conflict`, `timeout`, or `other`. |
+| `metis_history_maintenance_duration_seconds{task,result}` | Histogram | One pass of `tx_index`, `witness_prune` or `state_prune`. Results distinguish `advanced`, `no_work`, `waiting` for a prerequisite, and `error`. |
+| `metis_history_available_from_height{dataset}` | Gauge | Query floors from local history coverage. `cl_state` uses H. `el_state`, `proof`, `evm_trace`, `tx_index`, `log_index` use E. |
+| `metis_log_index_available_to_height` | Gauge | Highest indexed E. Both log index bounds are absent when coverage is unavailable. |
+| `metis_witness_pruned_through_height` | Gauge | Highest consecutively pruned witness H. Individual holes above the contiguous prefix do not advance it. |
+
+### Production, delivery and recovery
+
+| Metric | Type | Meaning |
+| --- | --- | --- |
+| `metis_auction_attempts_total` | Counter | A fresh Validator Open intent was durably reserved. Retransmission of an existing intent contributes zero. |
+| `metis_auction_stage_duration_seconds{stage,result}` | Histogram | Local `open`, `bid`, `selection`, `reveal`, `verify` and `result_sign` operations. Role determines which stages run. Signing stages can include retrieval of existing durable signatures. |
+| `metis_auction_delivery_events_total{event}` | Counter | Validator observes `first_byte` of a nonempty Reveal payload, `body_complete`, a successful journal write (`durable`), and `ack_sent`. Sequencer observes `ack_received`. Retransmission contributes new wire observations. |
+| `metis_auction_deadline_misses_total{window}` | Counter | Late Bid signing or intake (`bid`) and late authenticated candidate delivery (`reveal`). A transport timeout alone does not establish a window miss. |
+| `metis_results_signed_total{kind}` | Counter | One per newly persisted Validator result signature. Kinds match the installation counter. Replaying an existing signed intent contributes zero. |
+| `metis_recovery_round` | Gauge | Active Validator recovery round observed during signing or resumption. Removed on installation. |
+| `metis_recovery_events_total{event}` | Counter | Validator observes `round_started`, `notice_signed`, and `preimage_reused`. Sequencer observes `notice_delivered` on accepted recovery delivery requests and `stale_worker_rejected` on superseded delivery authorization. |
+
+### Networking and resources
+
+| Metric | Type | Meaning |
+| --- | --- | --- |
+| `metis_p2p_connected_peers`, `metis_p2p_connections{direction,transport}` | Gauges | Distinct connected peers and open connections. Directions are `inbound` or `outbound`; transports are `quic`, `tcp`, `relay`, `other`. |
+| `metis_p2p_request_duration_seconds{operation,direction,result}` | Histogram | Local Metis stream operation, identified by a fixed wire method. Includes outbound stream establishment and inbound admission/handling. |
+| `metis_p2p_payload_bytes_total{direction}` | Counter | Inbound or outbound encoded application-frame payload bytes, including repeat transfers. Frame headers and transport overhead are excluded. |
+| `metis_p2p_gossip_validation_total{topic,decision}` | Counter | Local `accept`, `ignore`, `reject` results for `tx/1`, `block/1`, `auction/1`. |
+| `metis_p2p_dht_routing_peers` | Gauge | Public DHT routing table size on nodes participating in discovery. |
+| `metis_relay_usable_gateways` | Gauge | Configured Gateways that completed reservation checks and synchronization in the last core-node maintenance pass. |
+| `metis_relay_reservations_total{action,result}` | Counter | Actual `create` and `renew` requests. A cached usable reservation contributes zero. |
+| `metis_relay_fallbacks_total{operation}` | Counter | A `bid` or `reveal` exchange succeeded through a later configured Gateway. |
+| `metis_background_streams`, `metis_background_stream_limit` | Gauges | Active background streams and stream budget. |
+| `metis_background_connections`, `metis_background_connection_limit` | Gauges | Connections currently using background capacity and the connection budget. |
+| `metis_background_bytes`, `metis_background_byte_limit` | Gauges | Reserved frame bytes and the frame memory budget. |
+| `metis_background_object_bytes`, `metis_background_object_byte_limit` | Gauges | Reserved object bytes and the independent object budget. |
+| `metis_background_rejections_total` | Counter | Cumulative background budget admission rejections. |
+
+### RPC, transaction pool and process
+
+| Metric | Type | Meaning |
+| --- | --- | --- |
+| `metis_rpc_http_requests_in_flight` | Gauge | HTTP requests inside the JSON-RPC handler, including time waiting for the history reader lock. |
+| `metis_rpc_http_request_duration_seconds{status_class}` | Histogram | One observation per HTTP request, including a whole batch. Classes are `2xx`, `4xx`, `5xx`, `other`. |
+| `metis_rpc_calls_total{method_group,result}` | Counter | One per Geth per-call dispatch, including notifications and batch items. Groups are `chain`, `state`, `logs`, `proof`, `trace`, `tx_submit`, `metis`, `other`. Results are `ok`, `invalid_request`, `method_not_found`, `invalid_params`, `unavailable` for a typed history error (-32001), `timeout` for a dispatch timeout (-32002), and `error` for other server failures. Invalid HTTP or whole-batch rejection can precede dispatch. |
+| `metis_txpool_transactions{state}` | Gauge | Local pool sizes for `pending` and `queued`. |
+| `metis_txpool_admissions_total{result}` | Counter | Transaction submission outcomes at the common pool boundary, including decoding failure. Results are `accepted`, `already_known`, `rejected`. |
+| `metis_tx_announcement_dropped_total` | Counter | Local admission succeeded and the local propagation notification queue was full. |
+| `process_cpu_seconds_total`, `process_resident_memory_bytes`, `process_open_fds`, `process_max_fds` | Counter / gauges | CPU time, resident memory and file descriptor use/limits from the standard process collector, subject to platform support. |
+| `go_goroutines`, `go_memstats_heap_alloc_bytes`, `go_gc_duration_seconds` | Gauges / summary | Go runtime goroutines, allocated heap and GC pause observations. |
+
+Operation results use `ok`, `error`, `timeout`, `canceled`, and `rejected` where admission is observable. Latency histogram upper bounds in seconds are 0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30 and 60, plus 120, 300 and 600 for maintenance. Use the observation count alongside a percentile. Metrics do not carry per-peer, per-height or per-request labels.
+
+## Diagnosing a stalled node
+
+1. Check `up` and `changes(metis_consensus_height[5m])` for the same instance. Check `metis_safety_halted` and the active `metis_sync_state`. Compare the local head with the latest remote declaration and its observation time. An installed historical block can have an old protocol timestamp and a recent local advance time.
+2. For a node that is progressing slowly, compare the P95 for completed stages using `histogram_quantile(0.95, sum by (instance, stage, le) (rate(metis_sync_stage_duration_seconds_bucket{result="ok"}[5m])))`. Check `increase(metis_sync_failures_total[5m])` alongside the latency result. For a producer, compare increases in signed and installed results on the same instance. For RPC errors inside HTTP 200 responses, group `rate(metis_rpc_calls_total{result!="ok"}[5m])` by instance, method group and result.
+3. Read the state-change and installation logs for that role and height. At debug level each completed stage includes its result and duration. Logs inside sampled operations include `trace_id` and `span_id`. Find the trace in the OTLP backend and inspect its fetch, replay and install spans. Trace context stays inside the node process. Compare separate nodes by protocol height and attempt.

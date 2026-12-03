@@ -73,7 +73,7 @@ func TestPathHistoryProofAndTransactionIndex(t *testing.T) {
 		t.Fatal("fixture needs an old transaction-bearing execution block")
 	}
 	hashAt := body.Transactions[0].Hash()
-	if _, err := path.MaintainTransactionIndex(1); err != nil {
+	if _, _, err := path.MaintainTransactionIndex(1); err != nil {
 		t.Fatal(err)
 	}
 	if err := path.Close(); err != nil {
@@ -90,7 +90,7 @@ func TestPathHistoryProofAndTransactionIndex(t *testing.T) {
 	if block := chain.GetBlock(header.Hash(), header.Number.Uint64()); block == nil || block.Transactions()[0].Hash() != hashAt {
 		t.Fatal("index pruning changed the original block")
 	}
-	if _, err := path.MaintainTransactionIndex(0); err != nil {
+	if _, _, err := path.MaintainTransactionIndex(0); err != nil {
 		t.Fatal(err)
 	}
 	if receipt, err := chain.TransactionReceipt(hashAt); err != nil || receipt == nil {

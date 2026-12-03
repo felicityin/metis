@@ -13,6 +13,7 @@ import (
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/signing"
+	"github.com/metisl2/metis/internal/telemetry"
 	metisnode "github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/p2p"
 	"github.com/metisl2/metis/protocol"
@@ -41,6 +42,11 @@ func (wallClock) WaitUntil(ctx context.Context, at uint64) error {
 }
 
 type service struct {
+	usableGateways int
+	lastSyncState  string
+	metrics        *telemetry.Node
+	statusMu       sync.RWMutex // protects cached history ranges and sync progress during scrapes
+	ranges         metisnode.HistoryRanges
 	historyReaders sync.RWMutex
 	role           string
 	retention      historySettings
@@ -107,14 +113,14 @@ func (s *service) handlers(ctx context.Context, gateway bool) {
 	}
 	if gateway {
 		s.host.ServeRecovery(s.recoverDecision)
-		s.host.ServePublication(func(p peer.ID, msg *p2p.ReplayPublication) error {
+		s.host.ServePublication(ctx, func(p peer.ID, msg *p2p.ReplayPublication) error {
 			s.mu.Lock()
 			defer s.mu.Unlock()
 			if msg.Witness.Length != 0 && msg.Height != s.node.Head().H+1 {
 				return errors.New("nonconsecutive witness publication")
 			}
 			return s.verifyValidator(p, msg.Route)
-		}, func(p peer.ID, msg *p2p.ReplayPublication) error {
+		}, func(ctx context.Context, p peer.ID, msg *p2p.ReplayPublication) error {
 			s.mu.Lock()
 			defer s.mu.Unlock()
 			if err := s.verifyValidator(p, msg.Route); err != nil {
@@ -128,8 +134,8 @@ func (s *service) handlers(ctx context.Context, gateway bool) {
 		s.active.Serve(s.host)
 	} else {
 		s.host.ServeBids(ctx, s.receiveOpen)
-		s.host.ServeSelections(ctx, func(id peer.ID, route protocol.SignedRoute, packet *p2p.SelectionPacket) (<-chan []byte, error) {
-			input, err := s.receiveSelection(id, route, packet)
+		s.host.ServeSelections(ctx, func(ctx context.Context, id peer.ID, route protocol.SignedRoute, packet *p2p.SelectionPacket) (<-chan []byte, error) {
+			input, err := s.receiveSelection(ctx, id, route, packet)
 			if err != nil {
 				return nil, err
 			}
@@ -140,7 +146,14 @@ func (s *service) handlers(ctx context.Context, gateway bool) {
 	}
 }
 
-func (s *service) synchronize(ctx context.Context, g peer.AddrInfo, validator bool) error {
+func (s *service) synchronize(ctx context.Context, g peer.AddrInfo, validator bool) (retErr error) {
+	ctx, end := telemetry.Start(ctx, "node", "sync")
+	defer func() {
+		end(telemetry.Result(retErr))
+		if s.metrics != nil && retErr != nil && !errors.Is(retErr, context.Canceled) {
+			s.metrics.Failures.WithLabelValues(syncFailure(retErr, len(s.host.Network().ConnsToPeer(g.ID)) != 0)).Inc()
+		}
+	}()
 	remote, err := s.host.PeerHead(ctx, g.ID)
 	if err != nil {
 		return err
@@ -195,7 +208,10 @@ func (s *service) receiveOpen(ctx context.Context, id peer.ID, route protocol.Si
 	if err := s.verifyValidator(id, route); err != nil {
 		return protocol.SignedBid{}, err
 	}
-	return s.node.BuildPoolBid(ctx, wallClock{}, s.signer, s.pool, o.Open, o.Signature, s.index, consensus.PoolBidPrices{EmptyGwei: 1, FundedGwei: 2})
+	ctx, end := telemetry.Start(ctx, "auction", "bid")
+	bid, err := s.node.BuildPoolBid(ctx, wallClock{}, s.signer, s.pool, o.Open, o.Signature, s.index, consensus.PoolBidPrices{EmptyGwei: 1, FundedGwei: 2})
+	end(telemetry.Result(err))
+	return bid, err
 }
 
 func (s *service) recoverDecision(id peer.ID, q protocol.RecoveryRequest) ([]byte, error) {
@@ -204,13 +220,23 @@ func (s *service) recoverDecision(id peer.ID, q protocol.RecoveryRequest) ([]byt
 	return s.node.RecoveryRecord(q, []byte(id), wallClock{}.Now())
 }
 
-func (s *service) receiveSelection(id peer.ID, route protocol.SignedRoute, selection *p2p.SelectionPacket) ([]byte, error) {
+func (s *service) receiveSelection(ctx context.Context, id peer.ID, route protocol.SignedRoute, selection *p2p.SelectionPacket) ([]byte, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.verifyValidator(id, route); err != nil {
 		return nil, err
 	}
+	_, end := telemetry.Start(ctx, "auction", "selection")
 	candidate, err := s.node.SelectedInput(s.signer, &selection.Record, selection.Plan, s.index)
+	end(telemetry.Result(err))
+	if s.metrics != nil {
+		if errors.Is(err, consensus.ErrSupersededDelivery) {
+			s.metrics.Recovery.WithLabelValues("stale_worker_rejected").Inc()
+		}
+		if err == nil && selection.Record.Body.Recovery.DecisionRecoveryRound != 0 {
+			s.metrics.Recovery.WithLabelValues("notice_delivered").Inc()
+		}
+	}
 	if errors.Is(err, consensus.ErrSafetyHalt) {
 		s.host.Update(s.node.RouteAuthority())
 	}

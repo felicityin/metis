@@ -12,6 +12,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 
 	"github.com/metisl2/metis/execution"
+	"github.com/metisl2/metis/internal/telemetry"
 	"github.com/metisl2/metis/protocol"
 	rolesigner "github.com/metisl2/metis/signer"
 )
@@ -28,7 +29,7 @@ func collectDirect(ctx context.Context, clock Clock, s *rolesigner.Signer, offer
 	for _, e := range entries {
 		seen[e] = true
 	}
-	intake := bidIntake{clock: clock, s: s, o: o, seen: seen, entries: entries, tail: make(chan struct{})}
+	intake := bidIntake{metrics: telemetry.From(ctx), clock: clock, s: s, o: o, seen: seen, entries: entries, tail: make(chan struct{})}
 	close(intake.tail)
 	var workers sync.WaitGroup
 	for _, offer := range offers {
@@ -43,7 +44,7 @@ func collectDirect(ctx context.Context, clock Clock, s *rolesigner.Signer, offer
 				return intake.receive(offer.Index, read)
 			})
 			if err != nil {
-				slog.Warn("incomplete remote bid", "index", offer.Index, "height", o.Height, "err", err)
+				telemetry.Log(ctx, slog.LevelWarn, "incomplete remote bid", "height", o.Height, "attempt", o.Attempt, "result", telemetry.Result(err))
 			}
 		})
 	}
@@ -170,6 +171,7 @@ func (n *Auction) SelectedInput(s *rolesigner.Signer, r *protocol.Record, plan [
 }
 
 type bidIntake struct {
+	metrics    *telemetry.Node
 	mu         sync.Mutex
 	tail       chan struct{}
 	clock      Clock
@@ -203,6 +205,9 @@ func (in *bidIntake) receive(index uint64, read func() (protocol.SignedBid, erro
 		return nil
 	}
 	if at < in.o.OpenTime || at > in.o.BidDeadline {
+		if in.metrics != nil && at > in.o.BidDeadline {
+			in.metrics.Deadlines.WithLabelValues("bid").Inc()
+		}
 		return errors.New("bid outside intake window")
 	}
 	allowed, err := in.s.ReserveProposal(in.o, index)

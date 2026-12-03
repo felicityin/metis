@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"io"
 	"math/big"
 	"os"
 	"os/exec"
@@ -20,10 +21,12 @@ import (
 	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/core/vm/runtime"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/jsonfile"
+	"github.com/metisl2/metis/internal/telemetry"
 	"github.com/metisl2/metis/internal/testarchive"
 	"github.com/metisl2/metis/internal/testgenesis"
 	"github.com/metisl2/metis/l1source"
@@ -300,9 +303,19 @@ func TestSourceInstallRecovery(t *testing.T) {
 			if !errors.As(err, &status) || status.ExitCode() != exitAfterExecution {
 				t.Fatalf("crash subprocess: %s %v", output, err)
 			}
-			n, err = OpenNode(dbDir, img)
+			metrics, err := telemetry.New(t.Context(), telemetry.Config{}, "full", io.Discard)
 			if err != nil {
 				t.Fatal(err)
+			}
+			n, err = OpenNodeContext(metrics.Context(t.Context()), dbDir, img)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if testutil.ToFloat64(metrics.Installed.WithLabelValues("normal")) != 1 || testutil.ToFloat64(metrics.Publications.WithLabelValues("update")) != 1 || testutil.CollectAndCount(metrics.LastAdvance) != 1 {
+				t.Fatal("WAL recovery must observe exactly the newly published H4")
+			}
+			if view := n.History(); view.Head() != want || view.SourceStatus() != n.SourceStatus() {
+				t.Fatal("recovered published metrics view does not match the verified head and L1 source")
 			}
 		}
 		parentPrice := n.daPrice()

@@ -16,6 +16,7 @@ import (
 	"github.com/ethereum/go-ethereum/ethdb"
 
 	"github.com/metisl2/metis/internal/signing"
+	"github.com/metisl2/metis/internal/telemetry"
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/protocol"
 	"github.com/metisl2/metis/storage"
@@ -60,58 +61,76 @@ type deadline struct {
 }
 
 func (s *Signer) SignOpen(ctx context.Context, o *protocol.Open, plan []byte) ([65]byte, error) {
-	return seal(ctx, s, o.Height, protocol.OpenSigning, o, plan, nil, o.Attempt)
+	sig, _, err := seal(ctx, s, o.Height, protocol.OpenSigning, o, plan, nil, o.Attempt)
+	return sig, err
 }
 
 func (s *Signer) SignBid(ctx context.Context, o *protocol.Open, b *protocol.Bid, original []byte, clock Clock) ([65]byte, error) {
-	return seal(ctx, s, o.Height, protocol.BidSigning, b, original, &deadline{clock, o.BidDeadline}, o.Attempt, b.Amount)
+	sig, _, err := seal(ctx, s, o.Height, protocol.BidSigning, b, original, &deadline{clock, o.BidDeadline}, o.Attempt, b.Amount)
+	return sig, err
 }
 
 func (s *Signer) SignSelection(ctx context.Context, o *protocol.Open, selected *protocol.Selection, materials []byte, clock Clock) ([65]byte, error) {
-	return seal(ctx, s, o.Height, protocol.SelectionSigning, selected, materials, &deadline{clock, o.SelectionDeadline})
+	sig, _, err := seal(ctx, s, o.Height, protocol.SelectionSigning, selected, materials, &deadline{clock, o.SelectionDeadline})
+	return sig, err
 }
 
 func (s *Signer) SignResult(ctx context.Context, h *protocol.ResultHeader, materials []byte) ([65]byte, error) {
-	return seal(ctx, s, h.Height, protocol.ResultSigning, h, materials, nil)
+	ctx, end := telemetry.Start(ctx, "auction", "result_sign")
+	sig, fresh, err := seal(ctx, s, h.Height, protocol.ResultSigning, h, materials, nil)
+	if t := telemetry.From(ctx); fresh && t != nil {
+		t.Signed.WithLabelValues(telemetry.Kind(h.Kind)).Inc()
+	}
+	end(telemetry.Result(err))
+	return sig, err
 }
 
 func (s *Signer) SignNotice(ctx context.Context, n *protocol.RecoveryNotice) ([65]byte, error) {
-	return seal(ctx, s, uint64(n.H), protocol.NoticeSigning, n, nil, nil, n.RecoveryRound)
+	sig, fresh, err := seal(ctx, s, uint64(n.H), protocol.NoticeSigning, n, nil, nil, n.RecoveryRound)
+	if t := telemetry.From(ctx); fresh && t != nil {
+		t.Recovery.WithLabelValues("notice_signed").Inc()
+		t.Recovery.WithLabelValues("round_started").Inc()
+	}
+	return sig, err
 }
 
 // Scope distinguishes open attempts, bid revisions and authorized recovery rounds.
 // Selection and all result kinds share their respective height-wide responsibilities.
-func seal[T protocol.Open | protocol.Bid | protocol.Selection | protocol.ResultHeader | protocol.RecoveryNotice](ctx context.Context, s *Signer, h uint64, p protocol.SigningPurpose, value *T, materials []byte, cutoff *deadline, scope ...uint64) (sig [65]byte, err error) {
+func seal[T protocol.Open | protocol.Bid | protocol.Selection | protocol.ResultHeader | protocol.RecoveryNotice](ctx context.Context, s *Signer, h uint64, p protocol.SigningPurpose, value *T, materials []byte, cutoff *deadline, scope ...uint64) (sig [65]byte, newlySigned bool, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	body, err := protocol.MarshalSSZ(value)
 	if err != nil {
-		return sig, err
+		return sig, false, err
 	}
 	d, err := protocol.SigningDigest(p, value)
 	if err != nil {
-		return sig, err
+		return sig, false, err
 	}
 	slot := storage.NewSigningSlot(p, h, scope...)
 	fresh, err := slot.Reserve(s.db, body, materials)
 	if err != nil {
-		return sig, err
+		return sig, false, err
+	}
+	t := telemetry.From(ctx)
+	if t != nil && fresh && p == protocol.OpenSigning {
+		t.Attempts.WithLabelValues().Inc()
 	}
 	if s.OnSigningStage != nil {
 		s.OnSigningStage(p, "intent")
 	}
 	stored, err := slot.ReadSignature(s.db)
 	if err != nil {
-		return sig, err
+		return sig, false, err
 	}
 	if stored != nil {
-		return *stored, protocol.VerifySignature(p, value, *stored, s.PublicKey())
+		return *stored, false, protocol.VerifySignature(p, value, *stored, s.PublicKey())
 	}
 	// The intent sync or source check may have crossed the hard cutoff.
 	// An existing signed response above can still be retransmitted.
 	if cutoff != nil {
 		if cutoff.clock.Now() > cutoff.end {
-			return sig, s.expireIntent(h, p, fresh)
+			return sig, false, s.expireIntent(ctx, h, p, fresh)
 		}
 		// Bound SDK retries to the same inclusive deadline when using a wall clock.
 		if live, ok := cutoff.clock.(interface{ EndOfSecond(uint64) time.Time }); ok {
@@ -122,26 +141,29 @@ func seal[T protocol.Open | protocol.Bid | protocol.Selection | protocol.ResultH
 	}
 	signed, err := s.backend.SignDigest(ctx, common.Hash(d))
 	if err != nil {
-		return sig, err
+		return sig, false, err
 	}
 	// A late remote response cannot prove the signature was made on time.
 	// Keep the reserved intent since the request was already dispatched.
 	if cutoff != nil && cutoff.clock.Now() > cutoff.end {
-		return sig, s.expireIntent(h, p, false)
+		return sig, false, s.expireIntent(ctx, h, p, false)
 	}
 	if s.OnSigningStage != nil {
 		s.OnSigningStage(p, "signed")
 	}
 	if err = slot.StoreSignature(s.db, signed); err != nil {
-		return sig, err
+		return sig, false, err
 	}
 	if s.OnSigningStage != nil {
 		s.OnSigningStage(p, "signature")
 	}
-	return signed, nil
+	return signed, true, nil
 }
 
-func (s *Signer) expireIntent(h uint64, p protocol.SigningPurpose, fresh bool) error {
+func (s *Signer) expireIntent(ctx context.Context, h uint64, p protocol.SigningPurpose, fresh bool) error {
+	if t := telemetry.From(ctx); t != nil && p == protocol.BidSigning {
+		t.Deadlines.WithLabelValues("bid").Inc()
+	}
 	if fresh && p == protocol.SelectionSigning {
 		// This call created the intent and has not dispatched a signature request. A
 		// recovered intent could already have crossed that boundary.

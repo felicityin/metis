@@ -13,6 +13,7 @@ import (
 
 	"github.com/libp2p/go-libp2p/core/peer"
 
+	"github.com/metisl2/metis/internal/telemetry"
 	metisnode "github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/protocol"
 )
@@ -165,12 +166,22 @@ func (s *service) pruneWitnesses(ctx context.Context, from, to uint64) (protocol
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		return s.node.PruneVerifiedWitnesses(from, to, progress)
+		err := s.node.PruneVerifiedWitnesses(from, to, progress)
+		if err == nil {
+			if current, e := s.node.WitnessPruneProgress(); e == nil {
+				s.statusMu.Lock()
+				s.ranges.WitnessPrunedThrough = current.Through
+				s.statusMu.Unlock()
+			}
+		}
+		return err
 	})
 	return target, err
 }
 
 func (s *service) autoPruneWitnesses(ctx context.Context) {
+	ctx, end := telemetry.Start(ctx, "maintenance", "witness_prune")
+	changed := false
 	view := s.node.History()
 	progress, err := view.WitnessPruneProgress()
 	first := view.Records().FirstRecord()
@@ -182,12 +193,14 @@ func (s *service) autoPruneWitnesses(ctx context.Context) {
 		if from <= limit {
 			to := from + min(limit-from, witnessPruneBatch-1)
 			_, err = s.pruneWitnesses(ctx, from, to)
+			changed = err == nil
 			if err == nil && to < limit {
 				s.signalHistory()
 			}
 		}
 	}
 	s.mu.Lock()
+	finishMaintenance(ctx, "witness_prune", changed, err, end)
 	s.historyStatus.WitnessWaiting = errorText(err)
 	s.mu.Unlock()
 }

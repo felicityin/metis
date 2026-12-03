@@ -7,16 +7,22 @@ import (
 	"math"
 	"slices"
 
+	"github.com/metisl2/metis/internal/telemetry"
 	"github.com/metisl2/metis/protocol"
 	rolesigner "github.com/metisl2/metis/signer"
 )
 
-func (n *Auction) deliver(ctx context.Context, clock Clock, s *rolesigner.Signer, offers []Offer, r *protocol.Record) (uint64, error) {
+func (n *Auction) deliver(ctx context.Context, clock Clock, s *rolesigner.Signer, offers []Offer, r *protocol.Record) (judgment uint64, retErr error) {
+	ctx, finish := telemetry.Start(ctx, "auction", "reveal")
+	defer func() { finish(telemetry.Result(retErr)) }()
 	round, err := resumeNotices(ctx, s, r)
 	if err != nil {
 		return 0, err
 	}
 	if round > 0 {
+		if t := telemetry.From(ctx); t != nil {
+			t.RecoveryRound.WithLabelValues().Set(float64(round))
+		}
 		n.Publish(r)
 	}
 	start, end, err := n.RevealWindow(r)
@@ -39,6 +45,9 @@ func (n *Auction) deliver(ctx context.Context, clock Clock, s *rolesigner.Signer
 		round++
 		if err = openRecovery(s, ctx, clock, offers, r, round, end); err != nil {
 			return 0, err
+		}
+		if t := telemetry.From(ctx); t != nil {
+			t.RecoveryRound.WithLabelValues().Set(float64(round))
 		}
 		start, end, err = n.RevealWindow(r)
 		if err != nil {
@@ -99,6 +108,9 @@ func (n *Auction) observeDelivery(ctx context.Context, clock Clock, s *rolesigne
 		return deliveryReceipt{}, err
 	}
 	if raw != nil {
+		if t := telemetry.From(ctx); t != nil {
+			t.Recovery.WithLabelValues("preimage_reused").Inc()
+		}
 		return deliveryReceipt{raw: raw, at: at, prepared: true}, nil
 	}
 	winner, err := n.deliveryService(offers, r)
@@ -269,7 +281,7 @@ func (n *Auction) receiveDirect(ctx context.Context, clock Clock, s *rolesigner.
 	window, exchangeErr := winner.Direct.Reveal(ctx, DirectDelivery{
 		Record: r, Plan: plan, Deadline: end,
 		Receive: func(read func() ([]byte, error)) error {
-			return received.recordDirect(clock, s, r, serviceStart, start, end, read)
+			return received.recordDirect(ctx, clock, s, r, serviceStart, start, end, read)
 		},
 		RecordExchange: func(window *protocol.CircuitWindow, failed bool) error {
 			interrupted = interrupted || failed
@@ -294,7 +306,7 @@ func (n *Auction) receiveDirect(ctx context.Context, clock Clock, s *rolesigner.
 	return deliveryReceipt{at: at, fullService: true, durable: true}, nil
 }
 
-func (received *deliveryReceipt) recordDirect(clock Clock, s *rolesigner.Signer, r *protocol.Record, serviceStart, start, end uint64, read func() ([]byte, error)) error {
+func (received *deliveryReceipt) recordDirect(ctx context.Context, clock Clock, s *rolesigner.Signer, r *protocol.Record, serviceStart, start, end uint64, read func() ([]byte, error)) error {
 	at := clock.Now()
 	raw, err := read()
 	if err != nil {
@@ -305,6 +317,10 @@ func (received *deliveryReceipt) recordDirect(clock Clock, s *rolesigner.Signer,
 	}
 	if uint64(len(raw)) != r.Descriptor.OriginalByteLength || protocol.DescribeObject(protocol.CandidateObject, protocol.NativeSSZ, raw) != r.Descriptor {
 		return errors.New("unattributable delivery")
+	}
+	t := telemetry.From(ctx)
+	if t != nil && at > end {
+		t.Deadlines.WithLabelValues("reveal").Inc()
 	}
 	timely := at >= start && at <= end
 	if received.durable || received.raw != nil && !timely {
@@ -318,6 +334,9 @@ func (received *deliveryReceipt) recordDirect(clock Clock, s *rolesigner.Signer,
 	}
 	if err != nil {
 		return err
+	}
+	if t != nil {
+		t.Delivery.WithLabelValues("durable").Inc()
 	}
 	*received = deliveryReceipt{raw: raw, at: at, durable: timely}
 	return nil

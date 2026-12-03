@@ -9,11 +9,12 @@ import (
 	"io"
 	"time"
 
-	"github.com/metisl2/metis/protocol"
-
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 	ma "github.com/multiformats/go-multiaddr"
+
+	"github.com/metisl2/metis/internal/telemetry"
+	"github.com/metisl2/metis/protocol"
 )
 
 // During an idle delivery the winner can send its candidate on the open stream.
@@ -31,33 +32,39 @@ var deliveryStream = method{"selection", controlLimit, candidateLimit, false, tr
 
 // The handler authenticates the entire selection before acknowledging readiness.
 // A candidate can become available at any point on the live authorization.
-func (h *Host) HandleDelivery(ctx context.Context, authorize func(peer.ID, []byte) (<-chan []byte, error)) {
-	h.handleStream(deliveryStream, func(s network.Stream) bool {
+func (h *Host) HandleDelivery(ctx context.Context, authorize func(context.Context, peer.ID, []byte) (<-chan []byte, error)) {
+	h.handleStream(ctx, deliveryStream, func(ctx context.Context, s network.Stream) error {
 		r := bufio.NewReader(s)
 		raw, err := readScopedFrame(r, requestFrame, controlLimit, false, s.Scope())
 		if err != nil {
-			return false
+			return err
 		}
-		candidates, err := authorize(s.Conn().RemotePeer(), raw)
-		if err != nil || writeFrame(s, readyFrame, nil, 0, false) != nil {
-			return false
+		candidates, err := authorize(ctx, s.Conn().RemotePeer(), raw)
+		if err != nil {
+			return err
+		}
+		if err = writeFrame(s, readyFrame, nil, 0, false); err != nil {
+			return err
 		}
 		return serveReveals(ctx, s, r, candidates)
 	})
 }
-func serveReveals(ctx context.Context, s network.Stream, r *bufio.Reader, candidates <-chan []byte) bool {
+func serveReveals(ctx context.Context, s network.Stream, r *bufio.Reader, candidates <-chan []byte) error {
 	tick := time.NewTicker(idleInterval)
 	defer tick.Stop()
 	for {
 		select {
 		case <-ctx.Done():
-			return false
+			return ctx.Err()
 		case candidate, ok := <-candidates:
-			return ok && sendReveal(s, r, responseFrame, candidate) == nil
+			if !ok {
+				return io.EOF
+			}
+			return sendReveal(s, r, responseFrame, candidate)
 		case <-tick.C:
 			done, err := answerProbe(s, r, candidates)
 			if err != nil || done {
-				return err == nil
+				return err
 			}
 		}
 	}
@@ -73,6 +80,9 @@ func sendReveal(s io.Writer, r *bufio.Reader, kind byte, candidate []byte) error
 	if _, err := readFrame(r, terminalFrame, 0, false); err != nil {
 		return err
 	}
+	if obs, ok := s.(observedStream); ok {
+		obs.metrics.Delivery.WithLabelValues("ack_received").Inc()
+	}
 	return writeFrame(s, terminalFrame, nil, 0, false)
 }
 
@@ -80,7 +90,7 @@ func answerProbe(s io.Writer, r *bufio.Reader, candidates <-chan []byte) (bool, 
 	if err := writeFrame(s, responseFrame, nil, candidateLimit, false); err != nil {
 		return false, err
 	}
-	challenge, err := readFrame(r, challengeFrame, challengeBytes, false)
+	challenge, err := readScopedFrame(r, challengeFrame, challengeBytes, false, writerScope(s))
 	if err != nil {
 		return false, err
 	}
@@ -90,7 +100,7 @@ func answerProbe(s io.Writer, r *bufio.Reader, candidates <-chan []byte) (bool, 
 	if err = writeFrame(s, echoFrame, challenge, challengeBytes, false); err != nil {
 		return false, err
 	}
-	cmd, err := readFrame(r, terminalFrame, 1, false)
+	cmd, err := readScopedFrame(r, terminalFrame, 1, false, writerScope(s))
 	if err != nil {
 		return false, err
 	}
@@ -110,13 +120,16 @@ func answerProbe(s io.Writer, r *bufio.Reader, candidates <-chan []byte) (bool, 
 	return false, nil
 }
 
-func (h *Host) Deliver(ctx context.Context, to, via peer.ID, req []byte, deadlineSecond uint64, receive func(func() ([]byte, error)) error) (*protocol.CircuitWindow, error) {
+func (h *Host) Deliver(ctx context.Context, to, via peer.ID, req []byte, deadlineSecond uint64, receive func(func() ([]byte, error)) error) (window *protocol.CircuitWindow, retErr error) {
+	ctx, finish := h.request(ctx, deliveryStream, "outbound")
+	defer func() { finish(telemetry.Result(retErr)) }()
 	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 	stream, err := h.NewStream(network.WithAllowLimitedConn(ctx, "selected delivery"), to, h.IDFor(deliveryStream))
 	if err != nil {
 		return nil, err
 	}
+	stream = h.observeStream(stream, true)
 	defer func() { _ = stream.Close() }()
 	stop := context.AfterFunc(ctx, func() { _ = stream.Reset() })
 	defer stop()
@@ -188,6 +201,9 @@ func receiveReveal(stream io.Writer, reader *bufio.Reader, read *encodedObject, 
 	if err := writeFrame(stream, terminalFrame, nil, 0, false); err != nil {
 		return err
 	}
+	if obs, ok := stream.(observedStream); ok {
+		obs.metrics.Delivery.WithLabelValues("ack_sent").Inc()
+	}
 	_, err := readFrame(reader, terminalFrame, 0, false)
 	return err
 }
@@ -229,9 +245,16 @@ func probeCircuit(stream network.Stream, reader *bufio.Reader) error {
 	if err := writeFrame(stream, challengeFrame, challenge[:], challengeBytes, false); err != nil {
 		return err
 	}
-	echo, err := readFrame(reader, echoFrame, challengeBytes, false)
+	echo, err := readScopedFrame(reader, echoFrame, challengeBytes, false, writerScope(stream))
 	if err != nil || !bytes.Equal(echo, challenge[:]) {
 		return errors.New("delivery circuit challenge failed")
+	}
+	return nil
+}
+
+func writerScope(w io.Writer) network.StreamScope {
+	if s, ok := w.(network.Stream); ok {
+		return s.Scope()
 	}
 	return nil
 }

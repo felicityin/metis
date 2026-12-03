@@ -1,0 +1,126 @@
+package devnet
+
+import (
+	"bytes"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/prometheus/client_golang/prometheus/testutil"
+	collector "go.opentelemetry.io/proto/otlp/collector/trace/v1"
+	tracepb "go.opentelemetry.io/proto/otlp/trace/v1"
+	"google.golang.org/protobuf/proto"
+
+	"github.com/metisl2/metis/internal/telemetry"
+	"github.com/metisl2/metis/internal/testsigner"
+	"github.com/metisl2/metis/l1source"
+	"github.com/metisl2/metis/protocol"
+)
+
+func TestMetricsDuringProduction(t *testing.T) {
+	t.Chdir("../..")
+	s := serviceAtGenesis(t, "spec/genesis", "")
+	n, err := telemetry.New(t.Context(), telemetry.Config{}, "validator", io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n.Registry.MustRegister(nodeCollector{s, n})
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n.RecoveryRound.WithLabelValues().Set(3)
+	done := make(chan error, 1)
+	go func() {
+		done <- testutil.GatherAndCompare(n.Registry, bytes.NewBufferString(`
+# HELP metis_recovery_round Current active recovery round.
+# TYPE metis_recovery_round gauge
+metis_recovery_round 3
+`), "metis_recovery_round")
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("scrape blocked on production coordinator")
+	}
+}
+
+func TestNodeOperationTraces(t *testing.T) {
+	t.Chdir("../..")
+	remote := archivedServices(t, "normal")[0]
+	local := serviceAtGenesis(t, "spec/genesis", "")
+	info := peer.AddrInfo{ID: remote.host.ID(), Addrs: remote.host.Addrs()}
+	if err := local.host.Connect(t.Context(), info); err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	spans := make(map[string]*tracepb.Span)
+	collectorServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		var req collector.ExportTraceServiceRequest
+		if err = proto.Unmarshal(raw, &req); err != nil {
+			t.Error(err)
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		for _, resource := range req.ResourceSpans {
+			for _, scope := range resource.ScopeSpans {
+				for _, s := range scope.Spans {
+					spans[s.Name] = s
+				}
+			}
+		}
+		w.Header().Set("Content-Type", "application/x-protobuf")
+	}))
+	defer collectorServer.Close()
+	metrics, err := telemetry.New(t.Context(), telemetry.Config{SampleRatio: 1, Endpoint: collectorServer.URL}, "validator", io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	local.metrics = metrics
+	local.host.SetTelemetry(metrics)
+	ctx := metrics.Context(t.Context())
+	key, err := crypto.ToECDSA(common.LeftPadBytes([]byte{1}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Absent source confirmation stops a real attempt before an Open can be signed.
+	local.signer, err = testsigner.Open(t.TempDir(), key, l1source.ArchivedFacts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = local.signer.Close() }()
+	if err = local.produce(ctx, local.node.RouteAuthority(), protocol.SignedRoute{}); err == nil {
+		t.Fatal("production without source confirmation")
+	}
+	if err = local.synchronize(ctx, info, false); err != nil {
+		t.Fatal(err)
+	}
+	if local.node.Head() != remote.node.Head() {
+		t.Fatal("sync did not install the archived head")
+	}
+	metrics.Close()
+	mu.Lock()
+	defer mu.Unlock()
+	for _, pair := range [][2]string{{"node.produce", "auction.open"}, {"node.sync", "sync.replay_verify"}, {"node.sync", "sync.install"}, {"node.sync", "sync.bundle_fetch"}} {
+		parent, child := spans[pair[0]], spans[pair[1]]
+		if parent == nil || child == nil || !bytes.Equal(parent.SpanId, child.ParentSpanId) || !bytes.Equal(parent.TraceId, child.TraceId) {
+			t.Fatalf("lost trace relationship %v", pair)
+		}
+	}
+	if spans["auction.open"].Status.GetCode() != tracepb.Status_STATUS_CODE_ERROR || spans["node.produce"].Status.GetCode() != tracepb.Status_STATUS_CODE_ERROR || spans["sync.install"].Status.GetCode() == tracepb.Status_STATUS_CODE_ERROR {
+		t.Fatal("incorrect stage outcomes")
+	}
+}

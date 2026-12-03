@@ -1,6 +1,7 @@
 package rpc
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/core/types"
@@ -28,6 +29,12 @@ func TestUnavailableHistoricalHeader(t *testing.T) {
 		header, err := rpcHeader(chain, gethrpc.BlockNumberOrHashWithNumber(tc.height))
 		if header != nil || (err != nil) != tc.unavailable {
 			t.Fatalf("height %d: header %v, error %v", tc.height, header, err)
+		}
+		if tc.unavailable {
+			e, ok := errors.AsType[gethrpc.Error](err)
+			if !ok || e.ErrorCode() != -32001 {
+				t.Fatalf("height %d: missing historical header returned %v", tc.height, err)
+			}
 		}
 	}
 }

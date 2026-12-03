@@ -80,7 +80,7 @@ function fixture(name, test) {
   }
 }
 try {
-  prepareFixture(root, "25150", true);
+  prepareFixture(root, process.env.METIS_BACKGROUND_BASE_PORT ?? "25150", true);
   writeFileSync(join(root, "load-profile"), "");
   fixture("relay-a", "TestLoadedGateway");
   for (const name of ["sequencer-a", "sequencer-b"]) fixture(name, "TestAuctionPeer");
@@ -110,6 +110,11 @@ try {
       usage.PeakConnections <= usage.ConnectionLimit &&
       usage.Rejected > 0,
   );
+  const gatewayPort = JSON.parse(readFileSync(join(root, "relay-a", "network.json"))).AdminPort;
+  const gatewayMetrics = await (await fetch("http://127.0.0.1:" + gatewayPort + "/metrics")).text();
+  assert.ok(gatewayMetrics.includes('metis_node_info{role="gateway"} 1'));
+  const rejected = gatewayMetrics.match(/^metis_background_rejections_total (.+)$/m);
+  assert.ok(rejected && Number(rejected[1]) >= usage.Rejected);
   await start(root, "relay-b");
   await start(root, "full");
   await waitFor(async () => (await api(root, "full", "/head")).H === 3, "Full catch-up after load");

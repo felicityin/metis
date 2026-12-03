@@ -16,6 +16,8 @@ import (
 	"github.com/ethereum/go-ethereum/event"
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/ethereum/go-ethereum/rpc"
+
+	"github.com/metisl2/metis/storage"
 )
 
 const tipCacheSize = 32
@@ -46,7 +48,7 @@ func (o *GasPriceOracle) SuggestTipCap(ctx context.Context, c Chain) (*big.Int, 
 
 func (o *GasPriceOracle) suggestTipCap(ctx context.Context, c Chain, head *types.Header) (*big.Int, error) {
 	if head == nil {
-		return nil, errors.New("execution header unavailable")
+		return nil, storage.ErrHeaderUnavailable
 	}
 	hash, height := head.Hash(), head.Number.Uint64()
 	if tip, ok := o.tips.Get(hash); ok {
@@ -113,7 +115,7 @@ func (r feeHistoryReader) BlockByNumber(ctx context.Context, number rpc.BlockNum
 	}
 	block := c.store.CanonicalBlock(height)
 	if block == nil {
-		return nil, errors.New("execution body unavailable")
+		return nil, storage.ErrBodyUnavailable
 	}
 	return block, nil
 }

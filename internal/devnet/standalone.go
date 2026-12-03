@@ -15,6 +15,7 @@ import (
 	manet "github.com/multiformats/go-multiaddr/net"
 
 	"github.com/metisl2/metis/internal/jsonfile"
+	"github.com/metisl2/metis/internal/telemetry"
 )
 
 // InitObserver claims a new directory. An existing identity or database is never replaced.
@@ -129,7 +130,7 @@ func (c NodeConfig) archiveIDs() ([]peer.ID, error) {
 	return ids, nil
 }
 
-func RunObserver(ctx context.Context, dir string) error {
+func RunObserver(ctx context.Context, dir string, obs telemetry.Config) error {
 	c, err := jsonfile.Read[NodeConfig](filepath.Join(dir, "network.json"))
 	if err != nil {
 		return err
@@ -137,7 +138,7 @@ func RunObserver(ctx context.Context, dir string) error {
 	if err = c.validate(); err != nil {
 		return err
 	}
-	return run(ctx, dir, c.Network, 0, config{NodeConfig: c, Public: true})
+	return run(ctx, dir, c.Network, 0, config{NodeConfig: c, Public: true}, obs)
 }
 
 func AdminURL(dir string) (string, error) {

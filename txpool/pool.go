@@ -20,6 +20,7 @@ import (
 	"github.com/holiman/uint256"
 
 	"github.com/metisl2/metis/execution"
+	"github.com/metisl2/metis/internal/telemetry"
 	"github.com/metisl2/metis/protocol"
 )
 
@@ -34,6 +35,7 @@ type Pool struct {
 	header      *types.Header
 	price       *uint64
 	beneficiary common.Address
+	Telemetry   *telemetry.Node
 	OnAdmission func(common.Hash)
 }
 
@@ -169,6 +171,9 @@ func (p *Pool) daPrice(view View) (uint64, error) {
 func (p *Pool) Submit(raw []byte) (common.Hash, error) {
 	tx := new(types.Transaction)
 	if err := tx.UnmarshalBinary(raw); err != nil {
+		if p.Telemetry != nil {
+			p.Telemetry.Admissions.WithLabelValues("rejected").Inc()
+		}
 		return common.Hash{}, err
 	}
 	return p.Admit(tx)
@@ -178,6 +183,15 @@ func (p *Pool) Submit(raw []byte) (common.Hash, error) {
 func (p *Pool) Admit(tx *types.Transaction) (common.Hash, error) {
 	p.mu.Lock()
 	hash, err := p.admit(tx)
+	if p.Telemetry != nil {
+		result := "accepted"
+		if errors.Is(err, txpool.ErrAlreadyKnown) {
+			result = "already_known"
+		} else if err != nil {
+			result = "rejected"
+		}
+		p.Telemetry.Admissions.WithLabelValues(result).Inc()
+	}
 	notify := p.OnAdmission
 	p.mu.Unlock()
 	if err == nil && notify != nil {
@@ -408,3 +422,5 @@ func (p *Pool) Inventory(after common.Hash, limit int) []*types.Transaction {
 	slices.SortFunc(entries, func(a, b *types.Transaction) int { return a.Hash().Cmp(b.Hash()) })
 	return entries[:min(limit, len(entries))]
 }
+
+func (p *Pool) Stats() (int, int) { return p.pool.Stats() }

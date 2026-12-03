@@ -14,6 +14,7 @@ import (
 	"github.com/metisl2/metis/execution"
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/protocol"
+	"github.com/metisl2/metis/storage"
 )
 
 // TraceTransaction replays the installed prefix through the selected transaction.
@@ -56,7 +57,7 @@ func (n *View) ReplayTransactions(ctx context.Context, h *types.Header, count *u
 	}
 	if len(txs) == 0 {
 		if chain.GetBlock(h.Hash(), h.Number.Uint64()) == nil {
-			return nil, errors.New("execution body unavailable")
+			return nil, storage.ErrBodyUnavailable
 		}
 		if count == nil {
 			return nil, nil

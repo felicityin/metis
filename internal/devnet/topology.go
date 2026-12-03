@@ -209,3 +209,16 @@ func (t *networkTopology) initMember(dir, name string, i, base int, public bool)
 	}
 	return os.WriteFile(filepath.Join(dir, "network.json"), raw, 0600)
 }
+
+func (c config) nodeRole() string {
+	switch {
+	case c.Role != "":
+		return c.Role
+	case c.Listen != "":
+		return "gateway"
+	case c.Index == 0:
+		return "validator"
+	default:
+		return "sequencer"
+	}
+}

@@ -8,6 +8,8 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/consensus/misc/eip4844"
 	"github.com/ethereum/go-ethereum/core/types"
+
+	"github.com/metisl2/metis/storage"
 )
 
 // HasLogHistory checks the stored inputs without decoding receipts or transactions.
@@ -75,7 +77,7 @@ func (c Chain) RawBlockReceipts(h *types.Header) (types.Receipts, types.Transact
 	}
 	receipts, txs := c.store.RawReceiptsAndTransactions(h)
 	if len(receipts) == 0 {
-		return nil, nil, errors.New("installed execution receipts unavailable")
+		return nil, nil, storage.ErrReceiptsUnavailable
 	}
 	return receipts, txs, nil
 }

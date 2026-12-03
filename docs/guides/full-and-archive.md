@@ -39,6 +39,8 @@ build/metis-node status --dir data/full
 build/metis-node prune --dir data/full --from 2 --to 4
 ```
 
+See [Node logs, metrics and traces](node-observability.md) for the metric dictionary, startup flags and diagnostic queries.
+
 The local `GET /status` endpoint returns the role, PeerID, installed `Head`, and sync status. `L1Source` reports the published and applied source roots, Beacon slot, execution block number, and timestamp. `GET /metrics` reports H/S/E, source time, sync status, background stream and byte budgets, and cumulative rejections. `Head.H` and `Head.E` are the last successfully installed native and execution heights. `checking_source` indicates that source checks are in progress. `syncing` means local replay has advanced, and `waiting_header` means a responding source supplied no height that can be installed next. For `waiting_source`, check seed nodes, advertised addresses, and reachability. For `blocked_history`, check `Source` and `Reason` and inspect the signed record and Witness at the next height on that source. `safety_halt` indicates that consensus recorded an authenticated conflict. `Source` identifies the history source tried during synchronization. The last Common Head is still available after restart, with an empty source. Pruning requires exactly two independent archives. Once both replays succeed, the command returns the range and the Common Head at its end.
 
 ## Start a Full Node from a Finalized Snapshot

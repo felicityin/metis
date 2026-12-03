@@ -8,6 +8,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 
+	"github.com/metisl2/metis/internal/telemetry"
 	"github.com/metisl2/metis/protocol"
 	rolesigner "github.com/metisl2/metis/signer"
 )
@@ -124,10 +125,13 @@ func (n *Auction) run(ctx context.Context, clock Clock, validator *rolesigner.Si
 	if err != nil {
 		return 0, err
 	}
-	r.Open, r.OpenSignature, err = n.SignOpen(ctx, clock, validator, attempt)
+	openCtx, end := telemetry.Start(ctx, "auction", "open")
+	r.Open, r.OpenSignature, err = n.SignOpen(openCtx, clock, validator, attempt)
+	end(telemetry.Result(err))
 	if err != nil {
 		return 0, err
 	}
+	telemetry.Auction(ctx, r.Open.Height, r.Open.Attempt)
 	n.Publish(r)
 	o := r.Open
 	if _, materials, err := validator.Intent(o.Height, protocol.SelectionSigning); err != nil {
@@ -139,7 +143,13 @@ func (n *Auction) run(ctx context.Context, clock Clock, validator *rolesigner.Si
 		}
 		*r = *selected
 	} else {
-		selectedOffer, err := n.freezeAttempt(ctx, clock, validator, offers, r)
+		bidCtx, finish := telemetry.Start(ctx, "auction", "bid")
+		selectedOffer, err := n.freezeAttempt(bidCtx, clock, validator, offers, r)
+		result := telemetry.Result(err)
+		if errors.Is(err, rolesigner.ErrAttemptClosed) {
+			result = "rejected"
+		}
+		finish(result)
 		if err != nil {
 			return 0, err
 		}
@@ -151,7 +161,9 @@ func (n *Auction) run(ctx context.Context, clock Clock, validator *rolesigner.Si
 	if err != nil {
 		return 0, err
 	}
-	r.Selection, r.SelectionSignature, err = n.signSelection(ctx, clock, validator, r, set)
+	selectionCtx, end := telemetry.Start(ctx, "auction", "selection")
+	r.Selection, r.SelectionSignature, err = n.signSelection(selectionCtx, clock, validator, r, set)
+	end(telemetry.Result(err))
 	if err != nil {
 		return 0, err
 	}
@@ -278,7 +290,9 @@ func (n *Auction) Produce(ctx context.Context, clock Clock, validator *rolesigne
 	if r.Header.Time < observedAt {
 		return nil, errors.New("result clock precedes delivery judgment")
 	}
-	native, c, body, err := n.Evaluate(ctx, &r)
+	verifyCtx, end := telemetry.Start(ctx, "auction", "verify")
+	native, c, body, err := n.Evaluate(verifyCtx, &r)
+	end(telemetry.Result(err))
 	if err != nil {
 		return nil, err
 	}

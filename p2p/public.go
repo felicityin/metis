@@ -112,7 +112,7 @@ func (h *Host) JoinPublic(ctx context.Context, seeds []peer.AddrInfo, tx, block,
 		dest      **pubsub.Topic
 	}{{publicTxTopic, tx, &mesh.Transactions}, {publicBlockTopic, block, &mesh.Blocks}, {publicAuctionTopic, auction, &mesh.Auctions}} {
 		name := string(prefix) + "/" + t.name
-		if err = ps.RegisterTopicValidator(name, t.validator, pubsub.WithValidatorConcurrency(4)); err != nil {
+		if err = ps.RegisterTopicValidator(name, h.observeGossip(t.name, t.validator), pubsub.WithValidatorConcurrency(4)); err != nil {
 			return nil, err
 		}
 		topic, err := ps.Join(name)
@@ -138,6 +138,23 @@ func (h *Host) JoinPublic(ctx context.Context, seeds []peer.AddrInfo, tx, block,
 	}
 	success = true
 	return mesh, nil
+}
+
+func (h *Host) observeGossip(topic string, validate pubsub.ValidatorEx) pubsub.ValidatorEx {
+	return func(ctx context.Context, id peer.ID, msg *pubsub.Message) pubsub.ValidationResult {
+		result := validate(ctx, id, msg)
+		if n := h.metrics.Load(); n != nil {
+			decision := "ignore"
+			switch result {
+			case pubsub.ValidationAccept:
+				decision = "accept"
+			case pubsub.ValidationReject:
+				decision = "reject"
+			}
+			n.Gossip.WithLabelValues(topic, decision).Inc()
+		}
+		return result
+	}
 }
 
 func (h *Host) gossipID(m *pb.Message) string {

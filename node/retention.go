@@ -12,7 +12,7 @@ const transactionIndexBatch = 32
 
 // MaintainTransactionIndex moves the persisted lookup tail for published blocks.
 // The caller holds the coordinator. Installation always indexes the new head.
-func (n *Node) MaintainTransactionIndex(window uint64) (bool, error) {
+func (n *Node) MaintainTransactionIndex(window uint64) (changed, more bool, err error) {
 	first := n.image.Execution.Number + 1
 	if n.historyBase != nil {
 		first = n.historyBase.Head.E + 1
@@ -26,7 +26,7 @@ func (n *Node) MaintainTransactionIndex(window uint64) (bool, error) {
 		tail = *saved
 	}
 	if tail == want {
-		return false, nil
+		return false, false, nil
 	}
 
 	batch := n.el.NewBatch()
@@ -43,11 +43,11 @@ func (n *Node) MaintainTransactionIndex(window uint64) (bool, error) {
 	for height := from; height < to; height++ {
 		header := n.GetHeaderByNumber(height)
 		if header == nil {
-			return false, fmt.Errorf("transaction index source header %d unavailable", height)
+			return false, false, fmt.Errorf("transaction index source header %d unavailable", height)
 		}
 		block := rawdb.ReadBlock(n.el, header.Hash(), height)
 		if block == nil {
-			return false, fmt.Errorf("transaction index source body %d unavailable", height)
+			return false, false, fmt.Errorf("transaction index source body %d unavailable", height)
 		}
 		if pruning {
 			for _, tx := range block.Transactions() {
@@ -59,9 +59,9 @@ func (n *Node) MaintainTransactionIndex(window uint64) (bool, error) {
 	}
 	rawdb.WriteTxIndexTail(batch, tail)
 	if err := batch.Write(); err != nil {
-		return false, err
+		return false, false, err
 	}
-	return tail != want, n.el.SyncKeyValue()
+	return true, tail != want, n.el.SyncKeyValue()
 }
 
 type HistoryRanges struct {

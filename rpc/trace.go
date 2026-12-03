@@ -20,6 +20,7 @@ import (
 	"github.com/ethereum/go-ethereum/rpc"
 
 	"github.com/metisl2/metis/execution"
+	"github.com/metisl2/metis/storage"
 )
 
 const (
@@ -357,7 +358,7 @@ func (a *debugAPI) TraceCall(ctx context.Context, args callArgs, ref *rpc.BlockN
 	} else {
 		block := chain.GetBlock(h.Hash(), h.Number.Uint64())
 		if block == nil {
-			return nil, errors.New("execution body unavailable")
+			return nil, storage.ErrBodyUnavailable
 		}
 		index, length := uint64(*cfg.TxIndex), len(block.Transactions())
 		if index != 0 && index >= uint64(length) {

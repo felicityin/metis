@@ -16,6 +16,7 @@ import (
 
 	"github.com/metisl2/metis/execution"
 	"github.com/metisl2/metis/protocol"
+	"github.com/metisl2/metis/storage"
 )
 
 // logIndexSyncTimeout bounds the wait for coverage while the indexer is backfilling.
@@ -110,7 +111,7 @@ func scanLogs(ctx context.Context, chain execution.Chain, first, last uint64, lo
 		}
 		h := chain.GetHeaderByNumber(height)
 		if h == nil {
-			return nil, errors.New("installed execution header unavailable")
+			return nil, storage.ErrInstalledHeaderUnavailable
 		}
 		receipts, _, err := chain.BlockReceipts(h)
 		if err != nil {

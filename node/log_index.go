@@ -1,14 +1,18 @@
 package node
 
 import (
+	"context"
+	"log/slog"
+
 	"github.com/ethereum/go-ethereum/core/filtermaps"
-	"github.com/ethereum/go-ethereum/log"
+
+	"github.com/metisl2/metis/internal/telemetry"
 )
 
 // StartLogIndex enables background indexing for a node that serves execution RPC.
-func (n *Node) StartLogIndex() { n.ConfigureLogIndex(0, false) }
+func (n *Node) StartLogIndex() { n.ConfigureLogIndex(context.Background(), 0, false) }
 
-func (n *Node) ConfigureLogIndex(history uint64, disabled bool) {
+func (n *Node) ConfigureLogIndex(ctx context.Context, history uint64, disabled bool) {
 	n.Coordinator().Lock()
 	defer n.Coordinator().Unlock()
 
@@ -18,7 +22,7 @@ func (n *Node) ConfigureLogIndex(history uint64, disabled bool) {
 	view := n.InstalledView()
 	target := view.LogIndexView()
 	if target == nil {
-		log.Warn("Log index unavailable at installed execution head", "block", view.Head().E)
+		telemetry.Log(ctx, slog.LevelWarn, "log index unavailable", "execution_height", view.Head().E)
 		return
 	}
 	index, err := filtermaps.NewFilterMaps(n.el, target, view.LogIndexCutoff(), 0, filtermaps.DefaultParams, filtermaps.Config{
@@ -26,7 +30,7 @@ func (n *Node) ConfigureLogIndex(history uint64, disabled bool) {
 		Disabled: disabled,
 	})
 	if err != nil {
-		log.Warn("Log index initialization failed", "err", err)
+		telemetry.Log(ctx, slog.LevelWarn, "log index initialization failed", "execution_height", view.Head().E)
 		return
 	}
 	index.Start()

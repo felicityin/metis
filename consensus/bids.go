@@ -8,6 +8,7 @@ import (
 	"sort"
 	"sync"
 
+	"github.com/metisl2/metis/internal/telemetry"
 	"github.com/metisl2/metis/protocol"
 	rolesigner "github.com/metisl2/metis/signer"
 )
@@ -65,7 +66,7 @@ func (n *Auction) collectProposal(ctx context.Context, clock Clock, s *rolesigne
 	}
 	entry, ok, err := n.proposal(ctx, clock, offer, r)
 	if err != nil {
-		slog.Warn("Sequencer did not submit a complete bid", "index", offer.Index, "height", r.Open.Height, "attempt", r.Open.Attempt, "err", err)
+		telemetry.Log(ctx, slog.LevelWarn, "incomplete bid", "height", r.Open.Height, "attempt", r.Open.Attempt, "result", telemetry.Result(err))
 		return protocol.SignedBid{}, false, ctx.Err()
 	}
 	return entry, ok, ctx.Err()

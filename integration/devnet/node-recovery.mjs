@@ -17,6 +17,7 @@ const root = mkdtempSync(join(tmpdir(), "metis-node-"));
 const binary = resolve("build/metis-node");
 const fixture = join(root, "source");
 const trusted = join(root, "trusted");
+const basePort = Number(process.env.METIS_RECOVERY_BASE_PORT ?? 25100);
 const nodes = new Map();
 const read = (path) => JSON.parse(readFileSync(path));
 const command = (name, action, ...args) =>
@@ -26,7 +27,7 @@ const command = (name, action, ...args) =>
   });
 const status = (name) => JSON.parse(command(name, "status"));
 function initArchive(name, index, ...network) {
-  const address = "/ip4/127.0.0.1/udp/" + (25100 + index) + "/quic-v1";
+  const address = "/ip4/127.0.0.1/udp/" + (basePort + index) + "/quic-v1";
   const id = command(
     name,
     "init",
@@ -37,7 +38,7 @@ function initArchive(name, index, ...network) {
     "--announce",
     address,
     "--admin-port",
-    String(25110 + index),
+    String(basePort + 10 + index),
     "--network",
     trusted,
     ...network,
@@ -97,8 +98,8 @@ try {
   const fallback = initArchive("fallback", 2);
   const second = initArchive("second", 3, "--seed", seed.address);
   const initialization = join(root, "full.json");
-  const fullAddress = "/ip4/127.0.0.1/udp/25104/quic-v1";
-  const fullAdminPort = 25114;
+  const fullAddress = `/ip4/127.0.0.1/udp/${basePort + 4}/quic-v1`;
+  const fullAdminPort = basePort + 14;
   writeFileSync(
     initialization,
     JSON.stringify({
@@ -187,12 +188,40 @@ try {
   await waitFor(async () => status("full").Head.H === expected.H, "resume from public source");
   assert.equal((await api(root, "full", "/public")).HistoryPeer, fallback.id);
   assert.deepEqual(status("full").Head, expected);
+  const batch = await api(root, "full", "/", [
+    { jsonrpc: "2.0", id: 1, method: "eth_blockNumber", params: [] },
+    { jsonrpc: "2.0", id: 2, method: "private_arbitrary_method", params: [] },
+  ]);
+  assert.equal(BigInt(batch[0].result), BigInt(expected.E));
+  assert.equal(batch[1].error.code, -32601);
   const recovered = status("full");
   assert.equal(recovered.Slot, expected.H);
   const metrics = await (
     await fetch("http://127.0.0.1:" + fullAdminPort + "/node/" + fullID + "/metrics")
   ).text();
+  assert.equal(metrics, metrics.replaceAll("private_arbitrary_method", ""));
+  assert.match(metrics, /^metis_node_info\{role="full"\} 1$/m);
+  assert.match(
+    metrics,
+    /^metis_rpc_calls_total\{method_group="other",result="method_not_found"\} 1$/m,
+  );
+  assert.match(metrics, /^metis_rpc_http_request_duration_seconds_count\{status_class="2xx"\} 1$/m);
+  for (const stage of ["replay_verify", "install"]) {
+    const series = `metis_sync_stage_duration_seconds_count{result="ok",stage="${stage}"}`;
+    assert.equal(
+      Number(
+        metrics
+          .split("\n")
+          .find((line) => line.startsWith(series + " "))
+          ?.split(" ")[1],
+      ),
+      expected.H - prefix.H,
+      stage,
+    );
+  }
   for (const [name, value] of Object.entries({
+    metis_sync_remote_consensus_height: expected.H,
+    metis_safety_halted: 0,
     metis_consensus_height: expected.H,
     metis_slot_number: expected.H,
     metis_execution_height: expected.E,
@@ -203,7 +232,16 @@ try {
       expected.Time - recovered.L1Source.ExecutionTime,
     ),
   }))
-    assert.ok(metrics.split("\n").includes(name + " " + value));
+    assert.equal(
+      Number(
+        metrics
+          .split("\n")
+          .find((line) => line.startsWith(name + " "))
+          ?.split(" ")[1],
+      ),
+      value,
+      name,
+    );
 
   assert.throws(() => command("full", "prune", "--from", "1", "--to", "1"), /503/);
   for (let h = 1; h <= expected.H; h++)

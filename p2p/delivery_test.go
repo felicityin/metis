@@ -38,7 +38,7 @@ func TestClosingProbeRetainsQueuedReveal(t *testing.T) {
 		t.Fatal(err)
 	}
 	candidates := make(chan []byte, 1)
-	served := make(chan bool, 1)
+	served := make(chan error, 1)
 	go func() { served <- serveReveals(t.Context(), probeTestStream{conn: a}, bufio.NewReader(a), candidates) }()
 	reader := bufio.NewReader(b)
 	if _, err := readFrame(reader, responseFrame, 0, false); err != nil {
@@ -61,8 +61,8 @@ func TestClosingProbeRetainsQueuedReveal(t *testing.T) {
 	if err != nil || window.ClosedNanos != 0 || !bytes.Equal(received, original) {
 		t.Fatalf("closing handoff: candidate %x, closed %d, err %v", received, window.ClosedNanos, err)
 	}
-	if !<-served {
-		t.Fatal("queued reveal was not acknowledged")
+	if err := <-served; err != nil {
+		t.Fatal("queued reveal was not acknowledged", err)
 	}
 }
 

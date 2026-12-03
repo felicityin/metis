@@ -32,7 +32,7 @@ import (
 
 func openReadOnlyExecution(t *testing.T, dir string, img *genesis.Image) *Node {
 	t.Helper()
-	n, err := openNode(dir, img, true)
+	n, err := openNode(t.Context(), dir, img, true)
 	if err != nil {
 		t.Fatal(err)
 	}
