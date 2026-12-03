@@ -125,12 +125,13 @@ const publications = await reader.getContractEvents({
 });
 const cover = publicationCover(m.blobVersionedHashes, publications);
 assert.ok(cover, "incomplete canonical publication coverage");
+// One Batch per local settlement, so batch, replay and openings are that Batch's own values.
 const receipt = previous.length
   ? await reader.getTransactionReceipt({ hash: previous[0].transactionHash })
   : await send(settlement, 1, "acceptRange", [
-      m,
-      cover.map((event) => event.args.versionedHashes.length),
-      openings,
+      [m],
+      [cover.map((event) => event.args.versionedHashes.length)],
+      [openings],
       values,
       proof,
     ]);

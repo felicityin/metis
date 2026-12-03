@@ -12,7 +12,11 @@ import {
     SettlementPublicValues,
     Opening,
     verifyOpenings,
-    acceptedID
+    acceptedID,
+    chainDigest,
+    BATCHES_TAG,
+    REPLAYS_TAG,
+    OPENING_SETS_TAG
 } from "./SettlementRange.sol";
 
 /// @notice Official publication and settlement registry for the development settlement profile.
@@ -102,11 +106,11 @@ contract L1Settlement is Ownable2StepUpgradeable {
     /// @param prover Address whose range submission permission was set.
     /// @param authorized Whether it can submit a range.
     event ProverUpdated(address indexed prover, bool authorized);
-    /// @notice Records the accepted interval, its batch and Accepted IDs, and both endpoint anchors.
+    /// @notice Records the accepted interval, its batch commitment and Accepted ID, and both endpoint anchors.
     /// @param start First consensus height in the range.
     /// @param end Last consensus height in the range.
     /// @param accepted Identifier of the new Accepted record.
-    /// @param batch Registered batch ID.
+    /// @param batch The single registered batch ID, or the `chainDigest` of the batch IDs.
     /// @param parent Anchor immediately before the range.
     /// @param post Anchor at the accepted endpoint.
     event RangeAccepted(
@@ -279,32 +283,42 @@ contract L1Settlement is Ownable2StepUpgradeable {
         anchor.executionStateRoot = g.executionStateRoot;
     }
 
-    /// @notice As an authorized prover, extend the accepted chain by one verified contiguous batch.
-    /// @dev Checks exact registered publication coverage, KZG openings, a registered history checkpoint and the
-    ///      configured range proof before advancing the anchor.
-    /// @param manifest Descriptor of the registered batch.
-    /// @param publicationLengths Ordered lengths of the registered publications covering all manifest blobs.
-    /// @param openings KZG openings in manifest order.
+    /// @dev Ordered commitments and height interval of the Batches in one settlement.
+    struct BatchCommitments {
+        uint64 start;
+        bytes32 batch;
+        bytes32 replay;
+        bytes32 openings;
+    }
+
+    /// @notice As an authorized prover, extend the accepted chain by one or more verified contiguous batches.
+    /// @dev Checks that the batches chain from the current anchor to the post-anchor, their exact registered
+    ///      publication coverage and KZG openings, a registered history checkpoint and the configured range proof
+    ///      before advancing the anchor.
+    /// @param manifests Descriptors of the registered batches in height order.
+    /// @param publicationLengths Per batch, ordered lengths of the registered publications covering its blobs.
+    /// @param openings Per batch, KZG openings in manifest order.
     /// @param v Public values including the current parent and proposed post-anchor.
     /// @param proof Proof over the ABI-encoded public values.
     function acceptRange(
-        BatchManifest calldata manifest,
-        uint32[] calldata publicationLengths,
-        Opening[] calldata openings,
+        BatchManifest[] calldata manifests,
+        uint32[][] calldata publicationLengths,
+        Opening[][] calldata openings,
         SettlementPublicValues calldata v,
         bytes calldata proof
     ) external {
         if (!authorizedProvers[msg.sender]) revert Unauthorized();
-        bytes32 id = batchId(manifest);
         if (
-            batchBlobCount[id] == 0 || batchBlobCount[id] != manifest.blobVersionedHashes.length || v.network != network
-                || v.instance != settlementInstance || v.profile != settlementProfile || v.batch != id
-                || v.replay != manifest.replayCommitment
+            manifests.length == 0 || publicationLengths.length != manifests.length
+                || openings.length != manifests.length
+        ) revert InvalidRange();
+        BatchManifest calldata last = manifests[manifests.length - 1];
+        if (
+            v.network != network || v.instance != settlementInstance || v.profile != settlementProfile
                 || keccak256(abi.encode(v.parent)) != keccak256(abi.encode(currentAnchor()))
-                || manifest.startHeight != latestAcceptedHeight + 1
-                || manifest.parentBlockId != v.parent.consensusBlockID || manifest.endHeight != v.post.consensusHeight
-                || manifest.lastBlockId != v.post.consensusBlockID || v.post.executionHeight < v.parent.executionHeight
-                || v.post.executionHeight - v.parent.executionHeight > manifest.endHeight - v.parent.consensusHeight
+                || last.endHeight != v.post.consensusHeight || last.lastBlockId != v.post.consensusBlockID
+                || v.post.executionHeight < v.parent.executionHeight
+                || v.post.executionHeight - v.parent.executionHeight > last.endHeight - v.parent.consensusHeight
                 || (v.post.outbox.present
                         ? outboxDomain == 0 || v.post.outbox.identity != outboxDomainAt(v.post.executionHeight)
                         : v.post.outbox.identity != 0 || v.post.outbox.root != 0 || v.post.outbox.count != 0)
@@ -324,22 +338,48 @@ contract L1Settlement is Ownable2StepUpgradeable {
                     || v.parent.executionStateRoot != v.post.executionStateRoot
                     || keccak256(abi.encode(v.parent.outbox)) != keccak256(abi.encode(v.post.outbox)))
         ) revert InvalidRange();
-        verifyCoverage(id, manifest.blobVersionedHashes, publicationLengths);
+        BatchCommitments memory c = verifyBatches(manifests, publicationLengths, openings, v.parent.consensusBlockID);
         if (
-            v.openings != verifyOpenings(manifest.blobVersionedHashes, openings)
+            v.batch != c.batch || v.replay != c.replay || v.openings != c.openings
                 || !historyRegistry.registered(v.historyCheckpointID) || !rangeVerifier.verify(abi.encode(v), proof)
         ) revert InvalidRange();
-        AcceptedRecord memory record = AcceptedRecord(id, settlementProfile, v.post);
-        acceptedRecords[manifest.endHeight] = record;
-        latestAcceptedHeight = manifest.endHeight;
+        AcceptedRecord memory record = AcceptedRecord(c.batch, settlementProfile, v.post);
+        acceptedRecords[last.endHeight] = record;
+        latestAcceptedHeight = last.endHeight;
         emit RangeAccepted(
-            manifest.startHeight,
-            manifest.endHeight,
-            acceptedID(network, settlementInstance, record),
-            id,
-            v.parent,
-            v.post
+            c.start, last.endHeight, acceptedID(network, settlementInstance, record), c.batch, v.parent, v.post
         );
+    }
+
+    /// @dev Require each batch to be registered, to start right after the accepted head or the preceding batch,
+    ///      and to be exactly covered by publications with valid openings. Return the ordered commitments.
+    function verifyBatches(
+        BatchManifest[] calldata manifests,
+        uint32[][] calldata publicationLengths,
+        Opening[][] calldata openings,
+        bytes32 parentBlockId
+    ) private view returns (BatchCommitments memory c) {
+        uint64 next = latestAcceptedHeight + 1;
+        c.start = next;
+        for (uint256 j; j < manifests.length; ++j) {
+            BatchManifest calldata m = manifests[j];
+            bytes32 id = batchId(m);
+            if (
+                batchBlobCount[id] == 0 || batchBlobCount[id] != m.blobVersionedHashes.length || m.startHeight != next
+                    || m.parentBlockId != parentBlockId
+            ) revert InvalidRange();
+            verifyCoverage(id, m.blobVersionedHashes, publicationLengths[j]);
+            bytes32 opened = verifyOpenings(m.blobVersionedHashes, openings[j]);
+            if (j == 0) {
+                (c.batch, c.replay, c.openings) = (id, m.replayCommitment, opened);
+            } else {
+                c.batch = chainDigest(BATCHES_TAG, c.batch, id);
+                c.replay = chainDigest(REPLAYS_TAG, c.replay, m.replayCommitment);
+                c.openings = chainDigest(OPENING_SETS_TAG, c.openings, opened);
+            }
+            next = m.endHeight + 1;
+            parentBlockId = m.lastBlockId;
+        }
     }
 
     /// @dev Require adjacent registered publication slices to cover every manifest blob exactly once.
