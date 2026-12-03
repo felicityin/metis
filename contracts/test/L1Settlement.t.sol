@@ -15,7 +15,15 @@ import {
     OpeningPosition
 } from "../contracts/l1/SettlementRange.sol";
 import {DevelopmentProofFixtures} from "../contracts/dev/l1/DevelopmentProofFixtures.sol";
-import {InvalidOpening, verifyOpenings, acceptedID} from "../contracts/l1/SettlementRange.sol";
+import {
+    InvalidOpening,
+    verifyOpenings,
+    acceptedID,
+    chainDigest,
+    BATCHES_TAG,
+    REPLAYS_TAG,
+    OPENING_SETS_TAG
+} from "../contracts/l1/SettlementRange.sol";
 import {L1AcceptedFinalityVerifier} from "../contracts/l1/L1AcceptedFinalityVerifier.sol";
 
 /// @dev Wrapper for checking the immediate publisher and actual blob transaction context.
@@ -84,9 +92,9 @@ contract L1SettlementTest is Test {
             openings[i] = Opening(0, 0, new bytes(48), new bytes(48));
         }
         SettlementPublicValues memory values;
-        bytes memory callData =
-            abi.encodeCall(L1Settlement.acceptRange, (manifest, lengths, openings, values, new bytes(32)));
-        assertEq(callData.length, 56836);
+        (BatchManifest[] memory ms, uint32[][] memory ls, Opening[][] memory os) = single(manifest, lengths, openings);
+        bytes memory callData = abi.encodeCall(L1Settlement.acceptRange, (ms, ls, os, values, new bytes(32)));
+        assertEq(callData.length, 57028);
     }
 
     function testFirstActiveSettlementWritesOnlyAcceptedRecordAndHead() public {
@@ -110,7 +118,7 @@ contract L1SettlementTest is Test {
 
         // The first nonempty Accepted can allocate every field and the previously empty head.
         vm.record();
-        registry.acceptRange(r.m, r.lengths, r.o, r.v, hex"aa");
+        accept(r, hex"aa");
         (, bytes32[] memory writes) = vm.accesses(address(registry));
         bytes32 base = keccak256(abi.encode(uint64(1), uint256(13)));
         uint256 seen;
@@ -147,7 +155,7 @@ contract L1SettlementTest is Test {
         reject(r, L1Settlement.InvalidRange.selector);
         r.v.post.outbox.identity = domain;
         fixture.pin(abi.encode(r.v), hex"aa");
-        registry.acceptRange(r.m, r.lengths, r.o, r.v, hex"aa");
+        accept(r, hex"aa");
         (, bytes32 first) = registry.readAcceptedRecord(1);
         r = rangeFixture();
         r.v.post.outbox.count++;
@@ -155,7 +163,7 @@ contract L1SettlementTest is Test {
         reject(r, L1Settlement.InvalidRange.selector);
         r.v.post.outbox.count--;
         fixture.pin(abi.encode(r.v), hex"aa");
-        registry.acceptRange(r.m, r.lengths, r.o, r.v, hex"aa");
+        accept(r, hex"aa");
         (AcceptedRecord memory inherited, bytes32 second) = registry.readAcceptedRecord(2);
         assertEq(inherited.postAnchor.outbox.root, keccak256("epoch root"));
         assertEq(inherited.postAnchor.outbox.count, 1);
@@ -189,7 +197,7 @@ contract L1SettlementTest is Test {
         reject(r, L1Settlement.InvalidRange.selector);
         r.v.post.outbox.identity = oldDomain;
         fixture.pin(abi.encode(r.v), hex"aa");
-        registry.acceptRange(r.m, r.lengths, r.o, r.v, hex"aa");
+        accept(r, hex"aa");
         (, bytes32 historicalID) = registry.readAcceptedRecord(1);
 
         // H2/E1 inherits the primary despite H reaching the numeric boundary.
@@ -199,7 +207,7 @@ contract L1SettlementTest is Test {
         reject(r, L1Settlement.InvalidRange.selector);
         r.v.post.outbox.identity = oldDomain;
         fixture.pin(abi.encode(r.v), hex"aa");
-        registry.acceptRange(r.m, r.lengths, r.o, r.v, hex"aa");
+        accept(r, hex"aa");
 
         // H3/E2 may reset the count only while binding the approved new identity.
         r = rangeFixture();
@@ -212,7 +220,7 @@ contract L1SettlementTest is Test {
         r.v.post.outbox.count = 0;
         r.v.post.outbox.root = newRoot;
         fixture.pin(abi.encode(r.v), hex"aa");
-        registry.acceptRange(r.m, r.lengths, r.o, r.v, hex"aa");
+        accept(r, hex"aa");
 
         (AcceptedRecord memory old, bytes32 oldID) = registry.readAcceptedRecord(1);
         assertEq(oldID, historicalID);
@@ -391,10 +399,10 @@ contract L1SettlementTest is Test {
         }
         Range memory later = ranges[2];
         vm.expectRevert(L1Settlement.InvalidRange.selector);
-        registry.acceptRange(later.m, later.lengths, later.o, later.v, hex"01");
+        accept(later, hex"01");
         for (uint256 i; i < ranges.length; ++i) {
             Range memory r = ranges[i];
-            registry.acceptRange(r.m, r.lengths, r.o, r.v, hex"01");
+            accept(r, hex"01");
             assertEq(abi.encode(registry.currentAnchor()), abi.encode(r.v.post));
         }
         assertEq(registry.latestAcceptedHeight(), 5);
@@ -442,10 +450,28 @@ contract L1SettlementTest is Test {
         registry.publishDA(r.v.batch, 0, 1, abi.encode(r.m));
     }
 
+    /// @dev Wrap one batch's inputs as a single-batch settlement.
+    function single(BatchManifest memory m, uint32[] memory lengths, Opening[] memory o)
+        private
+        pure
+        returns (BatchManifest[] memory ms, uint32[][] memory ls, Opening[][] memory os)
+    {
+        ms = new BatchManifest[](1);
+        ls = new uint32[][](1);
+        os = new Opening[][](1);
+        (ms[0], ls[0], os[0]) = (m, lengths, o);
+    }
+
+    /// @dev Submit a single-batch range.
+    function accept(Range memory r, bytes memory proof) private {
+        (BatchManifest[] memory ms, uint32[][] memory ls, Opening[][] memory os) = single(r.m, r.lengths, r.o);
+        registry.acceptRange(ms, ls, os, r.v, proof);
+    }
+
     function reject(Range memory r, bytes4 reason) private {
         uint64 beforeH = registry.latestAcceptedHeight();
         vm.expectRevert(reason);
-        registry.acceptRange(r.m, r.lengths, r.o, r.v, hex"aa");
+        accept(r, hex"aa");
         assertEq(registry.latestAcceptedHeight(), beforeH);
         vm.expectRevert(L1Settlement.InvalidRange.selector);
         registry.readAcceptedRecord(r.m.endHeight);
@@ -500,7 +526,7 @@ contract L1SettlementTest is Test {
         reject(r, L1Settlement.InvalidPublication.selector);
         r.lengths = new uint32[](1);
         r.lengths[0] = 2;
-        registry.acceptRange(r.m, r.lengths, r.o, r.v, hex"aa");
+        accept(r, hex"aa");
         assertEq(registry.latestAcceptedHeight(), 1);
     }
 
@@ -540,19 +566,19 @@ contract L1SettlementTest is Test {
         reject(r, L1Settlement.InvalidRange.selector);
         r.v.openings = digest;
         vm.expectRevert(L1Settlement.InvalidRange.selector);
-        registry.acceptRange(r.m, r.lengths, r.o, r.v, hex"ab");
+        accept(r, hex"ab");
         assertEq(registry.latestAcceptedHeight(), 0);
         vm.expectRevert(L1Settlement.InvalidRange.selector);
         registry.readAcceptedRecord(1);
-        registry.acceptRange(r.m, r.lengths, r.o, r.v, hex"aa");
+        accept(r, hex"aa");
         (, bytes32 first) = registry.readAcceptedRecord(1);
         registry.setProver(address(123), true);
         vm.prank(address(123));
         vm.expectRevert(L1Settlement.InvalidRange.selector);
-        registry.acceptRange(r.m, r.lengths, r.o, r.v, hex"aa");
+        accept(r, hex"aa");
         r = rangeFixture();
         DevelopmentProofFixtures(address(registry.rangeVerifier())).pin(abi.encode(r.v), hex"aa");
-        registry.acceptRange(r.m, r.lengths, r.o, r.v, hex"aa");
+        accept(r, hex"aa");
         (, bytes32 again) = registry.readAcceptedRecord(1);
         (, bytes32 second) = registry.readAcceptedRecord(2);
         assertEq(first, again);
@@ -566,5 +592,136 @@ contract L1SettlementTest is Test {
         cache.authenticateAcceptedFinality(first, PROFILE, hex"bb");
         cache.authenticateAcceptedFinality(first, PROFILE, hex"bb");
         assertTrue(cache.isAcceptedFinalized(first));
+    }
+
+    /// @dev Register the one-blob batch at the height after `prev`, linked to `parentId`.
+    function nextBatch(Range memory prev, bytes32 parentId) private returns (Range memory r) {
+        uint64 h = prev.m.endHeight + 1;
+        r.m = BatchManifest(
+            NETWORK,
+            PROFILE,
+            PROFILE,
+            1,
+            h,
+            h,
+            parentId,
+            keccak256(abi.encode(prev.m.lastBlockId, h)),
+            keccak256(abi.encode(prev.m.replayCommitment)),
+            32,
+            prev.m.blobVersionedHashes
+        );
+        (r.o, r.lengths) = (prev.o, prev.lengths);
+        r.v.batch = batchId(r.m);
+        r.v.replay = r.m.replayCommitment;
+        r.v.openings = prev.v.openings;
+        vm.blobhashes(r.m.blobVersionedHashes);
+        vm.prank(publisher);
+        registry.publishDA(r.v.batch, 0, 1, abi.encode(r.m));
+    }
+
+    /// @dev Inputs for settling `rs` in order.
+    function batches(Range[] memory rs)
+        private
+        pure
+        returns (BatchManifest[] memory ms, uint32[][] memory ls, Opening[][] memory os)
+    {
+        ms = new BatchManifest[](rs.length);
+        ls = new uint32[][](rs.length);
+        os = new Opening[][](rs.length);
+        for (uint256 i; i < rs.length; ++i) {
+            (ms[i], ls[i], os[i]) = (rs[i].m, rs[i].lengths, rs[i].o);
+        }
+    }
+
+    function rejectBatches(Range[] memory rs, SettlementPublicValues memory v, bytes4 reason) private {
+        (BatchManifest[] memory ms, uint32[][] memory ls, Opening[][] memory os) = batches(rs);
+        vm.expectRevert(reason);
+        registry.acceptRange(ms, ls, os, v, hex"aa");
+    }
+
+    function testMultiBatchRange() public {
+        registry.setProver(address(this), true);
+        vm.mockCall(
+            address(registry.historyRegistry()),
+            abi.encodeWithSignature("registered(bytes32)", PROFILE),
+            abi.encode(true)
+        );
+        DevelopmentProofFixtures fixture = DevelopmentProofFixtures(address(registry.rangeVerifier()));
+        Range[] memory rs = new Range[](3);
+        rs[0] = rangeFixture();
+        rs[1] = nextBatch(rs[0], rs[0].m.lastBlockId);
+        rs[2] = nextBatch(rs[1], rs[1].m.lastBlockId);
+
+        // The public values fold the batches in order and end at the last batch.
+        SettlementPublicValues memory v = rs[0].v;
+        bytes32 first = v.batch;
+        v.batch = chainDigest(BATCHES_TAG, chainDigest(BATCHES_TAG, first, rs[1].v.batch), rs[2].v.batch);
+        v.replay = chainDigest(
+            REPLAYS_TAG, chainDigest(REPLAYS_TAG, rs[0].m.replayCommitment, rs[1].v.replay), rs[2].v.replay
+        );
+        v.openings = chainDigest(OPENING_SETS_TAG, chainDigest(OPENING_SETS_TAG, v.openings, v.openings), v.openings);
+        v.post.consensusHeight = 3;
+        v.post.consensusBlockID = rs[2].m.lastBlockId;
+        fixture.pin(abi.encode(v), hex"aa");
+
+        // Out of order, with a gap, or empty.
+        Range[] memory bad = new Range[](3);
+        (bad[0], bad[1], bad[2]) = (rs[0], rs[2], rs[1]);
+        rejectBatches(bad, v, L1Settlement.InvalidRange.selector);
+        bad = new Range[](2);
+        (bad[0], bad[1]) = (rs[0], rs[2]);
+        rejectBatches(bad, v, L1Settlement.InvalidRange.selector);
+        rejectBatches(new Range[](0), v, L1Settlement.InvalidRange.selector);
+        // Mismatched per-batch inputs.
+        (BatchManifest[] memory ms, uint32[][] memory ls, Opening[][] memory os) = batches(rs);
+        vm.expectRevert(L1Settlement.InvalidRange.selector);
+        registry.acceptRange(ms, new uint32[][](2), os, v, hex"aa");
+        vm.expectRevert(L1Settlement.InvalidRange.selector);
+        registry.acceptRange(ms, ls, new Opening[][](4), v, hex"aa");
+        // A registered batch at the right height that does not extend the preceding batch's last block.
+        bad = new Range[](3);
+        (bad[0], bad[1], bad[2]) = (rs[0], nextBatch(rs[0], keccak256("fork")), rs[2]);
+        rejectBatches(bad, v, L1Settlement.InvalidRange.selector);
+        // A batch without publication coverage.
+        rs[1].lengths = new uint32[](1);
+        rejectBatches(rs, v, L1Settlement.InvalidPublication.selector);
+        rs[1].lengths = rs[0].lengths;
+        // A proof of only the first batch's values.
+        SettlementPublicValues memory firstOnly = abi.decode(abi.encode(v), (SettlementPublicValues));
+        firstOnly.batch = first;
+        fixture.pin(abi.encode(firstOnly), hex"aa");
+        rejectBatches(rs, firstOnly, L1Settlement.InvalidRange.selector);
+        assertEq(registry.latestAcceptedHeight(), 0);
+
+        AcceptedRecord memory record = AcceptedRecord(v.batch, PROFILE, v.post);
+        vm.expectEmit(address(registry));
+        emit L1Settlement.RangeAccepted(1, 3, acceptedID(NETWORK, INSTANCE, record), v.batch, v.parent, v.post);
+        (ms, ls, os) = batches(rs);
+        registry.acceptRange(ms, ls, os, v, hex"aa");
+        assertEq(registry.latestAcceptedHeight(), 3);
+        assertEq(abi.encode(registry.currentAnchor()), abi.encode(v.post));
+        (AcceptedRecord memory stored, bytes32 id) = registry.readAcceptedRecord(3);
+        assertEq(stored.batchID, v.batch);
+        assertEq(id, acceptedID(NETWORK, INSTANCE, record));
+        // Interior heights have no Accepted record.
+        vm.expectRevert(L1Settlement.InvalidRange.selector);
+        registry.readAcceptedRecord(1);
+
+        // A single batch keeps its own ID, replay commitment and opening digest.
+        Range memory next = rangeFixture();
+        fixture.pin(abi.encode(next.v), hex"aa");
+        accept(next, hex"aa");
+        (stored,) = registry.readAcceptedRecord(4);
+        assertEq(stored.batchID, batchId(next.m));
+    }
+
+    function testChainDigestVector() public pure {
+        (bytes32 a, bytes32 b) = (keccak256("a"), keccak256("b"));
+        // Also pinned in crates/da-blob/src/settlement.rs.
+        assertEq(chainDigest(BATCHES_TAG, a, b), 0xb3fcca22893900f3105818da6f3f3bd5d9870650ab79b6370735ea50116663d1);
+        assertEq(chainDigest(REPLAYS_TAG, a, b), 0x56ffcc711787e70fa38f1f9209aeda3b140a085b24ffecfd7fc8e4ab1adabc41);
+        assertEq(
+            chainDigest(OPENING_SETS_TAG, a, b), 0x5d07e3a52a977b974739a52f3429947a4d83044208afbdc4ac90170f0b59ac20
+        );
     }
 }

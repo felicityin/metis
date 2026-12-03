@@ -45,8 +45,8 @@ contract SettlementGasEnvelopeTest is Test {
 
     function testWorstCalldataByteCostFitsTransactionCap() external pure {
         // Both forks charge at most 12 extra intrinsic gas when an ABI byte becomes nonzero.
-        assertEq(CALL_GAS + 12 * uint256(56836), 13_682_032);
-        assertLt(uint256(13_682_032), 1 << 24);
+        assertEq(CALL_GAS + 12 * uint256(57028), 13_684_336);
+        assertLt(uint256(13_684_336), 1 << 24);
     }
 
     function testMaximumSettlementTransactionOsaka() external {
@@ -209,10 +209,25 @@ contract SettlementGasEnvelopeTest is Test {
         );
         bytes memory proof = abi.encode(keccak256(abi.encode(values)));
         verifier.pin(abi.encode(values), proof);
-        bytes memory data = abi.encodeCall(L1Settlement.acceptRange, (manifest, cover, opens, values, proof));
-        assertEq(data.length, 56836);
+        bytes memory data = _acceptCall(manifest, cover, opens, values, proof);
+        assertEq(data.length, 57028);
         gasSpent = _execute(data);
         assertEq(registry.latestAcceptedHeight(), post.consensusHeight);
+    }
+
+    /// @dev Encode a single-batch acceptRange call.
+    function _acceptCall(
+        BatchManifest memory manifest,
+        uint32[] memory cover,
+        Opening[] memory opens,
+        SettlementPublicValues memory values,
+        bytes memory proof
+    ) private pure returns (bytes memory) {
+        BatchManifest[] memory manifests = new BatchManifest[](1);
+        uint32[][] memory covers = new uint32[][](1);
+        Opening[][] memory openings = new Opening[][](1);
+        (manifests[0], covers[0], openings[0]) = (manifest, cover, opens);
+        return abi.encodeCall(L1Settlement.acceptRange, (manifests, covers, openings, values, proof));
     }
 
     function _execute(bytes memory data) private returns (uint64) {

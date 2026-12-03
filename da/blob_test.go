@@ -93,7 +93,7 @@ func TestBlobOpening(t *testing.T) {
 // Maximum canonical acceptRange envelope for the development verifier. The Solidity
 // ABI and the full nonzero Accepted storage write set are checked in L1Settlement.t.sol.
 func TestMaximumDevelopmentSettlementGasComponents(t *testing.T) {
-	const calldataBytes = 56836
+	const calldataBytes = 57028
 	// Treat every ABI byte as nonzero to bound both zero/nonzero charging regimes.
 	data := bytes.Repeat([]byte{0xff}, calldataBytes)
 	from, to := common.Address{1}, common.Address{2}
@@ -102,8 +102,8 @@ func TestMaximumDevelopmentSettlementGasComponents(t *testing.T) {
 		amsterdam        bool
 		intrinsic, floor uint64
 	}{
-		{"Osaka", false, 930376, 2294440},
-		{"Amsterdam", true, 924376, 3652504},
+		{"Osaka", false, 933448, 2302120},
+		{"Amsterdam", true, 927448, 3664792},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rules := params.Rules{IsIstanbul: true, IsOsaka: true, IsAmsterdam: tc.amsterdam}
