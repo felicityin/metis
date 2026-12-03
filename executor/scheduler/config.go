@@ -52,4 +52,5 @@ type IndexConfig struct {
 	Network, Contracts, EthereumRPC, BeaconURL string
 	ScanLimit                                  uint64
 	RetrySeconds                               uint32
+	NoCodeWaitSeconds                          *uint32 `json:",omitempty"`
 }

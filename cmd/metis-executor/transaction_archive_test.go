@@ -25,6 +25,7 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/ethclient"
 
+	"github.com/metisl2/metis/executor/indexer"
 	"github.com/metisl2/metis/executor/scheduler"
 	"github.com/metisl2/metis/executor/signer"
 	"github.com/metisl2/metis/executor/txmanager"
@@ -478,8 +479,111 @@ func TestSignedBridgeArchive(t *testing.T) {
 			} else {
 				permit.MaxNetworkFeeWei = new(big.Int).Sub(estimate.Required.ToInt(), big.NewInt(1))
 			}
+			// This archive starts with a proved no-code Generic at nonce zero.
+			checkStop := !mixed && envelope.SourceNonce == 1 && envelope.MessageType == bridge.GenericCallKind
+			var waitingID common.Hash
+			if checkStop {
+				x, err := indexer.OpenReadOnly(idx.Directory)
+				if err != nil {
+					t.Fatal(err)
+				}
+				domain, err := cfg.Source.Hash()
+				if err != nil {
+					t.Fatal(err)
+				}
+				raw, err := x.Envelope(domain, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, _, waiting, err := bridge.DecodeGeneric(cfg.Source, raw)
+				if err != nil {
+					t.Fatal(err)
+				}
+				waitingID = waiting.MessageID
+				if bound == "DA" {
+					worker := w
+					worker.permit = write("indexed-permission.json", permit)
+					checkMissingNoCodeProof(t, worker, x, domain, waitingID)
+				}
+				_ = x.Close()
+				idx.NoCodeWaitSeconds = new(uint32)
+				if bound == "DA" {
+					capped := permit
+					capped.MaxCalldataBytes = 1
+					for _, scanLimit := range []uint64{2, 1} {
+						idx.ScanLimit = scanLimit
+						idx.Queue = t.TempDir()
+						if err = runTransactions(ctx, write("capped.json", sc), write("permission.json", capped), nil, false, false); err != nil {
+							t.Fatal(err)
+						}
+						q, err := scheduler.OpenQueue(idx.Queue, cfg.Domain)
+						if err != nil {
+							t.Fatal(err)
+						}
+						stop, err := q.Stopped(waitingID)
+						_ = q.Close()
+						if err != nil || stop.Reason != "NoExecutableTarget" {
+							t.Fatalf("scan limit %d, calldata cap 1: missing local stop: %v", scanLimit, err)
+						}
+						_, pending, _, err := splitPool.PendingAccount(acct.Address)
+						if err != nil || len(pending) != 0 {
+							t.Fatal("calldata cap admitted a transaction", pending, err)
+						}
+					}
+					idx.ScanLimit = cfg.Indexed.ScanLimit
+				} else {
+					// Seed two prior observations. At the exact cutoff only nonce 1 has code.
+					wait := uint32(10)
+					idx.NoCodeWaitSeconds = &wait
+					_, view, err := w.head(ctx)
+					if err != nil {
+						t.Fatal(err)
+					}
+					q, err := scheduler.OpenQueue(idx.Queue, cfg.Domain)
+					if err != nil {
+						t.Fatal(err)
+					}
+					at := time.Unix(1, 0)
+					if err := q.Discover(domain, 2, 2, at); err != nil {
+						t.Fatal(err)
+					}
+					rows, err := q.Ready(domain, at, 2)
+					if err != nil || len(rows) != 2 {
+						t.Fatal(rows, err)
+					}
+					ids := []common.Hash{waitingID, commitments.MessageID}
+					for _, row := range rows {
+						stop, err := q.ObserveNoCode(domain, row, ids[row.Nonce], common.Hash{}, view.Block.Time-uint64(wait), wait, at)
+						if err != nil || stop != nil {
+							t.Fatal(stop, err)
+						}
+					}
+					if err := q.Close(); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
 			if err = runTransactions(ctx, write("split.json", sc), write("permission.json", permit), nil, false, false); err != nil {
 				t.Fatal(bound, err)
+			}
+			if checkStop {
+				q, err := scheduler.OpenQueue(idx.Queue, cfg.Domain)
+				if err != nil {
+					t.Fatal(err)
+				}
+				stop, err := q.Stopped(waitingID)
+				_ = q.Close()
+				if err != nil || stop.Reason != "NoExecutableTarget" || stop.Message != waitingID || stop.Block != node.Head().ExecutionHash || stop.BlockTime-stop.FirstObserved != uint64(*idx.NoCodeWaitSeconds) {
+					t.Fatal("missing pinned local stop", stop, err)
+				}
+				outcome, err := w.readWord(ctx, cfg.Dispatcher, "outcomes(bytes32)", waitingID[:], stop.Block)
+				if err != nil || outcome != (common.Hash{}) {
+					t.Fatal("stopped Generic consumed", outcome, err)
+				}
+				earned, err := w.readWord(ctx, cfg.FeeLedger, "totalEarnedETHWei()", nil, stop.Block)
+				if err != nil || earned != (common.Hash{}) {
+					t.Fatal("unexpected fees at pre-delivery head", earned, err)
+				}
 			}
 			_, ready, _, err := splitPool.PendingAccount(acct.Address)
 			if err != nil || len(ready) != 1 {
@@ -506,6 +610,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 	if err = runTransactions(ctx, cfgFile, pFile, nil, false, false); err != nil {
 		t.Fatal(err)
 	}
+	var recoveredQueue string
 	if cfg.Indexed != nil && len(raws) > 1 {
 		restartedPool, err := txpool.New(node.InstalledView, seq.Address())
 		if err != nil {
@@ -522,12 +627,24 @@ func TestSignedBridgeArchive(t *testing.T) {
 		restarted := cfg
 		idx := *cfg.Indexed
 		idx.ScanLimit = 1
+		idx.NoCodeWaitSeconds = new(uint32)
 		restarted.Indexed, restarted.RPC = &idx, server.URL
 		if err = runTransactions(ctx, write("restart.json", restarted), pFile, nil, false, false); err != nil {
 			t.Fatal(err)
 		}
 		if restartedPool.PooledTransaction(archived.Hash()) == nil {
 			t.Fatal("restart with a narrower discovery window lost the frozen batch")
+		}
+		// The journal can also outlive the queue, as when enabling indexed scheduling
+		// after a prepared submission. Disallow new submissions during rediscovery.
+		if envelope.MessageType == bridge.GenericCallKind && !mixed {
+			recoveredQueue = t.TempDir()
+			idx.Queue, idx.ScanLimit = recoveredQueue, cfg.Indexed.ScanLimit
+			capped := p
+			capped.MaxCalldataBytes = 1
+			if err = runTransactions(ctx, write("rediscover.json", restarted), write("cap.json", capped), nil, false, false); err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
 	actual := pool.PooledTransaction(archived.Hash())
@@ -560,6 +677,25 @@ func TestSignedBridgeArchive(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		if recoveredQueue != "" {
+			recovered := w
+			idx := *cfg.Indexed
+			idx.Queue = recoveredQueue
+			recovered.cfg.Indexed = &idx
+			if err = recovered.scan(ctx, m, view, 0, txmanager.ErrUnknownNonce, false, future); !errors.Is(err, txmanager.ErrUnknownNonce) {
+				t.Fatal("reconcile rediscovered signed intent", err)
+			}
+			q, err := scheduler.OpenQueue(recoveredQueue, cfg.Domain)
+			if err != nil {
+				t.Fatal(err)
+			}
+			settled, err := q.Settled(archived.Hash(), commitments.MessageID)
+			_ = q.Close()
+			if err != nil || settled.Outcome != scheduler.Succeeded || settled.EarnedWei != envelope.SourceFee.AmountWei.String() {
+				t.Fatal("missing receipt for rediscovered signed message", settled, err)
+			}
+		}
+
 		q, err := scheduler.OpenQueue(cfg.Indexed.Queue, cfg.Domain)
 		if err != nil {
 			t.Fatal(err)
@@ -654,5 +790,5 @@ func TestSignedBridgeArchive(t *testing.T) {
 		}
 		t.Logf("recipient=%s initial=%s final=%s principal=%s", recipient, prior, after, principal)
 	}
-	t.Logf("H%d/E%d tx=%s message=%s outcome=%s earn=%s execution-fee=%s DA-fee=%s", height, view.Block.Number.Uint64(), archived.Hash(), id, result.Outcomes[id], result.EarnedWei, result.Record.Included.ExecutionFee, receipts[0].DAFee)
+	t.Logf("H%d/E%d tx=%s message=%s outcome=%s message-earn=%s total-earn=%s execution-fee=%s DA-fee=%s", height, view.Block.Number.Uint64(), archived.Hash(), id, result.Outcomes[id], result.MessageEarned[id], result.EarnedWei, result.Record.Included.ExecutionFee, receipts[0].DAFee)
 }

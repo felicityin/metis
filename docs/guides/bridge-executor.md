@@ -50,6 +50,8 @@ node tools/bridge/static-wallet.mjs "$WALLET_ROUTE" "$STATIC_ORIGIN" "$TREE_ID" 
 
 Start the standalone Executor with `go run ./cmd/metis-executor serve --config run/service.json`. Proof publication and E→M worker accounts can run independently or in one deployment. Query runtime status and the durable ledger by direction. [Service Configuration and Recovery](../../cmd/metis-executor/publication.md) / [Transactions and Budgets](../../cmd/metis-executor/transactions.md) / [M7 Acceptance Matrix](../plans/m7.md#acceptance-evidence)
 
+For E→M Generic calls to a target awaiting deployment, operators can set `Indexed.NoCodeWaitSeconds` in the worker configuration. The default keeps retrying. A local `NoExecutableTarget` entry identifies the message and the Metis block where retries stopped. [Waiting for a Generic target to deploy](../../cmd/metis-executor/transactions.md#waiting-for-a-generic-target-to-deploy)
+
 The AWS SDK default credential chain supplies runtime credentials for both KMS worker accounts and S3 publication. It supports temporary credentials from the environment, shared AWS profiles, and deployment roles. To use the current identity, run the command above directly. To use a named profile, run `AWS_PROFILE=executor go run ./cmd/metis-executor serve --config run/service.json`. The transaction key's region comes from `KMSKeyARN`. Object storage uses the region, bucket, and endpoint in the publication configuration.
 
 ## Recover an E→M Reserve Incident

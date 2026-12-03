@@ -18,6 +18,7 @@ Scan messages with continuous indices and valid authentication paths in the orde
 | `READY` | Under current local conditions, the execution task can be created, but it cannot be guaranteed to still work when included. |
 | `RESERVED` / `IN_FLIGHT` | Durable association with TxIntent/all signature versions; no new nonce allocated until resolved |
 | `WAITING` | Actual or pre-verified legal waiting period, with details of the reason and the recheck deadline; no consumption, no Earn |
+| `NoExecutableTarget` (local stop reason) | The E→M indexed worker stopped retrying an unreserved Generic message under its configured wait policy. The message remains deliverable and its locked fee awaits on-chain settlement. [Worker configuration](../../../cmd/metis-executor/transactions.md#waiting-for-a-generic-target-to-deploy) |
 | `TERMINAL` | According to the specific authentication objectives of Storage, the actual implementations are `SUCCEEDED` / `GENERIC_FAILED_FINAL` / `FAILED_FINAL`; for asset failures, refer to the refund index. |
 | `UNAVAILABLE` / `QUARANTINED` | Missing credentials, suspected protocol error, abnormal reserve, or local failure; waiting for recovery/isolation alarm, not an on-chain final state |
 

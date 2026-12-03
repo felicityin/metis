@@ -8,8 +8,6 @@ import (
 	"slices"
 	"time"
 
-	"github.com/cockroachdb/pebble/v2"
-
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 
@@ -28,11 +26,7 @@ func (round *scanRound) tryBatch(ctx context.Context, jobs []candidate) (bool, e
 	if round.rangeMethod.Sig != scheduler.ExecuteRangeSignature {
 		return false, nil
 	}
-	record, err := round.manager.Record(round.nonce)
-	if err != nil && !errors.Is(err, pebble.ErrNotFound) {
-		return false, err
-	}
-	if len(record.Intent.Messages) == 1 || len(record.Intent.Messages) == 0 && len(jobs) < 2 {
+	if len(round.pendingMessages) == 1 || len(round.pendingMessages) == 0 && len(jobs) < 2 {
 		return false, nil
 	}
 	permit, err := round.readPermit()
@@ -42,14 +36,14 @@ func (round *scanRound) tryBatch(ctx context.Context, jobs []candidate) (bool, e
 	if !permit.Indexed || len(permit.Tasks) != 0 {
 		return false, errors.New("indexed batch requires indexed-stream permission")
 	}
-	if len(record.Intent.Messages) > 1 {
+	if len(round.pendingMessages) > 1 {
 		reserved, err := round.queue.ReservedBatch(round.nonce)
 		if err != nil {
 			return false, err
 		}
 		if len(reserved) > 0 {
 			// Keep these rows together even if a member now waits.
-			err = round.resumeBatch(ctx, permit, record.Intent.Messages, reserved)
+			err = round.resumeBatch(ctx, permit, round.pendingMessages, reserved)
 			if retryableIO(err) && !errors.Is(ctx.Err(), context.Canceled) {
 				return true, round.queue.RetryBatch(round.nonce, round.ioRetryAt(reserved[0].Due.Failures))
 			}
@@ -134,7 +128,7 @@ func (round *scanRound) resumeBatch(ctx context.Context, permit scheduler.Permis
 
 func (round *scanRound) readyBatch(ctx context.Context, jobs []candidate, limit uint64) ([]batchMember, error) {
 	members := make([]batchMember, 0, min(uint64(len(jobs)), limit))
-	for _, job := range jobs {
+	for i, job := range jobs {
 		raw, err := round.index.Envelope(job.root.SourceDomain, job.item.Nonce)
 		if err != nil {
 			return nil, err
@@ -150,9 +144,11 @@ func (round *scanRound) readyBatch(ctx context.Context, jobs []candidate, limit 
 		if err != nil {
 			return nil, err
 		}
-		if err = round.messageReady(ctx, round.view, message); errors.Is(err, errWaiting) && !retryableIO(err) {
+		err = round.indexedMessageReady(ctx, &jobs[i], message, commit.Leaf)
+		if errors.Is(err, errWaiting) && !retryableIO(err) {
 			continue
-		} else if err != nil {
+		}
+		if err != nil {
 			return nil, err
 		}
 		members = append(members, batchMember{job, raw, commit})

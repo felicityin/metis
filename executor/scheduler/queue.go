@@ -134,6 +134,82 @@ func (q *Queue) Ready(domain common.Hash, now time.Time, limit uint64) ([]Due, e
 	return rows, iter.Error()
 }
 
+// LocalStop records a scheduling decision at an installed target block.
+type LocalStop struct {
+	Message                  common.Hash
+	Reason                   string
+	FirstObserved, BlockTime uint64
+	Block                    common.Hash
+}
+
+const localStopPrefix = "local-stop/"
+
+func noCodeSinceKey(domain common.Hash, nonce uint64) []byte {
+	return binary.BigEndian.AppendUint64(append([]byte("no-code-since/"), domain[:]...), nonce)
+}
+
+// ObserveNoCode reschedules or retires an unreserved row after verified absence of target code.
+func (q *Queue) ObserveNoCode(domain common.Hash, due Due, message, block common.Hash, blockTime uint64, wait uint32, retry time.Time) (*LocalStop, error) {
+	if due.TransactionNonce != nil {
+		return nil, errors.New("cannot stop an in-flight message")
+	}
+	sinceKey := noCodeSinceKey(domain, due.Nonce)
+	first := blockTime
+	raw, closer, err := q.db.Get(sinceKey)
+	newObservation := errors.Is(err, pebble.ErrNotFound)
+	if err == nil {
+		defer func() { _ = closer.Close() }()
+		if len(raw) != 8 {
+			return nil, errors.New("invalid first no-code observation")
+		}
+		first = binary.BigEndian.Uint64(raw)
+	} else if !newObservation {
+		return nil, err
+	}
+	batch := q.db.NewBatch()
+	defer func() { _ = batch.Close() }()
+	if err := batch.Delete(dueKey(domain, due), nil); err != nil {
+		return nil, err
+	}
+	var stopped *LocalStop
+	if blockTime >= first && blockTime-first >= uint64(wait) {
+		stopped = &LocalStop{Message: message, Reason: "NoExecutableTarget", FirstObserved: first, BlockTime: blockTime, Block: block}
+		record, err := json.Marshal(stopped)
+		if err != nil {
+			return nil, err
+		}
+		if err = batch.Set(append([]byte(localStopPrefix), message[:]...), record, nil); err != nil {
+			return nil, err
+		}
+		if err = batch.Delete(sinceKey, nil); err != nil {
+			return nil, err
+		}
+	} else {
+		if newObservation {
+			if err = batch.Set(sinceKey, binary.BigEndian.AppendUint64(nil, first), nil); err != nil {
+				return nil, err
+			}
+		}
+		due.At = millis(retry)
+		if err = batch.Set(dueKey(domain, due), nil, nil); err != nil {
+			return nil, err
+		}
+	}
+	return stopped, batch.Commit(pebble.Sync)
+}
+
+// Stopped returns the local scheduling record, independently of any transaction receipt.
+func (q *Queue) Stopped(message common.Hash) (LocalStop, error) {
+	raw, closer, err := q.db.Get(append([]byte(localStopPrefix), message[:]...))
+	if err != nil {
+		return LocalStop{}, err
+	}
+	defer func() { _ = closer.Close() }()
+	var stop LocalStop
+	err = json.Unmarshal(raw, &stop)
+	return stop, err
+}
+
 // Outcome mirrors the dispatcher's permanent storage enum in AssetRetirement.sol.
 type Outcome uint8
 
@@ -229,6 +305,8 @@ func (q *Queue) update(domain common.Hash, old Due, at *time.Time, txNonce *uint
 		if err := b.Set(dueKey(domain, d), encoded, nil); err != nil {
 			return err
 		}
+	} else if err := b.Delete(noCodeSinceKey(domain, old.Nonce), nil); err != nil {
+		return err
 	}
 	return b.Commit(pebble.Sync)
 }

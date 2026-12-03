@@ -102,6 +102,7 @@ func (w *worker) readWord(ctx context.Context, addr common.Address, signature st
 }
 
 var errWaiting = errors.New("message is waiting")
+var errNoExecutableTarget = fmt.Errorf("%w: target code unavailable", errWaiting)
 
 func (w *worker) authorize(ctx context.Context, view txmanager.View, intent txmanager.Intent, tx *types.Transaction) error {
 	if w.manager != nil {
@@ -263,7 +264,7 @@ func (w *worker) messageReady(ctx context.Context, view txmanager.View, msg sche
 			}
 		}
 		if len(code) == 0 {
-			return fmt.Errorf("%w: target code unavailable", errWaiting)
+			return errNoExecutableTarget
 		}
 	}
 	return nil

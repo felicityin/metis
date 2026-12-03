@@ -35,27 +35,30 @@ type originProof struct {
 }
 
 type candidate struct {
-	item   scheduler.Due
-	source bridge.SourceDomain
-	root   bridge.RootIdentity
+	// Batch selection already updated this queue row at the pinned head.
+	deferred bool
+	item     scheduler.Due
+	source   bridge.SourceDomain
+	root     bridge.RootIdentity
 }
 
 type scanRound struct {
 	*worker
-	index      *indexer.Index
-	queue      *scheduler.Queue
-	manager    *txmanager.Manager
-	view       txmanager.View
-	nonce      uint64
-	streams    map[common.Hash]candidate
-	receipts   map[uint64]receiptReport
-	replace    bool
-	now, retry time.Time
-	number     uint64
-	originID   common.Hash
-	snapshot   indexer.EthereumSnapshot
-	source     *ethclient.Client
-	image      *genesis.Image
+	index           *indexer.Index
+	queue           *scheduler.Queue
+	manager         *txmanager.Manager
+	view            txmanager.View
+	nonce           uint64
+	pendingMessages []common.Hash
+	streams         map[common.Hash]candidate
+	receipts        map[uint64]receiptReport
+	replace         bool
+	now, retry      time.Time
+	number          uint64
+	originID        common.Hash
+	snapshot        indexer.EthereumSnapshot
+	source          *ethclient.Client
+	image           *genesis.Image
 }
 
 func (w *worker) scan(ctx context.Context, m *txmanager.Manager, view txmanager.View, nonce uint64, frozen error, replace bool, now time.Time) error {
@@ -90,6 +93,13 @@ func (w *worker) scan(ctx context.Context, m *txmanager.Manager, view txmanager.
 	if err != nil {
 		return err
 	}
+	if frozen == nil {
+		record, err := m.Record(nonce)
+		if err != nil && !errors.Is(err, pebble.ErrNotFound) {
+			return err
+		}
+		round.pendingMessages = record.Intent.Messages
+	}
 	jobs, err = round.reconcileDue(ctx, jobs)
 	if err != nil {
 		return err
@@ -109,6 +119,9 @@ func (round *scanRound) schedule(ctx context.Context, jobs []candidate) error {
 
 func (round *scanRound) scheduleSingles(ctx context.Context, jobs []candidate, process func(context.Context, candidate) (bool, error)) error {
 	for _, job := range jobs {
+		if job.deferred {
+			continue
+		}
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -229,7 +242,7 @@ func (round *scanRound) due() ([]candidate, error) {
 			return nil, err
 		}
 		for _, item := range rows {
-			all = append(all, candidate{item, sourceDomain, root})
+			all = append(all, candidate{item: item, source: sourceDomain, root: root})
 		}
 	}
 	slices.SortStableFunc(all, func(a, b candidate) int {
@@ -449,6 +462,24 @@ func (round *scanRound) process(ctx context.Context, job candidate) (bool, error
 		return false, errors.New("indexed submission requires an explicit indexed-stream spending permission")
 	}
 
+	// The wait policy is local queue work and is independent of transaction spending limits.
+	if env.MessageType == bridge.GenericCallKind && round.waitForTarget(item) {
+		msg, _, err := scheduler.DecodeMessage(job.source, raw, env.SourceFee.ServiceGasUnits)
+		if err != nil {
+			return false, err
+		}
+		err = round.indexedMessageReady(ctx, &job, msg, commit.Leaf)
+		if job.deferred {
+			return false, nil
+		}
+		if errors.Is(err, errWaiting) && !retryableIO(err) {
+			return false, q.Update(domain, item, &retry, item.TransactionNonce, nil)
+		}
+		if err != nil {
+			return false, err
+		}
+	}
+
 	data, err := round.calldata(ctx, job, [][]byte{raw}, []common.Hash{commit.Leaf})
 	if errors.Is(err, errWaiting) && !retryableIO(err) {
 		fmt.Fprintf(os.Stderr, "source nonce=%d: %v\n", item.Nonce, err)
@@ -465,6 +496,38 @@ func (round *scanRound) process(ctx context.Context, job candidate) (bool, error
 		return false, err
 	}
 	return round.submitMessage(ctx, item, job.source, domain, env, commit, p, tx)
+}
+
+func (round *scanRound) waitForTarget(item scheduler.Due) bool {
+	return item.TransactionNonce == nil && round.cfg.Indexed.NoCodeWaitSeconds != nil
+}
+
+// indexedMessageReady applies the same pinned readiness and proof checks before either submission path.
+func (round *scanRound) indexedMessageReady(ctx context.Context, job *candidate, msg scheduler.Message, leaf common.Hash) error {
+	readyErr := round.messageReady(ctx, round.view, msg)
+	if !errors.Is(readyErr, errNoExecutableTarget) || !round.waitForTarget(job.item) {
+		return readyErr
+	}
+	if err := round.deployment(ctx, round.view.Block.Hash()); err != nil {
+		return err
+	}
+	if _, err := round.openSegment(ctx, *job, []common.Hash{leaf}); err != nil {
+		return err
+	}
+	if err := round.deferNoCode(job.root.SourceDomain, job.item, msg.ID); err != nil {
+		return err
+	}
+	job.deferred = true
+	return readyErr
+}
+
+// deferNoCode acts only on a proved, unreserved message whose target was checked at round.view.
+func (round *scanRound) deferNoCode(domain common.Hash, item scheduler.Due, id common.Hash) error {
+	stop, err := round.queue.ObserveNoCode(domain, item, id, round.view.Block.Hash(), round.view.Block.Time, *round.cfg.Indexed.NoCodeWaitSeconds, round.retry)
+	if err == nil && stop != nil {
+		fmt.Fprintf(os.Stderr, "source domain=%s nonce=%d message=%s local-stop=%s first-observed=%d block=%s time=%d\n", domain, item.Nonce, id, stop.Reason, stop.FirstObserved, stop.Block, stop.BlockTime)
+	}
+	return err
 }
 
 func (round *scanRound) submitMessage(ctx context.Context, item scheduler.Due, source bridge.SourceDomain, domain common.Hash, env bridge.Envelope, commit bridge.Commitments, p scheduler.Permission, tx *types.Transaction) (bool, error) {
@@ -504,7 +567,7 @@ func (round *scanRound) reconcileDue(ctx context.Context, jobs []candidate) ([]c
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if job.item.TransactionNonce != nil {
+		if job.item.TransactionNonce != nil || len(round.pendingMessages) > 0 {
 			done, err := round.reconcileReserved(ctx, &job)
 			if retryableIO(err) && !errors.Is(ctx.Err(), context.Canceled) {
 				if e := round.retryIO(job); e != nil {
@@ -533,6 +596,11 @@ func (round *scanRound) reconcileReserved(ctx context.Context, job *candidate) (
 	env, commit, err := bridge.DecodeAppended(job.source, raw)
 	if err != nil {
 		return false, err
+	}
+	// A prepared submission can predate indexed scheduling. Restore the receipt
+	// association before this row can be assessed as an unsigned message.
+	if job.item.TransactionNonce == nil && slices.Contains(round.pendingMessages, commit.MessageID) {
+		return true, round.queue.Update(domain, job.item, &round.now, &round.nonce, nil)
 	}
 	return round.reconcileMessage(ctx, &job.item, domain, env, commit)
 }
