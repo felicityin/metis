@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.39;
 
+import {SafeCast} from "@openzeppelin/contracts/utils/math/SafeCast.sol";
 import {ReentrancyGuardTransient} from "@openzeppelin/contracts/utils/ReentrancyGuardTransient.sol";
 import {EpochIMT} from "../proofs/EpochIMT.sol";
 import {NATIVE_METIS, NATIVE_ETH} from "./AssetMappingRegistry.sol";
@@ -43,6 +44,7 @@ abstract contract GenericOutbox is OutboxInstances, ReentrancyGuardTransient, As
     mapping(bytes32 => bool) internal hasEnabledAsset;
     /// @notice Whether new Generic and asset sends are paused.
     bool public sendingPaused;
+
     /// @notice Current source fee version. A send must bind this version.
     uint64 public feeVersion;
     /// @notice Base source service fee in wei of the source native currency.
@@ -52,6 +54,9 @@ abstract contract GenericOutbox is OutboxInstances, ReentrancyGuardTransient, As
     /// @notice Source fee in wei per billed service gas unit. Zero on Metis.
     uint256 public gasPrice;
 
+    /// @notice Emitted when the owner changes the sending pause.
+    /// @param paused New sending pause state.
+    event SendingPaused(bool paused);
     /// @notice Records a message's identifier and exact canonical envelope at its source nonce.
     /// @param messageID Appended message identifier.
     /// @param sourceDomain Domain of the source Outbox.
@@ -98,6 +103,12 @@ abstract contract GenericOutbox is OutboxInstances, ReentrancyGuardTransient, As
         direction = descriptor.direction;
         maxTargetGas = maxTargetGas_;
         maxDataBytes = maxDataBytes_;
+    }
+
+    /// @dev Record the owner-authorized send pause state.
+    function _setSendingPaused(bool paused) internal {
+        sendingPaused = paused;
+        emit SendingPaused(paused);
     }
 
     /// @notice Return the source domain selected at the current execution block.
@@ -241,7 +252,7 @@ abstract contract GenericOutbox is OutboxInstances, ReentrancyGuardTransient, As
     /// @dev Add Ethereum byte and gas charges to the envelope's base fee.
     function _price(B.Envelope memory e, uint64 units) private view {
         if (direction == B.Direction.EthereumToMetis) {
-            uint64 size = uint64(abi.encode(e).length);
+            uint64 size = SafeCast.toUint64(abi.encode(e).length);
             e.sourceFee.canonicalMessageBytes = size;
             e.sourceFee.serviceGasUnits = units;
             e.sourceFee.amountWei += bytePrice * size + gasPrice * units;

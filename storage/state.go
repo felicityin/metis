@@ -18,6 +18,9 @@ import (
 
 const InitialStateDirectory = "state"
 
+// ObserverLockFile serializes standalone node startup and offline snapshot import.
+const ObserverLockFile = ".observer.lock"
+
 // PathDB needs only the state freezer directory. Metis owns block history and
 // does not start Geth's chain freezer, which assumes a contiguous zero-based chain.
 type stateAncients struct {

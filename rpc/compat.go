@@ -52,7 +52,9 @@ func (a *ethAPI) CreateAccessList(ctx context.Context, args callArgs, ref *rpc.B
 		return nil, err
 	}
 	defer release()
-	chain := a.read().ExecutionChain()
+	view, closeView := a.openState()
+	defer closeView()
+	chain := view.ExecutionChain()
 	h, db, err := rpcState(chain, blockOrLatest(ref))
 	if err != nil {
 		return nil, err

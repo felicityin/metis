@@ -47,4 +47,4 @@ sender=$(cast rpc eth_getTransactionByHash "$inclusion" --rpc-url "$el" | jq -er
 test "$(cast to-check-sum-address "$sender")" = "$payer"
 jq -e '.pending==[] and .alerts==[] and .nonce>=2' "$work/window/registration-status.json" >/dev/null
 
-METIS_SETTLEMENT_GAP="$PWD/$work" go test -count=1 ./internal/devnet -run '^TestFinalizedWithOfficialDAGap$'
+METIS_SETTLEMENT_GAP="$PWD/$work" go test -count=1 ./internal/noderun -run '^TestFinalizedWithOfficialDAGap$'

@@ -80,8 +80,8 @@ func (slots traceSlots) start(ctx context.Context, cfg *tracers.TraceConfig) (co
 }
 
 type debugAPI struct {
-	read  func() InstalledView
-	slots traceSlots
+	openState func() (InstalledView, func())
+	slots     traceSlots
 }
 
 type tracerFactory func(*tracers.Context, int) (*tracers.Tracer, error)
@@ -240,7 +240,8 @@ func (a *debugAPI) TraceTransaction(ctx context.Context, hash common.Hash, cfg *
 		return nil, err
 	}
 	defer release()
-	node := a.read()
+	node, closeView := a.openState()
+	defer closeView()
 	factory, err := newTracerFactory(ctx, cfg, node.ExecutionChain().Config(), stop)
 	if err != nil {
 		return nil, err
@@ -274,7 +275,8 @@ func (a *debugAPI) traceBlock(ctx context.Context, ref rpc.BlockNumberOrHash, cf
 		return nil, err
 	}
 	defer release()
-	node := a.read()
+	node, closeView := a.openState()
+	defer closeView()
 	chain := node.ExecutionChain()
 	h, err := traceHeader(chain, ref)
 	if err != nil {
@@ -334,7 +336,8 @@ func (a *debugAPI) TraceCall(ctx context.Context, args callArgs, ref *rpc.BlockN
 		return nil, err
 	}
 	defer release()
-	node := a.read()
+	node, closeView := a.openState()
+	defer closeView()
 	chain := node.ExecutionChain()
 	h, err := traceHeader(chain, blockOrLatest(ref))
 	if err != nil {

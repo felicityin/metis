@@ -141,7 +141,7 @@ func (approval LegacyAssetApproval) verifyRepresentation(m Manifest, accounts ma
 		mapping.L1AdapterCode == (common.Hash{}) || mapping.L2AdapterCode == (common.Hash{}) {
 		return errors.New("missing legacy mapping adapter or escrow")
 	}
-	system := development.SystemAddresses
+	system := systemAddresses
 	switch mapping.AssetType {
 	case standardERC20Asset:
 		if mapping.RepresentationKind != legacyERC20Representation || !slices.Contains(m.Migration.PreservedTokens, mapping.L2Token) ||
@@ -277,7 +277,7 @@ func (m Manifest) verifyOpeningDebt(evm *vm.EVM, debts map[common.Address]*big.I
 		case nativeETHAsset:
 			required = ref.L2ETHSupplyWei.ToBig() // checked against the installed L2ETH totalSupply
 		case nativeMETISAsset:
-			required = new(big.Int).Sub(wei(m.SupplyGwei), evm.StateDB.GetBalance(development.SystemAddresses.L2NativeReserve).ToBig())
+			required = new(big.Int).Sub(wei(m.SupplyGwei), evm.StateDB.GetBalance(systemAddresses.L2NativeReserve).ToBig())
 		default:
 			required = debts[a.Mapping.L1Token]
 		}

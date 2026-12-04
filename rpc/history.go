@@ -92,7 +92,9 @@ func rpcState(n execution.Chain, ref rpc.BlockNumberOrHash) (*types.Header, *sta
 }
 
 func (a *ethAPI) GetBalance(addr common.Address, ref rpc.BlockNumberOrHash) (*hexutil.Big, error) {
-	_, db, err := rpcState(a.read().ExecutionChain(), ref)
+	view, closeView := a.openState()
+	defer closeView()
+	_, db, err := rpcState(view.ExecutionChain(), ref)
 	if err != nil {
 		return nil, err
 	}
@@ -176,7 +178,9 @@ func (e callRevert) ErrorCode() int { return 3 }
 func (e callRevert) ErrorData() any { return e.data }
 
 func (a *ethAPI) Call(ctx context.Context, args callArgs, ref *rpc.BlockNumberOrHash) (hexutil.Bytes, error) {
-	n := a.read().ExecutionChain()
+	view, closeView := a.openState()
+	defer closeView()
+	n := view.ExecutionChain()
 	h, db, err := rpcState(n, blockOrLatest(ref))
 	if err != nil {
 		return nil, err

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.39;
 
+import {SafeCast} from "@openzeppelin/contracts/utils/math/SafeCast.sol";
 import {L2_REQUEST_HUB} from "../system/SystemAddresses.sol";
 
 import {ReentrancyGuardTransient} from "@openzeppelin/contracts/utils/ReentrancyGuardTransient.sol";
@@ -44,10 +45,9 @@ contract L2DepositEscrow is ReentrancyGuardTransient, SystemAccess {
     /// @return sequence Hub sequence identifying both the request and the escrow record.
     function deposit(RequestKind kind, uint64 entity, address refund) external payable returns (uint64 sequence) {
         require(refund != address(0) && msg.value > 0 && msg.value % 1 gwei == 0);
-        uint256 amount = msg.value / 1 gwei;
-        require(amount <= type(uint64).max);
-        sequence = HUB.enqueueDeposit(kind, entity, msg.sender, refund, uint64(amount));
-        deposits[sequence] = Deposit(msg.sender, refund, uint64(amount), Status.Pending);
+        uint64 amount = SafeCast.toUint64(msg.value / 1 gwei);
+        sequence = HUB.enqueueDeposit(kind, entity, msg.sender, refund, amount);
+        deposits[sequence] = Deposit(msg.sender, refund, amount, Status.Pending);
     }
 
     /// @notice Escrow a positive whole number of Gwei as the initial bond and request creation of a sequencer.
@@ -62,10 +62,9 @@ contract L2DepositEscrow is ReentrancyGuardTransient, SystemAccess {
         returns (uint64 sequence)
     {
         require(refund != address(0) && msg.value > 0 && msg.value % 1 gwei == 0);
-        uint256 amount = msg.value / 1 gwei;
-        require(amount <= type(uint64).max);
-        sequence = HUB.enqueueCreation(msg.sender, refund, uint64(amount), beneficiary, operator, pop);
-        deposits[sequence] = Deposit(msg.sender, refund, uint64(amount), Status.Pending);
+        uint64 amount = SafeCast.toUint64(msg.value / 1 gwei);
+        sequence = HUB.enqueueCreation(msg.sender, refund, amount, beneficiary, operator, pop);
+        deposits[sequence] = Deposit(msg.sender, refund, amount, Status.Pending);
     }
 
     /// @notice As the system caller, resolve a pending deposit once. This call only updates its status.
@@ -87,6 +86,8 @@ contract L2DepositEscrow is ReentrancyGuardTransient, SystemAccess {
         Deposit storage held = deposits[sequence];
         require(held.status == Status.Refundable);
         held.status = Status.Refunded;
+        // Pay the refund address recorded when this deposit was accepted.
+        // forge-lint: disable-next-line(arbitrary-send-eth)
         (bool paid,) = payable(held.refund).call{value: uint256(held.amount) * 1 gwei}("");
         require(paid);
     }

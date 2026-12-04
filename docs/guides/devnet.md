@@ -1,6 +1,6 @@
 # Metis Devnet
 
-All five roles support [node logs, metrics and traces](node-observability.md).
+All node types support [node logs, metrics and traces](node-observability.md).
 
 ## Five-Process Core Devnet
 
@@ -15,10 +15,10 @@ node tools/devnet/network.mjs export validator --height 4 --output build/auction
 make core-devnet-down
 ```
 
-By default, the two Sequencers serve local JSON-RPC on ports 24705 and 24706. Submit the signed EIP-2718 transaction bytes to the receiving node. Fee estimation accepts the sender and encoded transaction, which may have an empty signature. The response includes the pinned parent block, native height, DA fee, gas estimate, and balance budget. Standard JSON receipt responses include the four historical fee fields. The transfer below uses a funded development account on a freshly created default devnet.
+By default, the two Sequencers serve local JSON-RPC on ports 24713 and 24714. Submit the signed EIP-2718 transaction bytes to the receiving node. Fee estimation accepts the sender and encoded transaction, which may have an empty signature. The response includes the pinned parent block, native height, DA fee, gas estimate, and balance budget. Standard JSON receipt responses include the four historical fee fields. The transfer below uses a funded development account on a freshly created default devnet.
 
 ```sh
-rpc=http://127.0.0.1:24706
+rpc="http://127.0.0.1:$(jq -er .RPC.HTTPPort build/core-devnet/sequencer-b/network.json)"
 sender=0x6813Eb9362372EEF6200f3b1dbC3f819671cBA69
 nonce=$(cast nonce --rpc-url "$rpc" "$sender")
 raw=$(cast mktx 0x0000000000000000000000000000000000001234 --value 17 --gas-limit 500000 --gas-price 3000000000 --priority-gas-price 6 --nonce "$nonce" --chain 761001 --private-key 0000000000000000000000000000000000000000000000000000000000000003)
@@ -53,6 +53,8 @@ node tools/devnet/network.mjs start --public --dir build/public-devnet
 node tools/devnet/network.mjs status --public --dir build/public-devnet
 node tools/devnet/network.mjs stop --public --dir build/public-devnet
 ```
+
+The generated observer configurations set `History.Mode` to `archive` for `archive` and `archive-b`, and `full` for `full`. To refresh a stopped devnet created with the earlier configuration schema, rerun `metis-node devnet init` with the same root, mode, and port range. Initialization reuses existing identities.
 
 The public devnet starts `archive`, `archive-b`, and `full` by default. Once the Full node installs the target height, run `node tools/devnet/network.mjs prune --public full --from 2 --to 4` to prune historical Witness data in the inclusive range. Use the same `--dir` if you specified a custom directory. The command resumes verification from the last committed progress for each archive. On success, it returns the range, both archive PeerIDs, and the verified Common Head at the end of the range.
 

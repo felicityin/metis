@@ -12,12 +12,10 @@ import (
 
 	"github.com/ethereum/go-ethereum/accounts/keystore"
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/crypto"
-	lpcrypto "github.com/libp2p/go-libp2p/core/crypto"
-	"github.com/libp2p/go-libp2p/core/peer"
 
 	"github.com/metisl2/metis/internal/jsonfile"
+	"github.com/metisl2/metis/internal/noderun"
 	"github.com/metisl2/metis/internal/signing"
 )
 
@@ -26,58 +24,22 @@ var (
 	publicMembers = slices.Concat(coreMembers, []string{"archive", "archive-b", "full"})
 )
 
-const (
-	DevelopmentNetwork   = "spec/genesis"
-	DevelopmentArtifacts = "contracts/out"
-	RoleFull             = "full"
-	RoleArchive          = "archive"
-)
-
-type NodeConfig struct {
-	History                HistoryConfig
-	ReplayWitnessBytes     uint64 `json:",omitempty"`
-	Role, Listen, Announce string
-	Seeds, Archives        []string
-	AdminPort              int
-	Network, Artifacts     string
-}
-
-type config struct {
-	NodeConfig
-	Public   bool
-	Observer bool
-	Gateways []string
-	Index    uint64
-}
+const DevelopmentNetwork = "spec/genesis"
 
 // Standalone observers select their own Genesis source. Devnet orchestration
 // supplies the source for the whole network and may rewrite member configs.
-func readDevnetConfig(path string) (config, error) {
-	cfg, err := jsonfile.Read[config](path)
+func readDevnetConfig(path string, starting bool) (noderun.MemberFile, error) {
+	read := jsonfile.Read[noderun.MemberFile]
+	if starting {
+		read = func(path string) (noderun.MemberFile, error) {
+			return noderun.ReadConfig(path, noderun.MemberFile{RPC: noderun.DefaultRPCConfig()}, "Gateways")
+		}
+	}
+	cfg, err := read(path)
 	if err == nil && cfg.Network != "" {
-		return config{}, fmt.Errorf("standalone node configuration in %s; use metis-node run --dir %q", path, filepath.Dir(path))
+		return noderun.MemberFile{}, fmt.Errorf("standalone node configuration in %s; use metis-node run --dir %q", path, filepath.Dir(path))
 	}
 	return cfg, err
-}
-
-func networkKey(dir string, create bool) (lpcrypto.PrivKey, error) {
-	path := filepath.Join(dir, "peer.key")
-	data, err := os.ReadFile(path) // #nosec G304 -- selected node directory
-	if errors.Is(err, os.ErrNotExist) && create {
-		k, _, err := lpcrypto.GenerateEd25519Key(rand.Reader)
-		if err != nil {
-			return nil, err
-		}
-		data, err = lpcrypto.MarshalPrivateKey(k)
-		if err != nil {
-			return nil, err
-		}
-		return k, os.WriteFile(path, data, 0600)
-	}
-	if err != nil {
-		return nil, err
-	}
-	return lpcrypto.UnmarshalPrivateKey(data)
 }
 
 func InitNetwork(root string, base int, public bool) error {
@@ -85,12 +47,12 @@ func InitNetwork(root string, base int, public bool) error {
 	if public {
 		members = publicMembers
 	}
-	if base < 1 || base > 65536-2-len(members) {
+	if base < 1 || base > 65536-2-len(publicMembers)-len(members) {
 		return errors.New("invalid loopback port range")
 	}
 	for _, name := range publicMembers {
 		path := filepath.Join(root, name, "network.json")
-		existing, err := readDevnetConfig(path)
+		existing, err := readDevnetConfig(path, false)
 		if errors.Is(err, os.ErrNotExist) {
 			continue
 		}
@@ -110,18 +72,8 @@ func InitNetwork(root string, base int, public bool) error {
 	return nil
 }
 
-const operatorConfigFile = "operator.json"
-
-type operatorConfig struct {
-	L1References      string `json:",omitempty"`
-	PublicKey         hexutil.Bytes
-	KMSKeyARN         string `json:",omitempty"`
-	KeystoreDirectory string `json:",omitempty"`
-	PasswordFile      string `json:",omitempty"`
-}
-
 func developmentOperator(dir string, index byte) error {
-	path := filepath.Join(dir, operatorConfigFile)
+	path := filepath.Join(dir, noderun.OperatorConfigFile)
 	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
@@ -129,7 +81,7 @@ func developmentOperator(dir string, index byte) error {
 	if err != nil {
 		return err
 	}
-	cfg := operatorConfig{PublicKey: crypto.CompressPubkey(&op.PublicKey), KeystoreDirectory: "keystore", PasswordFile: "operator.password"}
+	cfg := noderun.OperatorConfig{PublicKey: crypto.CompressPubkey(&op.PublicKey), KeystoreDirectory: "keystore", PasswordFile: "operator.password"}
 	passwordPath := filepath.Join(dir, cfg.PasswordFile)
 	password, err := signing.ReadPasswordFile(passwordPath)
 	if errors.Is(err, os.ErrNotExist) {
@@ -165,34 +117,40 @@ func (t *networkTopology) initMember(dir, name string, i, base int, public bool)
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
 	}
-	key, err := networkKey(dir, true)
+	id, err := noderun.EnsurePeerIdentity(dir)
 	if err != nil {
 		return err
 	}
-	c := config{Public: public, AdminPort: base + 2 + i}
+	c := noderun.MemberFile{Public: public, AdminPort: base + 2 + i, RPC: noderun.DefaultRPCConfig()}
+	c.RPC.HTTP = i >= 3 || (public && i < 2)
+	c.RPC.HTTPAddr = "127.0.0.1"
+	c.RPC.HTTPPort = c.AdminPort + len(publicMembers)
+	if c.RPC.HTTP {
+		c.RPC.HTTPAPI = append(c.RPC.HTTPAPI, "metis")
+	}
+	if name == "full" {
+		c.RPC.HTTPAPI = append(c.RPC.HTTPAPI, "txpool")
+	}
+	if name == "full" || name == "archive" {
+		c.RPC.HTTPAPI = append(c.RPC.HTTPAPI, "debug")
+	}
+	c.RPC.IPCDisable = true
 	switch {
 	case i < 2:
-		id, err := peer.IDFromPrivateKey(key)
-		if err != nil {
-			return err
-		}
 		c.Listen = fmt.Sprintf("/ip4/127.0.0.1/udp/%d/quic-v1", base+i)
 		if c.Public {
 			c.Seeds = t.gateways
 		}
 		t.gateways = append(t.gateways, c.Listen+"/p2p/"+id.String())
 	case i >= len(coreMembers):
-		c.Role = RoleArchive
+		c.Observer = true
+		c.History.Mode = noderun.HistoryArchive
 		c.Seeds = t.gateways
 		c.Listen = "/ip4/127.0.0.1/udp/0/quic-v1"
 		if name != "full" {
-			id, err := peer.IDFromPrivateKey(key)
-			if err != nil {
-				return err
-			}
 			t.archives = append(t.archives, id.String())
 		} else {
-			c.Role = RoleFull
+			c.History.Mode = noderun.HistoryFull
 			c.Archives = t.archives
 		}
 	default:
@@ -208,17 +166,4 @@ func (t *networkTopology) initMember(dir, name string, i, base int, public bool)
 		return err
 	}
 	return os.WriteFile(filepath.Join(dir, "network.json"), raw, 0600)
-}
-
-func (c config) nodeRole() string {
-	switch {
-	case c.Role != "":
-		return c.Role
-	case c.Listen != "":
-		return "gateway"
-	case c.Index == 0:
-		return "validator"
-	default:
-		return "sequencer"
-	}
 }

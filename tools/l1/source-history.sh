@@ -64,7 +64,10 @@ done
 # Restart the collector and extend the selected history from its archived tip.
 "${sync[@]}" --archive "$first" --count 2
 cp "$first/000002.history.json" "$out/2.history.json"
-cp "$l1/source"/{manifest,authority,evidence,commitments}.json "$out/"
+cp "$l1/source"/{manifest.json,authority.json,evidence.json,commitments.json,execution.l2state} "$out/"
+for runtime in "$l1/source"/0x*.bin; do
+  if [[ -f "$runtime" ]]; then cp "$runtime" "$out/"; fi
+done
 if [[ ${3:-} == gloas ]]; then
   bn=$(jq -er .bn1 "$l1/sources.json")
   slot=$(jq -er .Evidence.light.data.finalized_header.beacon.slot "$out/2.history.json")

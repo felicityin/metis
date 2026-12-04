@@ -4,9 +4,11 @@ set -euo pipefail
 work=$1
 run=$(mktemp -d "$work/follow.XXXXXX")
 go build -o "$run/metis-node" ./cmd/metis-node
-admin=$(node --input-type=module -e 'import {createServer} from "node:net";const s=createServer();s.listen(0,"127.0.0.1",()=>{console.log(s.address().port);s.close()})')
-peer=$("$run/metis-node" init --role archive --dir "$run/node" --network "$work/source" --listen /ip4/127.0.0.1/udp/0/quic-v1 --admin-port "$admin")
-go run ./cmd/metis-replay --datadir "$run/node" --network "$work/source" --history "$work/history" --count 3 > "$run/head"
+source tools/devnet/standalone.sh
+status=$(prepare_standalone_node "$run/metis-node" "$run/node" "$work/source" archive)
+peer=$(jq -er .PeerID <<< "$status")
+admin=$(jq -er .AdminPort "$run/node/network.json")
+go run ./cmd/metis-replay --datadir "$run/node" --network "$work/source" --history "$work/history" --resume --count 3 > "$run/head"
 "$run/metis-node" run --dir "$run/node" > "$run/node.log" 2>&1 &
 node_pid=$!
 builder=

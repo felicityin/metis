@@ -26,6 +26,9 @@ contract L2DAFeeVault is ReentrancyGuardTransient {
     /// @dev Authority is read from the DA registry on each withdrawal.
     /// @param recipient Payable destination other than the zero address or this vault.
     /// @param amountWei Positive amount in wei, up to the current vault balance.
+    // Only the current DA registry owner can select the payee.
+    // The withdrawal guard covers the payment and its completion event.
+    // forge-lint: disable-next-item(arbitrary-send-eth, reentrancy-events)
     function withdraw(address payable recipient, uint256 amountWei) public virtual nonReentrant {
         require(L2DARegistry(L2_DA_REGISTRY).owner() == msg.sender);
         require(recipient != address(0) && recipient != address(this));

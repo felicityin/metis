@@ -80,7 +80,7 @@ jq -n --args '$ARGS.positional' "${stores[@]}" > "$work/stores.json"
 if [[ ! -s "$work/faucet.json" ]]; then net faucet; fi
 net executor
 for name in executor publish; do worker start "$name" bash tools/devnet/bridge-maintain.sh "$work" "$name"; done
-rpc="http://127.0.0.1:$(jq -er .AdminPort "$work/sequencer-a/network.json")"
+rpc="http://127.0.0.1:$(jq -er .RPC.HTTPPort "$work/sequencer-a/network.json")"
 jq --arg l1 "$(jq -er .el1 "$work/sources.json")" --arg l2 "$rpc" '.l1RPC=$l1 | .l2RPC=$l2' "$work/wallet-route.json" > "$work/wallet-route.tmp"
 mv "$work/wallet-route.tmp" "$work/wallet-route.json"
 BRIDGE_PUBLIC_L1_RPC="$site/rpc/l1" BRIDGE_PUBLIC_L2_RPC="$site/rpc/l2" BRIDGE_PUBLIC_MIRROR="$site/proofs" node tools/bridge/site-config.mjs "$work" "$(jq -er .el1 "$work/sources.json")" "$rpc" "${stores[0]}/metis-bridge" > "$work/site/config.tmp"

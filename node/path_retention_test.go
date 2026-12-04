@@ -64,7 +64,7 @@ func TestPathHistoryProofAndTransactionIndex(t *testing.T) {
 	if got, err := trie.VerifyProof(genesis.Root, crypto.Keccak256(origin[:]), oldProof.Set()); err != nil || len(got) == 0 {
 		t.Fatal("old view failed to prove under its original root", err)
 	}
-	if want := img.Execution.Alloc[origin].Code; !bytes.Equal(pinned.GetCode(origin), want) || pinned.Error() != nil {
+	if want := img.FreshExecutionAccount(origin).Code; !bytes.Equal(pinned.GetCode(origin), want) || pinned.Error() != nil {
 		t.Fatal("pinned state lost the authenticated account", pinned.Error())
 	}
 	header := path.GetHeaderByNumber(path.image.Execution.Number + 1)
@@ -120,7 +120,7 @@ func TestPathHistoryProofAndTransactionIndex(t *testing.T) {
 		if err := rlp.DecodeBytes(got, &account); err != nil {
 			t.Fatal(err)
 		}
-		if want := crypto.Keccak256Hash(img.Execution.Alloc[key].Code); !bytes.Equal(account.CodeHash, want[:]) {
+		if want := crypto.Keccak256Hash(img.FreshExecutionAccount(key).Code); !bytes.Equal(account.CodeHash, want[:]) {
 			t.Fatal("proof opened an unexpected Origin contract")
 		}
 	}

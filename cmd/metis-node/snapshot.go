@@ -5,15 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
-	"path/filepath"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/spf13/cobra"
 
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/cli"
-	"github.com/metisl2/metis/internal/devnet"
 	"github.com/metisl2/metis/internal/jsonfile"
+	"github.com/metisl2/metis/internal/noderun"
 	"github.com/metisl2/metis/l1source/checkpoint"
 	metisnode "github.com/metisl2/metis/node"
 	chainsnapshot "github.com/metisl2/metis/snapshot"
@@ -33,42 +32,54 @@ func snapshotCommand() *cobra.Command {
 	for _, name := range []string{"route", "accepted-id", "checkpoint-id"} {
 		_ = cmd.MarkPersistentFlagRequired(name)
 	}
-	export := &cobra.Command{Use: "export SNAPSHOT.json", Args: cobra.ExactArgs(1), Short: "Export finalized state from an offline Archive"}
+	export := &cobra.Command{Use: "export SNAPSHOT.json", Args: cobra.ExactArgs(1), Short: "Export finalized state from an offline node with the required history"}
 	export.Flags().StringVar(&registration, "registration", "", "registered checkpoint preimage JSON")
 	export.Flags().StringVar(&evidence, "evidence", "", "accepted finality opening JSON")
 	for _, name := range []string{"registration", "evidence"} {
 		_ = export.MarkFlagRequired(name)
 	}
-	imp := &cobra.Command{Use: "import SNAPSHOT.json", Args: cobra.ExactArgs(1), Short: "Install a finalized snapshot into a fresh Full node"}
-	run := func(c *cobra.Command, args []string) error {
-		cfg, err := jsonfile.Read[devnet.NodeConfig](filepath.Join(*dir, "network.json"))
-		if err != nil {
-			return err
-		}
-		if c == export && cfg.Role != devnet.RoleArchive || c == imp && cfg.Role != devnet.RoleFull {
-			return errors.New("snapshot operation incompatible with node role")
-		}
+	imp := &cobra.Command{Use: "import SNAPSHOT.json", Args: cobra.ExactArgs(1), Short: "Install a finalized snapshot into a fresh node"}
+	readTrust := func() (chainsnapshot.Trust, error) {
 		r, err := jsonfile.Read[checkpoint.AcceptedRoute](route)
+		return chainsnapshot.Trust{Route: r, RegisteredID: registered, AcceptedID: accepted}, err
+	}
+	export.PreRunE = requireNodeDir(dir)
+	export.RunE = func(c *cobra.Command, args []string) error {
+		cfg, err := noderun.ReadObserverConfig(*dir)
 		if err != nil {
 			return err
 		}
-		trust := chainsnapshot.Trust{Route: r, RegisteredID: registered, AcceptedID: accepted}
+		trust, err := readTrust()
+		if err != nil {
+			return err
+		}
 		image, err := genesis.BuildInstalled(cfg.Network, cfg.Artifacts)
 		if err != nil {
 			return err
 		}
-		if c == imp {
-			s, err := jsonfile.Read[chainsnapshot.Snapshot](args[0])
-			if err != nil {
-				return err
-			}
-			return metisnode.InstallSnapshot(*dir, image, &s, trust)
-		}
 		return exportSnapshot(c.Context(), *dir, args[0], image, trust, registration, evidence)
 	}
-	checkDir := requireNodeDir(dir)
-	export.PreRunE, imp.PreRunE = checkDir, checkDir
-	export.RunE, imp.RunE = run, run
+	readConfig := nodeConfigFlags(imp, dir)
+	imp.RunE = func(_ *cobra.Command, args []string) error {
+		dir, cfg, err := readConfig()
+		if err != nil {
+			return err
+		}
+		trust, err := readTrust()
+		if err != nil {
+			return err
+		}
+		s, err := jsonfile.Read[chainsnapshot.Snapshot](args[0])
+		if err != nil {
+			return err
+		}
+		observer, err := noderun.PrepareObserver(dir, cfg, true)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = observer.Close() }()
+		return metisnode.InstallSnapshot(dir, observer.Image, &s, trust)
+	}
 	cmd.AddCommand(export, imp)
 	return cmd
 }

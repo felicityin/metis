@@ -20,6 +20,8 @@ abstract contract AssetEndpoint {
     function _registry() internal view virtual returns (AssetMappingRegistry);
 
     /// @dev Resolve and validate the route and payees for an asset transfer.
+    // Each asset in the verified batch needs its registered route and an exact adapter plan.
+    // forge-lint: disable-next-item(calls-loop)
     function _checkedRoute(B.AssetTransfer memory asset) internal view returns (AssetRoute memory r) {
         return _registry().checkedRoute(asset);
     }
@@ -48,6 +50,8 @@ abstract contract AssetEndpoint {
     }
 
     /// @dev Publish the transient commitment and compare the adapter's plan against the exact disposition.
+    // Each asset in the verified batch needs its registered route and an exact adapter plan.
+    // forge-lint: disable-next-item(calls-loop, require-revert-in-loop)
     function _approvePlan(bytes32 asset, uint32 version, address adapter, AssetDisposition memory ctx) internal {
         activeAssetDisposition = keccak256(abi.encode(ctx));
         (AssetOperation actual, address token, address participant, uint256 amount) =

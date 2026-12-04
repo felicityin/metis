@@ -34,10 +34,10 @@ func TestFreshMETISBacking(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			reserve := i.Execution.Alloc[development.SystemAddresses.L2NativeReserve].Balance
+			reserve := i.Execution.Alloc[systemAddresses.L2NativeReserve].Balance
 			outside := wei(native.Custody.BondGwei + native.Custody.RewardPoolGwei)
 			for a, account := range i.Execution.Alloc {
-				if a != development.SystemAddresses.L2NativeReserve && account.Balance != nil {
+				if a != systemAddresses.L2NativeReserve && account.Balance != nil {
 					outside.Add(outside, account.Balance)
 				}
 			}
@@ -54,7 +54,7 @@ func TestFreshMETISBacking(t *testing.T) {
 				{"DevelopmentMETIS", token, []any{holder, wei(tc.reserve)}},
 				{"L1BridgeEscrow", escrow, []any{common.HexToAddress("0x1003"), common.HexToAddress("0x1004"), token}},
 			} {
-				account, err := construct(chain, "../contracts/out", contract, common.Hash{}, db)
+				account, err := construct(runtime.Config{ChainConfig: chain, State: db}, "../contracts/out", contract)
 				if err != nil {
 					t.Fatal(err)
 				}

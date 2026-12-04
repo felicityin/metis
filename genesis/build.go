@@ -34,10 +34,12 @@ import (
 )
 
 type Image struct {
-	migration         *migrationImage
-	forks             execution.HubForks
-	Commitments       Commitments
-	Records           []Record
+	fresh       *freshState
+	migration   *migrationImage
+	forks       execution.HubForks
+	Commitments Commitments
+	Records     []Record
+	// Execution carries chain rules and header inputs. Packaged states live in the verified trie.
 	Execution         *core.Genesis
 	manifest          Manifest
 	origin            origin
@@ -72,7 +74,7 @@ func (i *Image) CheckCommitments(path string) error {
 // BuildInstalled authenticates an offline-approved network for restart, including the
 // receipt retained alongside its manifest. Installation always requires a full image.
 func BuildInstalled(network, artifacts string) (*Image, error) {
-	img, err := buildImage(filepath.Join(network, "manifest.json"), filepath.Join(network, "authority.json"), filepath.Join(network, "evidence.json"), artifacts, true)
+	img, err := buildImage(filepath.Join(network, "manifest.json"), filepath.Join(network, "authority.json"), filepath.Join(network, "evidence.json"), artifacts, true, network)
 	if err != nil {
 		return nil, err
 	}
@@ -87,7 +89,7 @@ func BuildNetwork(network, artifacts string) (*Image, error) {
 	if network == "" {
 		return nil, errors.New("network directory required")
 	}
-	return Build(filepath.Join(network, "manifest.json"), filepath.Join(network, "authority.json"), filepath.Join(network, "evidence.json"), artifacts)
+	return buildImage(filepath.Join(network, "manifest.json"), filepath.Join(network, "authority.json"), filepath.Join(network, "evidence.json"), artifacts, false, network)
 }
 
 func ReadManifest(manifest string) (Manifest, error) {
@@ -108,10 +110,10 @@ func ReadManifest(manifest string) (Manifest, error) {
 }
 
 func Build(manifest, authority, evidence, artifacts string) (*Image, error) {
-	return buildImage(manifest, authority, evidence, artifacts, false)
+	return buildImage(manifest, authority, evidence, artifacts, false, "")
 }
 
-func buildImage(manifest, authority, evidence, artifacts string, installed bool) (*Image, error) {
+func buildImage(manifest, authority, evidence, artifacts string, installed bool, packageDir string) (*Image, error) {
 	m, err := ReadManifest(manifest)
 	if err != nil {
 		return nil, err
@@ -119,34 +121,24 @@ func buildImage(manifest, authority, evidence, artifacts string, installed bool)
 	if m.ExecutionProfileID != development.ExecutionProfileID {
 		return nil, fmt.Errorf("unsupported execution profile %s", m.ExecutionProfileID)
 	}
-	auth, err := jsonfile.Read[l1source.Authority](authority)
+	auth, anchor, err := authenticateOrigin(authority, evidence)
 	if err != nil {
 		return nil, err
 	}
-	proof, err := jsonfile.Read[l1source.Evidence](evidence)
-	if err != nil {
-		return nil, err
-	}
-	anchor, err := l1source.Authenticate(auth, proof)
-	if err != nil {
-		return nil, err
-	}
-	if m.GenericBridge != nil && auth.Chain.ChainID.Cmp(new(big.Int).SetUint64(m.GenericBridge.L1ChainID)) != 0 {
-		return nil, errors.New("bridge L1 chain ID differs from authenticated Ethereum authority")
-	}
-	forks, err := loadForks(artifacts, m.HubUpgrades)
-	if err != nil {
-		return nil, err
+	if m.GenericBridge != nil {
+		if auth.Chain.ChainID.Cmp(new(big.Int).SetUint64(m.GenericBridge.L1ChainID)) != 0 {
+			return nil, errors.New("bridge L1 chain ID differs from authenticated Ethereum authority")
+		}
+		if err = m.GenericBridge.validate(m); err != nil {
+			return nil, err
+		}
 	}
 	rows, root, err := native(m, anchor, auth)
 	if err != nil {
 		return nil, err
 	}
-	el, err := executionGenesis(m, projection(anchor, auth), artifacts)
-	if err != nil {
-		return nil, err
-	}
-	block, originRoot, migration, err := buildExecutionOrigin(filepath.Dir(manifest), artifacts, m, el, installed)
+	img := &Image{Records: rows, manifest: m, origin: projection(anchor, auth), anchor: anchor, authority: auth}
+	block, err := img.loadExecution(filepath.Dir(manifest), artifacts, packageDir, installed)
 	if err != nil {
 		return nil, err
 	}
@@ -163,16 +155,58 @@ func buildImage(manifest, authority, evidence, artifacts string, installed bool)
 		return nil, err
 	}
 	c.GenesisBlockID, err = headerID(m, c, configRoot)
-	img := &Image{migration, forks, c, rows, el, m, projection(anchor, auth), anchor, originRoot, auth}
+	img.Commitments = c
 	if err != nil {
 		return nil, err
 	}
-	if migration != nil && !installed {
+	if img.migration != nil && !installed {
 		if err := img.verifyMigrationContracts(); err != nil {
 			return nil, err
 		}
 	}
 	return img, nil
+}
+
+func (i *Image) loadExecution(directory, artifacts, packageDir string, installed bool) (*types.Block, error) {
+	m := i.manifest
+	var err error
+	if m.Migration == nil && packageDir != "" {
+		i.Execution = executionTemplate(m, i.origin)
+		i.fresh, err = openFresh(filepath.Join(packageDir, executionDump), i.Execution)
+		if err != nil {
+			return nil, err
+		}
+		i.forks, err = i.fresh.hubForks(m)
+		i.originStorageRoot = i.fresh.roots[systemAddresses.L1Origin]
+		return i.fresh.block, err
+	}
+	i.forks, err = loadForks(artifacts, m.HubUpgrades)
+	if err != nil {
+		return nil, err
+	}
+	i.Execution, err = executionGenesis(m, i.origin, artifacts)
+	if err != nil {
+		return nil, err
+	}
+	var block *types.Block
+	block, i.originStorageRoot, i.migration, err = buildExecutionOrigin(directory, artifacts, m, i.Execution, installed)
+	return block, err
+}
+
+func authenticateOrigin(authority, evidence string) (l1source.Authority, l1source.Anchor, error) {
+	auth, err := jsonfile.Read[l1source.Authority](authority)
+	if err != nil {
+		return l1source.Authority{}, l1source.Anchor{}, err
+	}
+	proof, err := jsonfile.Read[l1source.Evidence](evidence)
+	if err != nil {
+		return l1source.Authority{}, l1source.Anchor{}, err
+	}
+	anchor, err := l1source.Authenticate(auth, proof)
+	if err != nil {
+		return l1source.Authority{}, l1source.Anchor{}, err
+	}
+	return auth, anchor, nil
 }
 
 func buildExecutionOrigin(directory, artifacts string, m Manifest, el *core.Genesis, installed bool) (*types.Block, common.Hash, *migrationImage, error) {
@@ -188,7 +222,7 @@ func buildExecutionOrigin(directory, artifacts string, m Manifest, el *core.Gene
 	if err != nil {
 		return nil, common.Hash{}, nil, err
 	}
-	originRoot := db.GetStorageRoot(development.SystemAddresses.L1Origin)
+	originRoot := db.GetStorageRoot(systemAddresses.L1Origin)
 	if err := db.Error(); err != nil {
 		return nil, common.Hash{}, nil, err
 	}
@@ -231,13 +265,29 @@ func (img *Image) verifyMigrationContracts() (retErr error) {
 	return img.checkContracts(&runtime.Config{ChainConfig: el.Config, State: stateDB, Time: block.Time(), BlockNumber: block.Number()})
 }
 
+func (i *Image) executionAccounts() types.GenesisAlloc {
+	if i.fresh != nil {
+		return i.fresh.accounts
+	}
+	return i.Execution.Alloc
+}
+
+// FreshExecutionAccount returns the fresh allocation's scalar fields and code.
+// Migration images and unallocated addresses return the zero account.
+func (i *Image) FreshExecutionAccount(addr common.Address) types.Account {
+	if i.migration != nil {
+		return types.Account{}
+	}
+	return i.executionAccounts()[addr]
+}
+
 // CodeHashes returns the runtimes installed in the approved target state.
 func (i *Image) CodeHashes() map[common.Address]common.Hash {
 	if i.migration != nil {
 		return i.migration.codeHashes
 	}
 	hashes := make(map[common.Address]common.Hash)
-	for addr, a := range i.Execution.Alloc {
+	for addr, a := range i.executionAccounts() {
 		if len(a.Code) > 0 {
 			hashes[addr] = crypto.Keccak256Hash(a.Code)
 		}
@@ -306,7 +356,7 @@ func (i *Image) restoreNativeTree(tree *state.Tree) error {
 
 // FrozenExecution returns inputs authenticated by this Genesis for the initial L1 projection.
 func (i *Image) FrozenExecution() execution.NormalContext {
-	a := development.SystemAddresses
+	a := systemAddresses
 	fees := execution.Fees{Treasury: a.L2Treasury, DAVault: a.L2DAFeeVault, Price: uint256.NewInt(i.manifest.DA.Price(i.anchor.BaseFee, i.anchor.BlobFee))}
 	frozen := execution.NormalContext{ExecutionGenesis: i.Execution.Number, Forks: i.forks, Fees: fees, Hub: a.L2RequestHub, Escrow: a.L2DepositEscrow, Origin: a.L1Origin, OriginStorageRoot: i.originStorageRoot}
 	if b := i.manifest.GenericBridge; b != nil {
@@ -420,26 +470,32 @@ func (i *Image) writeEL(dir string) (err error) {
 		if err := storage.ClosePathState(stateDB, td); err != nil {
 			return err
 		}
-		kv, err := pebble.New(filepath.Join(dir, storage.InitialStateDirectory, "kv"), 16, 16, "", false)
+		trieKV, err := pebble.New(filepath.Join(dir, storage.InitialStateDirectory, "kv"), 16, 16, "", false)
 		if err != nil {
 			return err
 		}
-		defer func() { _ = kv.Close() }()
-		root := i.migration.block.Root()
-		if err := walkMigrationState(i.migration.directory, root, rawdb.PathScheme, kv, disk, func(common.Hash, migrationAccount) error { return nil }); err != nil {
+		defer func() { _ = trieKV.Close() }()
+		block := i.migration.block
+		if err = walkMigrationState(i.migration.directory, block.Root(), rawdb.PathScheme, trieKV, disk, func(common.Hash, migrationAccount) error { return nil }); err != nil {
 			return err
 		}
-		rawdb.WriteSnapshotRoot(kv, root)
-		if err := writeExecutionOrigin(disk, i.migration.block, i.Execution.Config, nil); err != nil {
+		rawdb.WriteSnapshotRoot(trieKV, block.Root())
+		if err := writeExecutionOrigin(disk, block, i.Execution.Config, nil); err != nil {
 			return err
 		}
-		return errors.Join(disk.SyncKeyValue(), kv.SyncKeyValue())
+		return errors.Join(disk.SyncKeyValue(), trieKV.SyncKeyValue())
 	}
 	defer func() { err = errors.Join(err, storage.ClosePathState(stateDB, td)) }()
+	if i.fresh != nil {
+		if err = i.InstallFreshExecution(disk, td); err != nil {
+			return err
+		}
+		return errors.Join(disk.SyncKeyValue(), stateDB.SyncKeyValue())
+	}
 	if _, err = commitExecutionGenesis(i.Execution, disk, td); err != nil {
 		return err
 	}
-	for _, account := range i.Execution.Alloc {
+	for _, account := range i.executionAccounts() {
 		if len(account.Code) != 0 {
 			rawdb.WriteCode(disk, crypto.Keccak256Hash(account.Code), account.Code)
 		}
@@ -589,9 +645,16 @@ func (i *Image) checkEL(path string, ledger custody, initial bool) error {
 }
 
 func (i *Image) verifyAlloc(db *evmstate.StateDB, ledger custody) error {
-	for addr, acc := range i.Execution.Alloc {
+	if db.GetBalance(systemAddresses.L2NativeReserve).ToBig().Cmp(wei(i.manifest.ReserveGwei)) != 0 ||
+		db.GetBalance(i.manifest.LiquidRecipient).ToBig().Cmp(wei(i.manifest.LiquidGwei)) != 0 {
+		return errors.New("fresh reserve or liquid allocation differs from manifest")
+	}
+	for addr, acc := range i.executionAccounts() {
 		if db.GetBalance(addr).ToBig().Cmp(acc.Balance) != 0 || db.GetNonce(addr) != acc.Nonce || !bytes.Equal(db.GetCode(addr), acc.Code) {
 			return fmt.Errorf("EL account %s differs", addr)
+		}
+		if i.fresh != nil && db.GetStorageRoot(addr) != i.fresh.roots[addr] {
+			return fmt.Errorf("EL storage root %s differs", addr)
 		}
 		for k, v := range acc.Storage {
 			if db.GetState(addr, k) != v {
@@ -600,13 +663,19 @@ func (i *Image) verifyAlloc(db *evmstate.StateDB, ledger custody) error {
 		}
 	}
 	total := new(big.Int).Add(wei(ledger.BondGwei), wei(ledger.RewardPoolGwei))
-	for addr := range i.Execution.Alloc {
+	for addr := range i.executionAccounts() {
 		total.Add(total, db.GetBalance(addr).ToBig())
 	}
 	if total.Cmp(wei(i.manifest.SupplyGwei)) != 0 {
 		return errors.New("installed native supply mismatch")
 	}
 	return nil
+}
+
+type genesisGetter struct {
+	addr       common.Address
+	method     string
+	args, want []byte
 }
 
 func (i *Image) checkContracts(cfg *runtime.Config) error {
@@ -626,72 +695,67 @@ func (i *Image) checkContracts(cfg *runtime.Config) error {
 	if stage != execution.FinalHubRelease {
 		schema = protocol.InitialRequestSchema
 	}
-	checks := []struct {
-		addr       common.Address
-		method     string
-		args, want []byte
-	}{
-
-		{development.SystemAddresses.L1Origin, "CAPACITY()", nil, number(development.OriginCapacity)},
-		{development.SystemAddresses.L1Origin, "latest()", nil, originBytes},
-		{development.SystemAddresses.L1Origin, "getOrigin(bytes32)", id, originBytes},
-		{development.SystemAddresses.L1Origin, "recordCount()", nil, number(1)},
-		{development.SystemAddresses.L1Origin, "latestSequence()", nil, number(0)},
-		{development.SystemAddresses.L2RequestHub, "owner()", nil, word(m.HubOwner)},
-		{development.SystemAddresses.L2RequestHub, "instance()", nil, m.Instance[:]},
-		{development.SystemAddresses.L2RequestHub, "appliedRelease()", nil, number(uint64(stage))},
-		{development.SystemAddresses.L2RequestHub, "release()", nil, number(uint64(stage))},
-		{development.SystemAddresses.L2RequestHub, "layoutID()", nil, execution.HubLayoutID[:]},
-		{development.SystemAddresses.L2RequestHub, "requestSchema()", nil, schema[:]},
-		{development.SystemAddresses.L2RequestHub, "allocated()", nil, number(consumed)},
-		{development.SystemAddresses.L2RequestHub, "exported()", nil, number(consumed)},
-		{development.SystemAddresses.L2Treasury, "owner()", nil, word(m.TreasuryOwner)},
-		{development.SystemAddresses.L2DAFeeVault, "availableBalance()", nil, number(0)},
-		{development.SystemAddresses.L2DARegistry, "owner()", nil, word(m.DAOwner)},
-		{development.SystemAddresses.L2DARegistry, "pendingOwner()", nil, number(0)},
-		{development.SystemAddresses.L2ExecutorRegistry, "owner()", nil, word(m.ExecutorOwner)},
-		{development.SystemAddresses.L2ExecutorRegistry, "pendingOwner()", nil, number(0)},
-		{development.SystemAddresses.L2ExecutorRegistry, "executor()", nil, word(m.Operator)},
+	checks := []genesisGetter{
+		{systemAddresses.L1Origin, "CAPACITY()", nil, number(development.OriginCapacity)},
+		{systemAddresses.L1Origin, "latest()", nil, originBytes},
+		{systemAddresses.L1Origin, "getOrigin(bytes32)", id, originBytes},
+		{systemAddresses.L1Origin, "recordCount()", nil, number(1)},
+		{systemAddresses.L1Origin, "latestSequence()", nil, number(0)},
+		{systemAddresses.L2RequestHub, "owner()", nil, word(m.HubOwner)},
+		{systemAddresses.L2RequestHub, "instance()", nil, m.Instance[:]},
+		{systemAddresses.L2RequestHub, "appliedRelease()", nil, number(uint64(stage))},
+		{systemAddresses.L2RequestHub, "release()", nil, number(uint64(stage))},
+		{systemAddresses.L2RequestHub, "layoutID()", nil, execution.HubLayoutID[:]},
+		{systemAddresses.L2RequestHub, "requestSchema()", nil, schema[:]},
+		{systemAddresses.L2RequestHub, "allocated()", nil, number(consumed)},
+		{systemAddresses.L2RequestHub, "exported()", nil, number(consumed)},
+		{systemAddresses.L2Treasury, "owner()", nil, word(m.TreasuryOwner)},
+		{systemAddresses.L2DAFeeVault, "availableBalance()", nil, number(0)},
+		{systemAddresses.L2DARegistry, "owner()", nil, word(m.DAOwner)},
+		{systemAddresses.L2DARegistry, "pendingOwner()", nil, number(0)},
+		{systemAddresses.L2ExecutorRegistry, "owner()", nil, word(m.ExecutorOwner)},
+		{systemAddresses.L2ExecutorRegistry, "pendingOwner()", nil, number(0)},
+		{systemAddresses.L2ExecutorRegistry, "executor()", nil, word(m.Operator)},
 	}
 	expectedSupply := make([]byte, 32)
 	if m.Migration != nil {
 		expectedSupply = m.Migration.L2ETHSupplyWei.PaddedBytes(32)
-		checks = append(checks, struct {
-			addr       common.Address
-			method     string
-			args, want []byte
-		}{wrappedMetis, "totalSupply()", nil, m.Migration.WrappedSupplyWei.PaddedBytes(32)})
+		checks = append(checks, genesisGetter{wrappedMetis, "totalSupply()", nil, m.Migration.WrappedSupplyWei.PaddedBytes(32)})
 	}
-	checks = append(checks, struct {
-		addr       common.Address
-		method     string
-		args, want []byte
-	}{development.SystemAddresses.L2ETH, "totalSupply()", nil, expectedSupply})
+	checks = append(checks, genesisGetter{systemAddresses.L2ETH, "totalSupply()", nil, expectedSupply})
 
 	if b := m.GenericBridge; b != nil {
-		a := development.SystemAddresses
+		a := systemAddresses
 		domain, err := b.domain(m, o, bridge.EthereumToMetis).Hash()
 		if err != nil {
 			return err
 		}
-		shape := func(addr common.Address, method string, args, want []byte) {
-			checks = append(checks, struct {
-				addr       common.Address
-				method     string
-				args, want []byte
-			}{addr, method, args, want})
+		outboxDomain, err := b.domain(m, o, bridge.MetisToEthereum).Hash()
+		if err != nil {
+			return err
 		}
-		shape(a.L2AssetAdapterRegistry, "owner()", nil, word(b.Owner))
-		shape(a.L2AssetAdapterRegistry, "metisToken()", nil, word(b.L1METISToken))
-		shape(a.L2AssetAdapterRegistry, "source()", nil, word(a.L2Outbox))
-		shape(a.L2AssetAdapterRegistry, "dispatcher()", nil, word(a.L2BridgeDispatcher))
-		shape(a.L2Outbox, "sendEnabled()", nil, number(0))
-		shape(a.L2Outbox, "executionCheckpoint()", nil, make([]byte, 96))
-		shape(a.L2BridgeDispatcher, "receivePrepared(bytes32)", domain[:], number(0))
-		shape(a.L2CallerFactory, "dispatcher()", nil, word(a.L2BridgeDispatcher))
-		shape(a.L2FeeLedger, "totalEarnedETHWei()", nil, number(0))
-		shape(a.L2FeeLedger, "totalClaimedETHWei()", nil, number(0))
-		shape(a.L2BridgeFeeVault, "availableBalance()", nil, number(0))
+		checks = append(checks, []genesisGetter{
+			{a.L2Outbox, "owner()", nil, word(b.Owner)},
+			{a.L2BridgeDispatcher, "owner()", nil, word(b.Owner)},
+			{a.L2AssetAdapterRegistry, "owner()", nil, word(b.Owner)},
+			{a.L2Outbox, "genesisExecutionHeight()", nil, number(m.ExecutionGenesisHeight)},
+			{a.L2BridgeDispatcher, "genesisExecutionHeight()", nil, number(m.ExecutionGenesisHeight)},
+			{a.L2Outbox, "sourceDomain()", nil, outboxDomain[:]},
+			{a.L2Outbox, "baseFee()", nil, common.LeftPadBytes(b.FixedFeeWei.Bytes(), 32)},
+			{a.L2Outbox, "maxTargetGas()", nil, number(b.MaxTargetGas)},
+			{a.L2Outbox, "maxDataBytes()", nil, number(b.MaxDataBytes)},
+			{a.L2BridgeDispatcher, "epochCapacity()", nil, number(b.EpochCapacity)},
+			{a.L2AssetAdapterRegistry, "metisToken()", nil, word(b.L1METISToken)},
+			{a.L2AssetAdapterRegistry, "source()", nil, word(a.L2Outbox)},
+			{a.L2AssetAdapterRegistry, "dispatcher()", nil, word(a.L2BridgeDispatcher)},
+			{a.L2Outbox, "sendEnabled()", nil, number(0)},
+			{a.L2Outbox, "executionCheckpoint()", nil, make([]byte, 96)},
+			{a.L2BridgeDispatcher, "receivePrepared(bytes32)", domain[:], number(0)},
+			{a.L2CallerFactory, "dispatcher()", nil, word(a.L2BridgeDispatcher)},
+			{a.L2FeeLedger, "totalEarnedETHWei()", nil, number(0)},
+			{a.L2FeeLedger, "totalClaimedETHWei()", nil, number(0)},
+			{a.L2BridgeFeeVault, "availableBalance()", nil, number(0)},
+		}...)
 	}
 	for _, check := range checks {
 		input := append(crypto.Keccak256([]byte(check.method))[:4:4], check.args...)

@@ -6,6 +6,8 @@ import {SystemAccess} from "../system/SystemAccess.sol";
 /// @notice Retains recent L1 execution origins authenticated by consensus.
 /// @dev Genesis installs the first projection. The contract relies on the system caller to authenticate later projections.
 contract L1Origin is SystemAccess {
+    bytes32 private constant ORIGIN_DOMAIN = "METIS_L1_ORIGIN";
+
     /// @dev Authenticated projection of an Ethereum execution block, including its network and authentication version.
     struct Origin {
         uint64 blockNumber;
@@ -37,7 +39,7 @@ contract L1Origin is SystemAccess {
     function identity(Origin memory o) public pure returns (bytes32) {
         return keccak256(
             abi.encode(
-                bytes32("METIS_L1_ORIGIN"),
+                ORIGIN_DOMAIN,
                 o.ethereumNetworkIdentity,
                 o.authenticationVersion,
                 o.blockNumber,

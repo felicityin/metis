@@ -3,7 +3,7 @@ package main
 import (
 	"github.com/spf13/cobra"
 
-	"github.com/metisl2/metis/internal/devnet"
+	"github.com/metisl2/metis/internal/noderun"
 	"github.com/metisl2/metis/internal/telemetry"
 )
 
@@ -11,9 +11,13 @@ func runCommand() *cobra.Command {
 	cmd := &cobra.Command{Use: "run", Short: "Start the node", Args: cobra.NoArgs}
 	obs := observationFlags(cmd)
 	dir := nodeDirFlag(cmd.Flags())
-	cmd.PreRunE = requireNodeDir(dir)
+	readConfig := nodeConfigFlags(cmd, dir)
 	cmd.RunE = func(cmd *cobra.Command, _ []string) error {
-		return devnet.RunObserver(cmd.Context(), *dir, *obs)
+		dir, cfg, err := readConfig()
+		if err != nil {
+			return err
+		}
+		return noderun.RunObserver(cmd.Context(), dir, cfg, *obs)
 	}
 	return cmd
 }

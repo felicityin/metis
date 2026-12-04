@@ -116,7 +116,7 @@ func executorDelivery(t *testing.T, work, url string, n *metisnode.Node, img *ge
 	}
 	cfg := scheduler.Configuration{MaxRetrySeconds: 60, ReserveDirectory: filepath.Join(work, "reserve-incidents"), DailyBudgetWei: big.NewInt(2e18), MinBalanceWei: new(big.Int),
 		RPC: url, Journal: filepath.Join(work, prefix+"nonce"), DispatcherArtifact: "contracts/out/L2BridgeDispatcher.sol/L2BridgeDispatcher.json",
-		Domain: txmanager.Domain{GenesisHeight: manifest.ExecutionGenesisHeight, Genesis: img.Execution.ToBlock().Hash(), ChainID: img.Execution.Config.ChainID, Sender: sender, FirstNonce: first},
+		Domain: txmanager.Domain{GenesisHeight: manifest.ExecutionGenesisHeight, Genesis: img.Commitments.ExecutionBlockHash, ChainID: img.Execution.Config.ChainID, Sender: sender, FirstNonce: first},
 		Source: domain, Dispatcher: dispatcher, FeeLedger: addresses.SystemAddresses.L2FeeLedger, DispatcherCodeHash: crypto.Keccak256Hash(code), ProtocolProfile: profile,
 		KeystoreDirectory: keys, PasswordFile: password, Indexed: &scheduler.IndexConfig{Network: filepath.Join(work, "source"), Contracts: "contracts/out", EthereumRPC: reference.ExecutionURL, BeaconURL: reference.BeaconURL, Directory: indexDir, Queue: filepath.Join(work, "executor-schedule"), ScanLimit: 8, RetrySeconds: 1},
 	}

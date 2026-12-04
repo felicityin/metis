@@ -14,12 +14,13 @@ import (
 	"github.com/ethereum/go-ethereum/trie"
 	"github.com/ethereum/go-ethereum/trie/trienode"
 
+	"github.com/metisl2/metis/genesis"
 	metisrpc "github.com/metisl2/metis/rpc"
 	"github.com/metisl2/metis/txpool"
 )
 
 func TestRPCProofAgainstGenesis(t *testing.T) {
-	image, n := walletNode(t)
+	_, n := walletNode(t)
 	defer func() { _ = n.Close() }()
 	p, err := txpool.New(n.InstalledView, common.Address{})
 	if err != nil {
@@ -47,9 +48,13 @@ func TestRPCProofAgainstGenesis(t *testing.T) {
 	}
 	// OpenZeppelin Ownable stores L2DARegistry's owner in slot zero.
 	token := common.HexToAddress("0x4200000000000000000000000000000000001105")
-	allocated := image.Execution.Alloc[token]
+	manifest, err := genesis.ReadManifest("../spec/genesis/manifest.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := common.BytesToHash(manifest.DAOwner[:])
 	present, missing := common.Hash{}, crypto.Keccak256Hash([]byte("unknown storage slot"))
-	if allocated.Storage[present] == (common.Hash{}) {
+	if want == (common.Hash{}) {
 		t.Fatal("Genesis DA Owner missing")
 	}
 	const shortSlot = "0x0"
@@ -65,7 +70,7 @@ func TestRPCProofAgainstGenesis(t *testing.T) {
 	if account.Root != result.StorageHash || account.Nonce != result.Nonce || account.Balance.ToBig().Cmp(result.Balance) != 0 || !bytes.Equal(account.CodeHash, result.CodeHash[:]) {
 		t.Fatal("account fields differ from authenticated leaf")
 	}
-	want := allocated.Storage[present]
+
 	raw := verify(account.Root, present[:], result.StorageProof[0].Proof)
 	var stored []byte
 	if err := rlp.DecodeBytes(raw, &stored); err != nil || new(big.Int).SetBytes(stored).Cmp(want.Big()) != 0 || result.StorageProof[0].Value.Cmp(want.Big()) != 0 {

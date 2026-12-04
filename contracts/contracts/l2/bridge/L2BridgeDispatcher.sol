@@ -123,7 +123,7 @@ contract L2BridgeDispatcher is BusinessOwner, GenericDelivery {
         bytes32 id,
         AcceptedRecord calldata record,
         AcceptedStorage.Proof calldata proof
-    ) external onlyOwner nonReentrant {
+    ) external nonReentrant onlyOwner {
         require(record.postAnchor.executionHeight > genesisExecutionHeight, InvalidBootstrap());
         AcceptedStorage.verify(L1Origin(L1_ORIGIN).getStateRoot(originIdentity), settlement, record, id, proof);
         _prepareAsset(domain, asset, version);
@@ -224,7 +224,7 @@ contract L2BridgeDispatcher is BusinessOwner, GenericDelivery {
         bytes32 origin,
         HistoricalDeployment.ProxyProof calldata sourceAccount,
         bytes[] calldata closed
-    ) external onlyOwner nonReentrant {
+    ) external nonReentrant onlyOwner {
         bytes32 root = HistoricalDeployment.proxyStorageRoot(
             sourceHub, L1Origin(L1_ORIGIN).getStateRoot(origin), sourceAccount
         );

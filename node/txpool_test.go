@@ -182,7 +182,7 @@ func TestPooledFees(t *testing.T) {
 	if vaultFees.Cmp(db.GetBalance(n.frozen.DAVault).ToBig()) != 0 {
 		t.Fatal("vault balance differs from receipts")
 	}
-	if got := new(big.Int).Sub(n.image.Execution.Alloc[from].Balance, db.GetBalance(from).ToBig()); got.Cmp(senderSpent) != 0 {
+	if got := new(big.Int).Sub(n.image.FreshExecutionAccount(from).Balance, db.GetBalance(from).ToBig()); got.Cmp(senderSpent) != 0 {
 		t.Fatalf("sender spent %s want %s", got, senderSpent)
 	}
 }

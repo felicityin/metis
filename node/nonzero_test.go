@@ -37,10 +37,7 @@ func TestNonzeroExecutionGenesis(t *testing.T) {
 	if err := os.WriteFile(path, input, 0600); err != nil {
 		t.Fatal(err)
 	}
-	img, err := genesis.Build(path, "../spec/genesis/authority.json", "../spec/genesis/evidence.json", "../contracts/out")
-	if err != nil {
-		t.Fatal(err)
-	}
+	img := testgenesis.FreshPackage(t, path)
 	checkNonzeroLifecycle(t, img, "")
 }
 

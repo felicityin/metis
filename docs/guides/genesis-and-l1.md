@@ -2,17 +2,37 @@
 
 ## Build Fresh Genesis Offline
 
-Restore locked dependencies and run these commands from the repository root. Use a new data directory for initialization. Subsequent verification reads its `genesis/cl`, `genesis/el`, and `genesis/state` directories.
+A fresh network package contains `manifest.json`, `authority.json`, `evidence.json`, `execution.l2state`, and the approved `commitments.json`. A scheduled Hub upgrade also requires the supplied `0x<code-hash>.bin` files. Distribute these files together.
+
+Build the Solidity artifacts from the source revision matching the node binary with the locked dependencies. Copy the compiler output to the Genesis producer. The producer can run the node binary in a directory containing only the precompiled artifacts and the network inputs. From the repository root, reproduce the approved development package in a separate directory.
 
 ```sh
 make contracts-build
-go run ./cmd/metis-node genesis authenticate --network spec/genesis
-go run ./cmd/metis-node genesis build --network spec/genesis
-go run ./cmd/metis-node genesis init --network spec/genesis --datadir build/fresh
-go run ./cmd/metis-node genesis verify --network spec/genesis --datadir build/fresh
+mkdir -p build
+work=$(mktemp -d build/genesis-producer.XXXXXX)
+go build -o "$work/metis-node" ./cmd/metis-node
+cp -R contracts/out "$work/artifacts"
+mkdir "$work/network" "$work/empty-path"
+cp spec/genesis/manifest.json spec/genesis/authority.json spec/genesis/evidence.json "$work/network/"
+(
+  cd "$work"
+  PATH="$PWD/empty-path" ./metis-node genesis generate --network network --artifacts artifacts > candidate.json
+  ./metis-node genesis build --network network > reconstructed.json
+  cmp candidate.json reconstructed.json
+)
+cmp "$work/network/execution.l2state" spec/genesis/execution.l2state
+jq -e --slurpfile candidate "$work/candidate.json" '. == $candidate[0]' spec/genesis/commitments.json
 ```
 
-The network directory contains `manifest.json`, `authority.json`, `evidence.json`, and the approved `commitments.json`. The Manifest declares the instance identity, EVM ChainID, registered ExecutionProfileID, roles, and initial funds. The development fixture derives role addresses and signing identities from local development scalars 1–9. Run `genesis build --network DIRECTORY` to rebuild candidate commitments independently. After approval, save them in the directory as `commitments.json`. Use `genesis records` to export CL SSZ preimages, keys, object roots, and membership proofs. [Genesis Build and Startup Specification](../design/protocol/governance.md#551-independent-genesis-and-initial-roles)
+`generate` authenticates the L1 anchor, executes precompiled constructors in the embedded EVM and checks their runtimes. It publishes the verified execution state and scheduled runtimes and prints candidate commitments. For a new network, independently review the manifest, L1 evidence and reproduced commitments before publishing the approved values as `commitments.json`. The development fixture derives role addresses and signing identities from local development scalars 1–9.
+
+Operators can use the node binary and a copy of the approved package in a clean directory. `build` recomputes the four candidate commitments. `genesis init` verifies approval and installs the databases atomically under a new data directory. Standalone Full and Archive startup can install fresh Genesis directly from the approved package. `verify` checks the installed initial state. Use `genesis records` to export CL SSZ preimages, keys, object roots and membership proofs. [Genesis Build and Startup Specification](../design/protocol/governance.md#551-independent-genesis-and-initial-roles)
+
+```sh
+metis-node genesis build --network NETWORK
+metis-node genesis init --network NETWORK --datadir DATA
+metis-node genesis verify --network NETWORK --datadir DATA
+```
 
 To recapture evidence, run a local Fulu/Osaka PoS network with a Beacon node serving the light client API and a reference CL/EL pair that verifies finality and execution independently. Choose an independent trusted checkpoint for the new instance. Record the actual execution Genesis hash, chain configuration, Beacon Genesis, and fork schedule in the source authority file. The capture tool verifies the network of both pairs, checks the same finalized Beacon header’s non-optimistic status and verifies its execution block on the reference nodes, and writes the output file after offline verification succeeds. Each capture may produce a new valid Anchor.
 
@@ -21,6 +41,18 @@ node tools/genesis/capture.mjs "$NETWORK/authority.json" "$BEACON" "$EXECUTION" 
   "$REFERENCE_BEACON" "$REFERENCE_EXECUTION" "$NETWORK/evidence.json"
 go run ./cmd/metis-node genesis authenticate --network "$NETWORK"
 ```
+
+## Publish and install a legacy migration
+
+After offline finalize, place the frozen `source.l2state`, indexed `baseline.l2state`, sealed `target-state/`, and approved manifest, delta, L1 evidence and commitments in the candidate directory. The network producer runs the first command. Node operators run the remaining commands against the published directory.
+
+```sh
+metis-node genesis publish-migration --network CANDIDATE --output NETWORK --artifacts contracts/out
+metis-node genesis init --network NETWORK --datadir DATA --artifacts contracts/out
+metis-node genesis verify --network NETWORK --datadir DATA --artifacts contracts/out
+```
+
+Publication checks both streams against the approved frozen block and historical state root, verifies the baseline final root, and checks the sealed target against the approved changes and Genesis commitments. Installation uses the published target state. After verifying the installed databases, point `metis-node run` at that data directory and the approved network directory. [Offline migration delivery format](../design/protocol/legacy.md#offline-migration-delivery-format)
 
 ## Start Local Ethereum L1
 

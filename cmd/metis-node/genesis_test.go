@@ -4,12 +4,6 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
-
-	"github.com/ethereum/go-ethereum/core/rawdb"
-	"github.com/ethereum/go-ethereum/ethdb/pebble"
-
-	"github.com/metisl2/metis/genesis"
-	"github.com/metisl2/metis/internal/jsonfile"
 )
 
 func TestWrongExpectedIdentityLeavesDatadirEmpty(t *testing.T) {
@@ -40,31 +34,5 @@ func TestDatadirRequiredBeforeGenesisReads(t *testing.T) {
 		if err := cmd.Execute(); err == nil || err.Error() != "--datadir is required" {
 			t.Fatalf("%s: %v", op, err)
 		}
-	}
-}
-
-func TestImportMigrationBaselineCommand(t *testing.T) {
-	fixture := "../../spec/testvectors/migration"
-	out := filepath.Join(t.TempDir(), "baseline")
-	cmd := nodeCommand()
-	cmd.SetArgs([]string{"genesis", "import-migration-baseline", "--source-ref", filepath.Join(fixture, "source-ref.json"), "--state", filepath.Join(fixture, "baseline.l2state"), "--output", out})
-	if err := cmd.Execute(); err != nil {
-		t.Fatal(err)
-	}
-	db, err := pebble.New(out, 16, 16, "", true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() {
-		if err := db.Close(); err != nil {
-			t.Error(err)
-		}
-	}()
-	ref, err := jsonfile.Read[genesis.MigrationBaseline](filepath.Join(fixture, "source-ref.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if rawdb.ReadSnapshotRoot(db) != ref.L2StateFinalRoot {
-		t.Fatal("published path database has wrong baseline root")
 	}
 }

@@ -35,7 +35,7 @@ The signed E→M execution included a 4,096-byte first approval, a target revert
 | INV-5, off-chain | The candidate writes the gas pool's block usage to the header and its cumulative charged usage to receipts. RPC and worker fees use transaction receipt gas. A normal block deploying 39,070 runtime bytes used 37,987 execution gas and 59,960,700 state gas. The test asserted the header's state-gas value and compared the receipt against geth. [Candidate](../../execution/candidate.go) · [Fee receipts](../../execution/receipt.go) · [Worker](../../executor/txmanager/manager.go) · [Block test](../../node/resource_test.go) |
 | INV-8 | The bridge checks actual target and delegated code. Solidity tests covered missing and populated delegated targets. The node replayed signed installation and clearing transactions and checked the resulting code and nonce. Source review found no project bridge wallet setup that grants authority from a mined type-4 receipt alone. [Dispatcher](../../contracts/contracts/shared/bridge/GenericDelivery.sol) · [Node test](../../node/requests_test.go) |
 
-The Metis Origin system call has independent budgets of 5,000,000 execution gas and 1,566,720 state gas. Evicting from a full 16-entry ring cost 93,809 execution and 97,920 state gas. The full-queue and MinBond cases also passed. [System call](../../execution/candidate.go) · [System resource tests](../../node/resource_test.go)
+The Metis Origin system call has independent budgets of 5,000,000 execution gas and 1,566,720 state gas. Evicting from a full 16-entry ring cost 92,749 execution and 97,920 state gas. The full-queue and MinBond cases also passed. [System call](../../execution/candidate.go) · [System resource tests](../../node/resource_test.go)
 
 ## Reproduction
 

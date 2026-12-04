@@ -44,6 +44,8 @@ contract L1BridgeEscrow {
     /// @param hub_ Authorized source Hub.
     /// @param dispatcher_ Authorized target Dispatcher.
     /// @param metisToken_ Ethereum-side METIS token.
+    // A zero METIS token leaves the special METIS backing route unset.
+    // forge-lint: disable-next-line(missing-zero-check)
     constructor(address hub_, address dispatcher_, address metisToken_) {
         require(hub_ != address(0) && dispatcher_ != address(0), InvalidFeeLock());
         hub = hub_;
@@ -93,12 +95,17 @@ contract L1BridgeEscrow {
                 && helper.codehash == keccak256(type(NativeTransfer).runtimeCode),
             InvalidAssetDisposition()
         );
+        // The authenticated disposition selects the payee and the helper code hash is checked.
+        // forge-lint: disable-next-line(arbitrary-send-eth)
         NativeTransfer(helper).forward{value: ctx.amount}(payable(ctx.account));
     }
 
     /// @notice Pull the exact ERC20 principal from the payer for the Hub's active lock disposition.
     /// @dev Requires both payer debit and escrow credit to equal the disposition amount.
     /// @param ctx Active lock disposition specifying the token, payer and amount.
+    // The active bridge disposition identifies the payer and amount.
+    // Exact token balance changes enforce one-for-one bridge accounting.
+    // forge-lint: disable-next-item(arbitrary-send-erc20, incorrect-strict-equality)
     function lockERC20(AssetDisposition calldata ctx) external {
         requireDisposition(hub, ctx, AssetOperation.Lock);
         IERC20 token = IERC20(ctx.token);
@@ -138,6 +145,8 @@ contract L1BridgeEscrow {
     }
 
     /// @dev Check principal backing and require the exact escrow debit and recipient credit.
+    // Exact token balance changes enforce one-for-one bridge accounting.
+    // forge-lint: disable-next-item(incorrect-strict-equality)
     function _payERC20(AssetDisposition calldata ctx) private {
         IERC20 token = IERC20(ctx.token);
         require(ctx.account != address(this) && lockedPrincipal(ctx.token) >= ctx.amount, InvalidAssetDisposition());
@@ -162,6 +171,8 @@ contract LegacyL1BridgeEscrow is L1BridgeEscrow {
         uint256 amount;
     }
 
+    // Opening balances must all be valid and unique.
+    // forge-lint: disable-next-item(require-revert-in-loop)
     constructor(address hub_, address dispatcher_, address metis, OpeningBacking[] memory opening)
         L1BridgeEscrow(hub_, dispatcher_, metis)
     {

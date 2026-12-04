@@ -20,7 +20,7 @@ export function createBridgeSite(work) {
   const load = (name) => JSON.parse(readFileSync(join(work, name)));
   const urls = {
     "/rpc/l1": load("sources.json").el1,
-    "/rpc/l2": "http://127.0.0.1:" + load("sequencer-a/network.json").AdminPort,
+    "/rpc/l2": "http://127.0.0.1:" + load("sequencer-a/network.json").RPC.HTTPPort,
   };
   const origin = load("stores.json")[0] + "/metis-bridge/";
   const root = resolve("build/bridge-spa");

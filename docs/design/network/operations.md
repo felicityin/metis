@@ -95,6 +95,8 @@ Ops queries are performed with minimum permissions. Network/role routing/private
 
 ### 12.1 Startup and Recovery Order
 
+The standalone node starts as a public observer from operator-selected network materials and node configuration. History mode selects Witness and state retention. Full mode may prune after verifying the applicable archive and settlement prerequisites. Archive mode preserves installed history, including when installation begins at a finalized checkpoint. Status reports the configured mode and actual coverage. First startup authenticates the materials, persists the resolved configuration, and creates the P2P identity before opening network services. Restart loads the same configuration and identity and requires the original private key. An observer may prepare the same directory and identity while installing an authenticated Snapshot offline. Offline export requires sufficient local replay history and execution state to reproduce the selected finalized checkpoint. Legacy migration startup requires offline installation of the verified migration Genesis. Native OperatorKey provisioning and its signing journal are independent of public P2P identity.
+
 ```mermaid
 flowchart TD
     A["STARTUP_CHECK: Read-only verification of Genesis/Manifest/Profile"] --> B["LOCAL_RECOVERY_CHECK: Head/WAL/Signer/Responsibility Verification"]

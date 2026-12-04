@@ -447,10 +447,7 @@ func TestDeferredHubUpgrades(t *testing.T) {
 	if err = os.WriteFile(file, data, 0600); err != nil {
 		t.Fatal(err)
 	}
-	img, err := genesis.Build(file, "../spec/genesis/authority.json", "../spec/genesis/evidence.json", "../contracts/out")
-	if err != nil {
-		t.Fatal(err)
-	}
+	img := testgenesis.FreshPackage(t, file)
 	f := newRequestHistory(t, img)
 	recipient := common.HexToAddress("0xabcd")
 	var txs [][]byte
@@ -561,15 +558,14 @@ func TestDeferredHubUpgrades(t *testing.T) {
 	f.normal(f.tx(3, f.n.frozen.Escrow, 2, "deposit", protocol.FundRewards, uint64(0), recipient))
 	f.captureAccessList()
 	checkSnapshot()
-	current := testgenesis.Approved(t)
-	want := current.Execution.Alloc[f.n.frozen.Hub]
+	want := img.FrozenExecution().Forks.Releases[execution.FinalHubRelease].Hash
 	actual := f.el()
-	if actual.GetCodeHash(f.n.frozen.Hub) != crypto.Keccak256Hash(want.Code) || f.n.native.ConsumedSequence != 18 || f.n.native.Custody.RewardPoolGwei != 49 || !actual.GetBalance(f.n.frozen.Escrow).IsZero() {
+	if actual.GetCodeHash(f.n.frozen.Hub) != want || f.n.native.ConsumedSequence != 18 || f.n.native.Custody.RewardPoolGwei != 49 || !actual.GetBalance(f.n.frozen.Escrow).IsZero() {
 		t.Fatal("release, backlog or funds after upgrade")
 	}
-	for _, pos := range []byte{5, 6} {
+	for pos, value := range map[byte]common.Hash{5: common.BigToHash(big.NewInt(execution.FinalHubRelease)), 6: execution.HubLayoutID} {
 		key := common.BytesToHash([]byte{pos})
-		if actual.GetState(f.n.frozen.Hub, key) != want.Storage[key] {
+		if actual.GetState(f.n.frozen.Hub, key) != value {
 			t.Fatal("wrong final release or layout")
 		}
 	}
@@ -624,7 +620,7 @@ func TestDeferredHubUpgrades(t *testing.T) {
 		cursor := db.GetState(hub, cursorSlot)
 		if recovered.Head() != head || recovered.native.ConsumedSequence != 18 || recovered.native.Custody.RewardPoolGwei != pool ||
 			binary.BigEndian.Uint64(cursor[16:24]) != 18 || binary.BigEndian.Uint64(cursor[24:]) != 18 ||
-			db.GetState(hub, releaseSlot) != want.Storage[releaseSlot] || db.GetCodeHash(hub) != crypto.Keccak256Hash(want.Code) || !db.GetBalance(f.n.frozen.Escrow).IsZero() {
+			db.GetState(hub, releaseSlot) != common.BigToHash(big.NewInt(execution.FinalHubRelease)) || db.GetCodeHash(hub) != want || !db.GetBalance(f.n.frozen.Escrow).IsZero() {
 			t.Fatal("recovered Hub cursor, pool, escrow or runtime differs")
 		}
 	}

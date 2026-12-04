@@ -68,7 +68,7 @@ if [[ $mode =~ ^(asset|eth|metis)$ ]]; then
     while (( $(jq -er .E "$work/head.json") < activation )); do step; done
     step asset-successor-burn
   fi
-  settle asset-return gloas
+  settle asset-return gloas --finalized-fixture
   if [[ $mode == asset ]]; then node tools/bridge/upgrade-proxy.mjs "$work"; fi
   step asset-release
   last=asset-return
@@ -99,7 +99,7 @@ step claim
 step audit
 settle gloas gloas
 step extend-outbox
-settle static-history gloas
+settle static-history gloas --finalized-fixture
 step static-history-audit
 last=static-history
 count=2

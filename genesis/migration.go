@@ -56,7 +56,8 @@ type FinalMigrationManifest struct {
 	PreservedTokens []common.Address `json:",omitempty"`
 	ToolVersion     string
 
-	MigrationBaseline
+	SourceGenesis, SourceBlockHash, LegacySourceRoot, L2StateFinalRoot                    common.Hash
+	SourceHeight                                                                          uint64
 	SourceChainID, SourceFinalTimestamp                                                   uint64
 	ToolCommit                                                                            string
 	TargetExecutionGenesisRoot, StateDeltaReceipt, ApprovedMappings, WrappedMetisCodeHash common.Hash
@@ -333,8 +334,11 @@ func readMigrationInventory(directory string, ref FinalMigrationManifest, baseli
 	}
 	defer r.Close()
 	h := r.Header()
-	if h.Header.Hash() != ref.SourceBlockHash || h.Metadata.ToolVersion != ref.ToolVersion || h.Metadata.Genesis != ref.SourceGenesis || h.Header.Root != ref.LegacySourceRoot || !h.Header.Number.IsUint64() || h.Header.Number.Uint64() != ref.SourceHeight || h.Header.Time != ref.SourceFinalTimestamp || (h.Metadata.IndexVersion == 1) != baseline {
-		return nil, errors.New("migration source identity differs")
+	if h.Header.Hash() != ref.SourceBlockHash || h.Metadata.ToolVersion != ref.ToolVersion || h.Metadata.Genesis != ref.SourceGenesis || !h.Header.Number.IsUint64() || h.Header.Number.Uint64() != ref.SourceHeight || h.Header.Time != ref.SourceFinalTimestamp || (h.Metadata.IndexVersion == 1) != baseline {
+		return nil, fmt.Errorf("%s: migration source identity differs", name)
+	}
+	if h.Header.Root != ref.LegacySourceRoot {
+		return nil, fmt.Errorf("%s: historical state root differs", name)
 	}
 	wrapped.slots = make(map[common.Hash]common.Hash)
 	inventory := make(map[common.Hash]migrationAccount)
@@ -383,10 +387,10 @@ func readInventoryAccounts(r *statefile.Reader, baseline bool, wrapped *wrappedI
 		case statefile.AccountStart:
 			a = record.Account
 		case statefile.StorageEntry:
-			if !baseline && a.Address == development.SystemAddresses.L2ETH && common.Hash(record.Storage.Key) == legacyTotalSupplyTrieKey {
+			if !baseline && a.Address == systemAddresses.L2ETH && common.Hash(record.Storage.Key) == legacyTotalSupplyTrieKey {
 				l2ethSupply = record.Storage.Value
 			}
-			if a.Address == development.SystemAddresses.L2ETH && l2ethBalances[common.Hash(record.Storage.Key)] {
+			if a.Address == systemAddresses.L2ETH && l2ethBalances[common.Hash(record.Storage.Key)] {
 				l2ethTotal.Add(l2ethTotal, record.Storage.Value.Big())
 				delete(l2ethBalances, common.Hash(record.Storage.Key))
 			}
@@ -681,7 +685,7 @@ func (v migrationInventories) checkSystemAccounts(el *core.Genesis, expected map
 		key := crypto.Keccak256Hash(address[:])
 		got := v.target[key]
 		storageRoot := expected[address]
-		historicalLayout := address == development.SystemAddresses.L2ETH || address == legacyController
+		historicalLayout := address == systemAddresses.L2ETH || address == legacyController
 		if historicalLayout {
 			if a, ok := v.source[key]; !ok || a.CodeHash == types.EmptyCodeHash || !v.approved[key] {
 				return fmt.Errorf("missing historical disposition for %s", address)

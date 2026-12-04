@@ -1,5 +1,7 @@
 import { saveTask, waitForRegistration } from "../genesis/registration-task.mjs";
-import { historicalBoundary } from "../l1/preset.mjs";
+import { setTimeout as delay } from "node:timers/promises";
+import { goCommand } from "../go-command.mjs";
+import { beaconPreset, historicalBoundary } from "../l1/preset.mjs";
 // Archive and re-verify both historical records under the same registered checkpoint.
 import { parseProtocolJSON, stringifyProtocolJSON } from "./protocol-json.mjs";
 import {
@@ -172,6 +174,37 @@ for (const name of selected ? [selected] : mode === "reorg" ? ["fulu"] : ["fulu"
     });
     const receipt = await receipts.waitForTransactionReceipt({ hash, pollingInterval: 500 });
     assert.equal(receipt.status, "success");
+  }
+  // Static publication verifies this exact pair at the Beacon-finalized execution
+  // hash. A mined development fixture pin can still be ahead of that view.
+  if (submission === "--finalized-fixture" || submission === "--wallet-finality") {
+    const slotMs = Number(auth.slotSeconds) * 1000;
+    const deadline = Date.now() + 4 * beaconPreset(auth.preset).slotsPerEpoch * slotMs;
+    for (;;) {
+      const cut = JSON.parse(
+        execFileSync(
+          ...goCommand(process.env.METIS_EXECUTOR_BIN, "./cmd/metis-executor", [
+            "verify-registration",
+            "--work",
+            work,
+            "--checkpoint",
+            id,
+          ]),
+        ),
+      );
+      if (
+        await client.readContract({
+          ...fixture,
+          functionName: "verify",
+          args: [values, proof],
+          blockHash: cut.Execution,
+          requireCanonical: true,
+        })
+      )
+        break;
+      assert(Date.now() < deadline, "fixture pin did not become usable at finalized execution");
+      await delay(slotMs);
+    }
   }
   if (submission === "--wallet-finality") continue;
   if (

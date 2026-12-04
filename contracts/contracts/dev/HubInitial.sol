@@ -15,7 +15,7 @@ contract HubInitial is L2RequestHub {
     /// @notice Return the schema identifier used by the initial release.
     /// @return Initial request schema identifier.
     function requestSchema() public pure override returns (bytes32) {
-        return bytes32("METIS_REQUEST_INITIAL");
+        return "METIS_REQUEST_INITIAL";
     }
 
     // The initial schema encodes the tuple fields as top-level ABI arguments.

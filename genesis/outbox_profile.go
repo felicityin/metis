@@ -37,7 +37,7 @@ func (i *Image) HubProfile(height uint64) (BridgeProxy, bridge.SourceDomain, uin
 
 // RefundDispatchers returns the approved destination of each direction's terminal receipt.
 func (i *Image) RefundDispatchers() (BridgeProxy, common.Address) {
-	return i.manifest.GenericBridge.Receiver, development.SystemAddresses.L2BridgeDispatcher
+	return i.manifest.GenericBridge.Receiver, systemAddresses.L2BridgeDispatcher
 }
 
 // AcceptedRoute derives the approved historical settlement and Outbox schedule from Genesis.

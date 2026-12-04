@@ -43,22 +43,26 @@ contract L2Treasury is BusinessOwner, ReentrancyGuardTransient {
     /// @notice As treasury owner, transfer native METIS to a recipient.
     /// @param recipient Payable destination other than the zero address or the treasury.
     /// @param amountWei Positive amount in wei, up to the current treasury balance.
-    function withdraw(address payable recipient, uint256 amountWei) external onlyOwner nonReentrant {
+    function withdraw(address payable recipient, uint256 amountWei) external nonReentrant onlyOwner {
         require(
             recipient != address(0) && recipient != address(this) && amountWei != 0
                 && amountWei <= address(this).balance
         );
         (bool paid,) = recipient.call{value: amountWei}("");
         require(paid);
+        // The guarded operation emits its result after the payment or deposit succeeds.
+        // forge-lint: disable-next-line(reentrancy-events)
         emit Withdrawal(recipient, amountWei);
     }
 
     /// @notice As treasury owner, submit a reward-pool funding request through escrow.
     /// @dev A successful call emits the Hub sequence. On rejection, anyone may call the escrow to pay the treasury its refund.
     /// @param amountGwei Whole Gwei of native METIS to deposit.
-    function fundRewardPool(uint64 amountGwei) external onlyOwner nonReentrant {
+    function fundRewardPool(uint64 amountGwei) external nonReentrant onlyOwner {
         require(amountGwei != 0);
         uint64 sequence = ESCROW.deposit{value: uint256(amountGwei) * 1 gwei}(RequestKind.FundRewards, 0, address(this));
+        // The guarded operation emits its result after the payment or deposit succeeds.
+        // forge-lint: disable-next-line(reentrancy-events)
         emit RewardPoolDeposit(sequence, amountGwei);
     }
 }

@@ -1,0 +1,146 @@
+{
+  "upgrades": {
+    "manifestOverrides": {
+      "HubUpgrades": [
+        2,
+        3
+      ]
+    },
+    "commitments": {
+      "ConsensusStateRoot": "0x602aee27863f9699a8215a061f5dceaf32e0664cac7f0831d106487d873042bd",
+      "ExecutionStateRoot": "0x632f98d889042a7d2ab3704a2920bd7467c45af5515d55aead6a4f25e0b14a95",
+      "GenesisBlockID": "0x29fb354b699e1811e945a168d220fb40c1e909f938192de5bc4103171f064862",
+      "ExecutionBlockHash": "0xbb1c649d180dfdde514a504715a09a3f89cfd15e4e477be88e15921938295c1c"
+    },
+    "dumpSHA256": "03d537d76f80a5639db87068e31cfb9e7e1e0a484f77b25538e4b6f36a3d4eff"
+  },
+  "bridge": {
+    "manifestOverrides": {
+      "GenericBridge": {
+        "L1Transition": {
+          "SuccessorInstance": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "SuccessorCapacity": 0,
+          "ActivationBlock": 0
+        },
+        "L2Transition": {
+          "SuccessorInstance": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "SuccessorCapacity": 0,
+          "ActivationBlock": 0
+        },
+        "Owner": "0x1eff47bc3a10a45d4b230b5d10e37751fe6aa718",
+        "L1METISToken": "0x0000000000000000000000000000000000007890",
+        "L1ChainID": 754157,
+        "Settlement": {
+          "Proxy": {
+            "Account": "0x0000000000000000000000000000000000001234",
+            "CodeHash": "0x0000000000000000000000000000000000000000000000000000000000001111"
+          },
+          "Implementation": {
+            "Account": "0x0000000000000000000000000000000000005678",
+            "CodeHash": "0x0000000000000000000000000000000000000000000000000000000000002222"
+          }
+        },
+        "Hub": {
+          "Proxy": {
+            "Account": "0x0000000000000000000000000000000000001234",
+            "CodeHash": "0x0000000000000000000000000000000000000000000000000000000000001111"
+          },
+          "Implementation": {
+            "Account": "0x0000000000000000000000000000000000005678",
+            "CodeHash": "0x0000000000000000000000000000000000000000000000000000000000002222"
+          }
+        },
+        "Receiver": {
+          "Proxy": {
+            "Account": "0x0000000000000000000000000000000000001234",
+            "CodeHash": "0x0000000000000000000000000000000000000000000000000000000000001111"
+          },
+          "Implementation": {
+            "Account": "0x0000000000000000000000000000000000005678",
+            "CodeHash": "0x0000000000000000000000000000000000000000000000000000000000002222"
+          }
+        },
+        "SettlementInstance": "0x0000000000000000000000000000000000000000000000000000000000000044",
+        "SettlementProfile": "0x0000000000000000000000000000000000000000000000000000000000000055",
+        "L1OutboxInstance": "0x0000000000000000000000000000000000000000000000000000000000000066",
+        "L2OutboxInstance": "0x0000000000000000000000000000000000000000000000000000000000000077",
+        "EpochCapacity": 300,
+        "MaxTargetGas": 100000,
+        "MaxDataBytes": 4096,
+        "FixedFeeWei": 1606938044258990275541962092341162602522202993782792835301376
+      }
+    },
+    "commitments": {
+      "ConsensusStateRoot": "0x602aee27863f9699a8215a061f5dceaf32e0664cac7f0831d106487d873042bd",
+      "ExecutionStateRoot": "0x62eb50cb153c256e2cfad528d57fff329aa4bda9f195cd4a08805932e172f571",
+      "GenesisBlockID": "0xed728332d1a5165b08226a812c5038d237dbd6e248289ce0bc1f3ce9a644ed86",
+      "ExecutionBlockHash": "0x26dab816e2c803012072c5b691e9651908c7e71ece5ccefaefda0134be3dc47e"
+    },
+    "dumpSHA256": "638821a11d0760dca902de63ed054e0fd65e59589592552d0f245f06482e1fd2"
+  },
+  "nonzero": {
+    "manifestOverrides": {
+      "ExecutionGenesisHeight": 41,
+      "GenericBridge": {
+        "L1Transition": {
+          "SuccessorInstance": "0x0000000000000000000000000000000000000000000000000000000000000088",
+          "SuccessorCapacity": 500,
+          "ActivationBlock": 42
+        },
+        "L2Transition": {
+          "SuccessorInstance": "0x0000000000000000000000000000000000000000000000000000000000000099",
+          "SuccessorCapacity": 800,
+          "ActivationBlock": 43
+        },
+        "Owner": "0x1eff47bc3a10a45d4b230b5d10e37751fe6aa718",
+        "L1METISToken": "0x0000000000000000000000000000000000007890",
+        "L1ChainID": 754157,
+        "Settlement": {
+          "Proxy": {
+            "Account": "0x0000000000000000000000000000000000001234",
+            "CodeHash": "0x0000000000000000000000000000000000000000000000000000000000001111"
+          },
+          "Implementation": {
+            "Account": "0x0000000000000000000000000000000000005678",
+            "CodeHash": "0x0000000000000000000000000000000000000000000000000000000000002222"
+          }
+        },
+        "Hub": {
+          "Proxy": {
+            "Account": "0x0000000000000000000000000000000000001234",
+            "CodeHash": "0x0000000000000000000000000000000000000000000000000000000000001111"
+          },
+          "Implementation": {
+            "Account": "0x0000000000000000000000000000000000005678",
+            "CodeHash": "0x0000000000000000000000000000000000000000000000000000000000002222"
+          }
+        },
+        "Receiver": {
+          "Proxy": {
+            "Account": "0x0000000000000000000000000000000000001234",
+            "CodeHash": "0x0000000000000000000000000000000000000000000000000000000000001111"
+          },
+          "Implementation": {
+            "Account": "0x0000000000000000000000000000000000005678",
+            "CodeHash": "0x0000000000000000000000000000000000000000000000000000000000002222"
+          }
+        },
+        "SettlementInstance": "0x0000000000000000000000000000000000000000000000000000000000000044",
+        "SettlementProfile": "0x0000000000000000000000000000000000000000000000000000000000000055",
+        "L1OutboxInstance": "0x0000000000000000000000000000000000000000000000000000000000000066",
+        "L2OutboxInstance": "0x0000000000000000000000000000000000000000000000000000000000000077",
+        "EpochCapacity": 300,
+        "MaxTargetGas": 100000,
+        "MaxDataBytes": 4096,
+        "FixedFeeWei": 1606938044258990275541962092341162602522202993782792835301376
+      }
+    },
+    "commitments": {
+      "ConsensusStateRoot": "0x602aee27863f9699a8215a061f5dceaf32e0664cac7f0831d106487d873042bd",
+      "ExecutionStateRoot": "0x51feb4c0e383753df37d3219121fe77b7d230d244772e15ccfaf0a4bf886134c",
+      "GenesisBlockID": "0xc483e5f36717a31c5635114d841e5a2988836bfe641a1a0e7861a7003e492c0d",
+      "ExecutionBlockHash": "0x55355f6025506b16078094385afe35c2ce436abea4d355341bf9b935952708c0"
+    },
+    "dumpSHA256": "fbcbecf334488fcceb23bc887f5fc1bdffe720d0bab8432b8189b39238c89947"
+  }
+}

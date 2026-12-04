@@ -23,6 +23,8 @@ library OutboxStorage {
     /// @param storageRoot Authenticated Outbox storage root.
     /// @param r Validated source root identity.
     /// @param p Storage trie openings for the tree.
+    // Capacity and count occupy consecutive 64-bit fields of the packed tree header.
+    // forge-lint: disable-next-item(unsafe-typecast)
     function verify(bytes32 storageRoot, GenericDelivery.RootIdentity calldata r, Proof calldata p) internal pure {
         bytes32 base = EpochIMT.treeSlot(r.sourceDomain);
         (, uint256 packed) = StateProof.storageSlot(storageRoot, base, p.count);

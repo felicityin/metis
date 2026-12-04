@@ -914,7 +914,8 @@ mod tests {
         assert_eq!(db.storage(token, slot)?, U256::from(17));
         assert_eq!(db.account(sender)?.unwrap().nonce, 2);
         assert_eq!(balances(&db)?, addresses.map(|a| audit.after[&a]));
-        let gas = U256::from(127998);
+        let gas_used = 127_586;
+        let gas = U256::from(gas_used);
         let base = gas * U256::from(p.block.base_fee);
         let tip = gas * U256::from(1_000_000);
         let da = U256::from(980);
@@ -939,7 +940,7 @@ mod tests {
         .unwrap();
         let receipt = Receipt {
             status: true.into(),
-            cumulative_gas_used: 127998,
+            cumulative_gas_used: gas_used,
             logs: vec![approval],
         }
         .with_bloom();

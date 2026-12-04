@@ -39,7 +39,7 @@ func devnetCommand() *cobra.Command {
 	_ = run.MarkFlagRequired("network")
 	bootstrap := run.Flags().Uint64("bootstrap", 0, "validator imports this archive prefix before live production")
 	run.RunE = func(cmd *cobra.Command, _ []string) error {
-		return devnet.Run(cmd.Context(), devnetDir(*runDir, *runPublic), *source, *bootstrap, *obs)
+		return devnet.Run(cmd.Context(), devnetDir(*runDir, *runPublic), *source, defaultArtifacts, *bootstrap, *obs)
 	}
 
 	manifest := &cobra.Command{Use: "manifest", Short: "Assign a Genesis manifest to a development network", Args: cobra.NoArgs}

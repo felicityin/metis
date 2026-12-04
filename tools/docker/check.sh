@@ -5,8 +5,12 @@ target=$1
 image=$2
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 network=(--mount "type=bind,src=$root/spec/genesis,dst=/network,readonly")
-uid=$(docker run --rm --network none --entrypoint id "$image" -u)
-[[ $uid =~ ^[1-9][0-9]*$ ]]
+if [[ $target == metis-node ]]; then
+  [[ $(docker image inspect --format '{{.Config.User}}' "$image") == 10001:10001 ]]
+else
+  uid=$(docker run --rm --network none --entrypoint id "$image" -u)
+  [[ $uid =~ ^[1-9][0-9]*$ ]]
+fi
 
 volume=
 container=
@@ -45,15 +49,25 @@ stop_container() {
 
 case "$target" in
   metis-node)
+    revision=$(git -C "$root" rev-parse HEAD)
+    version=$(docker run --rm --network none "$image" version)
+    if [[ $version != "metis-node v"*" (commit $revision)" ]]; then
+      printf 'Expected metis-node version for commit %s, got %s\n' "$revision" "$version" >&2
+      exit 1
+    fi
+    printf '%s\n' "$version"
     volume=$(docker volume create)
     data=(--mount "type=volume,src=$volume,dst=/data")
-    peer=$(docker run --rm --network none "${network[@]}" "${data[@]}" "$image" \
-      init --role archive --dir /data/node --network /network --listen /ip4/127.0.0.1/udp/0/quic-v1)
+    flags=(--dir /data/node --history.mode archive --network /network --listen /ip4/127.0.0.1/udp/0/quic-v1)
     for attempt in start restart; do
-      container=$(docker run -d --network none "${network[@]}" "${data[@]}" "$image" run --dir /data/node)
+      container=$(docker run -d --network none "${network[@]}" "${data[@]}" "$image" run "${flags[@]}")
       status=$(await_container metis-node status --dir /data/node)
+      if [[ $attempt == start ]]; then
+        peer=$(jq -er '.PeerID | select(length > 0)' <<< "$status")
+        flags=(--dir /data/node)
+      fi
       jq -e --arg peer "$peer" --slurpfile genesis "$root/spec/genesis/commitments.json" '
-        .Role == "archive" and .PeerID == $peer and .Head.H == 0 and
+        .Retention.Mode == "archive" and .PeerID == $peer and .Head.H == 0 and
         .Head.BlockID == $genesis[0].GenesisBlockID and
         .Head.ConsensusRoot == $genesis[0].ConsensusStateRoot and
         .Head.ExecutionHash == $genesis[0].ExecutionBlockHash and

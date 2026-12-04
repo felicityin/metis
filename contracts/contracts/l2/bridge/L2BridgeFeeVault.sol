@@ -14,6 +14,8 @@ contract L2BridgeFeeVault is L2DAFeeVault {
     /// @dev Requires a nonzero checkpoint identity for the current Outbox domain.
     /// @inheritdoc L2DAFeeVault
     function withdraw(address payable recipient, uint256 amountWei) public override {
+        // Only the domain determines whether the checkpoint is active.
+        // forge-lint: disable-next-line(unused-return)
         (bytes32 domain,,) = L2Outbox(L2_OUTBOX).executionCheckpoint();
         require(domain != 0, SendingDisabled());
         super.withdraw(recipient, amountWei);

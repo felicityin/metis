@@ -330,7 +330,9 @@ assert.equal(
 );
 assert.equal(verified.Escrow.toLowerCase(), escrow.toLowerCase());
 // The approved transparent proxy creates its immutable ProxyAdmin as its first child.
-const proxy = art("TransparentUpgradeableProxy").deployedBytecode;
+const proxy = read(
+  "contracts/out/TransparentUpgradeableProxy.sol/TransparentUpgradeableProxy.default.json",
+).deployedBytecode;
 const proxyCode = hexToBytes(proxy.object);
 const admin = word(BigInt(getContractAddress({ from: escrow, nonce: 1n })));
 const refs = Object.values(proxy.immutableReferences);

@@ -51,14 +51,40 @@ func (b GenericBridge) domain(m Manifest, o origin, direction uint8) bridge.Sour
 	return d
 }
 
-func (b GenericBridge) deployments(m Manifest, o origin) ([]deployment, error) {
+func (b GenericBridge) deployments(m Manifest, o origin) []deployment {
+	a := systemAddresses
+	route := bridgeSettlement{b.Settlement, m.Instance, b.SettlementInstance, b.SettlementProfile}
+	cfg := struct {
+		MaxTargetGas, MaxDataBytes, Capacity, GenesisE uint64
+		FixedFee                                       *big.Int
+	}{b.MaxTargetGas, b.MaxDataBytes, b.EpochCapacity, m.ExecutionGenesisHeight, b.FixedFeeWei}
+	registry := deployment{"AssetMappingRegistry", a.L2AssetAdapterRegistry, []any{b.Owner, o.EthereumNetworkIdentity, m.Instance, false, b.L1METISToken, a.L2Outbox, a.L2BridgeDispatcher}}
+	dispatcher, outbox := "L2BridgeDispatcher", "L2Outbox"
+	if m.Migration != nil {
+		registry.name = "LegacyAssetMappingRegistry"
+		registry.args = append(registry.args, m.Migration.ApprovedMappings)
+		dispatcher, outbox = "LegacyL2BridgeDispatcher", "LegacyL2Outbox"
+	}
+	return []deployment{
+		registry,
+		{"L2BridgeETH", a.L2ETH, nil},
+		{"L2NativeReserve", a.L2NativeReserve, nil},
+		{"L2FeeLedger", a.L2FeeLedger, nil},
+		{"L2BridgeFeeVault", a.L2BridgeFeeVault, nil},
+		{"GenericCallerFactory", a.L2CallerFactory, []any{a.L2BridgeDispatcher}},
+		{dispatcher, a.L2BridgeDispatcher, []any{b.Owner, b.domain(m, o, bridge.EthereumToMetis), m.ExecutionGenesisHeight, route, b.Hub, b.EpochCapacity, b.L1Transition}},
+		{outbox, a.L2Outbox, []any{b.Owner, b.domain(m, o, bridge.MetisToEthereum), cfg, route, b.Receiver, b.L2Transition}},
+	}
+}
+
+func (b GenericBridge) validate(m Manifest) error {
 	if b.L1METISToken == (common.Address{}) || b.Owner == (common.Address{}) || b.FixedFeeWei == nil || b.FixedFeeWei.Sign() < 0 || b.FixedFeeWei.BitLen() > 256 || b.L1OutboxInstance == (common.Hash{}) || b.L2OutboxInstance == (common.Hash{}) {
-		return nil, errors.New("invalid Generic bridge manifest")
+		return errors.New("invalid Generic bridge manifest")
 	}
 	for _, route := range []BridgeProxy{b.Settlement, b.Hub, b.Receiver} {
 		for _, d := range []BridgeDeployment{route.Proxy, route.Implementation} {
 			if d.Account == (common.Address{}) || d.CodeHash == (common.Hash{}) {
-				return nil, errors.New("missing historical bridge deployment")
+				return errors.New("missing historical bridge deployment")
 			}
 		}
 	}
@@ -68,29 +94,8 @@ func (b GenericBridge) deployments(m Manifest, o origin) ([]deployment, error) {
 		baseline uint64
 	}{{b.L1OutboxInstance, b.L1Transition, 0}, {b.L2OutboxInstance, b.L2Transition, m.ExecutionGenesisHeight}} {
 		if entry.t != (InstanceTransition{}) && (entry.t.SuccessorInstance == (common.Hash{}) || entry.t.SuccessorInstance == entry.old || entry.t.SuccessorCapacity == 0 || entry.t.SuccessorCapacity > 1<<32 || entry.t.ActivationBlock <= entry.baseline) {
-			return nil, errors.New("invalid outbox instance transition")
+			return errors.New("invalid outbox instance transition")
 		}
 	}
-	a := development.SystemAddresses
-	route := bridgeSettlement{b.Settlement, m.Instance, b.SettlementInstance, b.SettlementProfile}
-	cfg := struct {
-		MaxTargetGas, MaxDataBytes, Capacity, GenesisE uint64
-		FixedFee                                       *big.Int
-	}{b.MaxTargetGas, b.MaxDataBytes, b.EpochCapacity, m.ExecutionGenesisHeight, b.FixedFeeWei}
-	registry, dispatcher, outbox := "AssetMappingRegistry", "L2BridgeDispatcher", "L2Outbox"
-	registryArgs := []any{b.Owner, o.EthereumNetworkIdentity, m.Instance, false, b.L1METISToken, a.L2Outbox, a.L2BridgeDispatcher}
-	if m.Migration != nil {
-		registry, dispatcher, outbox = "LegacyAssetMappingRegistry", "LegacyL2BridgeDispatcher", "LegacyL2Outbox"
-		registryArgs = append(registryArgs, m.Migration.ApprovedMappings)
-	}
-	return []deployment{
-		{registry, a.L2AssetAdapterRegistry, registryArgs},
-		{"L2BridgeETH", a.L2ETH, nil},
-		{"L2NativeReserve", a.L2NativeReserve, nil},
-		{"L2FeeLedger", a.L2FeeLedger, nil},
-		{"L2BridgeFeeVault", a.L2BridgeFeeVault, nil},
-		{"GenericCallerFactory", a.L2CallerFactory, []any{a.L2BridgeDispatcher}},
-		{dispatcher, a.L2BridgeDispatcher, []any{b.Owner, b.domain(m, o, bridge.EthereumToMetis), m.ExecutionGenesisHeight, route, b.Hub, b.EpochCapacity, b.L1Transition}},
-		{outbox, a.L2Outbox, []any{b.Owner, b.domain(m, o, bridge.MetisToEthereum), cfg, route, b.Receiver, b.L2Transition}},
-	}, nil
+	return nil
 }

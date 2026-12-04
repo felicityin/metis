@@ -2,16 +2,20 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 work=${1:-build/l1}
+mkdir -p "$work"
+stage=$(mktemp -d "$work/capture.XXXXXX")
+trap 'rm -rf "$stage"' EXIT
 if [[ -d "$work/source" ]]; then
-  go run ./cmd/metis-node genesis build --network "$work/source" |
-    jq -e --slurpfile expected "$work/source/commitments.json" '$expected == [.]' >/dev/null ||
+  cp "$work/source/"{manifest,authority,evidence}.json "$stage/"
+  go run ./cmd/metis-node genesis build --network "$work/source" > "$stage/cached.json"
+  go run ./cmd/metis-node genesis generate --network "$stage" > "$stage/candidate.json"
+  jq -e --slurpfile expected "$work/source/commitments.json" --slurpfile cached "$stage/cached.json" \
+    '$expected == [.] and $cached == [.]' "$stage/candidate.json" >/dev/null ||
     { echo "Cached Genesis source does not match the current build inputs." >&2; exit 1; }
   echo "Verified previously captured Genesis source in $work/source"
   exit 0
 fi
 go run ./cmd/metis-node devnet manifest --network "$work/l2-genesis"
-stage=$(mktemp -d "$work/capture.XXXXXX")
-trap 'rm -rf "$stage"' EXIT
 cp "$work/l2-genesis/manifest.json" "$stage/"
 sources="$work/sources.json"
 bn0=$(jq -er .bn0 "$sources")
@@ -36,7 +40,7 @@ while ((SECONDS < deadline)); do
         preset:$s.PRESET_BASE, slotSeconds:($s.SECONDS_PER_SLOT|tonumber), fuluEpoch:$s.FULU_FORK_EPOCH, gloasEpoch:$s.GLOAS_FORK_EPOCH,
         lightClient:{Checkpoint:$checkpoint,ForkVersion:$s.FULU_FORK_VERSION}} | if $s.GLOAS_FORK_EPOCH != "18446744073709551615" then .lightClient.GloasVersion=$s.GLOAS_FORK_VERSION else . end' > "$stage/authority.json"
     if node tools/genesis/capture.mjs "$stage/authority.json" "$bn0" "$el0" "$bn1" "$el1" "$stage/evidence.json"; then
-      go run ./cmd/metis-node genesis build --network "$stage" > "$stage/commitments.json"
+      go run ./cmd/metis-node genesis generate --network "$stage" > "$stage/commitments.json"
       rm "$stage/spec.json" "$stage/beacon.json"
       mv "$stage" "$work/source"
       exit 0

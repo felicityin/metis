@@ -53,7 +53,9 @@ func (a *ethAPI) GetProof(ctx context.Context, address common.Address, keys []st
 			return nil, invalidParams(err.Error())
 		}
 	}
-	h, db, err := rpcState(a.read().ExecutionChain(), blockOrLatest(ref))
+	view, closeView := a.openState()
+	defer closeView()
+	h, db, err := rpcState(view.ExecutionChain(), blockOrLatest(ref))
 	if err != nil {
 		return nil, err
 	}

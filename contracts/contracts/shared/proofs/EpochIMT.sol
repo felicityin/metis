@@ -51,7 +51,7 @@ library EpochIMT {
         if (index == 0 && count != 0) tree.sealedRoots[count / capacity - 1] = tree.root;
         bytes32 empty = tree.emptyLeaf;
         bytes32 node = leaf;
-        bool saved;
+        bool saved = false;
         for (uint256 level; level < DEPTH; ++level) {
             if (index & 1 == 0) {
                 if (!saved) {
@@ -90,6 +90,8 @@ library EpochIMT {
     /// @param start Zero-based offset of the first leaf within the epoch.
     /// @param leaves Consecutive nonempty range of leaf hashes in position order.
     /// @param aux Boundary sibling hashes in consumption order.
+    // A missing or trailing sibling invalidates the whole range proof.
+    // forge-lint: disable-next-item(require-revert-in-loop)
     function verifyRange(bytes32 root, uint64 epochCount, uint64 start, bytes32[] memory leaves, bytes32[] calldata aux)
         internal
         pure
@@ -100,10 +102,10 @@ library EpochIMT {
                 && aux.length <= 2 * DEPTH,
             InvalidRange()
         );
-        uint256 consumed;
+        uint256 consumed = 0;
         for (uint256 level; level < DEPTH; ++level) {
-            uint256 src;
-            uint256 dst;
+            uint256 src = 0;
+            uint256 dst = 0;
             if (start & 1 != 0) {
                 require(consumed < aux.length, InvalidRange());
                 leaves[dst++] = Hashes.efficientKeccak256(aux[consumed++], leaves[src++]);

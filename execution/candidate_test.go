@@ -20,13 +20,11 @@ import (
 
 	"github.com/metisl2/metis/execution"
 	"github.com/metisl2/metis/genesis"
+	"github.com/metisl2/metis/internal/testgenesis"
 )
 
 func TestCandidateTransactions(t *testing.T) {
-	img, err := genesis.Build("../spec/genesis/manifest.json", "../spec/genesis/authority.json", "../spec/genesis/evidence.json", "../contracts/out")
-	if err != nil {
-		t.Fatal(err)
-	}
+	img := testgenesis.Approved(t)
 	bc := candidateChain(t, img)
 	parent := bc.CurrentHeader()
 	db, err := bc.StateAt(parent.Root, parent.Number, parent.Time)
@@ -92,7 +90,7 @@ func TestCandidateTransactions(t *testing.T) {
 	if len(c.Witness.State) == 0 || len(c.Witness.Codes) == 0 || c.Witness.Headers[0].Hash() != parent.Hash() {
 		t.Fatal("missing EL witness")
 	}
-	if _, used := c.Witness.Codes[string(img.Execution.Alloc[frozen.Origin].Code)]; used {
+	if _, used := c.Witness.Codes[string(img.FreshExecutionAccount(frozen.Origin).Code)]; used {
 		t.Fatal("unchanged INHERIT projection executed L1Origin code")
 	}
 	mismatch := frozen
@@ -163,7 +161,10 @@ func candidateChain(t *testing.T, img *genesis.Image) *core.BlockChain {
 			t.Error(err)
 		}
 	})
-	bc, err := core.NewBlockChain(disk, img.Execution, beacon.New(ethash.NewFaker()), nil)
+	testgenesis.InstallGeth(t, img, disk)
+	cfg := core.DefaultConfig()
+	cfg.StateScheme = rawdb.PathScheme
+	bc, err := core.NewBlockChain(disk, nil, beacon.New(ethash.NewFaker()), cfg)
 	if err != nil {
 		t.Fatal(err)
 	}

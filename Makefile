@@ -32,8 +32,7 @@ build-rust:
 	cargo build --workspace --locked
 
 contracts-build:
-	go run ./cmd/metis-node genesis system-addresses --check
-	cd contracts && forge build
+	forge build --root contracts
 
 lint: lint-js lint-go lint-rust lint-contracts
 
@@ -51,7 +50,7 @@ lint-js:
 	pnpm run fmt:check
 
 lint-contracts:
-	cd contracts && forge fmt --check
+	forge fmt --check --root contracts
 
 test: test-js test-bridge-browser integration-check test-go test-rust test-contracts
 
@@ -70,7 +69,7 @@ test-bridge-browser:
 	pnpm --dir bridge-spa browser-test
 
 test-contracts: contracts-build
-	cd contracts && forge test
+	forge test --root contracts
 
 check: build lint test check-blob check-replay
 
@@ -91,7 +90,7 @@ check-blob-rust:
 	cargo test --locked -p metis-da-blob
 
 check-blob-solidity: contracts-build
-	cd contracts && forge test --match-contract BatchManifestTest
+	forge test --match-contract BatchManifestTest --root contracts
 
 check-replay: contracts-build check-blob-go check-blob-rust
 	bash tools/replay/reward-state.sh
@@ -108,7 +107,7 @@ metis-node-build: contracts-build
 	go build -o build/metis-node ./cmd/metis-node
 
 devnet-fixture-build: metis-node-build
-	go test -c -o build/metis-auction-peer ./internal/devnet
+	go test -c -o build/metis-auction-peer ./internal/noderun
 
 core-devnet-up: metis-node-build
 	node tools/devnet/network.mjs start
@@ -136,7 +135,7 @@ check-network-isolation: metis-node-build
 test-go-recovery-race: contracts-build
 	go test -race -count=1 -v ./signer -run '^TestInterruptedBid$$'
 	go test -race -count=1 -v ./node -run '^Test(InterruptedCommit|InterruptedConsensusOnlyInstall|InterruptedRecovery|PreparedDeliveryRestart|RecoveryConflictsWithDurableJudgment|SourceInstallRecovery|CommonHeadRPCVisibility|ConcurrentCommonHeadRPC)$$'
-	go test -race -count=1 -v ./internal/devnet -run '^Test(CrossNetworkHistory|PublicHistorySources)$$'
+	go test -race -count=1 -v ./internal/noderun -run '^Test(CrossNetworkHistory|PublicHistorySources)$$'
 
 .PHONY: bridge-devnet-up bridge-devnet-down bridge-devnet-status bridge-devnet-fund
 bridge-devnet-up: metis-node-build

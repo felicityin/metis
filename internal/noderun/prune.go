@@ -1,0 +1,242 @@
+package noderun
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"slices"
+	"strconv"
+	"sync"
+	"time"
+
+	"github.com/libp2p/go-libp2p/core/peer"
+
+	"github.com/metisl2/metis/internal/telemetry"
+	metisnode "github.com/metisl2/metis/node"
+	"github.com/metisl2/metis/protocol"
+)
+
+const witnessPruneBatch = 16
+
+var (
+	errPruneBusy          = errors.New("history maintenance already running")
+	errPruneArchives      = errors.New("waiting for two distinct Archives")
+	errArchiveUnavailable = errors.New("archive unavailable")
+	errPruneInterval      = errors.New("invalid installed witness interval")
+)
+
+func (s *service) configureArchives() error {
+	if slices.Contains(s.archives, s.host.ID()) {
+		return errors.New("local identity configured as an archive source")
+	}
+	return nil
+}
+
+// replayArchive authenticates the range starting after the trusted cursor.
+// A freshly imported Full first checks that the peer arrives at its snapshot.
+func (s *service) replayArchive(ctx context.Context, id peer.ID, cur metisnode.ArchiveCursor, through uint64) (metisnode.ArchiveCursor, error) {
+	view := s.node.History()
+	base, _ := view.SnapshotHead()
+	for cur.Head.H < through {
+		height := cur.Head.H + 1
+		bundle, err := s.host.FetchBundle(ctx, id, height)
+		if err != nil {
+			return cur, err
+		}
+		r, err := protocol.DecodeRecord(bundle.Record)
+		if err != nil {
+			return cur, err
+		}
+		if r.Header.Height != height {
+			return cur, fmt.Errorf("archive returned height %d for %d", r.Header.Height, height)
+		}
+		local, err := s.installedArchiveHead(view, base, r)
+		if err != nil {
+			return cur, err
+		}
+
+		cur, err = view.AdvanceArchiveCursor(ctx, cur, r, bundle)
+		if err != nil {
+			return cur, fmt.Errorf("archive replay at height %d: %w", height, err)
+		}
+		if local.H != 0 && cur.Head != local {
+			return cur, fmt.Errorf("archive differs at height %d", height)
+		}
+	}
+	return cur, nil
+}
+
+func (s *service) installedArchiveHead(view *metisnode.History, base protocol.Head, r *protocol.Record) (protocol.Head, error) {
+	height := r.Header.Height
+	switch {
+	case height < base.H:
+		return protocol.Head{}, nil
+	case height == base.H:
+		return base, nil
+	}
+	if _, err := s.installedBlockID(protocol.SignedHeader{Header: r.Header, Signature: r.Signature}); err != nil {
+		return protocol.Head{}, err
+	}
+	return view.Records().InstalledHeadAt(height)
+}
+
+func archiveCursor(view *metisnode.History, previous [2]metisnode.VerifiedArchive, id peer.ID) (metisnode.ArchiveCursor, error) {
+	cur := view.GenesisArchiveCursor()
+	for _, saved := range previous {
+		if saved.Peer == id {
+			cur = saved.Cursor
+		}
+	}
+	if cur.Head.H >= view.Records().FirstRecord() && cur.Head.H != 0 {
+		local, err := view.Records().InstalledHeadAt(cur.Head.H)
+		if err != nil || local != cur.Head {
+			return cur, errors.New("archive cursor differs from installed history")
+		}
+	}
+	return cur, nil
+}
+
+func (s *service) verifyArchives(ctx context.Context, progress metisnode.WitnessPruneProgress, through, recheckFrom uint64) (metisnode.WitnessPruneProgress, error) {
+	if len(s.archives) != 2 || s.archives[0] == s.archives[1] {
+		return progress, errPruneArchives
+	}
+	view := s.node.History()
+	previous := progress.Archives
+	parent := sync.OnceValues(func() (metisnode.ArchiveCursor, error) {
+		return view.ArchiveCursorAt(ctx, recheckFrom-1)
+	})
+	for i, id := range s.archives {
+		if err := s.mesh.ConnectArchive(ctx, s.host, id); err != nil {
+			return progress, fmt.Errorf("%w: %s: %w", errArchiveUnavailable, id, err)
+		}
+		cur, err := archiveCursor(view, previous, id)
+		if err != nil {
+			return progress, err
+		}
+		// A manual deletion can move a cursor ahead of the contiguous
+		// pruned prefix. Check that the Archive still serves any overlap.
+		if recheckFrom != 0 && recheckFrom <= cur.Head.H {
+			prefix, err := parent()
+			if err != nil {
+				return progress, err
+			}
+			if _, err := s.replayArchive(ctx, id, prefix, min(cur.Head.H, through)); err != nil {
+				return progress, err
+			}
+		}
+		cur, err = s.replayArchive(ctx, id, cur, through)
+		if err != nil {
+			return progress, err
+		}
+		progress.Archives[i] = metisnode.VerifiedArchive{Peer: id, Cursor: cur}
+	}
+	return progress, nil
+}
+
+func (s *service) pruneWitnesses(ctx context.Context, from, to uint64) (protocol.Head, error) {
+	if !s.pruning.CompareAndSwap(false, true) {
+		return protocol.Head{}, errPruneBusy
+	}
+	defer s.pruning.Store(false)
+	view := s.node.History()
+	if from == 0 || to < from || from < view.Records().FirstRecord() || to > view.Head().H {
+		return protocol.Head{}, errPruneInterval
+	}
+	target, err := view.Records().InstalledHeadAt(to)
+	if err != nil {
+		return target, err
+	}
+	progress, err := view.WitnessPruneProgress()
+	if err != nil {
+		return target, err
+	}
+	var recheckFrom uint64
+	if to > progress.Through {
+		recheckFrom = max(from, progress.Through+1)
+	}
+	progress, err = s.verifyArchives(ctx, progress, to, recheckFrom)
+	if err != nil {
+		return target, err
+	}
+	err = s.history.Prune(from, to, func() error {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		err := s.node.PruneVerifiedWitnesses(from, to, progress)
+		if err == nil {
+			if current, e := s.node.WitnessPruneProgress(); e == nil {
+				s.statusMu.Lock()
+				s.ranges.WitnessPrunedThrough = current.Through
+				s.statusMu.Unlock()
+			}
+		}
+		return err
+	})
+	return target, err
+}
+
+func (s *service) autoPruneWitnesses(ctx context.Context) {
+	ctx, end := telemetry.Start(ctx, "maintenance", "witness_prune")
+	changed := false
+	view := s.node.History()
+	progress, err := view.WitnessPruneProgress()
+	first := view.Records().FirstRecord()
+	if err == nil && len(s.archives) != 2 {
+		err = errPruneArchives
+	}
+	if err == nil && first != 0 && view.Head().H > s.retention.Witness {
+		from, limit := max(first, progress.Through+1), view.Head().H-s.retention.Witness
+		if from <= limit {
+			to := from + min(limit-from, witnessPruneBatch-1)
+			_, err = s.pruneWitnesses(ctx, from, to)
+			changed = err == nil
+			if err == nil && to < limit {
+				s.signalHistory()
+			}
+		}
+	}
+	s.mu.Lock()
+	finishMaintenance(ctx, "witness_prune", changed, err, end)
+	s.historyStatus.WitnessWaiting = errorText(err)
+	s.mu.Unlock()
+}
+
+func (s *service) prune(w http.ResponseWriter, r *http.Request) {
+	if !s.observer || s.retention.Mode != HistoryFull {
+		http.NotFound(w, r)
+		return
+	}
+	from, e1 := strconv.ParseUint(r.PathValue("from"), 10, 64)
+	to, e2 := strconv.ParseUint(r.PathValue("to"), 10, 64)
+	if e1 != nil || e2 != nil || from == 0 || to < from {
+		http.Error(w, "invalid height interval", http.StatusBadRequest)
+		return
+	}
+	if err := http.NewResponseController(w).SetWriteDeadline(time.Time{}); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	target, err := s.pruneWitnesses(r.Context(), from, to)
+	if r.Context().Err() != nil {
+		return
+	}
+	if err != nil {
+		status := http.StatusConflict
+		if errors.Is(err, errArchiveUnavailable) {
+			status = http.StatusServiceUnavailable
+		} else if errors.Is(err, errPruneInterval) {
+			status = http.StatusBadRequest
+		}
+		http.Error(w, err.Error(), status)
+		return
+	}
+	_ = json.NewEncoder(w).Encode(struct {
+		From, To uint64
+		Head     protocol.Head
+		Archives []peer.ID
+	}{from, to, target, s.archives})
+}

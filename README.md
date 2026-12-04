@@ -17,6 +17,7 @@ The status output lists one Validator, two Sequencers, and two Relays. Stop the 
 ## Documentation
 
 - [Genesis and Local Ethereum L1](docs/guides/genesis-and-l1.md)
+- [Deploy L1 Settlement and Bridge Contracts](docs/guides/l1-deployment.md)
 - [Devnet, Transactions, and Archiving](docs/guides/devnet.md)
 - [Full and Archive Nodes, Snapshots, and Pruning](docs/guides/full-and-archive.md)
 - [Node Logs, Metrics and Traces](docs/guides/node-observability.md)

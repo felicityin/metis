@@ -116,7 +116,7 @@ func New(ctx context.Context, c Config, role string, output io.Writer) (*Node, e
 
 // InstallProcessHooks directs Geth dispatch and asynchronous SDK errors to this node.
 func (n *Node) InstallProcessHooks() {
-	otel.SetTracerProvider(RPCProvider{})
+	otel.SetTracerProvider(RPCProvider{node: n})
 	otel.SetErrorHandler(otel.ErrorHandlerFunc(func(error) { n.Logger.Warn("telemetry SDK operation failed") }))
 }
 

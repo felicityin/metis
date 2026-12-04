@@ -1,0 +1,145 @@
+package noderun
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"time"
+
+	"github.com/metisl2/metis/internal/telemetry"
+)
+
+const (
+	HistoryFull    = "full"
+	HistoryArchive = "archive"
+
+	defaultWitnessHistory = 1024
+	defaultCLStateHistory = 2048
+	defaultELStateHistory = 1024
+	defaultLogHistory     = 65536
+	historyRetryInterval  = 30 * time.Second
+)
+
+type HistoryConfig struct {
+	Mode             string  `json:",omitempty"`
+	Witness          *uint64 `json:",omitempty"`
+	CLState          *uint64 `json:",omitempty"`
+	State            *uint64 `json:",omitempty"`
+	Logs             *uint64 `json:",omitempty"`
+	DisableLogs      bool    `json:",omitempty"`
+	Transactions     uint64  `json:",omitempty"`
+	FinalityEvidence string  `json:",omitempty"`
+	SettlementRoute  string  `json:",omitempty"`
+}
+
+type historySettings struct {
+	Mode                                        string
+	Witness, CLState, State, Logs, Transactions uint64
+	DisableLogs                                 bool
+	FinalityEvidence, SettlementRoute           string
+}
+
+func (c Config) retention() (historySettings, error) {
+	mode := c.History.Mode
+	if mode == "" {
+		mode = HistoryArchive
+	}
+	if mode != HistoryFull && mode != HistoryArchive {
+		return historySettings{}, errors.New("history.mode must be full or archive")
+	}
+	h := historySettings{Mode: mode, DisableLogs: c.History.DisableLogs, Transactions: c.History.Transactions,
+		FinalityEvidence: c.History.FinalityEvidence, SettlementRoute: c.History.SettlementRoute}
+	if mode == HistoryFull {
+		h.Witness, h.CLState, h.State, h.Logs = defaultWitnessHistory, defaultCLStateHistory, defaultELStateHistory, defaultLogHistory
+	}
+	for _, value := range []struct {
+		configured *uint64
+		effective  *uint64
+	}{{c.History.Witness, &h.Witness}, {c.History.CLState, &h.CLState},
+		{c.History.State, &h.State}, {c.History.Logs, &h.Logs}} {
+		if value.configured != nil {
+			*value.effective = *value.configured
+		}
+	}
+	if mode == HistoryArchive && (h.Witness != 0 || h.CLState != 0 || h.State != 0) {
+		return h, errors.New("archive history mode requires full Witness and state retention")
+	}
+	if (h.CLState == 0) != (h.State == 0) {
+		return h, errors.New("state pruning requires two positive CL/EL windows")
+	}
+	if (h.FinalityEvidence == "") != (h.SettlementRoute == "") {
+		return h, errors.New("state pruning requires both finality evidence and settlement route paths")
+	}
+	return h, nil
+}
+
+func (s *service) signalHistory() {
+	select {
+	case s.historyWake <- struct{}{}:
+	default:
+	}
+}
+
+func (s *service) maintainHistory(ctx context.Context) {
+	ticker := time.NewTicker(historyRetryInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		case <-s.historyWake:
+		}
+		s.mu.Lock()
+		taskCtx, end := telemetry.Start(ctx, "maintenance", "tx_index")
+		changed, more, err := s.node.MaintainTransactionIndex(s.retention.Transactions)
+		finishMaintenance(taskCtx, "tx_index", changed, err, end)
+		s.historyStatus.IndexError = errorText(err)
+		s.mu.Unlock()
+		if more && err == nil {
+			s.signalHistory()
+		}
+		if s.retention.Witness > 0 {
+			s.autoPruneWitnesses(ctx)
+		}
+		if s.retention.CLState > 0 {
+			taskCtx, end := telemetry.Start(ctx, "maintenance", "state_prune")
+			before := s.node.History().StateAnchor()
+			err := s.maintainState(taskCtx)
+			finishMaintenance(taskCtx, "state_prune", s.node.History().StateAnchor() != before, err, end)
+			s.mu.Lock()
+			s.historyStatus.StateWaiting = errorText(err)
+			s.mu.Unlock()
+		}
+		s.mu.Lock()
+		s.refreshHistoryRanges()
+		s.mu.Unlock()
+	}
+}
+
+func errorText(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
+}
+
+type historyProgress struct {
+	IndexError, WitnessWaiting, StateWaiting string
+}
+
+var errMaintenanceWaiting = errors.New("history maintenance waiting")
+
+func finishMaintenance(ctx context.Context, task string, changed bool, err error, end func(string)) {
+	result := "no_work"
+	switch {
+	case errors.Is(err, errMaintenanceWaiting), errors.Is(err, errPruneBusy), errors.Is(err, errPruneArchives), errors.Is(err, errArchiveUnavailable):
+		result = "waiting"
+	case err != nil:
+		result = "error"
+		telemetry.Log(ctx, slog.LevelWarn, "history maintenance failed", "task", task, "result", telemetry.Result(err))
+	case changed:
+		result = "advanced"
+	}
+	end(result)
+}

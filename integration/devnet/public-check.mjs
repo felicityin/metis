@@ -1,4 +1,5 @@
 // Public submissions, archive discovery, and independent replay from Genesis.
+import { freshNetworkFiles } from "../../tools/genesis/package.mjs";
 import assert from "node:assert/strict";
 import { fromRlp, keccak256 } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
@@ -71,7 +72,7 @@ try {
   const height = (await get("archive", "/head")).H;
   const genesisOnly = join(root, "trusted-genesis");
   mkdirSync(genesisOnly);
-  for (const file of ["manifest.json", "authority.json", "evidence.json", "commitments.json"])
+  for (const file of freshNetworkFiles(join(root, "source")))
     copyFileSync(join(root, "source", file), join(genesisOnly, file));
   await start(root, "full", genesisOnly);
   await waitFor(async () => (await get("full", "/head")).H >= height, "fresh public Full");

@@ -1,3 +1,4 @@
+import { freshNetworkFiles } from "../../tools/genesis/package.mjs";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
@@ -103,7 +104,7 @@ try {
   );
   const mixed = join(work, "mixed");
   mkdirSync(mixed);
-  for (const file of ["manifest.json", "authority.json", "evidence.json", "commitments.json"])
+  for (const file of freshNetworkFiles(network(roots[0])))
     copyFileSync(join(network(roots[file === "manifest.json" ? 1 : 0]), file), join(mixed, file));
   assert.throws(
     () =>

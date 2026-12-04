@@ -2,7 +2,11 @@ package genesis
 
 import (
 	"bytes"
+	"encoding/json"
 	"math/big"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -25,15 +29,21 @@ func TestGenericBridgeGenesis(t *testing.T) {
 		Proxy:          BridgeDeployment{common.HexToAddress("0x1234"), common.HexToHash("0x1111")},
 		Implementation: BridgeDeployment{common.HexToAddress("0x5678"), common.HexToHash("0x2222")},
 	}
+	bridge := &GenericBridge{
+		L1METISToken: common.HexToAddress("0x7890"), L1ChainID: authority.Chain.ChainID.Uint64(),
+		Settlement: route, Hub: route, Receiver: route, SettlementInstance: common.HexToHash("0x44"), SettlementProfile: common.HexToHash("0x55"),
+		L1OutboxInstance: common.HexToHash("0x66"), L2OutboxInstance: common.HexToHash("0x77"),
+		EpochCapacity: 300, MaxTargetGas: 100000, MaxDataBytes: 4096, FixedFeeWei: new(big.Int).Lsh(big.NewInt(1), 200),
+	}
 	path := writeManifest(t, func(m *Manifest) {
-		m.GenericBridge = &GenericBridge{
-			Owner: m.HubOwner, L1METISToken: common.HexToAddress("0x7890"), L1ChainID: authority.Chain.ChainID.Uint64(),
-			Settlement: route, Hub: route, Receiver: route, SettlementInstance: common.HexToHash("0x44"), SettlementProfile: common.HexToHash("0x55"),
-			L1OutboxInstance: common.HexToHash("0x66"), L2OutboxInstance: common.HexToHash("0x77"),
-			EpochCapacity: 300, MaxTargetGas: 100000, MaxDataBytes: 4096, FixedFeeWei: big.NewInt(13),
-		}
+		bridge.Owner = m.HubOwner
+		m.GenericBridge = bridge
 	})
-	i := image(t, path)
+	network := freshNetwork(t, path)
+	i, err := Generate(network, "../contracts/out")
+	if err != nil {
+		t.Fatal(err)
+	}
 	helper, err := jsonfile.Read[struct {
 		Bytecode, DeployedBytecode struct{ Object hexutil.Bytes }
 	}]("../contracts/out/NativeTransfer.sol/NativeTransfer.json")
@@ -42,8 +52,8 @@ func TestGenericBridgeGenesis(t *testing.T) {
 	}
 	factory := params.DeterministicFactoryAddress
 	addr := crypto.CreateAddress2(factory, crypto.Keccak256Hash([]byte("Metis.NativeTransfer.v1")), crypto.Keccak256(helper.Bytecode.Object))
-	acc := i.Execution.Alloc[addr]
-	if acc.Nonce != 1 || !bytes.Equal(acc.Code, helper.DeployedBytecode.Object) || i.Execution.Alloc[factory].Nonce != 2 {
+	acc := i.FreshExecutionAccount(addr)
+	if acc.Nonce != 1 || !bytes.Equal(acc.Code, helper.DeployedBytecode.Object) || i.FreshExecutionAccount(factory).Nonce != 2 {
 		t.Fatal("factory and immutable forwarder do not reflect the Genesis CREATE2")
 	}
 	dir := t.TempDir()
@@ -55,5 +65,26 @@ func TestGenericBridgeGenesis(t *testing.T) {
 	}
 	if i.FrozenExecution().OutboxDomain == (common.Hash{}) {
 		t.Fatal("missing EndBlock domain")
+	}
+
+	// An operator can pair the approved EL dump with a different fee schedule.
+	// The installed Outbox must agree with the published manifest.
+	manifest := i.manifest
+	manifest.GenericBridge.FixedFeeWei = big.NewInt(14)
+	for name, value := range map[string]any{"manifest.json": manifest, "commitments.json": i.Commitments} {
+		raw, err := json.Marshal(value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(network, name), raw, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mixed, err := BuildApproved(network, "")
+	if err == nil {
+		err = mixed.Install(t.TempDir())
+	}
+	if err == nil || !strings.Contains(err.Error(), "baseFee() differs") {
+		t.Fatalf("accepted mismatched bridge fee or failed for another reason: %v", err)
 	}
 }

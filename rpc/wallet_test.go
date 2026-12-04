@@ -12,6 +12,7 @@ import (
 	"github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
+	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/eth"
 	"github.com/ethereum/go-ethereum/eth/ethconfig"
@@ -22,6 +23,7 @@ import (
 	"github.com/ethereum/go-ethereum/p2p"
 	"github.com/ethereum/go-ethereum/rpc"
 
+	"github.com/metisl2/metis/internal/testgenesis"
 	metisrpc "github.com/metisl2/metis/rpc"
 	"github.com/metisl2/metis/txpool"
 )
@@ -43,13 +45,22 @@ func TestWalletEstimateAgainstGeth(t *testing.T) {
 	defer wallet.Close()
 
 	// Run the unmodified geth RPC against the same approved execution genesis.
-	stack, err := node.New(&node.Config{P2P: p2p.Config{NoDiscovery: true, NoDial: true}})
+	stack, err := node.New(&node.Config{DataDir: t.TempDir(), P2P: p2p.Config{NoDiscovery: true, NoDial: true}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = stack.Close() }()
 	cfg := ethconfig.Defaults
-	cfg.Genesis, cfg.RPCGasCap, cfg.SyncMode = image.Execution, n.CurrentHeader().GasLimit, ethconfig.FullSync
+	refDB, err := stack.OpenDatabaseWithOptions("chaindata", node.DatabaseOptions{Cache: 16, Handles: 16})
+	if err != nil {
+		t.Fatal(err)
+	}
+	testgenesis.InstallGeth(t, image, refDB)
+	if err = refDB.Close(); err != nil {
+		t.Fatal(err)
+	}
+	cfg.StateScheme = rawdb.PathScheme
+	cfg.RPCGasCap, cfg.SyncMode = n.CurrentHeader().GasLimit, ethconfig.FullSync
 	refBackend, err := eth.New(stack, &cfg)
 	if err != nil {
 		t.Fatal(err)

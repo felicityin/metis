@@ -34,9 +34,6 @@ contract L2Outbox is GenericOutbox, BusinessOwner {
     /// @param acceptedID Accepted record used for post-genesis bootstrap.
     /// @param originIdentity Applied Ethereum origin authenticating both bootstrap and preparation.
     event SendEnabled(bytes32 indexed sourceDomain, bytes32 indexed acceptedID, bytes32 originIdentity);
-    /// @notice Emitted when the owner changes the sending pause.
-    /// @param paused New sending pause state.
-    event SendingPaused(bool paused);
 
     /// @dev Source gas and data limits, tree capacity, genesis execution height and initial fixed fee.
     struct Config {
@@ -125,7 +122,7 @@ contract L2Outbox is GenericOutbox, BusinessOwner {
         AcceptedRecord calldata record,
         AcceptedStorage.Proof calldata bootstrap,
         ReceiveProof calldata proof
-    ) external onlyOwner nonReentrant {
+    ) external nonReentrant onlyOwner {
         require(record.postAnchor.executionHeight > genesisExecutionHeight, InvalidSend());
         bytes32 root = L1Origin(L1_ORIGIN).getStateRoot(originIdentity);
         AcceptedStorage.verify(root, settlement, record, id, bootstrap);
@@ -144,8 +141,7 @@ contract L2Outbox is GenericOutbox, BusinessOwner {
     /// @notice As owner, set whether new messages are paused.
     /// @param paused True to pause sending, false to resume.
     function pauseSending(bool paused) external onlyOwner {
-        sendingPaused = paused;
-        emit SendingPaused(paused);
+        _setSendingPaused(paused);
     }
 
     /// @notice Read the current domain's settlement commitment for EndBlock.
@@ -164,6 +160,8 @@ contract L2Outbox is GenericOutbox, BusinessOwner {
 
     /// @dev Pay the service fee into the independent L2 bridge fee vault.
     function _collectFee(bytes32, uint256 fee) internal override {
+        // The destination is a fixed system contract.
+        // forge-lint: disable-next-line(arbitrary-send-eth)
         (bool paid,) = L2_BRIDGE_FEE_VAULT.call{value: fee}("");
         require(paid, InvalidSend());
     }
@@ -192,14 +190,16 @@ contract L2Outbox is GenericOutbox, BusinessOwner {
     /// @param successor Enabled replacement mapping version on the active domain.
     function closeAssetSending(bytes32 domain, bytes32 asset, uint32 version, uint32 successor)
         external
-        onlyOwner
         nonReentrant
+        onlyOwner
     {
         _closeAssetSending(domain, asset, version, successor);
     }
 
     /// @dev Lock native METIS in reserve or burn the bridged representation according to the route.
     function _takePrincipal(AssetDisposition memory ctx) internal virtual override {
+        // The destination is a fixed system contract.
+        // forge-lint: disable-next-line(arbitrary-send-eth)
         if (ctx.token == L2_NATIVE_RESERVE) L2NativeReserve(L2_NATIVE_RESERVE).lockNative{value: ctx.amount}(ctx);
         else BridgedERC20(ctx.token).burnBridgeAsset(ctx);
     }

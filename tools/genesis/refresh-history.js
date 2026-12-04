@@ -1,4 +1,5 @@
 // Refresh the default Genesis and signed histories using its live L1 reference pairs.
+import { freshNetworkFiles, generatedGenesisFiles } from "./package.mjs";
 import { execFileSync } from "node:child_process";
 import {
   copyFileSync,
@@ -29,7 +30,7 @@ try {
     copyFileSync(join(genesis, name), join(work, name));
   }
   for (const [command, file] of [
-    ["build", "commitments.json"],
+    ["generate", "commitments.json"],
     ["records", "genesis_state.json"],
   ]) {
     const raw = execFileSync("go", [
@@ -74,7 +75,7 @@ try {
     const files = readdirSync(history)
       .filter((file) => file !== "head.json")
       .sort();
-    for (const file of ["manifest.json", "authority.json", "evidence.json", "commitments.json"]) {
+    for (const file of freshNetworkFiles(work)) {
       copyFileSync(join(work, file), join(history, file));
       files.push(file);
     }
@@ -108,7 +109,7 @@ try {
       await extract({ file: archive, cwd: history });
       copyFileSync(join(work, "manifest.json"), join(history, "manifest.json"));
       for (const [command, file] of [
-        ["build", "commitments.json"],
+        ["generate", "commitments.json"],
         ["records", "genesis_state.json"],
       ]) {
         const raw = execFileSync("go", [
@@ -138,7 +139,9 @@ try {
       );
     }
   }
-  copyFileSync(join(work, "commitments.json"), join(genesis, "commitments.json"));
+  for (const file of generatedGenesisFiles(work)) {
+    copyFileSync(join(work, file), join(genesis, file));
+  }
   cpSync(join(work, "requests"), join(vectors, "requests"), { recursive: true });
   for (const file of outputs) copyFileSync(join(work, file), join(vectors, file));
 } finally {

@@ -54,6 +54,8 @@ contract L2FeeLedger is ReentrancyGuardTransient {
         );
         totalClaimedETHWei += amountWei;
         IFeeMint(L2_ETH).mintL1BridgeFee(recipient, amountWei);
+        // The claim guard covers the mint and its completion event.
+        // forge-lint: disable-next-line(reentrancy-events)
         emit ExecutorFeeClaimed(recipient, amountWei);
     }
 

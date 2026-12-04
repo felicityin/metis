@@ -75,7 +75,7 @@ Follow the network directory format with `manifest.json`, `authority.json`, `evi
 | Candidate input | Consumer Check |
 | --- | --- |
 | `source.l2state` | Freeze the source dump, and verify the source Genesis, origin, root, height, time, and tool version. |
-| `baseline.l2state` | Output from the same source as migrate. Lock the upstream reader, validate up to Footer, EOF, and Result, and verify the baseline root. |
+| `baseline.l2state` | The indexed migrate stream must identify the same frozen Genesis, block hash, height, timestamp, tool version and historical state root as the source dump. The pinned reader reconstructs the state and verifies the footer through EOF. Compare its verified final root with the approved `L2StateFinalRoot`. |
 | `target-state/` | The repository accepts a read-only geth Pebble **hash scheme** database from finalize, containing the final MPT and code. Recompute each node hash and copy code and storage for reachable accounts. |
 | `state-delta.json` | For ordered accounts, the score array contains columns for address, reason, approval reference, and the nonce, balance, code hash, and storage root of Source / Baseline / Target. For absent accounts, it is set to null. ChangedKeys records the hashed slot keys and values for each stage; the importer pushes back the source and baseline storage root from the target trie. Each addition, deletion, or modification of an account requires a confirmation receipt. Fund entries are linked to the amount bound to the source address, as well as the target Bond, Pool, historical earnings key, or principal ID. |
 

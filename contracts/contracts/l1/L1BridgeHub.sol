@@ -37,9 +37,6 @@ contract L1BridgeHub is GenericOutbox, Ownable2StepUpgradeable {
     /// @param sourceDomain Domain enabled for Generic sending.
     /// @param acceptedID Finalized Accepted ID proving receiver preparation.
     event SendEnabled(bytes32 indexed sourceDomain, bytes32 indexed acceptedID);
-    /// @notice Emitted when the owner changes the sending pause.
-    /// @param paused New sending pause state.
-    event SendingPaused(bool paused);
 
     /// @dev Bridge dependencies, bootstrap height and Generic message limits for the implementation.
     struct Config {
@@ -111,8 +108,7 @@ contract L1BridgeHub is GenericOutbox, Ownable2StepUpgradeable {
     /// @notice As owner, set whether new messages are paused.
     /// @param paused True to pause sending, false to resume.
     function pauseSending(bool paused) external onlyOwner {
-        sendingPaused = paused;
-        emit SendingPaused(paused);
+        _setSendingPaused(paused);
     }
 
     /// @notice As owner, enable Generic sending after proving that the Metis receiver prepared the domain.
@@ -151,7 +147,7 @@ contract L1BridgeHub is GenericOutbox, Ownable2StepUpgradeable {
         bytes32 accepted,
         bytes[] calldata accountProof,
         bytes[] calldata preparedProof
-    ) external onlyOwner nonReentrant {
+    ) external nonReentrant onlyOwner {
         bytes32 root = remoteReceiverStorageRoot(height, accepted, accountProof);
         (, uint256 commitment) =
             StateProof.storageSlot(root, assetPreparationSlot(domain, asset, version), preparedProof);
@@ -212,8 +208,8 @@ contract L1BridgeHub is GenericOutbox, Ownable2StepUpgradeable {
     /// @param successor Unused by the Ethereum-to-Metis close operation.
     function closeAssetSending(bytes32 domain, bytes32 asset, uint32 version, uint32 successor)
         external
-        onlyOwner
         nonReentrant
+        onlyOwner
     {
         _closeAssetSending(domain, asset, version, successor);
     }

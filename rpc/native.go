@@ -13,7 +13,8 @@ import (
 )
 
 type nativeAPI struct {
-	read func() InstalledView
+	openState func() (InstalledView, func())
+	read      func() InstalledView
 }
 
 type SettlementHeads struct {
@@ -89,7 +90,8 @@ type Sequencer struct {
 }
 
 func (a *nativeAPI) GetSequencer(index hexutil.Uint64, height *hexutil.Uint64) (*Sequencer, error) {
-	node := a.read()
+	node, closeView := a.openState()
+	defer closeView()
 	head, native, err := node.NativeStateAt(heightOrLatest(node, height))
 	if err != nil {
 		return nil, err
@@ -110,7 +112,8 @@ type Custody struct {
 }
 
 func (a *nativeAPI) GetCustody(height *hexutil.Uint64) (*Custody, error) {
-	node := a.read()
+	node, closeView := a.openState()
+	defer closeView()
 	head, native, err := node.NativeStateAt(heightOrLatest(node, height))
 	if err != nil {
 		return nil, err
@@ -125,7 +128,8 @@ func (a *nativeAPI) GetPublishedAnchor(height hexutil.Uint64, executionHash comm
 }
 
 func (a *nativeAPI) GetDAFeeConfig(height *hexutil.Uint64) (*protocol.DAFeeConfig, error) {
-	node := a.read()
+	node, closeView := a.openState()
+	defer closeView()
 	return node.DAFeeConfig(heightOrLatest(node, height))
 }
 
@@ -146,7 +150,9 @@ type Request struct {
 }
 
 func (a *nativeAPI) GetRequest(ctx context.Context, sequence hexutil.Uint64, height *hexutil.Uint64) (*Request, error) {
-	head, native, err := a.ledgerAt(ctx, height)
+	view, closeView := a.openState()
+	defer closeView()
+	head, native, err := view.LedgerStateAt(ctx, heightOrLatest(view, height))
 	if err != nil {
 		return nil, err
 	}
@@ -165,7 +171,9 @@ type BeneficiaryReward struct {
 
 // Index zero selects validator bids. Positive indices select sequencer rewards.
 func (a *nativeAPI) GetBeneficiaryReward(ctx context.Context, index hexutil.Uint64, beneficiary common.Address, height *hexutil.Uint64) (*BeneficiaryReward, error) {
-	head, native, err := a.ledgerAt(ctx, height)
+	view, closeView := a.openState()
+	defer closeView()
+	head, native, err := view.LedgerStateAt(ctx, heightOrLatest(view, height))
 	if err != nil {
 		return nil, err
 	}
@@ -181,11 +189,6 @@ func (a *nativeAPI) GetBeneficiaryReward(ctx context.Context, index hexutil.Uint
 	return &BeneficiaryReward{head, (*hexutil.Big)(total), (*hexutil.Big)(reserved), (*hexutil.Big)(new(big.Int).Sub(total, reserved))}, nil
 }
 
-func (a *nativeAPI) ledgerAt(ctx context.Context, height *hexutil.Uint64) (protocol.Head, state.BidState, error) {
-	node := a.read()
-	return node.LedgerStateAt(ctx, heightOrLatest(node, height))
-}
-
 type NativeConfig struct {
 	Head                                                          protocol.Head
 	ValidatorOperator                                             hexutil.Bytes
@@ -196,7 +199,8 @@ type NativeConfig struct {
 
 // GetNativeConfig returns the committed roles and economic parameters governing the successor.
 func (a *nativeAPI) GetNativeConfig(height *hexutil.Uint64) (*NativeConfig, error) {
-	node := a.read()
+	node, closeView := a.openState()
+	defer closeView()
 	head, native, err := node.NativeStateAt(heightOrLatest(node, height))
 	if err != nil {
 		return nil, err
@@ -207,5 +211,7 @@ func (a *nativeAPI) GetNativeConfig(height *hexutil.Uint64) (*NativeConfig, erro
 }
 
 func (a *nativeAPI) GetSystemCalls(ctx context.Context, height hexutil.Uint64) (*execution.SystemCalls, error) {
-	return a.read().SystemCalls(ctx, uint64(height))
+	view, closeView := a.openState()
+	defer closeView()
+	return view.SystemCalls(ctx, uint64(height))
 }

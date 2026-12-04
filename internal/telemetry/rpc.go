@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	gethrpc "github.com/ethereum/go-ethereum/rpc"
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
 	"go.opentelemetry.io/otel/trace/noop"
@@ -17,14 +18,27 @@ import (
 // RPCProvider consumes geth's per-dispatch hook even when export sampling is zero.
 // Geth may attach request IDs, user-supplied method names and raw error messages.
 // Only a local method group and a classified result enter our span or registry.
-type RPCProvider struct{ noop.TracerProvider }
+type RPCProvider struct {
+	noop.TracerProvider
+	node *Node
+}
 
-func (RPCProvider) Tracer(string, ...trace.TracerOption) trace.Tracer { return dispatchTracer{} }
+func (p RPCProvider) Tracer(string, ...trace.TracerOption) trace.Tracer {
+	return dispatchTracer{node: p.node}
+}
 
-type dispatchTracer struct{ noop.Tracer }
+type dispatchTracer struct {
+	noop.Tracer
+	node *Node
+}
 
 func (t dispatchTracer) Start(ctx context.Context, name string, opts ...trace.SpanStartOption) (context.Context, trace.Span) {
 	n := From(ctx)
+	if n == nil {
+		if _, ok := gethrpc.ClientFromContext(ctx); ok {
+			n = t.node
+		}
+	}
 	if n == nil || !strings.HasPrefix(name, "jsonrpc.") || !strings.Contains(name, "/") {
 		return ctx, noop.Span{}
 	}

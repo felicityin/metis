@@ -15,6 +15,7 @@ import (
 	"github.com/ethereum/go-ethereum/rpc"
 
 	"github.com/metisl2/metis/execution"
+	"github.com/metisl2/metis/internal/gethconfig"
 	"github.com/metisl2/metis/protocol"
 	"github.com/metisl2/metis/storage"
 )
@@ -22,8 +23,18 @@ import (
 // logIndexSyncTimeout bounds the wait for coverage while the indexer is backfilling.
 const logIndexSyncTimeout = 50 * time.Millisecond
 
+func validateLogAddresses(criteria filters.FilterCriteria) error {
+	if len(criteria.Addresses) > gethconfig.MaxLogFilterAddresses {
+		return errors.New("exceed max addresses or topics per search position")
+	}
+	return nil
+}
+
 // GetLogs searches one installed execution view.
 func (a *ethAPI) GetLogs(ctx context.Context, criteria filters.FilterCriteria) ([]*types.Log, error) {
+	if err := validateLogAddresses(criteria); err != nil {
+		return nil, err
+	}
 	view := a.read()
 	chain := view.ExecutionChain()
 	first, last, err := logRange(chain, criteria)

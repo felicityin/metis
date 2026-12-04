@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.39;
 
-// After editing genesis/profile.json, regenerate with: go run ./cmd/metis-node genesis system-addresses
+// Fixed protocol addresses shared by all Metis networks.
 address constant SYSTEM_CALLER = 0xffffFFFfFFffffffffffffffFfFFFfffFFFfFFfE;
 address constant L2_ETH = 0x420000000000000000000000000000000000000A;
 address constant L1_ORIGIN = 0x4200000000000000000000000000000000001000;

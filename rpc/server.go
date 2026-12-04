@@ -2,7 +2,6 @@ package rpc
 
 import (
 	"context"
-	"runtime/debug"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
@@ -15,6 +14,7 @@ import (
 	"github.com/ethereum/go-ethereum/rpc"
 
 	"github.com/metisl2/metis/execution"
+	"github.com/metisl2/metis/internal/nodeversion"
 	"github.com/metisl2/metis/protocol"
 	"github.com/metisl2/metis/state"
 )
@@ -51,6 +51,7 @@ type InstalledView interface {
 type Clock interface{ Now() uint64 }
 
 type ethAPI struct {
+	openState  func() (InstalledView, func())
 	read       func() InstalledView
 	pool       Pool
 	oracle     *execution.GasPriceOracle
@@ -61,42 +62,34 @@ type metisAPI struct {
 	clock Clock
 }
 
-// NewServer binds requests to installed views supplied by the node.
+// NewServer serves views whose backing stores stay open for the server lifetime.
 func NewServer[V InstalledView](view func() V, pool Pool, clock Clock) (*rpc.Server, error) {
 	s := rpc.NewServer()
 	s.SetBatchLimits(node.DefaultConfig.BatchRequestLimit, node.DefaultConfig.BatchResponseMaxSize)
+	openState := func() (InstalledView, func()) { return view(), func() {} }
+	err := node.RegisterApis(APIs(view, openState, pool, clock, nil), nil, s)
+	return s, err
+}
+
+// APIs constructs the services once so all transports share execution resources.
+func APIs[V InstalledView](view func() V, openState func() (InstalledView, func()), pool Pool, clock Clock, events *Subscriptions) []rpc.API {
 	read := func() InstalledView { return view() }
-	eth := &ethAPI{read: read, pool: pool, oracle: execution.NewGasPriceOracle(read().ExecutionChain().Config()), traceSlots: make(traceSlots, maxConcurrentTraces)}
-	if err := s.RegisterName("eth", eth); err != nil {
-		return nil, err
+	eth := &ethAPI{openState: openState, read: read, pool: pool, oracle: execution.NewGasPriceOracle(read().ExecutionChain().Config()), traceSlots: make(traceSlots, maxConcurrentTraces)}
+	apis := []rpc.API{
+		{Namespace: "eth", Service: eth},
+		{Namespace: "net", Service: (*netAPI)(eth)},
+		{Namespace: "web3", Service: web3API{version: "Metis/" + nodeversion.Current.Version}},
+		{Namespace: "txpool", Service: &poolAPI{eth}},
+		{Namespace: "debug", Service: &debugAPI{openState: openState, slots: eth.traceSlots}},
+		{Namespace: "metis", Service: &nativeAPI{openState: openState, read: read}},
 	}
-	if err := s.RegisterName("net", (*netAPI)(eth)); err != nil {
-		return nil, err
+	if events != nil {
+		apis = append(apis, rpc.API{Namespace: "eth", Service: &subscriptionAPI{read, events}})
 	}
-	version := "dev"
-	if info, ok := debug.ReadBuildInfo(); ok && info.Main.Version != "" && info.Main.Version != "(devel)" {
-		version = info.Main.Version
+	if pool.CanEstimateFees() {
+		apis = append(apis, rpc.API{Namespace: "metis", Service: &metisAPI{eth, clock}})
 	}
-	if err := s.RegisterName("web3", web3API{version: "Metis/" + version}); err != nil {
-		return nil, err
-	}
-	if err := s.RegisterName("txpool", &poolAPI{eth}); err != nil {
-		return nil, err
-	}
-	native := nativeAPI{read}
-	if err := s.RegisterName("debug", &debugAPI{read: read, slots: eth.traceSlots}); err != nil {
-		return nil, err
-	}
-	if err := s.RegisterName("metis", &native); err != nil {
-		return nil, err
-	}
-	if !pool.CanEstimateFees() {
-		return s, nil
-	}
-	if err := s.RegisterName("metis", &metisAPI{eth, clock}); err != nil {
-		return nil, err
-	}
-	return s, nil
+	return apis
 }
 
 type netAPI ethAPI

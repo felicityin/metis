@@ -7,11 +7,11 @@ import (
 	"io"
 	"net/http"
 
-	"github.com/metisl2/metis/internal/devnet"
+	"github.com/metisl2/metis/internal/noderun"
 )
 
 func admin(ctx context.Context, out io.Writer, dir, method, path string) error {
-	base, err := devnet.AdminURL(dir)
+	base, err := noderun.AdminURL(dir)
 	if err != nil {
 		return err
 	}

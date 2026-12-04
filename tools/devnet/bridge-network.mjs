@@ -48,7 +48,7 @@ const route = load("route.json"),
   genesis = load("source/commitments.json");
 const roles = ["validator", "sequencer-a", "sequencer-b"];
 const system = JSON.parse(readFileSync("genesis/profile.json")).SystemAddresses;
-const endpoint = (name) => "http://127.0.0.1:" + load(name + "/network.json").AdminPort;
+const endpoint = (name) => "http://127.0.0.1:" + load(name + "/network.json").RPC.HTTPPort;
 // Status may need a Dispatcher storage opening at an older installed L1 origin.
 const l1 = createPublicClient({ transport: http(action === "status" ? sources.el1 : sources.el0) });
 const l2 =
@@ -126,7 +126,9 @@ if (action === "init") {
       if (!error.message.endsWith("HTTP 409: UPDATE must advance the finalized anchor"))
         throw error;
       // A crash can leave the CL publication ahead of the EL projection or the last persisted cursor.
-      const response = await fetch(endpoint(role) + "/metrics");
+      const response = await fetch(
+        "http://127.0.0.1:" + load(role + "/network.json").AdminPort + "/metrics",
+      );
       if (!response.ok) throw error;
       const published = /^metis_l1_published_slot (\d+)$/m.exec(await response.text());
       if (!published || BigInt(published[1]) < BigInt(anchor)) throw error;

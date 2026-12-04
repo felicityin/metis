@@ -74,6 +74,8 @@ error InvalidOpening();
 /// @param hashes Expected versioned hashes in batch order.
 /// @param openings Commitments, coordinates and proofs in the same order.
 /// @return Domain-separated commitment to the verified positions and coordinates.
+// Each blob needs one successful precompile call. Both variable-length fields are checked to be 48 bytes.
+// forge-lint: disable-next-item(calls-loop, encode-packed-collision, require-revert-in-loop)
 function verifyOpenings(bytes32[] calldata hashes, Opening[] calldata openings) view returns (bytes32) {
     if (openings.length != hashes.length) revert InvalidOpening();
     OpeningPosition[] memory positions = new OpeningPosition[](hashes.length);

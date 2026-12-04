@@ -96,6 +96,9 @@ func TestFinalizedSnapshot(t *testing.T) {
 
 	}
 	checkView()
+	if first := n.HistoryRanges().FirstRecord; first != 0 {
+		t.Fatalf("snapshot reported signed records before replay: %d", first)
+	}
 	if _, err := n.Records().InstalledHeadAt(1); err == nil {
 		t.Fatal("served unavailable pre-anchor history")
 	}
@@ -139,6 +142,9 @@ func TestFinalizedSnapshot(t *testing.T) {
 		}
 		if _, err = n.ReplayBundle(ctx, storage.ReplayBundle{Record: b, Witness: w, Source: source}, nil, nil); err != nil {
 			t.Fatal(h, err)
+		}
+		if first := n.HistoryRanges().FirstRecord; first != base.Head.H+1 {
+			t.Fatalf("signed record coverage starts at %d, want %d", first, base.Head.H+1)
 		}
 		want, err := ref.Records().InstalledHeadAt(h)
 		if err != nil || n.head != want {
@@ -231,7 +237,7 @@ func TestFinalizedSnapshot(t *testing.T) {
 			if err := os.WriteFile(path, []byte("prior responsibility"), 0600); err != nil {
 				t.Fatal(err)
 			}
-			if err := InstallSnapshot(dir, img, &s, trust); err == nil || !strings.Contains(err.Error(), "fresh Full") {
+			if err := InstallSnapshot(dir, img, &s, trust); err == nil || err.Error() != "snapshot requires a fresh node directory: found "+existing {
 				t.Fatal("wrong existing directory rejection", err)
 			}
 			prior, err := os.ReadFile(path)

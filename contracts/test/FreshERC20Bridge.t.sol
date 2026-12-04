@@ -292,15 +292,26 @@ contract FreshERC20BridgeTest is AssetLifecycleFixture {
 
     function setUp() external {
         metisToken = new DevelopmentMETIS(address(this), 4 * amount);
-        l1Registry = new AssetMappingRegistry(
-            address(this), ethereum, metis, true, address(metisToken), address(hub), address(l1)
+        l1Registry = AssetMappingRegistry(
+            deployCode(
+                "AssetMappingRegistry.sol:AssetMappingRegistry",
+                abi.encode(address(this), ethereum, metis, true, address(metisToken), address(hub), address(l1))
+            )
         );
-        l2Registry = new AssetMappingRegistry(
-            address(this), ethereum, metis, false, address(metisToken), address(outbox), address(l2)
+        l2Registry = AssetMappingRegistry(
+            deployCode(
+                "AssetMappingRegistry.sol:AssetMappingRegistry",
+                abi.encode(address(this), ethereum, metis, false, address(metisToken), address(outbox), address(l2))
+            )
         );
-        escrow = new L1BridgeEscrow(address(hub), address(l1), address(metisToken));
-        original = new DevelopmentERC20("Test", "TT", address(this));
-        representation = new BridgedERC20(address(original), "Test", "TT", 6);
+        escrow = L1BridgeEscrow(
+            deployCode("L1BridgeEscrow.sol:L1BridgeEscrow", abi.encode(address(hub), address(l1), address(metisToken)))
+        );
+        original = DevelopmentERC20(
+            deployCode("DevelopmentERC20.sol:DevelopmentERC20", abi.encode("Test", "TT", address(this)))
+        );
+        representation =
+            BridgedERC20(deployCode("BridgedERC20.sol:BridgedERC20", abi.encode(address(original), "Test", "TT", 6)));
         ERC20Adapter a1 = new ERC20Adapter(l1Registry);
         ERC20Adapter a2 = new ERC20Adapter(l2Registry);
         asset = keccak256(abi.encode(keccak256("METIS_ASSET_ID_V1"), ethereum, uint8(1), address(original)));
@@ -347,7 +358,7 @@ contract FreshERC20BridgeTest is AssetLifecycleFixture {
         B.AssetTransfer memory transfer =
             B.AssetTransfer(asset, 1, source.direction(), amount, address(this), refundRecipient);
         raw = abi.encode(B.Envelope(domain, 0, address(this), B.MessageType.AssetTransfer, fee, abi.encode(transfer)));
-        bool native = source == hub ? mappingConfig.assetType == 2 : mappingConfig.assetType == 3;
+        bool native = address(source) == address(hub) ? mappingConfig.assetType == 2 : mappingConfig.assetType == 3;
         id = source.sendAsset{value: fee.amountWei + (native ? amount : 0)}(
             asset, 1, amount, address(this), refundRecipient, domain, fee.feeVersion
         );

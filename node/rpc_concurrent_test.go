@@ -239,6 +239,8 @@ func TestConcurrentCommonHeadRPC(t *testing.T) {
 		}
 		return value
 	}
+	var installedEvents []uint64
+	n.OnExecutionHead = func(height uint64) { installedEvents = append(installedEvents, height) }
 	genesis := n.Head()
 	raw, first := produce(deployment, firstCall)
 	reached, release, installed := pauseImport(raw, "execution", "consensus")
@@ -517,6 +519,9 @@ func TestConcurrentCommonHeadRPC(t *testing.T) {
 	if err := json.Unmarshal(require(receiveRPCResult(t, ctx, transaction)), &found); err != nil || found.BlockHash != second.ExecutionHash {
 		t.Fatalf("transaction missed at publication: %+v (%v)", found, err)
 	}
+	if !slices.Equal(installedEvents, []uint64{first.E, second.E}) {
+		t.Fatalf("published execution heads %v", installedEvents)
+	}
 	checkHead(second)
 
 	// A certified conflict in already installed history is detected while a
@@ -596,6 +601,9 @@ func TestConcurrentCommonHeadRPC(t *testing.T) {
 	unblock(release)
 	if err := receiveRPCResult(t, ctx, installed); err != nil {
 		t.Fatal(err)
+	}
+	if !slices.Equal(installedEvents, []uint64{first.E, second.E}) {
+		t.Fatalf("CL-only installation published execution head: %v", installedEvents)
 	}
 	if got := receiveRPCResult(t, ctx, halt); got.err == nil || !strings.Contains(got.err.Error(), consensus.ErrSafetyHalt.Error()) {
 		t.Fatalf("settlement did not halt: %+v", got)

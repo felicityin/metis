@@ -46,7 +46,7 @@ test("serve the historical opening from the archive Ethereum node", async (t) =>
     JSON.stringify({ el0: archive + "/pruned", el1: archive + "/archive" }),
   );
   mkdirSync(join(work, "sequencer-a"));
-  writeFileSync(join(work, "sequencer-a/network.json"), JSON.stringify({ AdminPort: 1 }));
+  writeFileSync(join(work, "sequencer-a/network.json"), JSON.stringify({ RPC: { HTTPPort: 1 } }));
   writeFileSync(join(work, "stores.json"), JSON.stringify([archive]));
   const site = await listen(t, createBridgeSite(work));
   const result = await fetch(site + "/rpc/l1", { method: "POST", body: JSON.stringify(request) });
@@ -127,7 +127,7 @@ test("resume a settlement with accepted parts after interruption before finality
   const work = mkdtempSync(join(tmpdir(), "bridge-round-"));
   t.after(() => rmSync(work, { recursive: true, force: true }));
   mkdirSync(join(work, "sequencer-a"));
-  writeFileSync(join(work, "sequencer-a/network.json"), JSON.stringify({ AdminPort: 1 }));
+  writeFileSync(join(work, "sequencer-a/network.json"), JSON.stringify({ RPC: { HTTPPort: 1 } }));
   const pending = { height: 7, execution: 7, count: 1, publish: true, refund: false };
   const accepted = { height: 7, slot: "12", acceptedID: toHex(2, { size: 32 }) };
   const inputs = { Post: { E: 7 } };

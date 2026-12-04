@@ -49,7 +49,7 @@ const slotAddress = async (slot, blockNumber) =>
 assert.equal(await slotAddress(implementationSlot), getAddress(old.Account));
 assert.equal(keccak256(await client.getCode({ address: old.Account })), old.CodeHash);
 const admin = await slotAddress(adminSlot);
-const adminABI = json("contracts/out", "ProxyAdmin.sol/ProxyAdmin.json").abi;
+const adminABI = json("contracts/out", "ProxyAdmin.sol/ProxyAdmin.default.json").abi;
 assert.equal(
   await client.readContract({ address: admin, abi: adminABI, functionName: "owner" }),
   upgradeOwner.address,

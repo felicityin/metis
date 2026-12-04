@@ -1,4 +1,5 @@
 // Manage the local development network from the repository root.
+import { freshNetworkFiles } from "../genesis/package.mjs";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import {
@@ -69,7 +70,7 @@ export function prepare(root, port, publicNetwork = false, fixture) {
       if (!existsSync(join(source, "manifest.json"))) {
         execFileSync(binary, ["devnet", "manifest", "--network", source]);
       }
-      const candidate = execFileSync(binary, ["genesis", "build", "--network", source]);
+      const candidate = execFileSync(binary, ["genesis", "generate", "--network", source]);
       const target = join(source, "commitments.json");
       writeFileSync(target + ".new", candidate);
       renameSync(target + ".new", target);
@@ -194,8 +195,9 @@ export async function waitFor(check, description) {
 }
 
 export async function api(root, name, path, data) {
-  const { AdminPort } = JSON.parse(readFileSync(join(root, name, "network.json"), "utf8"));
-  const response = await fetch("http://127.0.0.1:" + AdminPort + path, {
+  const config = JSON.parse(readFileSync(join(root, name, "network.json"), "utf8"));
+  const port = path === "/" ? config.RPC.HTTPPort : config.AdminPort;
+  const response = await fetch("http://127.0.0.1:" + port + path, {
     method: data === undefined ? "GET" : "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(data),
@@ -234,7 +236,7 @@ export async function exportHistory(root, name, height, target, source = join(ro
   if (existsSync(target)) throw Error("export destination already exists: " + target);
   const stage = mkdtempSync(target + ".tmp-");
   try {
-    for (const file of ["manifest.json", "authority.json", "evidence.json", "commitments.json"])
+    for (const file of freshNetworkFiles(source))
       copyFileSync(join(source, file), join(stage, file));
     const records = execFileSync(binary, ["genesis", "records", "--network", stage]);
     writeFileSync(join(stage, "genesis_state.json"), records);

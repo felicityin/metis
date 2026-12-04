@@ -2,13 +2,15 @@
 
 Run the commands on this page from the repository root. Install Git, Make, Go, rustup, Foundry, Node.js, and pnpm. See the [Makefile](../Makefile) and [CI workflow](../.github/workflows/check.yml) for toolchain selection and CI steps.
 
-The node and Executor CLIs use Cobra. Run `go run ./cmd/metis-node --help` to list the standalone node, `genesis`, and `devnet` commands. Run `go run ./cmd/metis-node init --help` for the standalone node initialization options.
+The node and Executor CLIs use Cobra. Run `go run ./cmd/metis-node --help` to list the standalone node, `genesis`, and `devnet` commands. Run `go run ./cmd/metis-node run --help` for the standalone node startup options.
+
+`internal/noderun` owns node process configuration, local identity, network and RPC startup, and history maintenance. `internal/devnet` provisions the development topology and supplies its role and bootstrap settings to the same node runtime.
 
 ```sh
 make bootstrap && make check
 ```
 
-Bootstrap needs network access to update Rust stable, including rustfmt and Clippy, install the latest golangci-lint with the current Go toolchain, and restore project dependencies from the lockfiles. The JavaScript and Devnet jobs select pnpm and Node.js from the root `package.json`. CI resolves the latest stable Go, Rust, and Foundry releases. Replay uses the latest stable Node.js. System contracts use Solidity 0.8.39 and the Amsterdam configuration to reproduce Genesis bytecode.
+Bootstrap needs network access to update Rust stable, including rustfmt and Clippy, install the latest golangci-lint with the current Go toolchain, and restore project dependencies from the lockfiles. The JavaScript and Devnet jobs select pnpm and Node.js from the root `package.json`. CI resolves the latest stable Go, Rust, and Foundry releases. Replay uses the latest stable Node.js. System contracts use Solidity 0.8.39, the Amsterdam EVM and the via-IR compiler pipeline. The default optimizer uses 200 runs. Both bridge dispatchers and their deployment scripts use one run.
 
 Run `pnpm install --frozen-lockfile` from the repository root to restore dependencies. The TypeScript SDK, browser bridge, devnet integration tests, repository tools, and test vector scripts each declare their own dependencies and share the root lockfile.
 
@@ -34,9 +36,9 @@ Run `pnpm install --frozen-lockfile` from the repository root to restore depende
 
 The [Check workflow](../.github/workflows/check.yml) runs on pushes, pull requests, merge groups, and manual requests. Solidity, Go, Rust, JavaScript, Replay, Devnet, and each Docker image job report their own results. A new run for the same pull request cancels the previous run.
 
-Solidity verifies the Genesis system addresses and uploads `contracts/out` as `contracts-out`. The Go, JavaScript, Replay, and Devnet jobs download the artifact from that run. They use `make --assume-old=contracts-build` to reuse it. Rust starts independently.
+Solidity compiles and tests the contracts and uploads `contracts/out` as `contracts-out`. The Go, JavaScript, Replay, and Devnet jobs download the artifact from that run. They use `make --assume-old=contracts-build` to reuse it. Rust starts independently.
 
-Go checks `go.mod` and `go.sum` with `go mod tidy -diff` before building. Rust and JavaScript use Cargo `--locked` and pnpm `--frozen-lockfile` in their Make targets. Solidity and Recovery require a committed `contracts/soldeer.lock` and check that Soldeer leaves it unchanged during installation.
+Go checks `go.mod` and `go.sum` with `go mod tidy -diff` before building. The Genesis tests check the fixed system addresses across Go, Solidity, and the public profile. Rust and JavaScript use Cargo `--locked` and pnpm `--frozen-lockfile` in their Make targets. Solidity and Recovery require a committed `contracts/soldeer.lock` and check that Soldeer leaves it unchanged during installation.
 
 Reproduce the Solidity dependency installation from the checkout with:
 
@@ -66,14 +68,15 @@ The [Recovery Regression workflow](../.github/workflows/recovery.yml) runs daily
 
 ## Docker Images
 
-Build and load a single target on the local Docker platform. The available targets are `metis-node`, `metis-da`, and `metis-executor`.
+Build and load a single target on the local Docker platform from a Git checkout with its own `.git` directory. The available targets are `metis-node`, `metis-da`, and `metis-executor`.
 
 ```sh
 docker build --load --target metis-node --tag metis-node:local .
+docker run --rm metis-node:local version
 bash tools/docker/check.sh metis-node metis-node:local
 ```
 
-All images run as UID 10001. Keep persistent data in a named volume mounted at `/data`, or grant that UID write access to the data bind mount. Provide the approved network directory, deployment configuration, and any required credentials at runtime. The images include the matching contract artifacts under `/opt/metis/contracts/out`.
+The Go binaries are built with CGO and Git metadata. The node reports the Go module version and full Git commit, with `+dirty` on builds from modified sources. The node image uses distroless Debian 13. All images run as UID 10001. Keep persistent data in a named volume mounted at `/data`, or grant that UID write access to the data bind mount. Provide the approved network directory, deployment configuration, and any required credentials at runtime. The images include the matching contract artifacts under `/opt/metis/contracts/out`.
 
 Check builds each target for `linux/amd64` and tests it on the runner's Docker engine. The separate [Publish Docker images workflow](../.github/workflows/docker.yml) runs on Git tag pushes and manual dispatch. It tests the published digests on native `linux/amd64` and `linux/arm64` runners before assigning image tags. The two workflows use independent BuildKit cache scopes per image and architecture.
 
@@ -89,7 +92,7 @@ See the runtime examples for [nodes](guides/full-and-archive.md#run-a-node-in-do
 
 ## Running Individual Acceptance Checks
 
-Run these commands from the repository root. The contract build verifies system address bindings. The node build produces `build/metis-node` and the fixture build also produces `build/metis-auction-peer`. Checks run together can share a build. Set `METIS_AUCTION_BASE_PORT` to the start of an unused port range when another local devnet occupies the auction fixture's default range.
+Run these commands from the repository root. Run `go test ./genesis -run TestFixedSystemAddresses` to check the system address bindings. The node build produces `build/metis-node` and the fixture build also produces `build/metis-auction-peer`. Checks run together can share a build. Set `METIS_AUCTION_BASE_PORT` to the start of an unused port range when another local devnet occupies the auction fixture's default range.
 
 ```sh
 make contracts-build && bash tools/replay/archive.sh normal

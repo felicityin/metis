@@ -1,0 +1,400 @@
+package noderun
+
+import (
+	"context"
+	"errors"
+	"io/fs"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/libp2p/go-libp2p/core/network"
+	"github.com/libp2p/go-libp2p/core/peer"
+	ma "github.com/multiformats/go-multiaddr"
+
+	"github.com/metisl2/metis/consensus"
+	"github.com/metisl2/metis/genesis"
+	"github.com/metisl2/metis/internal/telemetry"
+	metisnode "github.com/metisl2/metis/node"
+	"github.com/metisl2/metis/p2p"
+	"github.com/metisl2/metis/protocol"
+	rolesigner "github.com/metisl2/metis/signer"
+	"github.com/metisl2/metis/txpool"
+)
+
+type Role string
+
+const (
+	ObserverRole  Role = "observer"
+	GatewayRole   Role = "gateway"
+	ValidatorRole Role = "validator"
+	SequencerRole Role = "sequencer"
+)
+
+// MemberConfig describes a process assembled by a network launcher.
+type MemberConfig struct {
+	Config
+	Role          Role
+	Public        bool
+	Gateways      []string
+	OperatorIndex uint64
+
+	// FinalizedHistory supplies archived L1 history in order when operator.json
+	// supplies no live L1 references.
+	FinalizedHistory []string
+	Replay           *ArchiveReplay
+}
+
+// ArchiveReplay optionally installs a Validator's signed archive prefix before it starts.
+type ArchiveReplay struct {
+	Directory string
+	Through   uint64
+}
+
+func RunMember(ctx context.Context, dir string, cfg MemberConfig, obs telemetry.Config) error {
+	switch cfg.Role {
+	case ObserverRole:
+		if !cfg.Public {
+			return errors.New("observer requires public networking")
+		}
+		if err := cfg.validate(); err != nil {
+			return err
+		}
+	case GatewayRole, ValidatorRole, SequencerRole:
+		if cfg.History.Mode == HistoryFull {
+			return errors.New("full history mode requires a public observer")
+		}
+	default:
+		return errors.New("invalid node runtime role")
+	}
+	img, err := genesis.BuildInstalled(cfg.Network, cfg.Artifacts)
+	if err != nil {
+		return err
+	}
+	return run(ctx, dir, cfg, obs, img)
+}
+
+func run(ctx context.Context, dir string, cfg MemberConfig, obs telemetry.Config, img *genesis.Image) error {
+	metrics, err := telemetry.New(ctx, obs, string(cfg.Role), os.Stderr)
+	if err != nil {
+		return err
+	}
+	metrics.InstallProcessHooks()
+	defer metrics.Close()
+	ctx = metrics.Context(ctx)
+
+	defer telemetry.Log(ctx, slog.LevelInfo, "node stopped")
+
+	archives, err := cfg.archiveIDs()
+	if err != nil {
+		return err
+	}
+	retention, err := cfg.retention()
+	if err != nil {
+		return err
+	}
+	n, err := openNodeImage(ctx, dir, img)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = n.Close() }()
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	s := &service{metrics: metrics, node: n, mu: n.Coordinator(), index: cfg.OperatorIndex, observer: cfg.Role == ObserverRole, archives: archives, image: img, retention: retention, historyWake: make(chan struct{}, 1)}
+	if err := s.openHost(cfg, dir); err != nil {
+		return err
+	}
+	defer s.close()
+	if cfg.Role == ObserverRole {
+		if err := s.configureArchives(); err != nil {
+			return err
+		}
+	}
+	if err := s.openRole(ctx, cfg, dir, img); err != nil {
+		return err
+	}
+	if s.pool != nil {
+		s.pool.Telemetry = metrics
+	}
+	gateway := cfg.Role == GatewayRole
+	if cfg.Public {
+		if err = s.startPublic(ctx, cfg.Config); err != nil {
+			return err
+		}
+		defer func() {
+			cancel()
+			s.workers.Wait()
+			if s.mesh != nil {
+				_ = s.mesh.Routing.Close()
+			}
+		}()
+	}
+	s.handlers(ctx, gateway)
+	if s.pool != nil {
+		closeRPC, err := s.serveRPC(ctx, dir, cfg.RPC)
+		if err != nil {
+			return err
+		}
+		defer closeRPC()
+	}
+	closeAdmin, err := s.serveAdmin(ctx, cfg.AdminPort)
+	if err != nil {
+		return err
+	}
+	defer closeAdmin()
+	telemetry.Log(ctx, slog.LevelInfo, "node ready")
+	var historyWorkers sync.WaitGroup
+	historyWorkers.Go(func() { s.maintainHistory(ctx) })
+	s.signalHistory()
+	defer func() { cancel(); historyWorkers.Wait() }()
+	if cfg.Role == ObserverRole {
+		<-ctx.Done()
+		return nil
+	}
+	return s.operate(ctx, gateway)
+}
+
+func (s *service) openHost(cfg MemberConfig, dir string) error {
+	var listen ma.Multiaddr
+	var err error
+	if cfg.Listen != "" {
+		listen, err = ma.NewMultiaddr(cfg.Listen)
+		if err != nil {
+			return err
+		}
+	}
+	for _, raw := range cfg.Gateways {
+		g, err := peer.AddrInfoFromString(raw)
+		if err != nil {
+			return err
+		}
+		s.gateways = append(s.gateways, *g)
+	}
+	key, err := networkKey(dir, false)
+	if err != nil {
+		return err
+	}
+	if cfg.Role == ObserverRole {
+		var announced []ma.Multiaddr
+		if cfg.Announce != "" {
+			a, err := ma.NewMultiaddr(cfg.Announce)
+			if err != nil {
+				return err
+			}
+			announced = append(announced, a)
+		}
+		s.host, err = p2p.NewPublic(key, s.node.RouteAuthority(), listen, announced...)
+	} else {
+		s.host, err = p2p.New(key, s.node.RouteAuthority(), listen, s.gateways)
+	}
+	if err == nil {
+		s.host.SetTelemetry(s.metrics)
+		s.host.ConfigureWitnessStore(filepath.Join(dir, "witness-transfer"), cfg.ReplayWitnessBytes)
+	}
+	return err
+}
+
+func (s *service) bootstrap(ctx context.Context, sourceDir string, count uint64) error {
+	err := s.node.ReplayDirectory(ctx, sourceDir, count, s.signer)
+	if err == nil || errors.Is(err, consensus.ErrSafetyHalt) {
+		s.host.Update(s.node.RouteAuthority())
+	}
+	return err
+}
+
+// The member's peer ID and role index are fixed for the lifetime of this service.
+func (s *service) operatorRoute(ctx context.Context, auth consensus.RouteAuthority, previous protocol.SignedRoute, now uint64) (protocol.SignedRoute, error) {
+	r := &previous.Record
+	if r.Instance == auth.Instance && auth.AllowsRegisteredRoute(r, now) && now-r.Issued < protocol.RouteLifetimeSeconds/2 {
+		return previous, nil
+	}
+	return auth.Sign(ctx, s.signer, s.index, []byte(s.host.ID()), now)
+}
+
+func (s *service) operate(ctx context.Context, gateway bool) error {
+	if gateway {
+		return s.updateGateway(ctx)
+	}
+	var r protocol.SignedRoute
+	renew := p2p.Reservations{}
+	for ctx.Err() == nil {
+		s.mu.Lock()
+		auth := s.node.RouteAuthority()
+		s.mu.Unlock()
+		var err error
+		r, err = s.operatorRoute(ctx, auth, r, wallClock{}.Now())
+		if err != nil {
+			if errors.Is(err, consensus.ErrRouteSignerUnauthorized) {
+				s.reconcileRetired(ctx)
+			} else if ctx.Err() == nil {
+				telemetry.Log(ctx, slog.LevelWarn, "route signing failed", "result", telemetry.Result(err))
+			}
+			select {
+			case <-ctx.Done():
+			case <-time.After(time.Second):
+			}
+			continue
+		}
+		available := s.maintainGateways(ctx, renew, r)
+		if available && s.index == 0 {
+			_ = s.produce(ctx, auth, r)
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(250 * time.Millisecond):
+		}
+	}
+	return nil
+}
+func (s *service) reconcileRetired(ctx context.Context) {
+	for _, g := range s.gateways {
+		attempt, stop := context.WithTimeout(ctx, 3*time.Second)
+		if s.host.Connect(attempt, g) == nil {
+			_ = s.synchronize(attempt, g, s.index == 0)
+		}
+		stop()
+	}
+}
+
+func (s *service) maintainGateways(ctx context.Context, renew p2p.Reservations, r protocol.SignedRoute) bool {
+	usable := 0
+	for _, g := range s.gateways {
+		err := renew.Ensure(ctx, s.host, g, r)
+		if err == nil {
+			err = s.synchronize(ctx, g, s.index == 0)
+		} else if ctx.Err() == nil && s.host.Network().Connectedness(g.ID) == network.Connected {
+			// History remains available while the local signing role is catching up.
+			_ = s.synchronize(ctx, g, false)
+		}
+		if err != nil {
+			delete(renew, g.ID)
+			continue
+		}
+		usable++
+	}
+	if s.metrics != nil {
+		if usable != s.usableGateways {
+			telemetry.Log(ctx, slog.LevelInfo, "usable gateway count changed", "usable", usable)
+			s.usableGateways = usable
+		}
+		s.metrics.Usable.WithLabelValues().Set(float64(usable))
+	}
+	return usable > 0
+}
+func (s *service) produce(ctx context.Context, auth consensus.RouteAuthority, r protocol.SignedRoute) (retErr error) {
+	ctx, end := telemetry.Start(ctx, "node", "produce")
+	defer func() { end(telemetry.Result(retErr)) }()
+	var offers []consensus.Offer
+	for idx := range auth.Operators {
+		if idx > 0 {
+			circuit := p2p.AuctionCircuit{
+				Host: s.host, Gateways: s.gateways, Target: idx, Route: r,
+			}
+			offers = append(offers, consensus.Offer{Index: idx, Direct: circuit})
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.node.OnPublicAuction = func(a protocol.PublicAuction) {
+		ref, err := p2p.AuctionReference(&a)
+		if err != nil {
+			return
+		}
+		if _, err = s.active.PutVerified(ref, &a); err != nil {
+			return
+		}
+		_ = s.auctionOut.Publish(ref, &p2p.AuctionEnvelope{Route: r, Auction: a})
+	}
+	height := s.node.Head().H + 1
+	telemetry.Height(ctx, height)
+	defer func() {
+		if retErr != nil && ctx.Err() == nil {
+			result := telemetry.Result(retErr)
+			if errors.Is(retErr, rolesigner.ErrAttemptClosed) {
+				result = "closed_without_selection"
+			}
+			telemetry.Log(ctx, slog.LevelWarn, "auction failed", "height", height, "result", result)
+		}
+	}()
+	raw, err := s.node.ProduceAuction(ctx, wallClock{}, s.signer, offers)
+	if err != nil {
+		return err
+	}
+	if err = s.node.Import(ctx, raw); err != nil {
+		return err
+	}
+	s.signalHistory()
+	s.active.Installed(s.node.Head().H)
+	s.host.Update(s.node.RouteAuthority())
+	return nil
+}
+func (s *service) close() {
+	s.mu.Lock()
+	s.stopping = true
+	s.mu.Unlock()
+	_ = s.host.Close()
+	if s.pool != nil {
+		_ = s.pool.Close()
+	}
+	if s.signer != nil {
+		_ = s.signer.Close()
+	}
+	if s.localKey != nil {
+		_ = s.localKey.Lock()
+	}
+}
+
+func openNodeImage(ctx context.Context, dir string, img *genesis.Image) (*metisnode.Node, error) {
+	if err := metisnode.ResumeSnapshot(dir, img); err != nil {
+		return nil, err
+	}
+	if _, err := fs.Stat(os.DirFS(dir), "genesis"); errors.Is(err, os.ErrNotExist) {
+		if img.Commitments.MigrationManifestHash != (common.Hash{}) {
+			return nil, errors.New("install verified migration Genesis offline before startup")
+		}
+		if err := img.Install(dir); err != nil {
+			return nil, err
+		}
+	}
+	return metisnode.OpenNodeContext(ctx, dir, img)
+}
+
+func (s *service) updateGateway(ctx context.Context) error {
+	tick := time.NewTicker(time.Second)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-tick.C:
+			s.mu.Lock()
+			s.host.Update(s.node.RouteAuthority())
+			s.mu.Unlock()
+		}
+	}
+}
+
+func (s *service) openRole(ctx context.Context, cfg MemberConfig, dir string, img *genesis.Image) error {
+	var err error
+	if cfg.Role == ObserverRole || cfg.Role == GatewayRole {
+		if cfg.Public {
+			s.pool, err = txpool.New(s.node.InstalledView, common.Address{})
+		}
+		return err
+	}
+	s.signer, err = s.openSigner(ctx, dir, cfg.FinalizedHistory, img)
+	if err != nil {
+		return err
+	}
+	if cfg.Role == ValidatorRole {
+		if cfg.Replay != nil {
+			return s.bootstrap(ctx, cfg.Replay.Directory, cfg.Replay.Through)
+		}
+		return nil
+	}
+	s.pool, err = txpool.New(s.node.InstalledView, s.signer.Address())
+	return err
+}

@@ -28,7 +28,7 @@ contract L2RequestHub is SystemAccess, BusinessOwner {
     /// @notice Schema identifier attached to requests at enqueue time.
     /// @return Schema identifier for the current request encoding.
     function requestSchema() public pure virtual returns (bytes32) {
-        return bytes32("METIS_REQUEST_CURRENT");
+        return "METIS_REQUEST_CURRENT";
     }
 
     /// @notice Return the release number of the current Hub runtime.
@@ -84,6 +84,8 @@ contract L2RequestHub is SystemAccess, BusinessOwner {
         returns (Request memory r)
     {
         require(allocated - exported < QUEUE_CAPACITY);
+        // The sequence is recorded in the queued request and returned to the submitter.
+        // forge-lint: disable-next-line(missing-events-arithmetic)
         r.sequence = ++allocated;
         r.schema = requestSchema();
         r.instance = instance;

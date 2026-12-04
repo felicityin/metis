@@ -11,12 +11,12 @@ import (
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/types"
-	"github.com/ethereum/go-ethereum/eth/ethconfig"
 	"github.com/ethereum/go-ethereum/eth/gasprice"
 	"github.com/ethereum/go-ethereum/event"
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/ethereum/go-ethereum/rpc"
 
+	"github.com/metisl2/metis/internal/gethconfig"
 	"github.com/metisl2/metis/storage"
 )
 
@@ -34,7 +34,7 @@ type GasPriceOracle struct {
 func NewGasPriceOracle(config *params.ChainConfig) *GasPriceOracle {
 	reader := feeHistoryReader{config}
 	return &GasPriceOracle{
-		oracle: gasprice.NewOracle(reader, ethconfig.FullNodeGPO, ethconfig.Defaults.Miner.GasPrice),
+		oracle: reader.newOracle(),
 		reader: reader,
 		tips:   lru.NewCache[common.Hash, *big.Int](tipCacheSize),
 	}
@@ -64,7 +64,7 @@ func (o *GasPriceOracle) suggestTipCap(ctx context.Context, c Chain, head *types
 	// uses the default seed, independent of any quotes from its descendants.
 	sampler := o.oracle
 	if height < o.tipHeight {
-		sampler = gasprice.NewOracle(o.reader, ethconfig.FullNodeGPO, ethconfig.Defaults.Miner.GasPrice)
+		sampler = o.reader.newOracle()
 	}
 	tip, err := sampler.SuggestTipCap(context.WithValue(ctx, feeHistoryChainKey{}, c))
 	if err != nil {
@@ -91,6 +91,10 @@ func (o *GasPriceOracle) FeeHistory(ctx context.Context, c Chain, blocks uint64,
 // The geth oracle passes the request context to its parallel history readers.
 type feeHistoryReader struct {
 	config *params.ChainConfig
+}
+
+func (r feeHistoryReader) newOracle() *gasprice.Oracle {
+	return gasprice.NewOracle(r, gethconfig.GasPriceOracle, gethconfig.GasPriceFallback)
 }
 
 func (r feeHistoryReader) HeaderByNumber(ctx context.Context, number rpc.BlockNumber) (*types.Header, error) {

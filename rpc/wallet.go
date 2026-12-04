@@ -21,7 +21,9 @@ func (a *ethAPI) GetTransactionCount(addr common.Address, ref *rpc.BlockNumberOr
 		nonce, _, _, err := a.pool.PendingAccount(addr)
 		return hexutil.Uint64(nonce), err
 	}
-	_, db, err := rpcState(a.read().ExecutionChain(), block)
+	view, closeView := a.openState()
+	defer closeView()
+	_, db, err := rpcState(view.ExecutionChain(), block)
 	if err != nil {
 		return 0, err
 	}
@@ -29,7 +31,9 @@ func (a *ethAPI) GetTransactionCount(addr common.Address, ref *rpc.BlockNumberOr
 }
 
 func (a *ethAPI) GetCode(addr common.Address, ref *rpc.BlockNumberOrHash) (hexutil.Bytes, error) {
-	_, db, err := rpcState(a.read().ExecutionChain(), blockOrLatest(ref))
+	view, closeView := a.openState()
+	defer closeView()
+	_, db, err := rpcState(view.ExecutionChain(), blockOrLatest(ref))
 	if err != nil {
 		return nil, err
 	}
@@ -59,7 +63,9 @@ func (s *storageSlot) UnmarshalText(input []byte) error {
 }
 
 func (a *ethAPI) GetStorageAt(addr common.Address, slot storageSlot, ref *rpc.BlockNumberOrHash) (common.Hash, error) {
-	_, db, err := rpcState(a.read().ExecutionChain(), blockOrLatest(ref))
+	view, closeView := a.openState()
+	defer closeView()
+	_, db, err := rpcState(view.ExecutionChain(), blockOrLatest(ref))
 	if err != nil {
 		return common.Hash{}, err
 	}
@@ -67,7 +73,9 @@ func (a *ethAPI) GetStorageAt(addr common.Address, slot storageSlot, ref *rpc.Bl
 }
 
 func (a *ethAPI) EstimateGas(ctx context.Context, args callArgs, ref *rpc.BlockNumberOrHash) (hexutil.Uint64, error) {
-	n := a.read().ExecutionChain()
+	view, closeView := a.openState()
+	defer closeView()
+	n := view.ExecutionChain()
 	h, db, err := rpcState(n, blockOrLatest(ref))
 	if err != nil {
 		return 0, err

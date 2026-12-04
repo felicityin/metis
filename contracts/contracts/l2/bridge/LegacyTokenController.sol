@@ -29,7 +29,9 @@ interface ILegacyDisposition {
 
 /// @notice Historical bridge address; retained storage fields carry no disposition authority.
 contract LegacyTokenController {
+    // forge-lint: disable-next-line(uninitialized-state)
     address public messenger;
+    // forge-lint: disable-next-line(uninitialized-state)
     address public l1TokenBridge;
 
     function mintBridgeAsset(address token, address recipient, uint256 amount) external {
@@ -44,6 +46,8 @@ contract LegacyTokenController {
         _dispose(AssetOperation.Burn, token, L2_OUTBOX, amount);
     }
 
+    // Exact token balance changes enforce one-for-one bridge accounting.
+    // forge-lint: disable-next-item(incorrect-strict-equality)
     function _dispose(AssetOperation operation, address token, address account, uint256 amount) private {
         bool burn = operation == AssetOperation.Burn;
         require(msg.sender == (burn ? L2_OUTBOX : L2_BRIDGE_DISPATCHER), InvalidAssetDisposition());

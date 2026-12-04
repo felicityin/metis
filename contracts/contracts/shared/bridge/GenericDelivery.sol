@@ -214,6 +214,8 @@ abstract contract GenericDelivery is OutboxInstances, IGenericDispatcher, Reentr
     }
 
     /// @dev Require canonical envelopes with consecutive nonces and a valid IMT range opening.
+    // Reject invalid entries before committing any part of the batch.
+    // forge-lint: disable-next-item(require-revert-in-loop)
     function _verifyRange(RootIdentity calldata r, bytes[] calldata raws, bytes32[] calldata aux)
         private
         pure
@@ -241,14 +243,16 @@ abstract contract GenericDelivery is OutboxInstances, IGenericDispatcher, Reentr
 
     /// @dev Validate every range, reject overlapping source positions and authenticate all roots before executing any
     ///      message.
+    // Reject invalid entries before committing any part of the batch.
+    // forge-lint: disable-next-item(require-revert-in-loop)
     function _deliverBatch(ExecutionBatch calldata batch) internal returns (uint256 totalFee) {
         uint256 n = batch.ranges.length;
         require(
             n != 0 && n <= MAX_BATCH_RANGES && batch.roots.length != 0 && batch.roots.length <= n, InvalidDelivery()
         );
 
-        uint256 usedRoots;
-        uint256 messageCount;
+        uint256 usedRoots = 0;
+        uint256 messageCount = 0;
         for (uint256 i; i < n; ++i) {
             MessageRange calldata part = batch.ranges[i];
             require(part.rootIndex < batch.roots.length, InvalidDelivery());
@@ -281,6 +285,8 @@ abstract contract GenericDelivery is OutboxInstances, IGenericDispatcher, Reentr
     function _authenticateBatchRoot(RootInput calldata input) internal virtual;
 
     /// @dev Enforce receive preparation and apply the authenticated envelope under its action-specific rules.
+    // Reject invalid entries before committing any part of the batch.
+    // forge-lint: disable-next-item(require-revert-in-loop)
     function _deliverVerified(B.Envelope memory e, uint256 size) internal returns (bool, uint256) {
         bytes32 id = B.messageID(e);
         if (e.messageType == B.MessageType.AssetTransfer) {
@@ -302,6 +308,9 @@ abstract contract GenericDelivery is OutboxInstances, IGenericDispatcher, Reentr
 
     /// @dev Authorize one exact call from its source-scoped Caller.
     ///      A completed attempt records the EVM result and earns the fee.
+    // Verified messages execute sequentially through their source-scoped Callers.
+    // The dispatcher holds its reentrancy guard across every callback and fee update.
+    // forge-lint: disable-next-item(calls-loop, reentrancy-no-eth)
     function _call(B.Envelope memory e, B.GenericCall memory a, bytes32 id) private returns (bool, uint256) {
         address caller = callerFactory.callerAddress(e.sourceDomain, e.sourceSender);
         context = ActiveMessageContext(
@@ -330,6 +339,8 @@ abstract contract GenericDelivery is OutboxInstances, IGenericDispatcher, Reentr
     /// @dev Write the verified terminal outcome and emit the execution event.
     function _setOutcome(bytes32 id, Outcome result) private {
         StorageSlot.getUint256Slot(outcomeSlot(id)).value = uint256(result);
+        // Guarded delivery records the terminal outcome after the external operation completes.
+        // forge-lint: disable-next-line(reentrancy-events)
         emit MessageExecuted(id, result);
     }
 
@@ -362,6 +373,9 @@ abstract contract GenericDelivery is OutboxInstances, IGenericDispatcher, Reentr
     }
 
     /// @dev Deliver principal once or record a refund entitlement for a pre-closure message on a retired route.
+    // Reject invalid entries before committing any part of the batch.
+    // Guarded delivery records the terminal outcome after the external operation completes.
+    // forge-lint: disable-next-item(reentrancy-events, require-revert-in-loop)
     function _deliverAsset(B.Envelope memory e, B.AssetTransfer memory a, AssetRoute memory route, bytes32 id)
         private
         returns (bool, uint256)
@@ -443,6 +457,8 @@ abstract contract GenericDelivery is OutboxInstances, IGenericDispatcher, Reentr
     // The Generic development profile admits regular bytecode targets. Read one
     // level of delegation, as Amsterdam does for actual EIP-7702 calls.
     /// @dev Check for target bytecode, following one EIP-7702 delegation when present.
+    // Read the three-byte delegation prefix and the following twenty-byte address.
+    // forge-lint: disable-next-item(unsafe-typecast)
     function _executable(address target) private view returns (bool) {
         uint256 size = target.code.length;
         if (size != 23) return size != 0;

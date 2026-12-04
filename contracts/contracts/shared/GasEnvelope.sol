@@ -54,7 +54,7 @@ library GasEnvelope {
     {
         require(callExact(caller, input, callerGas, reserve), InvalidCallerResult());
         uint256 size;
-        uint256 result;
+        uint256 result = 0;
         assembly ("memory-safe") {
             size := returndatasize()
             if eq(size, 32) {

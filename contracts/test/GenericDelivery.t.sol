@@ -6,6 +6,7 @@ import {AssetDisposition} from "../contracts/shared/bridge/AssetDisposition.sol"
 import {AssetMappingRegistry} from "../contracts/shared/bridge/AssetMappingRegistry.sol";
 import {SignedTransaction} from "./SignedTransaction.sol";
 import {BridgedERC20} from "../contracts/l2/assets/BridgedERC20.sol";
+import {StdConstants} from "forge-std/StdConstants.sol";
 import {Vm} from "forge-std/Vm.sol";
 import {Hashes} from "@openzeppelin/contracts/utils/cryptography/Hashes.sol";
 import {BridgeCodec as B} from "../contracts/shared/bridge/BridgeCodec.sol";
@@ -20,11 +21,11 @@ import {EpochIMT} from "../contracts/shared/proofs/EpochIMT.sol";
 /// @dev Generic Outbox fixture with direct test activation and fee accounting.
 contract SourceFixture is GenericOutbox {
     function _takePrincipal(AssetDisposition memory) internal pure override {
-        revert();
+        StdConstants.VM.assertTrue(false, "unexpected asset disposition in Generic fixture");
     }
 
     function _registry() internal pure override returns (AssetMappingRegistry) {
-        revert();
+        return AssetMappingRegistry(address(0));
     }
     /// @dev Service fees collected by the source fixture.
     uint256 public locked;
@@ -60,15 +61,15 @@ contract DeliveryFixture is GenericDelivery {
     }
 
     function _refundPrincipal(AssetDisposition memory) internal pure override {
-        revert();
+        StdConstants.VM.assertTrue(false, "unexpected asset disposition in Generic fixture");
     }
 
     function _deliverPrincipal(AssetDisposition memory) internal pure override {
-        revert();
+        StdConstants.VM.assertTrue(false, "unexpected asset disposition in Generic fixture");
     }
 
     function _registry() internal pure override returns (AssetMappingRegistry) {
-        revert();
+        return AssetMappingRegistry(address(0));
     }
     /// @dev Cumulative service fees earned by fixture delivery.
     uint256 public earned;
@@ -123,7 +124,7 @@ contract GenericDeliveryTest is SignedTransaction {
             B.Direction.EthereumToMetis
         );
         InstanceTransition memory transition = InstanceTransition(bytes32(uint256(9)), 2, 100);
-        source = new SourceFixture(d, transition, budget);
+        source = SourceFixture(deployCode("GenericDelivery.t.sol:SourceFixture", abi.encode(d, transition, budget)));
         domain = B.domain(d);
         d.outboxInstanceId = transition.successorInstance;
         bytes32 next = B.domain(d);
@@ -152,7 +153,9 @@ contract GenericDeliveryTest is SignedTransaction {
                 1,
                 B.Direction(direction)
             );
-            SourceFixture sender = new SourceFixture(d, InstanceTransition(0, 0, 0), budget);
+            SourceFixture sender = SourceFixture(
+                deployCode("GenericDelivery.t.sol:SourceFixture", abi.encode(d, InstanceTransition(0, 0, 0), budget))
+            );
             bytes32 sendDomain = B.domain(d);
             sender.enable(sendDomain);
             uint256 totalFees;

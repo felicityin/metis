@@ -8,7 +8,6 @@ import (
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
-	"github.com/ethereum/go-ethereum/eth/ethconfig"
 	"github.com/ethereum/go-ethereum/params"
 
 	"github.com/metisl2/metis/storage"
@@ -53,7 +52,7 @@ func TestGasPricePinnedFallback(t *testing.T) {
 	store := storage.NewExecution(db, db)
 	old := NewChain(gasPriceHeaders{head: oldHead}, store, nil, 0)
 	newer := NewChain(gasPriceHeaders{head: newHead}, store, nil, 0)
-	oldPrice := new(big.Int).Add(oldHead.BaseFee, ethconfig.Defaults.Miner.GasPrice)
+	oldPrice := new(big.Int).Add(oldHead.BaseFee, big.NewInt(1_000_000))
 	newPrice := new(big.Int).Add(newHead.BaseFee, tip)
 	forward := NewChain(gasPriceHeaders{head: last}, store, nil, 0)
 	forwardPrice := new(big.Int).Add(last.BaseFee, tip)

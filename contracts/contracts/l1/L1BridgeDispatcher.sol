@@ -125,8 +125,8 @@ contract L1BridgeDispatcher is GenericDelivery, Ownable2StepUpgradeable {
     /// @param id Finalized Accepted ID at that endpoint.
     function prepareAsset(bytes32 domain, bytes32 asset, uint32 version, uint64 height, bytes32 id)
         external
-        onlyOwner
         nonReentrant
+        onlyOwner
     {
         require(_finalized(height, id).postAnchor.executionHeight > genesisExecutionHeight, InvalidDelivery());
         _prepareAsset(domain, asset, version);
@@ -261,7 +261,7 @@ contract L1BridgeDispatcher is GenericDelivery, Ownable2StepUpgradeable {
         bytes32 accepted,
         bytes[] calldata sourceAccount,
         bytes[] calldata closed
-    ) external onlyOwner nonReentrant {
+    ) external nonReentrant onlyOwner {
         bytes32 state = _finalized(height, accepted).postAnchor.executionStateRoot;
         bytes32 root = HistoricalDeployment.storageRoot(
             HistoricalDeployment.Deployment(outbox, outboxCodeHash), state, sourceAccount

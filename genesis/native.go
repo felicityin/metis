@@ -125,24 +125,7 @@ var profileBytes []byte
 var development struct {
 	ExecutionConfig executionConfig
 	HubCodeHashes   [3]common.Hash
-	SystemAddresses struct {
-		SystemCaller           common.Address `sol:"SYSTEM_CALLER"`
-		L2ETH                  common.Address `sol:"L2_ETH"`
-		L1Origin               common.Address `sol:"L1_ORIGIN"`
-		L2RequestHub           common.Address `sol:"L2_REQUEST_HUB"`
-		L2DepositEscrow        common.Address `sol:"L2_DEPOSIT_ESCROW"`
-		L2Treasury             common.Address `sol:"L2_TREASURY"`
-		L2DAFeeVault           common.Address `sol:"L2_DA_FEE_VAULT"`
-		L2DARegistry           common.Address `sol:"L2_DA_REGISTRY"`
-		L2ExecutorRegistry     common.Address `sol:"L2_EXECUTOR_REGISTRY"`
-		L2BridgeDispatcher     common.Address `sol:"L2_BRIDGE_DISPATCHER"`
-		L2Outbox               common.Address `sol:"L2_OUTBOX"`
-		L2NativeReserve        common.Address `sol:"L2_NATIVE_RESERVE"`
-		L2AssetAdapterRegistry common.Address `sol:"L2_ASSET_ADAPTER_REGISTRY"`
-		L2CallerFactory        common.Address `sol:"L2_CALLER_FACTORY"`
-		L2FeeLedger            common.Address `sol:"L2_FEE_LEDGER"`
-		L2BridgeFeeVault       common.Address `sol:"L2_BRIDGE_FEE_VAULT"`
-	}
+	SystemAddresses json.RawMessage // Fixed protocol addresses are also published for Rust and JavaScript.
 
 	ProtocolProfileID, ExecutionProfileID, AuthenticationVersion, BlockIDDomain common.Hash
 	ExecutionGasLimit, OriginCapacity                                           uint64

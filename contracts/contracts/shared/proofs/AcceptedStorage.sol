@@ -59,6 +59,8 @@ library AcceptedStorage {
     }
 
     /// @dev Require a proven storage word to equal the expected value, interpreting proven absence as zero.
+    // Every proven storage word must match the accepted record.
+    // forge-lint: disable-next-item(require-revert-in-loop)
     function requireWord(bytes32 storageRoot, bytes32 slot, bytes32 expected, bytes[] calldata proof) private pure {
         (, uint256 word) = StateProof.storageSlot(storageRoot, slot, proof);
         require(bytes32(word) == expected, StateProof.InvalidProof());

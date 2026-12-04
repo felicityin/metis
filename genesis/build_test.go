@@ -35,6 +35,15 @@ func image(t *testing.T, m string) *Image {
 	}
 	return i
 }
+func approvedFixture(t *testing.T) *Image {
+	t.Helper()
+	i, err := BuildApproved(filepath.Dir(manifestPath), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return i
+}
+
 func writeManifest(t *testing.T, edit func(*Manifest)) string {
 	t.Helper()
 	m, err := jsonfile.Read[Manifest](manifestPath)
@@ -62,7 +71,7 @@ func TestFreshGenesis(t *testing.T) {
 		t.Fatal(err)
 	}
 	for range 2 {
-		i := image(t, manifestPath)
+		i := approvedFixture(t)
 		got, _ := json.Marshal(i.Records)
 		want, _ := json.Marshal(vector)
 		if i.Commitments != expected || !bytes.Equal(got, want) {
@@ -188,7 +197,7 @@ func TestRejectGenesisInputs(t *testing.T) {
 	}
 }
 func TestRejectDatabaseMismatch(t *testing.T) {
-	i := image(t, manifestPath)
+	i := approvedFixture(t)
 	dir := t.TempDir()
 	if err := i.Install(dir); err != nil {
 		t.Fatal(err)
@@ -238,7 +247,7 @@ func TestRejectDatabaseMismatch(t *testing.T) {
 	}
 }
 func TestMissingExecutionCode(t *testing.T) {
-	i := image(t, manifestPath)
+	i := approvedFixture(t)
 	dir := t.TempDir()
 	if err := i.Install(dir); err != nil {
 		t.Fatal(err)
@@ -247,11 +256,11 @@ func TestMissingExecutionCode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rawdb.DeleteCode(db, crypto.Keccak256Hash(i.Execution.Alloc[development.SystemAddresses.L1Origin].Code))
+	rawdb.DeleteCode(db, crypto.Keccak256Hash(i.FreshExecutionAccount(systemAddresses.L1Origin).Code))
 	if err = db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err = i.Verify(dir); err == nil || err.Error() != fmt.Sprintf("EL account %s differs", development.SystemAddresses.L1Origin) {
+	if err = i.Verify(dir); err == nil || err.Error() != fmt.Sprintf("EL account %s differs", systemAddresses.L1Origin) {
 		t.Fatalf("missing L1Origin runtime: %v", err)
 	}
 }
@@ -263,12 +272,12 @@ func TestRejectInvalidCommittedPredeploy(t *testing.T) {
 		name, want string
 		alter      func(*Image)
 	}{
-		{"wrong DA owner", fmt.Sprintf("predeploy %s owner() differs", development.SystemAddresses.L2DARegistry), func(i *Image) {
-			acc := i.Execution.Alloc[development.SystemAddresses.L2DARegistry]
+		{"wrong DA owner", fmt.Sprintf("predeploy %s owner() differs", systemAddresses.L2DARegistry), func(i *Image) {
+			acc := i.Execution.Alloc[systemAddresses.L2DARegistry]
 			acc.Storage[common.Hash{}] = common.BytesToHash(i.manifest.Operator[:])
 		}},
-		{"wrong L1Origin", fmt.Sprintf("predeploy %s latest() differs", development.SystemAddresses.L1Origin), func(i *Image) {
-			acc := i.Execution.Alloc[development.SystemAddresses.L1Origin]
+		{"wrong L1Origin", fmt.Sprintf("predeploy %s latest() differs", systemAddresses.L1Origin), func(i *Image) {
+			acc := i.Execution.Alloc[systemAddresses.L1Origin]
 			for k, v := range acc.Storage {
 				if v == i.origin.StateRoot {
 					acc.Storage[k] = common.HexToHash("0x01")
@@ -276,10 +285,10 @@ func TestRejectInvalidCommittedPredeploy(t *testing.T) {
 				}
 			}
 		}},
-		{"enabled reserve", fmt.Sprintf("predeploy %s is not disabled", development.SystemAddresses.L2NativeReserve), func(i *Image) {
-			acc := i.Execution.Alloc[development.SystemAddresses.L2NativeReserve]
+		{"enabled reserve", fmt.Sprintf("predeploy %s is not disabled", systemAddresses.L2NativeReserve), func(i *Image) {
+			acc := i.Execution.Alloc[systemAddresses.L2NativeReserve]
 			acc.Code = []byte{0}
-			i.Execution.Alloc[development.SystemAddresses.L2NativeReserve] = acc
+			i.Execution.Alloc[systemAddresses.L2NativeReserve] = acc
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -339,44 +348,13 @@ func TestL2ETHStorageLayout(t *testing.T) {
 }
 
 func TestGenesisAddressConflicts(t *testing.T) {
-	m, err := jsonfile.Read[Manifest](manifestPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	saved := development.SystemAddresses
-	defer func() { development.SystemAddresses = saved }()
-	for _, tc := range []struct {
-		name string
-		edit func()
-	}{
-		{"missing predeploy", func() { development.SystemAddresses.L2Outbox = common.Address{} }},
-		{"duplicate disabled predeploy", func() { development.SystemAddresses.L2Outbox = saved.L2BridgeDispatcher }},
-		{"system caller target", func() { development.SystemAddresses.L2Outbox = saved.SystemCaller }},
-		{"inherited system contract", func() { development.SystemAddresses.L2Outbox = params.BeaconRootsAddress }},
-		{"active precompile", func() { development.SystemAddresses.L2Outbox = common.BytesToAddress([]byte{1}) }},
-		{"wrong system caller", func() { development.SystemAddresses.SystemCaller = m.Operator }},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			development.SystemAddresses = saved
-			tc.edit()
-			_, err := executionGenesis(m, origin{}, "")
-			want := "cannot occupy"
-			if tc.name == "wrong system caller" {
-				want = "profile system caller differs"
-			}
-			if err == nil || !strings.Contains(err.Error(), want) {
+	for _, recipient := range []common.Address{systemAddresses.L2Outbox, params.BeaconRootsAddress} {
+		t.Run(recipient.Hex(), func(t *testing.T) {
+			manifest := writeManifest(t, func(m *Manifest) { m.LiquidRecipient = recipient })
+			_, err := Build(manifest, authorityPath, evidencePath, "../contracts/out")
+			if err == nil || !strings.Contains(err.Error(), "liquid account collides with system deployment") {
 				t.Fatalf("expected address rejection, got %v", err)
 			}
 		})
-	}
-}
-
-func TestRejectStaleAddressBindings(t *testing.T) {
-	saved := development.SystemAddresses
-	defer func() { development.SystemAddresses = saved }()
-	development.SystemAddresses.L2RequestHub, development.SystemAddresses.L2DepositEscrow = saved.L2DepositEscrow, saved.L2RequestHub
-	_, err := Build(manifestPath, authorityPath, evidencePath, "../contracts/out")
-	if err == nil || !strings.Contains(err.Error(), "address bindings") {
-		t.Fatalf("expected stale address bindings error, got %v", err)
 	}
 }

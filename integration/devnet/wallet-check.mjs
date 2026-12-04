@@ -78,8 +78,8 @@ async function run() {
   await waitFor(async () => (await api(root, "full", "/head")).H >= 3, "first live NORMAL");
   // Pause signing so both submissions exercise pending nonce even on a fast network.
   await stop(root, "validator");
-  const { AdminPort } = json(join(root, "full", "network.json"));
-  const url = "http://127.0.0.1:" + AdminPort;
+  const { RPC } = json(join(root, "full", "network.json"));
+  const url = "http://127.0.0.1:" + RPC.HTTPPort;
   const chain = defineChain({
     id: ChainID,
     name: "Metis Devnet",
@@ -365,10 +365,10 @@ async function run() {
         });
       }
     }
-    const { AdminPort } = json(join(root, name, "network.json"));
+    const { RPC } = json(join(root, name, "network.json"));
     const endpoint = createPublicClient({
       chain,
-      transport: http("http://127.0.0.1:" + AdminPort),
+      transport: http("http://127.0.0.1:" + RPC.HTTPPort),
     });
     const query = (method, ...params) => endpoint.request({ method, params });
     assert.equal(await query("net_version"), String(chain.id));

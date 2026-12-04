@@ -43,6 +43,8 @@ contract GenericCaller {
     /// @param dispatcher_ Authorized local Dispatcher.
     /// @param domain Source domain.
     /// @param sender Sender on the source chain.
+    // The sender is part of the authenticated source identity, not a local payee.
+    // forge-lint: disable-next-line(missing-zero-check)
     constructor(IGenericDispatcher dispatcher_, bytes32 domain, address sender) {
         dispatcher = dispatcher_;
         sourceDomain = domain;

@@ -4,8 +4,6 @@ set -euo pipefail
 work=$1
 mode=$2
 net(){ node tools/devnet/bridge-network.mjs "$work" "$@"; }
-seq_port=$(jq -er '.AdminPort' "$work/sequencer-a/network.json")
-rpc="http://127.0.0.1:$seq_port"
 export METIS_L1_SOURCES="$PWD/$work/sources.json"
 export AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test AWS_DEFAULT_REGION=us-east-1
 unset AWS_SESSION_TOKEN AWS_PROFILE

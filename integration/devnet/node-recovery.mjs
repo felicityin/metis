@@ -1,8 +1,17 @@
 // Independent nodes use a fixed signed history so every recovered head has an offline oracle.
+import { freshNetworkFiles } from "../../tools/genesis/package.mjs";
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
@@ -26,12 +35,11 @@ const command = (name, action, ...args) =>
     stdio: ["ignore", "pipe", "pipe"],
   });
 const status = (name) => JSON.parse(command(name, "status"));
-function initArchive(name, index, ...network) {
+async function startArchive(name, index, ...network) {
   const address = "/ip4/127.0.0.1/udp/" + (basePort + index) + "/quic-v1";
-  const id = command(
+  await start(
     name,
-    "init",
-    "--role",
+    "--history.mode",
     "archive",
     "--listen",
     address,
@@ -42,11 +50,9 @@ function initArchive(name, index, ...network) {
     "--network",
     trusted,
     ...network,
-  ).trim();
-  return {
-    id,
-    address: address + "/p2p/" + id,
-  };
+  );
+  const id = status(name).PeerID;
+  return { id, address: address + "/p2p/" + id };
 }
 function replay(dir, source, count, ...args) {
   execFileSync(
@@ -67,8 +73,8 @@ function replay(dir, source, count, ...args) {
     { stdio: "inherit" },
   );
 }
-async function start(name) {
-  const child = spawn(binary, ["run", "--dir", join(root, name)], {
+async function start(name, ...args) {
+  const child = spawn(binary, ["run", "--dir", join(root, name), ...args], {
     cwd: root,
     stdio: ["ignore", "ignore", "inherit"],
   });
@@ -76,7 +82,10 @@ async function start(name) {
   nodes.set(name, { child, exit });
   await waitFor(async () => {
     if (child.exitCode !== null || child.signalCode) throw Error(name + " exited during startup");
-    return (await api(root, name, "/ready")) === child.pid;
+    return (
+      existsSync(join(root, name, "network.json")) &&
+      (await api(root, name, "/ready")) === child.pid
+    );
   }, name + " startup");
 }
 async function stop(name, signal = "SIGTERM") {
@@ -90,13 +99,15 @@ try {
   mkdirSync(fixture);
   mkdirSync(trusted);
   execFileSync("tar", ["-xzf", "spec/testvectors/distributed-history.tar.gz", "-C", fixture]);
-  for (const f of ["manifest.json", "authority.json", "evidence.json", "commitments.json"])
-    copyFileSync(join(fixture, f), join(trusted, f));
+  for (const f of freshNetworkFiles(fixture)) copyFileSync(join(fixture, f), join(trusted, f));
   const expected = read(join(fixture, "head.json"));
-  const seed = initArchive("seed", 1);
-  const first = initArchive("first", 0, "--seed", seed.address);
-  const fallback = initArchive("fallback", 2);
-  const second = initArchive("second", 3, "--seed", seed.address);
+  const seed = await startArchive("seed", 1);
+  const first = await startArchive("first", 0, "--seed", seed.address);
+  await stop("first");
+  const fallback = await startArchive("fallback", 2);
+  await stop("fallback");
+  const second = await startArchive("second", 3, "--seed", seed.address);
+  await stop("second");
   const initialization = join(root, "full.json");
   const fullAddress = `/ip4/127.0.0.1/udp/${basePort + 4}/quic-v1`;
   const fullAdminPort = basePort + 14;
@@ -104,35 +115,33 @@ try {
     initialization,
     JSON.stringify({
       Dir: join(root, "full"),
-      Role: "full",
       Network: trusted,
       Listen: fullAddress,
       Announce: fullAddress,
       AdminPort: fullAdminPort,
+      RPC: { HTTP: true, HTTPAddr: "127.0.0.1", HTTPPort: basePort + 24 },
       Seeds: [seed.address, fallback.address],
       Archives: [first.id, second.id],
     }),
   );
-  const fullID = execFileSync(binary, ["init", "--config", initialization], {
-    encoding: "utf8",
-  }).trim();
-  assert.throws(() => prepareFixture(root, undefined, false), /standalone node configuration/);
   // Only the two history providers receive offline records. Full has Genesis materials alone.
-  replay(join(root, "second"), fixture, 2);
+  replay(join(root, "second"), fixture, 2, "--resume");
   replay(
     join(root, "fallback"),
     fixture,
     expected.H,
+    "--resume",
     "--expected-head",
     join(fixture, "head.json"),
   );
-  await start("seed");
   await start("second");
   await waitFor(
     async () => (await api(root, "seed", "/head")).H === 2,
     "bootstrap peer sees second archive",
   );
-  await start("full");
+  await start("full", "--config", initialization);
+  const fullID = status("full").PeerID;
+  assert.throws(() => prepareFixture(root, undefined, false), /standalone node configuration/);
   await waitFor(async () => status("full").Head.H === 2, "cold replay via second archive");
   assert.equal((await api(root, "full", "/public")).FirstSource, second.id);
   await assert.rejects(
@@ -158,18 +167,8 @@ try {
   await stop("full", "SIGKILL");
   rmSync(initialization);
   assert.throws(
-    () =>
-      command(
-        "full",
-        "init",
-        "--role",
-        "full",
-        "--listen",
-        "/ip4/127.0.0.1/udp/0/quic-v1",
-        "--network",
-        trusted,
-      ),
-    /file exists/,
+    () => command("full", "run", "--history.mode", "archive"),
+    /startup configuration differs from saved/,
   );
   await start("full");
   await waitFor(
@@ -200,7 +199,7 @@ try {
     await fetch("http://127.0.0.1:" + fullAdminPort + "/node/" + fullID + "/metrics")
   ).text();
   assert.equal(metrics, metrics.replaceAll("private_arbitrary_method", ""));
-  assert.match(metrics, /^metis_node_info\{role="full"\} 1$/m);
+  assert.match(metrics, /^metis_node_info\{role="observer"\} 1$/m);
   assert.match(
     metrics,
     /^metis_rpc_calls_total\{method_group="other",result="method_not_found"\} 1$/m,
@@ -296,7 +295,6 @@ try {
   writeFileSync(configPath, JSON.stringify({ ...config, History: { Mode: "archive" } }));
   await start("full");
   const archivalFull = status("full");
-  assert.equal(archivalFull.Role, "full");
   assert.equal(archivalFull.Retention.Mode, "archive");
   assert.equal(archivalFull.Retention.Witness, 0);
   assert.equal(archivalFull.Retention.CLState, 0);

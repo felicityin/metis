@@ -150,6 +150,8 @@ contract L1Settlement is Ownable2StepUpgradeable {
     /// @param settlementProfile_ Settlement proof profile ID.
     /// @param profiles Ordered source profile activation heights, starting at H1.
     /// @param anchor Genesis consensus and execution commitments.
+    // A malformed entry invalidates the entire profile, manifest or publication range.
+    // forge-lint: disable-next-item(require-revert-in-loop)
     function initialize(
         address owner_,
         bytes32 network_,
@@ -196,6 +198,8 @@ contract L1Settlement is Ownable2StepUpgradeable {
     /// @param authorized Whether publication is permitted.
     function setDAPublisher(address publisher, bool authorized) external onlyOwner {
         if (publisher == address(0)) revert InvalidPublication();
+        // The update emits the address and its resulting authorization below.
+        // forge-lint: disable-next-line(missing-events-access-control)
         authorizedDAPublishers[publisher] = authorized;
         emit DAPublisherUpdated(publisher, authorized);
     }
@@ -207,6 +211,9 @@ contract L1Settlement is Ownable2StepUpgradeable {
     /// @param offset Starting blob position within the batch.
     /// @param count Number of blobs in this transaction.
     /// @param manifest Canonical ABI encoding required at first publication and optional thereafter.
+    // A malformed entry invalidates the entire profile, manifest or publication range.
+    // The encoded-length bound limits the manifest to 133 blobs.
+    // forge-lint: disable-next-item(require-revert-in-loop, unsafe-typecast)
     function publishDA(bytes32 id, uint32 offset, uint32 count, bytes calldata manifest) external {
         if (!authorizedDAPublishers[msg.sender]) revert Unauthorized();
         uint32 total = batchBlobCount[id];
@@ -245,6 +252,8 @@ contract L1Settlement is Ownable2StepUpgradeable {
     /// @param authorized Whether range submission is permitted.
     function setProver(address prover, bool authorized) external onlyOwner {
         if (prover == address(0)) revert Unauthorized();
+        // The update emits the address and its resulting authorization below.
+        // forge-lint: disable-next-line(missing-events-access-control)
         authorizedProvers[prover] = authorized;
         emit ProverUpdated(prover, authorized);
     }
@@ -334,8 +343,10 @@ contract L1Settlement is Ownable2StepUpgradeable {
     }
 
     /// @dev Require adjacent registered publication slices to cover every manifest blob exactly once.
+    // A malformed entry invalidates the entire profile, manifest or publication range.
+    // forge-lint: disable-next-item(require-revert-in-loop)
     function verifyCoverage(bytes32 id, bytes32[] calldata hashes, uint32[] calldata publicationLengths) private view {
-        uint32 offset;
+        uint32 offset = 0;
         for (uint256 i; i < publicationLengths.length; ++i) {
             uint32 count = publicationLengths[i];
             uint32 end = offset + count;

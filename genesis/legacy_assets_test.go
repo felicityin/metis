@@ -84,7 +84,7 @@ func TestFrozenMappingApprovalOpeningLiabilities(t *testing.T) {
 	enabled, pending := create(underlying), create(underlying)
 	otherAsset := create(common.HexToAddress("0xbdef"))
 	// The installed native supply is 3 Gwei. The reserve holds 1 Gwei minus 9 Wei.
-	db.SetBalance(development.SystemAddresses.L2NativeReserve, uint256.NewInt(999_999_991), tracing.BalanceChangeUnspecified)
+	db.SetBalance(systemAddresses.L2NativeReserve, uint256.NewInt(999_999_991), tracing.BalanceChangeUnspecified)
 	m := Manifest{SupplyGwei: 3, Migration: &FinalMigrationManifest{
 		PreservedTokens: []common.Address{enabled, pending, otherAsset}, L2ETHSupplyWei: uint256.NewInt(25),
 	}}

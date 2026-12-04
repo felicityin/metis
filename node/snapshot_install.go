@@ -145,14 +145,14 @@ func checkSnapshotDirectory(dir string, allowInstalled bool) error {
 	}
 	for _, entry := range entries {
 		switch entry.Name() {
-		case "network.json", "peer.key", snapshotInstallDir:
+		case "network.json", "peer.key", storage.ObserverLockFile, snapshotInstallDir:
 			continue
 		case "genesis":
 			if allowInstalled {
 				continue
 			}
 		}
-		return fmt.Errorf("snapshot requires fresh Full directory: found %s", entry.Name())
+		return fmt.Errorf("snapshot requires a fresh node directory: found %s", entry.Name())
 	}
 	return nil
 }

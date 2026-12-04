@@ -22,7 +22,7 @@ import (
 
 func TestProofMonitorReportsChangedStoreBinding(t *testing.T) {
 	dir := t.TempDir()
-	testarchive.Extract(t, "../../spec/testvectors/source-history.tar.gz", dir, "manifest.json", "authority.json", "evidence.json", "commitments.json")
+	testarchive.Extract(t, "../../spec/testvectors/source-history.tar.gz", dir, "manifest.json", "authority.json", "evidence.json", "commitments.json", "execution.l2state")
 	c := proofConfig{
 		Database: filepath.Join(dir, "index"), Inbox: filepath.Join(dir, "inbox"),
 		Network: dir, Contracts: "../../contracts/out", RPC: "http://localhost",

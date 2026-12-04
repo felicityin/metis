@@ -134,7 +134,7 @@ func TestFinalizedMigration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	l2eth := development.SystemAddresses.L2ETH
+	l2eth := systemAddresses.L2ETH
 	funding := m.RewardPoolGwei + 23
 	for _, s := range m.Sequencers {
 		funding += s.BondGwei
@@ -155,9 +155,9 @@ func TestFinalizedMigration(t *testing.T) {
 	target.Alloc[l2eth] = ethAccount
 	source := types.GenesisAlloc{
 		wrappedMetis: wrap, l2eth: {Nonce: 1, Code: []byte{1}, Balance: big.NewInt(0), Storage: balances},
-		legacyController:  {Nonce: 1, Code: []byte{2}, Balance: big.NewInt(0)},
-		m.LiquidRecipient: {Balance: new(big.Int).Sub(wei(m.LiquidGwei+funding), big.NewInt(19))},
-		development.SystemAddresses.L2NativeReserve: {Balance: wei(m.ReserveGwei)},
+		legacyController:                {Nonce: 1, Code: []byte{2}, Balance: big.NewInt(0)},
+		m.LiquidRecipient:               {Balance: new(big.Int).Sub(wei(m.LiquidGwei+funding), big.NewInt(19))},
+		systemAddresses.L2NativeReserve: {Balance: wei(m.ReserveGwei)},
 	}
 	base := maps.Clone(source)
 	legacyCoin := wrap

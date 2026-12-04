@@ -3,6 +3,7 @@ package snapshot
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/rawdb"
@@ -18,7 +19,7 @@ import (
 	"github.com/metisl2/metis/state"
 )
 
-// Export requires an Archive with source history retained from Genesis.
+// Export reconstructs the finalized checkpoint from the locally retained history and execution state.
 func (a Archive) Export(ctx context.Context, trust Trust, reg checkpoint.Registration, evidence checkpoint.AcceptedEvidence) (*Snapshot, error) {
 	s := &Snapshot{Registration: reg, Evidence: evidence}
 	accepted, err := s.Accepted(a.Image, trust)
@@ -28,7 +29,7 @@ func (a Archive) Export(ctx context.Context, trust Trust, reg checkpoint.Registr
 	}
 	head, native, err := a.Replay(ctx, h.H)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("replay snapshot history to H%d: %w", h.H, err)
 	}
 	h.Time = head.Time
 	if h != head {

@@ -32,6 +32,8 @@ library StateProof {
     /// @param proof Ordered RLP nodes for the trie opening.
     /// @return exists Whether the account exists.
     /// @return result Decoded account, or the zero-valued struct for proven absence.
+    // The nonce bound and both hash lengths are checked before conversion.
+    // forge-lint: disable-next-item(unsafe-typecast)
     function account(bytes32 root, address who, bytes[] calldata proof)
         internal
         pure
@@ -59,6 +61,9 @@ library StateProof {
     /// @param proof Ordered RLP nodes for the trie opening.
     /// @return exists Whether the slot is present in the trie.
     /// @return value Proven word, or zero for proven absence.
+    // Reject malformed nodes and paths anywhere in the opening.
+    // The canonical nonzero word is at most 32 bytes.
+    // forge-lint: disable-next-item(require-revert-in-loop, unsafe-typecast)
     function storageSlot(bytes32 storageRoot, bytes32 rawSlot, bytes[] calldata proof)
         internal
         pure
@@ -84,6 +89,9 @@ library StateProof {
 
     /// @dev Walk the authenticated secure trie and require the opening to end exactly at the inclusion or exclusion
     ///      result.
+    // Reject malformed nodes and paths anywhere in the opening.
+    // Inspect the first RLP byte and compare the full length-checked 32-byte reference.
+    // forge-lint: disable-next-item(require-revert-in-loop, unsafe-typecast)
     function _open(bytes32 root, bytes32 key, bytes[] calldata proof) private pure returns (bool, bytes memory) {
         if (proof.length == 0) {
             require(root == EMPTY_TRIE, InvalidProof());
@@ -95,7 +103,7 @@ library StateProof {
         );
         bytes memory node = proof[0];
         uint256 next = 1;
-        uint256 pos;
+        uint256 pos = 0;
         while (true) {
             Memory.Slice[] memory fields = RLP.decodeList(node);
             Memory.Slice child;
@@ -140,6 +148,8 @@ library StateProof {
     }
 
     /// @dev Decode and match a hex-prefix path, enforcing the allowed leaf and extension boundaries.
+    // Reject malformed nodes and paths anywhere in the opening.
+    // forge-lint: disable-next-item(require-revert-in-loop)
     function _compact(bytes memory path, bytes32 key, uint256 pos)
         private
         pure

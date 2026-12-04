@@ -71,6 +71,8 @@ contract HistoryRegistry {
     /// @param branch SSZ siblings from the finalized block root to the observed state root, starting with the
     ///        checkpoint epoch.
     /// @return id Checkpoint identifier bound to the network, registry instance and history profile.
+    // The branch must end at the root at exactly the supplied depth.
+    // forge-lint: disable-next-item(require-revert-in-loop)
     function registerFinalizedCheckpoint(
         uint256 timestamp,
         Header calldata observed,
@@ -123,6 +125,6 @@ contract HistoryRegistry {
 
     /// @dev Encode an SSZ uint64 as a little-endian chunk padded to 32 bytes.
     function le64(uint64 n) private pure returns (bytes32 result) {
-        for (uint256 i = 0; i < 8; ++i) result |= bytes32(uint256(uint8(n >> (8 * i))) << (248 - 8 * i));
+        for (uint256 i = 0; i < 8; ++i) result |= bytes32((uint256(n) >> (8 * i) & 0xff) << (248 - 8 * i));
     }
 }

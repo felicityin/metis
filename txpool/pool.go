@@ -20,6 +20,7 @@ import (
 	"github.com/holiman/uint256"
 
 	"github.com/metisl2/metis/execution"
+	"github.com/metisl2/metis/internal/gethconfig"
 	"github.com/metisl2/metis/internal/telemetry"
 	"github.com/metisl2/metis/protocol"
 )
@@ -78,8 +79,7 @@ type poolSource struct {
 }
 
 func New[V View](current func() V, beneficiary common.Address) (*Pool, error) {
-	cfg := legacypool.DefaultConfig
-	cfg.Journal = ""
+	cfg := gethconfig.TxPool
 	view := current()
 	read := func() View { return current() }
 	pool := legacypool.New(cfg, poolChain{read})

@@ -86,6 +86,8 @@ type Node struct {
 	runtime *nodeRuntime
 	source  sourceState
 	frozen  execution.NormalContext
+	// OnExecutionHead receives newly installed execution heights under the coordinator.
+	OnExecutionHead func(uint64)
 	// OnPublicAuction receives immutable public material after signing.
 	OnPublicAuction func(protocol.PublicAuction)
 	verified        map[common.Hash]l1source.Anchor
@@ -109,6 +111,9 @@ func (n *Node) publishInstalledView() {
 	if n.runtime != nil {
 		view := History{installedState: n.installedState, installedBackend: n.installedBackend, sourceStatus: n.SourceStatus(), halted: n.halted}
 		previous := n.runtime.published.Swap(&view)
+		if n.OnExecutionHead != nil && previous != nil && view.head.E > previous.head.E {
+			n.OnExecutionHead(view.head.E)
+		}
 		if index := n.runtime.logIndex.Load(); index != nil && !n.runtime.logDisabled.Load() &&
 			(previous == nil || previous.head.ExecutionHash != view.head.ExecutionHash) {
 			published := view.readView()

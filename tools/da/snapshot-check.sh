@@ -5,17 +5,25 @@ work=$(cd "${1:?settlement archive required}" && pwd)
 run=$(mktemp -d "$work/snapshot.XXXXXX")
 node="$run/metis-node"
 go build -o "$node" ./cmd/metis-node
-for role in archive full; do
-  "$node" init --dir "$run/$role" --role "$role" --network "$work/source" --listen /ip4/127.0.0.1/udp/0/quic-v1 >/dev/null
-done
-go run ./cmd/metis-replay --network "$work/source" --history "$work/history" --datadir "$run/archive" --count 5 --expected-head "$work/head.json" > "$run/reference.json"
+source tools/devnet/standalone.sh
+prepare_standalone_node "$node" "$run/archive" "$work/source" full >/dev/null
 accepted=$(jq -er .acceptedID "$work/fulu.accepted.json")
 dir="$work/accepted-finality"
 checkpoint=$(jq -er .id "$work/window/settlement-gloas.json")
 result="$dir/$accepted.$checkpoint.result.json"
 trust=(--route "$work/route.json" --accepted-id "$accepted" --checkpoint-id "$checkpoint")
-"$node" snapshot --dir "$run/archive" export "${trust[@]}" --registration "$dir/$checkpoint.registration.json" --evidence "$dir/$accepted.$checkpoint.evidence.json" "$run/snapshot.json"
-"$node" snapshot --dir "$run/full" import "${trust[@]}" "$run/snapshot.json"
+export_args=(snapshot --dir "$run/archive" export "${trust[@]}" --registration "$dir/$checkpoint.registration.json" --evidence "$dir/$accepted.$checkpoint.evidence.json")
+if "$node" "${export_args[@]}" "$run/incomplete.json" 2>"$run/missing-history.txt"; then
+  echo "Snapshot export accepted incomplete local history" >&2
+  exit 1
+fi
+rg -Fxq 'Error: replay snapshot history to H2: pebble: not found' "$run/missing-history.txt"
+[[ ! -e "$run/incomplete.json" ]]
+go run ./cmd/metis-replay --network "$work/source" --history "$work/history" --datadir "$run/archive" --resume --count 5 --expected-head "$work/head.json" > "$run/reference.json"
+"$node" "${export_args[@]}" "$run/snapshot.json"
+jq -n --arg dir "$run/full" --arg network "$work/source" \
+  '{Dir:$dir,History:{Mode:"archive"},Network:$network,Listen:"/ip4/127.0.0.1/udp/0/quic-v1"}' > "$run/full.json"
+"$node" snapshot import "${trust[@]}" --config "$run/full.json" "$run/snapshot.json"
 # Start through the public node command before reopening the stores for replay.
 "$node" run --dir "$run/full" > "$run/full.log" 2>&1 &
 pid=$!
@@ -25,7 +33,7 @@ for ((attempt=0;attempt<100;attempt++)); do
   if "$node" status --dir "$run/full" > "$run/status.json" 2>/dev/null; then break; fi
   sleep 0.1
 done
-jq -e --slurpfile accepted "$result" '.Role=="full" and .Head.BlockID==$accepted[0].verified.BlockID' "$run/status.json" > /dev/null
+jq -e --slurpfile accepted "$result" '.Retention.Mode=="archive" and .Ranges.CLStateFrom==$accepted[0].verified.H and .Ranges.FirstRecord==0 and .Head.BlockID==$accepted[0].verified.BlockID' "$run/status.json" > /dev/null
 kill -TERM "$pid"
 wait "$pid"
 trap - EXIT
@@ -33,9 +41,12 @@ jq -n --slurpfile route "$work/route.json" --arg registered "$checkpoint" --arg 
 export METIS_SNAPSHOT_RUN="$run" METIS_GENESIS_SOURCE_DIR="$work/source"
 go test -count=1 ./cmd/metis-da -run '^TestSnapshotBatchReplayCursor$'
 go test -race -count=1 -v ./node -run '^Test(FinalizedSnapshot|FinalizedStateRotation)$'
-go test -race -count=1 -v ./internal/devnet -run '^TestFinalizedAutomaticStateRotation$'
+go test -race -count=1 -v ./internal/noderun -run '^TestFinalizedAutomaticStateRotation$'
 go test -count=1 ./p2p -run '^TestSnapshotHeaderRange$'
-cp "$work/history/"*.ssz "$work/history/"*.rlp "$work/history/head.json" "$work/source/"*.json "$run/"
+cp "$work/history/"*.ssz "$work/history/"*.rlp "$work/history/head.json" "$work/source/"*.json "$work/source/execution.l2state" "$run/"
+for runtime in "$work/source"/0x*.bin; do
+  if [[ -f "$runtime" ]]; then cp "$runtime" "$run/"; fi
+done
 cp "$result" "$run/accepted.json"
 go run ./cmd/metis-node genesis records --network "$work/source" > "$run/genesis_state.json"
 METIS_MIXED_HISTORY="$run" cargo test --locked -p metis-protocol --test consensus finalized_snapshot_interval -- --ignored

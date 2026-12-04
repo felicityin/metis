@@ -108,6 +108,8 @@ library BridgeCodec {
     }
 
     /// @dev Decode the canonical Generic payload and check its target and fee units.
+    // Any invalid envelope or fee invalidates the entire range.
+    // forge-lint: disable-next-item(require-revert-in-loop)
     function genericAction(Envelope memory envelope, Direction direction, uint256 size)
         internal
         pure
@@ -143,6 +145,8 @@ library BridgeCodec {
     }
 
     /// @dev Decode the canonical asset payload and require its direction, nonzero principal and payees.
+    // Any invalid envelope or fee invalidates the entire range.
+    // forge-lint: disable-next-item(require-revert-in-loop)
     function assetAction(Envelope memory envelope, Direction direction)
         internal
         pure
@@ -158,6 +162,8 @@ library BridgeCodec {
     }
 
     /// @dev Decode an envelope and enforce canonical ABI encoding, a nonzero sender and the expected source domain.
+    // Any invalid envelope or fee invalidates the entire range.
+    // forge-lint: disable-next-item(require-revert-in-loop)
     function decodeEnvelope(bytes calldata raw, bytes32 source) internal pure returns (Envelope memory envelope) {
         envelope = abi.decode(raw, (Envelope));
         require(
@@ -168,6 +174,8 @@ library BridgeCodec {
     }
 
     /// @dev Require length and gas units for Ethereum-to-Metis fees and zero units for fixed Metis-to-Ethereum fees.
+    // Any invalid envelope or fee invalidates the entire range.
+    // forge-lint: disable-next-item(require-revert-in-loop)
     function validateFee(SourceFee memory fee, Direction direction, uint256 size, uint64 gasUnits) internal pure {
         if (direction == Direction.EthereumToMetis) {
             require(fee.canonicalMessageBytes == size && fee.serviceGasUnits == gasUnits, InvalidEnvelope());

@@ -13,6 +13,8 @@ abstract contract LegacyDisposition is ILegacyDisposition {
     bytes32 private transient mappingCommitment;
 
     function _beginLegacy(AssetDisposition memory ctx, bytes32 active) internal returns (bool) {
+        // The controller verifies underlying and code hash when it consumes the ticket.
+        // forge-lint: disable-next-line(unused-return)
         (address token,,) = ILegacyRegistry(L2_ASSET_ADAPTER_REGISTRY).legacyIdentity(ctx.mappingCommitment);
         if (token == address(0)) return false;
         require(
@@ -24,6 +26,9 @@ abstract contract LegacyDisposition is ILegacyDisposition {
         return true;
     }
 
+    // The active bridge disposition identifies the payer and amount.
+    // Exact token balance changes enforce one-for-one bridge accounting.
+    // forge-lint: disable-next-item(arbitrary-send-erc20, incorrect-strict-equality)
     function _collectLegacyBurn(AssetDisposition memory ctx) internal {
         IERC20 token = IERC20(ctx.token);
         uint256 balance = token.balanceOf(address(this));

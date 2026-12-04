@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.39;
 import {Test} from "forge-std/Test.sol";
-import {NativeTransfer} from "../contracts/shared/NativeTransfer.sol";
+import {NativeTransfer, nativeTransferAddress} from "../contracts/shared/NativeTransfer.sol";
 
 /// @dev Checks reuse of the native payment helper and transaction rollback.
 contract NativeTransferTest is Test {
@@ -14,6 +14,9 @@ contract NativeTransferTest is Test {
     function setUp() external {
         bytes memory init = type(NativeTransfer).creationCode;
         address expected = vm.computeCreate2Address(SALT, keccak256(init), FACTORY);
+        bytes memory artifact =
+            vm.getCode(string.concat(vm.projectRoot(), "/out/NativeTransfer.sol/NativeTransfer.json"));
+        assertEq(vm.computeCreate2Address(SALT, keccak256(artifact), FACTORY), nativeTransferAddress());
         (bool ok,) = FACTORY.call(abi.encodePacked(SALT, init));
         assertTrue(ok);
         assertEq(expected.codehash, keccak256(type(NativeTransfer).runtimeCode));

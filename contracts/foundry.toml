@@ -1,15 +1,17 @@
 [profile.default]
 src = "contracts"
-fs_permissions = [{ access = "read", path = "../spec/testvectors/bridge" }, { access = "read", path = "../spec/testvectors/da/maximum-record-openings.json" }, { access = "read", path = "../spec/testvectors/da/publication.json" }, { access = "read", path = "../spec/testvectors/da/deferred-profiles.json" }, { access = "read", path = "../spec/testvectors/da/accepted-range.json" }]
+fs_permissions = [{ access = "read", path = "out" }, { access = "read-write", path = "cache/l1" }, { access = "read", path = "../spec/testvectors/bridge" }, { access = "read", path = "../spec/testvectors/da/maximum-record-openings.json" }, { access = "read", path = "../spec/testvectors/da/publication.json" }, { access = "read", path = "../spec/testvectors/da/deferred-profiles.json" }, { access = "read", path = "../spec/testvectors/da/accepted-range.json" }]
 out = "out"
 libs = ["dependencies"]
 solc = "0.8.39"
 evm_version = "amsterdam"
 experimental = true
 optimizer = true
+via_ir = true
 optimizer_runs = 200
 additional_compiler_profiles = [{ name = "dispatcher", via_ir = true, optimizer_runs = 1 }]
 compilation_restrictions = [
+  { paths = "script/DeployL1.s.sol", via_ir = true, optimizer_runs = 1 },
   { paths = "contracts/l1/L1BridgeDispatcher.sol", via_ir = true, optimizer_runs = 1 },
   { paths = "contracts/l2/bridge/L2BridgeDispatcher.sol", via_ir = true, optimizer_runs = 1 },
 ]
@@ -22,6 +24,8 @@ remappings = [
   "forge-std/=dependencies/forge-std-1.17.0/src/",
 ]
 ignored_error_codes = [5159]
+# OpenZeppelin's transient reentrancy guard clears its slot on exit.
+ignored_error_codes_from = [["dependencies/@openzeppelin-contracts-5.7.0/contracts/utils/TransientSlot.sol", [2394]]]
 
 [profile.default.fuzz]
 seed = "0x743033743035"

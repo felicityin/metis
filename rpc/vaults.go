@@ -43,7 +43,8 @@ func vaultBlock(ref *gethrpc.BlockNumberOrHash, view protocol.SettlementView) (g
 }
 
 func (a *nativeAPI) GetFeeVaults(ctx context.Context, ref *gethrpc.BlockNumberOrHash) (*FeeVaults, error) {
-	node := a.read()
+	node, closeView := a.openState()
+	defer closeView()
 	chain := node.ExecutionChain()
 	view, err := node.SettlementView()
 	if err != nil {
@@ -114,7 +115,9 @@ type Executor struct {
 
 // GetExecutor reads the executor authorization at one installed execution block.
 func (a *nativeAPI) GetExecutor(ctx context.Context, ref *gethrpc.BlockNumberOrHash) (*Executor, error) {
-	chain := a.read().ExecutionChain()
+	view, closeView := a.openState()
+	defer closeView()
+	chain := view.ExecutionChain()
 	h, db, err := rpcState(chain, blockOrLatest(ref))
 	if err != nil {
 		return nil, err
@@ -143,7 +146,8 @@ type RequestQueue struct {
 }
 
 func (a *nativeAPI) GetRequestQueue(ctx context.Context, height *hexutil.Uint64) (*RequestQueue, error) {
-	node := a.read()
+	node, closeView := a.openState()
+	defer closeView()
 	head, native, err := node.NativeStateAt(heightOrLatest(node, height))
 	if err != nil {
 		return nil, err
@@ -202,7 +206,8 @@ type AppliedOrigin struct {
 }
 
 func (a *nativeAPI) GetAppliedOrigin(ctx context.Context, height *hexutil.Uint64) (*AppliedOrigin, error) {
-	node := a.read()
+	node, closeView := a.openState()
+	defer closeView()
 	target := heightOrLatest(node, height)
 	if target > node.Head().H {
 		return nil, nil

@@ -69,7 +69,8 @@ func (a *debugAPI) witness(ctx context.Context, ref rpc.BlockNumberOrHash, read 
 		return nil, err
 	}
 	defer release()
-	view := a.read()
+	view, closeView := a.openState()
+	defer closeView()
 	header, err := traceHeader(view.ExecutionChain(), ref)
 	if err != nil {
 		return nil, err

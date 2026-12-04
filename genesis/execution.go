@@ -32,7 +32,7 @@ type deployment struct {
 }
 
 func disabledPredeploys(m Manifest) []common.Address {
-	a := development.SystemAddresses
+	a := systemAddresses
 	if m.GenericBridge != nil {
 		return nil
 	}
@@ -42,15 +42,18 @@ func disabledPredeploys(m Manifest) []common.Address {
 func wei(gwei uint64) *big.Int {
 	return new(big.Int).Mul(new(big.Int).SetUint64(gwei), big.NewInt(params.GWei))
 }
+
+func executionTemplate(m Manifest, o origin) *core.Genesis {
+	return &core.Genesis{Number: m.ExecutionGenesisHeight, Config: development.ExecutionConfig.chainConfig(m.ChainID), Timestamp: o.Timestamp, GasLimit: development.ExecutionGasLimit, Difficulty: new(big.Int)}
+}
+
 func executionGenesis(m Manifest, o origin, artifacts string) (*core.Genesis, error) {
-	chain := development.ExecutionConfig.chainConfig(m.ChainID)
+	el := executionTemplate(m, o)
+	chain := el.Config
 	if err := chain.CheckConfigForkOrder(); err != nil {
 		return nil, err
 	}
-	a := development.SystemAddresses
-	if a.SystemCaller != params.SystemAddress {
-		return nil, errors.New("profile system caller differs from the execution system address")
-	}
+	a := systemAddresses
 	// These are the Ethereum system contracts used by the registered L2 profile.
 	alloc := types.GenesisAlloc{
 		params.BeaconRootsAddress:          {Nonce: 1, Code: params.BeaconRootsCode, Balance: common.Big0},
@@ -75,15 +78,21 @@ func executionGenesis(m Manifest, o origin, artifacts string) (*core.Genesis, er
 	if err != nil {
 		return nil, err
 	}
+	// Fresh constructors execute at block zero with the authenticated
+	// timestamp. The bridge receives the actual E=G through its ABI.
+	env := runtime.Config{ChainConfig: chain, State: db}
+	if m.Migration == nil {
+		env.Time = o.Timestamp
+		for addr, account := range alloc {
+			db.SetCode(addr, account.Code, tracing.CodeChangeUnspecified)
+			db.SetNonce(addr, account.Nonce, tracing.NonceChangeGenesis)
+		}
+	}
 	if m.GenericBridge != nil {
-		bridgeSpecs, err := m.GenericBridge.deployments(m, o)
-		if err != nil {
+		if err := deployNativeTransfer(env, artifacts, alloc); err != nil {
 			return nil, err
 		}
-		if err := deployNativeTransfer(chain, artifacts, db, alloc); err != nil {
-			return nil, err
-		}
-		specs = append(specs, bridgeSpecs...)
+		specs = append(specs, m.GenericBridge.deployments(m, o)...)
 	} else {
 		specs = append(specs, deployment{"L2ETH", a.L2ETH, nil})
 	}
@@ -93,7 +102,15 @@ func executionGenesis(m Manifest, o origin, artifacts string) (*core.Genesis, er
 	for _, s := range disabledPredeploys(m) {
 		specs = append(specs, deployment{"DisabledPredeploy", s, nil})
 	}
-	if err := constructAlloc(chain, artifacts, db, alloc, specs, precompiles); err != nil {
+	if m.Migration == nil {
+		if _, occupied := alloc[m.LiquidRecipient]; occupied || slices.ContainsFunc(specs, func(spec deployment) bool {
+			return spec.addr == m.LiquidRecipient
+		}) {
+			return nil, errors.New("liquid account collides with system deployment")
+		}
+		alloc[m.LiquidRecipient] = types.Account{Balance: wei(m.LiquidGwei)}
+	}
+	if err := constructAlloc(env, artifacts, alloc, specs, precompiles); err != nil {
 		return nil, err
 	}
 	if m.Migration != nil && len(m.Migration.Principals) > 0 {
@@ -108,17 +125,16 @@ func executionGenesis(m Manifest, o origin, artifacts string) (*core.Genesis, er
 	reserve := alloc[a.L2NativeReserve]
 	reserve.Balance = wei(m.ReserveGwei)
 	alloc[a.L2NativeReserve] = reserve
-	if m.Migration == nil {
-		if _, exists := alloc[m.LiquidRecipient]; exists {
-			return nil, errors.New("liquid account collides with system deployment")
-		}
-		alloc[m.LiquidRecipient] = types.Account{Balance: wei(m.LiquidGwei)}
-	}
-	return &core.Genesis{Number: m.ExecutionGenesisHeight, Config: chain, Timestamp: o.Timestamp, GasLimit: development.ExecutionGasLimit, Difficulty: new(big.Int), Alloc: alloc}, nil
+	el.Alloc = alloc
+	return el, nil
 }
 
 // Execute the canonical EIP-7997 factory before constructing the reserve that pins its forwarder.
-func deployNativeTransfer(chain *params.ChainConfig, artifacts string, db *evmstate.StateDB, alloc types.GenesisAlloc) error {
+const nativeTransferSalt = "Metis.NativeTransfer.v1"
+
+func deployNativeTransfer(env runtime.Config, artifacts string, alloc types.GenesisAlloc) error {
+	db := env.State
+	env.GasLimit = development.ExecutionGasLimit
 	var artifact struct {
 		Bytecode, DeployedBytecode struct{ Object hexutil.Bytes }
 	}
@@ -133,12 +149,12 @@ func deployNativeTransfer(chain *params.ChainConfig, artifacts string, db *evmst
 	f := alloc[factory]
 	db.SetCode(factory, f.Code, tracing.CodeChangeUnspecified)
 	db.SetNonce(factory, f.Nonce, tracing.NonceChangeGenesis)
-	salt := crypto.Keccak256Hash([]byte("Metis.NativeTransfer.v1"))
+	salt := crypto.Keccak256Hash([]byte(nativeTransferSalt))
 	addr := crypto.CreateAddress2(factory, salt, crypto.Keccak256(artifact.Bytecode.Object))
 	if _, exists := alloc[addr]; exists {
 		return errors.New("NativeTransfer collides with Genesis allocation")
 	}
-	out, _, err := runtime.Call(factory, append(salt[:], artifact.Bytecode.Object...), &runtime.Config{ChainConfig: chain, State: db, GasLimit: development.ExecutionGasLimit})
+	out, _, err := runtime.Call(factory, append(salt[:], artifact.Bytecode.Object...), &env)
 	code := db.GetCode(addr)
 	if err != nil || !bytes.Equal(out, addr[:]) || len(code) == 0 || !bytes.Equal(code, artifact.DeployedBytecode.Object) {
 		return errors.New("NativeTransfer CREATE2 deployment failed")
@@ -150,7 +166,8 @@ func deployNativeTransfer(chain *params.ChainConfig, artifacts string, db *evmst
 }
 
 // Execute each real constructor at its predeploy address, collecting its actual storage writes.
-func construct(chain *params.ChainConfig, dir string, s deployment, addressSourceHash common.Hash, db *evmstate.StateDB) (types.Account, error) {
+func construct(env runtime.Config, dir string, s deployment) (types.Account, error) {
+	db := env.State
 	var a types.Account
 	source := s.name
 	if source == "LegacyL2Outbox" || source == "LegacyL2BridgeDispatcher" {
@@ -160,30 +177,9 @@ func construct(chain *params.ChainConfig, dir string, s deployment, addressSourc
 	if err != nil {
 		return a, err
 	}
-	var artifact struct {
-		Metadata struct {
-			Sources map[string]struct{ Keccak256 common.Hash }
-		}
-		ABI                        json.RawMessage
-		Bytecode, DeployedBytecode struct {
-			Object              hexutil.Bytes
-			ImmutableReferences map[string][]immutableReference
-		}
-	}
-	if err = json.Unmarshal(data, &artifact); err != nil {
+	artifact, err := readArtifact(data, s.name)
+	if err != nil {
 		return a, err
-	}
-	binding, imported := artifact.Metadata.Sources[AddressSourcePath]
-	// These runtimes enforce or call a fixed system address. Older artifacts
-	// may have inlined that literal before the shared source existed.
-	switch s.name {
-	case "L1Origin", "L2RequestHub", "L2DepositEscrow", "L2Treasury", "L2DAFeeVault":
-		if !imported {
-			return a, errors.New("missing address bindings in compiler metadata; rebuild contracts")
-		}
-	}
-	if imported && binding.Keccak256 != addressSourceHash {
-		return a, errors.New("compiled address bindings differ from Genesis profile; rebuild contracts")
 	}
 	methods, err := abi.JSON(strings.NewReader(string(artifact.ABI)))
 	if err != nil {
@@ -196,13 +192,14 @@ func construct(chain *params.ChainConfig, dir string, s deployment, addressSourc
 	target := s.addr
 	db.SetCode(target, append(artifact.Bytecode.Object, args...), tracing.CodeChangeUnspecified)
 	slots := map[common.Hash]common.Hash{}
-	hooks := &tracing.Hooks{OnOpcode: func(_ uint64, op byte, _, _ uint64, scope tracing.OpContext, _ []byte, _ int, _ error) {
-		if vm.OpCode(op) == vm.SSTORE {
+	env.GasLimit = 30_000_000
+	env.EVMConfig.Tracer = &tracing.Hooks{OnOpcode: func(_ uint64, op byte, _, _ uint64, scope tracing.OpContext, _ []byte, _ int, err error) {
+		if err == nil && vm.OpCode(op) == vm.SSTORE && scope.Address() == target {
 			stack := scope.StackData()
 			slots[stack[len(stack)-1].Bytes32()] = common.Hash{}
 		}
 	}}
-	code, _, err := runtime.Call(target, nil, &runtime.Config{ChainConfig: chain, State: db, GasLimit: 30_000_000, EVMConfig: vm.Config{Tracer: hooks}})
+	code, _, err := runtime.Call(target, nil, &env)
 	if err != nil {
 		return a, err
 	}
@@ -214,6 +211,46 @@ func construct(chain *params.ChainConfig, dir string, s deployment, addressSourc
 	}
 	db.SetCode(target, code, tracing.CodeChangeUnspecified)
 	return types.Account{Nonce: 1, Code: code, Storage: slots, Balance: new(big.Int)}, nil
+}
+
+type compiledContract struct {
+	Metadata struct {
+		Sources map[string]struct{ Keccak256 common.Hash }
+	}
+	ABI                        json.RawMessage
+	Bytecode, DeployedBytecode struct {
+		Object              hexutil.Bytes
+		ImmutableReferences map[string][]immutableReference
+	}
+}
+
+// The solc source-unit identity binds artifacts to the fixed Solidity addresses.
+const addressSourcePath = "contracts/l2/system/SystemAddresses.sol"
+
+var (
+	addressSourceHash = common.HexToHash("0x8d80f21e0444b757175e5919cd5899b664290a7f1525b3c222324cf30bc804d1")
+	// Older compiler products contain the same declarations with a different comment.
+	generatedAddressSourceHash = common.HexToHash("0xcd65b25479783ea62b8014585ecefa8f2599643dfc2ba86e72f1c51b915b5284")
+)
+
+func readArtifact(data []byte, name string) (compiledContract, error) {
+	var artifact compiledContract
+	if err := json.Unmarshal(data, &artifact); err != nil {
+		return artifact, err
+	}
+	binding, imported := artifact.Metadata.Sources[addressSourcePath]
+	// These runtimes enforce or call a fixed system address. Older artifacts
+	// may have inlined that literal before the shared source existed.
+	switch name {
+	case "L1Origin", "L2RequestHub", "L2DepositEscrow", "L2Treasury", "L2DAFeeVault":
+		if !imported {
+			return artifact, errors.New("missing address bindings in compiler metadata; rebuild contracts")
+		}
+	}
+	if imported && binding.Keccak256 != addressSourceHash && binding.Keccak256 != generatedAddressSourceHash {
+		return artifact, errors.New("compiled address bindings differ from the fixed system addresses; rebuild contracts")
+	}
+	return artifact, nil
 }
 
 type immutableReference struct{ Start, Length uint64 }
@@ -245,16 +282,15 @@ func verifyRuntime(code, expected []byte, references map[string][]immutableRefer
 	return nil
 }
 
-func constructAlloc(chain *params.ChainConfig, artifacts string, db *evmstate.StateDB, alloc types.GenesisAlloc, specs []deployment, precompiles []common.Address) error {
+func constructAlloc(env runtime.Config, artifacts string, alloc types.GenesisAlloc, specs []deployment, precompiles []common.Address) error {
 	for _, spec := range specs {
-		if _, occupied := alloc[spec.addr]; occupied || spec.addr == (common.Address{}) || spec.addr == development.SystemAddresses.SystemCaller || slices.Contains(precompiles, spec.addr) {
+		if _, occupied := alloc[spec.addr]; occupied || spec.addr == (common.Address{}) || spec.addr == systemAddresses.SystemCaller || slices.Contains(precompiles, spec.addr) {
 			return fmt.Errorf("%s cannot occupy reserved or previously assigned address %s", spec.name, spec.addr)
 		}
 		alloc[spec.addr] = types.Account{}
 	}
-	addressSourceHash := crypto.Keccak256Hash(SolidityAddresses())
 	for _, spec := range specs {
-		acc, err := construct(chain, artifacts, spec, addressSourceHash, db)
+		acc, err := construct(env, artifacts, spec)
 		if err != nil {
 			return fmt.Errorf("%s: %w", spec.name, err)
 		}

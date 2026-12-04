@@ -68,14 +68,15 @@ type HistoryRanges struct {
 	CLStateFrom, ELStateFrom, ProofFrom, TraceFrom uint64
 	TransactionIndexFrom                           uint64
 	LogIndexFrom, LogIndexTo                       *uint64
-	WitnessPrunedThrough                           uint64
+	FirstRecord, WitnessPrunedThrough              uint64
 }
 
 func (n *Node) StateScheme() string { return n.trie.Scheme() }
 
 func (n *Node) HistoryRanges() HistoryRanges {
 	r := HistoryRanges{ELStateFrom: n.image.Execution.Number, ProofFrom: n.image.Execution.Number,
-		TransactionIndexFrom: n.image.Execution.Number + 1, TraceFrom: n.image.Execution.Number + 1}
+		TransactionIndexFrom: n.image.Execution.Number + 1, TraceFrom: n.image.Execution.Number + 1,
+		FirstRecord: n.Records().FirstRecord()}
 	if n.base != nil {
 		r.CLStateFrom, r.ELStateFrom, r.ProofFrom, r.TraceFrom = n.base.Head.H, n.base.Head.E, n.base.Head.E, n.base.Head.E+1
 	}

@@ -19,7 +19,7 @@ Counters accumulate within one process lifetime. Histograms record one completed
 
 | Metric | Type | Meaning |
 | --- | --- | --- |
-| `metis_node_info{role}` | Gauge | One active series with value 1. Roles are `full`, `archive`, `validator`, `sequencer`, `gateway`. |
+| `metis_node_info{role}` | Gauge | One active series with value 1. Roles are `observer`, `validator`, `sequencer`, `gateway`. An observer’s configured `Retention.Mode` and actual history `Ranges` appear in its status. |
 | `metis_consensus_height`, `metis_slot_number`, `metis_execution_height` | Gauges | H, S and E from the installed CommonHead. A CL-only result advances H and S and preserves E. |
 | `metis_common_head_timestamp_seconds` | Gauge | Protocol timestamp of the installed head. |
 | `metis_head_last_advance_timestamp_seconds` | Gauge | Local Unix time of the last new installation in this process. Absent until this process first advances the head. Completing an interrupted WAL installation during startup counts as an advance. |
@@ -77,9 +77,9 @@ Counters accumulate within one process lifetime. Histograms record one completed
 
 | Metric | Type | Meaning |
 | --- | --- | --- |
-| `metis_rpc_http_requests_in_flight` | Gauge | HTTP requests inside the JSON-RPC handler, including time waiting for the history reader lock. |
+| `metis_rpc_http_requests_in_flight` | Gauge | HTTP requests inside the JSON-RPC handler, including time a state query spends waiting for state rotation. |
 | `metis_rpc_http_request_duration_seconds{status_class}` | Histogram | One observation per HTTP request, including a whole batch. Classes are `2xx`, `4xx`, `5xx`, `other`. |
-| `metis_rpc_calls_total{method_group,result}` | Counter | One per Geth per-call dispatch, including notifications and batch items. Groups are `chain`, `state`, `logs`, `proof`, `trace`, `tx_submit`, `metis`, `other`. Results are `ok`, `invalid_request`, `method_not_found`, `invalid_params`, `unavailable` for a typed history error (-32001), `timeout` for a dispatch timeout (-32002), and `error` for other server failures. Invalid HTTP or whole-batch rejection can precede dispatch. |
+| `metis_rpc_calls_total{method_group,result}` | Counter | One per inbound Geth method dispatch on HTTP, WS and IPC, including subscription requests, client notifications and individual batch items. Outbound subscription events do not enter the call counter. HTTP duration and in-flight series cover ordinary HTTP RPC only. Groups are `chain`, `state`, `logs`, `proof`, `trace`, `tx_submit`, `metis`, `other`. Results are `ok`, `invalid_request`, `method_not_found`, `invalid_params`, `unavailable` for a typed history error (-32001), `timeout` for a dispatch timeout (-32002), and `error` for other server failures. Invalid HTTP or whole-batch rejection can precede dispatch. |
 | `metis_txpool_transactions{state}` | Gauge | Local pool sizes for `pending` and `queued`. |
 | `metis_txpool_admissions_total{result}` | Counter | Transaction submission outcomes at the common pool boundary, including decoding failure. Results are `accepted`, `already_known`, `rejected`. |
 | `metis_tx_announcement_dropped_total` | Counter | Local admission succeeded and the local propagation notification queue was full. |
