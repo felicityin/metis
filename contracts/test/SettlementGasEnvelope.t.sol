@@ -12,11 +12,15 @@ import {
     StateAnchor,
     OutboxCheckpoint,
     SettlementPublicValues,
-    Opening,
-    OpeningPosition
+    chainDigest,
+    BATCHES_TAG,
+    REPLAYS_TAG
 } from "../contracts/l1/SettlementRange.sol";
 
-/// @dev Checks settlement gas limits under Osaka and Amsterdam, including Outbox domain cutover.
+/// @dev Checks settlement gas limits under Osaka and Amsterdam, including Outbox domain cutover. Each settlement
+///      runs as a real transaction whose gas limit leaves room for every calldata byte to be nonzero: both forks
+///      charge at most 12 extra intrinsic gas per byte that becomes nonzero, so success under
+///      `TX_GAS_CAP - 12 * calldata.length` proves the worst encoding fits `TX_GAS_CAP`.
 contract SettlementGasEnvelopeTest is Test {
     bytes32 private constant NETWORK = keccak256("network");
     bytes32 private constant INSTANCE = keccak256("instance");
@@ -25,9 +29,9 @@ contract SettlementGasEnvelopeTest is Test {
     bytes32 private constant NEXT = keccak256("next");
     bytes32 private constant EPOCH = keccak256("epoch");
     uint256 private constant PROVER_KEY = 1;
-    uint32 private constant MAX_OPENINGS = 133;
-    uint64 private constant SUCCESS_PATHS = 24;
-    uint256 private constant CALL_GAS = 13_000_000;
+    /// @dev Blobs of a 16 MiB Batch at 31 payload bytes per field element.
+    uint32 private constant MAX_BATCH_BLOBS = 133;
+    uint256 private constant TX_GAS_CAP = 1 << 24;
     uint64 private constant ACTIVATION = 20;
 
     L1Settlement private registry;
@@ -43,28 +47,37 @@ contract SettlementGasEnvelopeTest is Test {
         bool increment;
     }
 
-    function testWorstCalldataByteCostFitsTransactionCap() external pure {
-        // Both forks charge at most 12 extra intrinsic gas when an ABI byte becomes nonzero.
-        assertEq(CALL_GAS + 12 * uint256(57028), 13_684_336);
-        assertLt(uint256(13_684_336), 1 << 24);
+    /// @dev Settlement shapes `[Batches, blobs per Batch]`: one full Batch, and the Batch cap with full and with
+    ///      one-blob Batches. Cost grows with both counts, so the cap of full Batches is the worst case. Every blob
+    ///      is its own publication.
+    function _shapes() private view returns (uint32[2][3] memory) {
+        uint32 cap = uint32(registry.MAX_SETTLEMENT_BATCHES());
+        return [[uint32(1), MAX_BATCH_BLOBS], [cap, MAX_BATCH_BLOBS], [cap, uint32(1)]];
     }
 
     function testMaximumSettlementTransactionOsaka() external {
-        vm.expectCall(address(0x0a), bytes(""), uint64(MAX_OPENINGS) * SUCCESS_PATHS);
+        vm.expectCall(address(0x0a), bytes(""), 0);
         _run("osaka", true);
         _run("osaka", false);
     }
 
     function testMaximumSettlementTransactionAmsterdam() external {
-        vm.expectCall(address(0x0a), bytes(""), uint64(MAX_OPENINGS) * SUCCESS_PATHS);
+        vm.expectCall(address(0x0a), bytes(""), 0);
         _run("amsterdam", true);
         _run("amsterdam", false);
     }
 
-    function _run(string memory fork, bool scheduled) private {
-        vm.setEvmVersion(fork);
-        vm.fee(0);
-        vm.deal(vm.addr(PROVER_KEY), 1 ether);
+    function testSettlementAboveBatchCapRejected() external {
+        _deploy(true);
+        uint32 cap = uint32(registry.MAX_SETTLEMENT_BATCHES());
+        (bytes memory data,) = _settlement(Path(0, 1, 0, INITIAL, false), cap + 1, 1);
+        vm.prank(vm.addr(PROVER_KEY));
+        (bool ok, bytes memory reason) = address(registry).call(data);
+        assertFalse(ok);
+        assertEq(bytes4(reason), L1Settlement.InvalidRange.selector);
+    }
+
+    function _deploy(bool scheduled) private {
         HistoryRegistry history = new HistoryRegistry(NETWORK, INSTANCE, PROFILE, type(uint64).max, 32);
         verifier = new DevelopmentProofFixtures();
         L1Settlement implementation =
@@ -93,6 +106,13 @@ contract SettlementGasEnvelopeTest is Test {
         registry.setProver(vm.addr(PROVER_KEY), true);
         vm.store(address(history), keccak256(abi.encode(PROFILE, uint256(0))), bytes32(uint256(1)));
         assertTrue(history.registered(PROFILE));
+    }
+
+    function _run(string memory fork, bool scheduled) private {
+        vm.setEvmVersion(fork);
+        vm.fee(0);
+        vm.deal(vm.addr(PROVER_KEY), 1 ether);
+        _deploy(scheduled);
 
         Path[15] memory cases = [
             Path(0, 0, 0, 0, false),
@@ -111,45 +131,109 @@ contract SettlementGasEnvelopeTest is Test {
             Path(20, 21, NEXT, NEXT, false),
             Path(20, 21, NEXT, NEXT, true)
         ];
-        uint64 peak;
-        for (uint256 i; i < cases.length; ++i) {
-            if (!scheduled && cases[i].postDomain == NEXT) continue;
-            uint256 snapshot = vm.snapshotState();
-            uint64 used = _acceptMaximum(cases[i]);
-            if (used > peak) peak = used;
-            assertTrue(vm.revertToState(snapshot));
+        uint32[2][3] memory shapes = _shapes();
+        for (uint256 k; k < shapes.length; ++k) {
+            uint64 peak;
+            for (uint256 i; i < cases.length; ++i) {
+                if (!scheduled && cases[i].postDomain == NEXT) continue;
+                uint256 snapshot = vm.snapshotState();
+                uint64 used = this.settle(cases[i], shapes[k][0], shapes[k][1]);
+                if (used > peak) peak = used;
+                assertTrue(vm.revertToState(snapshot));
+            }
+            emit log_named_uint(string.concat("batches ", vm.toString(shapes[k][0])), shapes[k][1]);
+            emit log_named_uint(
+                scheduled ? "  peak frame gas with successor" : "  peak frame gas without successor", peak
+            );
         }
-        emit log_named_uint(
-            scheduled ? "maximum frame execution gas with successor" : "maximum frame execution gas without successor",
-            peak
-        );
     }
 
-    function _acceptMaximum(Path memory path) private returns (uint64 gasSpent) {
-        uint64 parentH = path.parentE == 0 ? 0 : path.parentE + 3;
-        if (parentH != 0) {
-            // Seed a previously accepted parent. The real proxy must read and verify the complete anchor.
-            vm.store(address(registry), bytes32(uint256(4)), bytes32(uint256(parentH)));
-            uint256 base = uint256(keccak256(abi.encode(parentH, uint256(13))));
-            bytes32[12] memory record = [
-                NETWORK,
-                PROFILE,
-                bytes32(uint256(parentH)),
-                NETWORK,
-                PROFILE,
-                bytes32(uint256(path.parentE)),
-                INSTANCE,
-                PROFILE,
-                bytes32(uint256(path.parentDomain == 0 ? 0 : 1)),
-                path.parentDomain,
-                path.parentDomain == 0 ? bytes32(0) : EPOCH,
-                bytes32(uint256(path.parentDomain == 0 ? 0 : 3))
-            ];
-            for (uint256 i; i < 12; ++i) vm.store(address(registry), bytes32(base + i), record[i]);
+    /// @dev Settle one shape on one path in its own call frame, so test memory does not accumulate across cases.
+    function settle(Path calldata path, uint32 count, uint32 blobs) external returns (uint64 used) {
+        (bytes memory data, uint64 postH) = _settlement(path, count, blobs);
+        used = _execute(data);
+        assertEq(registry.latestAcceptedHeight(), postH);
+    }
+
+    /// @dev Seed `count` registered Batches of `blobs` blobs each, one publication per blob, above the parent of
+    ///      `path`, pin a proof of their settlement and return the acceptRange calldata and the post height.
+    function _settlement(Path memory path, uint32 count, uint32 blobs)
+        private
+        returns (bytes memory data, uint64 postH)
+    {
+        uint64 parentH = _seedParent(path);
+        SettlementPublicValues memory values;
+        (values.network, values.instance, values.profile) = (NETWORK, INSTANCE, PROFILE);
+        (values.historyCheckpointID, values.parent) = (PROFILE, registry.currentAnchor());
+        values.post = _post(path, parentH + count + path.postE - path.parentE);
+        postH = values.post.consensusHeight;
+        (BatchManifest[] memory manifests, uint32[][] memory covers) = _chain(values, parentH, count, blobs);
+        bytes memory proof = abi.encode(keccak256(abi.encode(values)));
+        verifier.pin(abi.encode(values), proof);
+        data = abi.encodeCall(L1Settlement.acceptRange, (manifests, covers, values, proof));
+        emit log_named_uint("  calldata bytes", data.length);
+    }
+
+    /// @dev Seed the accepted parent of `path` and return its consensus height. The real proxy must read and
+    ///      verify the complete anchor.
+    function _seedParent(Path memory path) private returns (uint64 parentH) {
+        parentH = path.parentE == 0 ? 0 : path.parentE + 3;
+        if (parentH == 0) return 0;
+        vm.store(address(registry), bytes32(uint256(4)), bytes32(uint256(parentH)));
+        uint256 base = uint256(keccak256(abi.encode(parentH, uint256(13))));
+        bytes32[12] memory record = [
+            NETWORK,
+            PROFILE,
+            bytes32(uint256(parentH)),
+            NETWORK,
+            PROFILE,
+            bytes32(uint256(path.parentE)),
+            INSTANCE,
+            PROFILE,
+            bytes32(uint256(path.parentDomain == 0 ? 0 : 1)),
+            path.parentDomain,
+            path.parentDomain == 0 ? bytes32(0) : EPOCH,
+            bytes32(uint256(path.parentDomain == 0 ? 0 : 3))
+        ];
+        for (uint256 i; i < 12; ++i) vm.store(address(registry), bytes32(base + i), record[i]);
+    }
+
+    /// @dev Register `count` chained Batches from the parent to the post-anchor of `values`, one height each but
+    ///      the last, and fold their IDs and replay commitments into `values`.
+    function _chain(SettlementPublicValues memory values, uint64 parentH, uint32 count, uint32 blobs)
+        private
+        returns (BatchManifest[] memory manifests, uint32[][] memory covers)
+    {
+        (bytes32[] memory hashes, uint32[] memory cover) = _blobs(blobs);
+        manifests = new BatchManifest[](count);
+        covers = new uint32[][](count);
+        bytes32 previous = values.parent.consensusBlockID;
+        for (uint32 j; j < count; ++j) {
+            uint64 start = parentH + 1 + j;
+            bool last = j + 1 == count;
+            manifests[j] = _seedBatch(
+                start,
+                last ? values.post.consensusHeight : start,
+                previous,
+                last ? values.post.consensusBlockID : keccak256(abi.encode(start)),
+                hashes
+            );
+            covers[j] = cover;
+            previous = manifests[j].lastBlockId;
+            bytes32 id = batchId(manifests[j]);
+            if (j == 0) {
+                (values.batch, values.replay) = (id, manifests[j].replayCommitment);
+            } else {
+                values.batch = chainDigest(BATCHES_TAG, values.batch, id);
+                values.replay = chainDigest(REPLAYS_TAG, values.replay, manifests[j].replayCommitment);
+            }
         }
-        StateAnchor memory parent = registry.currentAnchor();
-        StateAnchor memory post = registry.currentAnchor();
-        post.consensusHeight = parentH + 1 + path.postE - path.parentE;
+    }
+
+    /// @dev The post-anchor of `path` at consensus height `postH`.
+    function _post(Path memory path, uint64 postH) private view returns (StateAnchor memory post) {
+        post = registry.currentAnchor();
+        post.consensusHeight = postH;
         post.consensusBlockID = keccak256("next block");
         post.consensusStateRoot = keccak256("next CL");
         post.executionHeight = path.postE;
@@ -158,83 +242,57 @@ contract SettlementGasEnvelopeTest is Test {
             post.executionStateRoot = keccak256("next state");
         }
         if (path.postDomain != 0) post.outbox = OutboxCheckpoint(true, path.postDomain, EPOCH, path.increment ? 4 : 3);
+    }
+
+    /// @dev `blobs` versioned hashes of the zero polynomial, each covered by its own publication.
+    function _blobs(uint32 blobs) private pure returns (bytes32[] memory hashes, uint32[] memory cover) {
         bytes memory infinity = new bytes(48);
         infinity[0] = 0xc0;
         bytes32 versioned = bytes32(uint256(uint248(uint256(sha256(infinity)))) | (uint256(1) << 248));
-        bytes32[] memory hashes = new bytes32[](MAX_OPENINGS);
-        Opening[] memory opens = new Opening[](MAX_OPENINGS);
-        OpeningPosition[] memory positions = new OpeningPosition[](MAX_OPENINGS);
-        uint32[] memory cover = new uint32[](MAX_OPENINGS);
-        for (uint32 i; i < MAX_OPENINGS; ++i) {
-            hashes[i] = versioned;
-            cover[i] = 1;
-            opens[i] = Opening(bytes32(uint256(i) + 1), 0, infinity, infinity);
-            positions[i] = OpeningPosition(i, versioned, opens[i].z, 0);
+        hashes = new bytes32[](blobs);
+        cover = new uint32[](blobs);
+        for (uint32 i; i < blobs; ++i) {
+            (hashes[i], cover[i]) = (versioned, 1);
         }
-        BatchManifest memory manifest = BatchManifest(
+    }
+
+    /// @dev Register a Batch over `start..end` by storage, with every blob its own publication.
+    function _seedBatch(uint64 start, uint64 end, bytes32 parentId, bytes32 last, bytes32[] memory hashes)
+        private
+        returns (BatchManifest memory m)
+    {
+        m = BatchManifest(
             NETWORK,
             PROFILE,
             PROFILE,
             1,
-            parentH + 1,
-            post.consensusHeight,
-            parent.consensusBlockID,
-            post.consensusBlockID,
-            INSTANCE,
-            16 << 20,
+            start,
+            end,
+            parentId,
+            last,
+            keccak256(abi.encode("replay", start)),
+            uint64(hashes.length - 1) * 4096 * 31 + 1,
             hashes
         );
-        bytes32 id = batchId(manifest);
+        bytes32 id = batchId(m);
         // Every singleton lookup has a distinct cold key, including equal hashes at different positions.
-        vm.store(address(registry), keccak256(abi.encode(id, uint256(10))), bytes32(uint256(MAX_OPENINGS)));
+        vm.store(address(registry), keccak256(abi.encode(id, uint256(10))), bytes32(hashes.length));
         bytes32[] memory one = new bytes32[](1);
-        one[0] = versioned;
-        for (uint32 i; i < MAX_OPENINGS; ++i) {
+        for (uint32 i; i < hashes.length; ++i) {
+            one[0] = hashes[i];
             vm.store(
                 address(registry),
                 keccak256(abi.encode(publicationId(INSTANCE, id, i, one), uint256(11))),
                 bytes32(uint256(1))
             );
         }
-        SettlementPublicValues memory values = SettlementPublicValues(
-            NETWORK,
-            INSTANCE,
-            PROFILE,
-            id,
-            INSTANCE,
-            keccak256(abi.encode(keccak256("METIS_OPENINGS_V1"), positions)),
-            PROFILE,
-            parent,
-            post
-        );
-        bytes memory proof = abi.encode(keccak256(abi.encode(values)));
-        verifier.pin(abi.encode(values), proof);
-        bytes memory data = _acceptCall(manifest, cover, opens, values, proof);
-        assertEq(data.length, 57028);
-        gasSpent = _execute(data);
-        assertEq(registry.latestAcceptedHeight(), post.consensusHeight);
-    }
-
-    /// @dev Encode a single-batch acceptRange call.
-    function _acceptCall(
-        BatchManifest memory manifest,
-        uint32[] memory cover,
-        Opening[] memory opens,
-        SettlementPublicValues memory values,
-        bytes memory proof
-    ) private pure returns (bytes memory) {
-        BatchManifest[] memory manifests = new BatchManifest[](1);
-        uint32[][] memory covers = new uint32[][](1);
-        Opening[][] memory openings = new Opening[][](1);
-        (manifests[0], covers[0], openings[0]) = (manifest, cover, opens);
-        return abi.encodeCall(L1Settlement.acceptRange, (manifests, covers, openings, values, proof));
     }
 
     function _execute(bytes memory data) private returns (uint64) {
         bytes[] memory fields = new bytes[](9);
         fields[0] = RLP.encode(uint256(vm.getNonce(vm.addr(PROVER_KEY))));
         fields[1] = RLP.encode(uint256(1));
-        fields[2] = RLP.encode(CALL_GAS);
+        fields[2] = RLP.encode(TX_GAS_CAP - 12 * data.length);
         fields[3] = RLP.encode(address(registry));
         fields[4] = RLP.encode(uint256(0));
         fields[5] = RLP.encode(data);

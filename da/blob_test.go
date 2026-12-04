@@ -90,10 +90,12 @@ func TestBlobOpening(t *testing.T) {
 	}
 }
 
-// Maximum canonical acceptRange envelope for the development verifier. The Solidity
-// ABI and the full nonzero Accepted storage write set are checked in L1Settlement.t.sol.
+// Maximum canonical acceptRange envelope for the development verifier: MAX_SETTLEMENT_BATCHES (16)
+// Batches of MaxBatchBlobs blobs, each blob its own publication. The Solidity ABI, the execution gas
+// and the full nonzero Accepted storage write set are checked in SettlementGasEnvelope.t.sol. The
+// proof, not the contract, checks blob contents, so there are no point-evaluation calls.
 func TestMaximumDevelopmentSettlementGasComponents(t *testing.T) {
-	const calldataBytes = 57028
+	const calldataBytes = 144932
 	// Treat every ABI byte as nonzero to bound both zero/nonzero charging regimes.
 	data := bytes.Repeat([]byte{0xff}, calldataBytes)
 	from, to := common.Address{1}, common.Address{2}
@@ -102,8 +104,8 @@ func TestMaximumDevelopmentSettlementGasComponents(t *testing.T) {
 		amsterdam        bool
 		intrinsic, floor uint64
 	}{
-		{"Osaka", false, 933448, 2302120},
-		{"Amsterdam", true, 927448, 3664792},
+		{"Osaka", false, 2339912, 5818280},
+		{"Amsterdam", true, 2333912, 9290648},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rules := params.Rules{IsIstanbul: true, IsOsaka: true, IsAmsterdam: tc.amsterdam}
@@ -116,10 +118,6 @@ func TestMaximumDevelopmentSettlementGasComponents(t *testing.T) {
 				t.Fatalf("calldata floor %d: %v", floor, err)
 			}
 		})
-	}
-	kzg := vm.PrecompiledContractsCancun[common.BytesToAddress([]byte{0x0a})]
-	if gas := MaxBatchBlobs * kzg.RequiredGas(nil); gas != 6650000 {
-		t.Fatalf("maximum KZG calls cost %d", gas)
 	}
 	const newSlots = 13 // 12 Accepted words and the first latestAcceptedHeight.
 	if gas := newSlots * params.StorageCreationSize * params.CostPerStateByte; gas != 1272960 {

@@ -36,7 +36,7 @@ const account = (i) =>
   });
 const abi = (n) => json("contracts/out/" + n + ".sol/" + n + ".json").abi;
 const settlement = { address: route.address, abi: abi("L1Settlement") };
-const { Prepared, Parent, Post, ParentOutbox, PostOutbox, Openings } = load(name + ".inputs.json");
+const { Prepared, Parent, Post, ParentOutbox, PostOutbox } = load(name + ".inputs.json");
 const m = Prepared.Manifest;
 const anchor = (h, outbox) => ({
   consensusHeight: BigInt(h.H),
@@ -52,7 +52,6 @@ const read = (functionName, args = []) =>
 const registration = load("window/settlement-" + fork + ".json");
 await verifyRangeHistory(work, name, load(name + ".inputs.json").Facts, registration);
 const checkpoint = registration.id;
-const positions = Openings.map(({ Z, Y }, i) => [i, m.blobVersionedHashes[i], Z, Y]);
 const domain = (s) => keccak256(stringToHex(s));
 const values = {
   network: m.networkInstanceId,
@@ -60,19 +59,13 @@ const values = {
   profile: m.settlementProfileId,
   batch: Prepared.ID,
   replay: m.replayCommitment,
-  openings: keccak256(
-    encodeAbiParameters(parseAbiParameters("bytes32,(uint32,bytes32,bytes32,bytes32)[]"), [
-      domain("METIS_OPENINGS_V1"),
-      positions,
-    ]),
-  ),
   historyCheckpointID: checkpoint,
   parent: anchor(Parent, ParentOutbox),
   post: anchor(Post, PostOutbox),
 };
 assert.deepEqual(await read("currentAnchor"), values.parent);
 const types = settlement.abi.find((v) => v.name === "acceptRange").inputs;
-const publicValues = encodeAbiParameters([types[3]], [values]);
+const publicValues = encodeAbiParameters([types[2]], [values]);
 const proof = keccak256(publicValues);
 async function send(contract, signer, functionName, args) {
   const hash = await wallet.writeContract({
@@ -93,12 +86,6 @@ await send({ address: route.rangeVerifier, abi: abi("DevelopmentProofFixtures") 
   publicValues,
   proof,
 ]);
-const openings = Openings.map(({ Z, Y, Commitment, Proof }) => ({
-  z: Z,
-  y: Y,
-  commitment: Commitment,
-  proof: Proof,
-}));
 const publications = await reader.getContractEvents({
   ...settlement,
   eventName: "DAPublished",
@@ -109,11 +96,10 @@ const publications = await reader.getContractEvents({
 });
 const cover = publicationCover(m.blobVersionedHashes, publications);
 assert.ok(cover, "incomplete canonical publication coverage");
-// One Batch per local settlement, so batch, replay and openings are that Batch's own values.
+// One Batch per local settlement, so batch and replay are that Batch's own values.
 const receipt = await send(settlement, 1, "acceptRange", [
   [m],
   [cover.map((event) => event.args.versionedHashes.length)],
-  [openings],
   values,
   proof,
 ]);
@@ -121,7 +107,7 @@ const [record, id] = await read("readAcceptedRecord", [m.endHeight]);
 assert.deepEqual(record.postAnchor, values.post);
 const acceptedID = keccak256(
   encodeAbiParameters(
-    [...parseAbiParameters("bytes32,bytes32,bytes32,bytes32,bytes32"), types[3].components.at(-1)],
+    [...parseAbiParameters("bytes32,bytes32,bytes32,bytes32,bytes32"), types[2].components.at(-1)],
     [
       domain("METIS_ACCEPTED_V1"),
       values.network,
@@ -158,7 +144,7 @@ writeFileSync(
     nonce: (await reader.getTransaction({ hash: receipt.transactionHash })).nonce,
     gasUsed: receipt.gasUsed,
     blockGasLimit: block.gasLimit,
-    openingCount: openings.length,
+    blobCount: m.blobVersionedHashes.length,
     publicationCount: cover.length,
     slot: String(slot),
     height: m.endHeight,
