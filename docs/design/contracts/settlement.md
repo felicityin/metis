@@ -96,24 +96,24 @@ Keccak256(abi.encode(DOMAIN_ACCEPTED, NetworkInstanceID, SettlementInstanceID,
                      batchID, settlementProfileID, postAnchor))
 ```
 
-SettlementPublicValues binds network/settlement instance/Profile, BatchID, ReplayCommitment, OpeningDigest, historyCheckpointID, and the complete parentAnchor/postAnchor (DA/ZK §9.2). For k > 1 Batches, `batch`, `replay` and `openings` are left folds `d_1 = x_1`, `d_j = Keccak256(abi.encode(Keccak256(tag), d_{j-1}, x_j))` over the per-Batch BatchID, ReplayCommitment and OpeningDigest, with tags `METIS_BATCHES_V1`, `METIS_REPLAYS_V1` and `METIS_OPENING_SETS_V1`; for one Batch they are that Batch's own values, so its AcceptedID is unchanged. AcceptedRecord.batchID stores the folded `batch`. It does not bind to future submitters or list versions. `acceptRange(manifests[], publications[][], openings[][], publicValues, proof)` shares execution protection, and the record becomes immutable only after all verifications are completed.
+SettlementPublicValues binds network/settlement instance/Profile, BatchID, ReplayCommitment, historyCheckpointID, and the complete parentAnchor/postAnchor (DA/ZK §9.2). For k > 1 Batches, `batch` and `replay` are left folds `d_1 = x_1`, `d_j = Keccak256(abi.encode(Keccak256(tag), d_{j-1}, x_j))` over the per-Batch BatchID and ReplayCommitment, with tags `METIS_BATCHES_V1` and `METIS_REPLAYS_V1`; for one Batch they are that Batch's own values, so its AcceptedID is unchanged. AcceptedRecord.batchID stores the folded `batch`. It does not bind to future submitters or list versions. `acceptRange(manifests[], publications[][], publicValues, proof)` shares execution protection, and the record becomes immutable only after all verifications are completed.
 
 ```text
 acceptRange:
     require authorizedProvers[msg.sender], approved enabled historical route
-    require k = len(manifests) > 0 and one publications/openings list per manifest
+    require 0 < k = len(manifests) <= MAX_SETTLEMENT_BATCHES (16) and one publications list per manifest
     require PublicValues.parentAnchor == currentAcceptedOrGenesisAnchor() (all fields)
     require manifests[k-1].endHeight == postAnchor.H && manifests[k-1].lastBlockID == postAnchor.BlockID
     check H/E bounds against manifests[k-1].endHeight
     for each manifest j in order:
         parse strict Manifest; recompute BatchID; check domains, source/codec/profile and bounds
+        require sourceProtocolProfileId == manifests[0].sourceProtocolProfileId
         require registeredBatchBlobCounts[BatchID] == manifest.blob_count > 0
         require startHeight == (j == 0 ? latestAcceptedHeight : manifests[j-1].endHeight) + 1 (checked)
         require parentBlockID == (j == 0 ? parent.consensusBlockID : manifests[j-1].lastBlockID)
         verify ordered complete coverage of all Blob positions by real registered PublicationIDs
-        verify every actual KZG Opening and canonical OpeningDigest
-        fold BatchID, ReplayCommitment and OpeningDigest
-    require PublicValues batch/replay/openings == folded values
+        fold BatchID and ReplayCommitment
+    require PublicValues batch/replay == folded values
     require fixed HistoryRegistry has exact authenticated historyCheckpointID
     verify approved immutable aggregation verifier over exact canonical PublicValues
     require no preexisting record at endHeight
@@ -121,7 +121,7 @@ acceptRange:
     emit RangeAccepted(startHeight,endHeight,AcceptedID,folded batch,authenticated anchors)
 ```
 
-The coverage must be precisely partitioned in order across all Blob locations specified in the Manifest, with no gaps or overlaps, recalculating the PublicationID segment by segment and querying the actual Storage; the same hash is valid at different actual locations. The Opening list must match all Blob locations one-to-one; each entry is verified through the precompile according to historical EIP-4844 point evaluation using `(versionedHash,z,y,commitment[48],proof[48])`, the actual canonical input length, success status, and canonical return values (including the number of applicable domain elements and modulus). The `OpeningDigest` is recalculated by projecting the ordered `(index, versionedHash, z, y)` set according to DA/ZK §6.1. For Guest authentication, the `z` value is derived via Keccak-256 wide Hash-to-Field from the Fiat–Shamir transcript binding the complete Blob Keccak-256 digest, BatchID/location/network instance, etc., through evaluation on the same Blob and Replay decoding, and does not accept Prover-selected challenges or independent digests as substitutes for data equivalence. Precise HashToField, KZG transcript, proof parameters, and security proofs are frozen by DA/ZK.
+The coverage must be precisely partitioned in order across all Blob locations specified in the Manifest, with no gaps or overlaps, recalculating the PublicationID segment by segment and querying the actual Storage; the same hash is valid at different actual locations. The contract does not read or open Blob contents: the BatchID commits to the full Manifest including `blobVersionedHashes`, and the DA Guest checks every Blob against those hashes (`sha256(commitment)` with version byte `0x01` equals the versioned hash, and the KZG opening at the challenge `z` verifies, batched into one pairing check per Batch with the trusted-setup G2 point as a Guest constant). Registration with the exact Blob count plus exact coverage by registered publications (real BLOBHASH at publishDA) ties the proof to the L1 Blobs through the BatchID. All Batches of one call share one `sourceProtocolProfileId`, so a settlement does not cross a source Profile transition; at most `MAX_SETTLEMENT_BATCHES = 16` Batches (with ≤133 Blobs per Batch, at most 2128 Blobs) fit one call. For Guest authentication, the `z` value is derived via Keccak-256 wide Hash-to-Field from the Fiat–Shamir transcript binding the complete Blob Keccak-256 digest, BatchID/location/network instance, etc., through evaluation on the same Blob and Replay decoding, and does not accept Prover-selected challenges or independent digests as substitutes for data equivalence. Precise HashToField, KZG transcript, proof parameters, and security proofs are frozen by DA/ZK.
 
 The Verifier uses controlled `STATICCALL` / equivalent read-only verification to strictly check the actual returns; unknown/disabled routes, exceptions, incorrect PublicValues, and failures are all rejected. A full acceptRange rollback occurs, with no partial acceptance or manual approval; only complete continuous Batches can be accepted; interior Batch ends of a multi-Batch range get no AcceptedRecord. Pure consensus Batches can be legally advanced to H while E does not increase; precise conversion and Outbox inheritance are based on a complete proof authentication. Multiple Prover competitors only allow the success of a verifiable parent anchor and cursor validators, and cannot capture the suffix of an old Batch. The Accepted transaction itself does not need to be finalized/DA-safe; unfinalized L1 Reorg can revert actual records, and the already authenticated Metis history cannot be rewritten based on this. Rejection occurs if the necessary History checkpoint/route/proof is missing; only the exclusive materials for Executor are missing, which does not block other legal paths. SC07, T15/T16; DZ03/07/09/12/13, V16–V20/V73.
 <a id="sc-6"></a>

@@ -9,6 +9,52 @@ use metis_protocol::normal::{Input, ReplayRecord};
 use ssz::Decode;
 use std::{path::Path, process::Command};
 
+mod recorded_abi {
+    use metis_da_blob::settlement::StateAnchor;
+    alloy_sol_types::sol! {
+    /// The public values layout of the recorded acceptRange calls in the test
+    /// archives, which also committed to the KZG opening digest. Settlement now
+    /// leaves the blob check to the proof; AcceptedIDs do not depend on it.
+    struct RecordedPublicValues {
+        bytes32 network;
+        bytes32 instance;
+        bytes32 profile;
+        bytes32 batch;
+        bytes32 replay;
+        bytes32 openings;
+        bytes32 historyCheckpointID;
+        StateAnchor parent;
+        StateAnchor post;
+    }
+    struct OpeningPosition {
+        uint32 index;
+        bytes32 versionedHash;
+        bytes32 z;
+        bytes32 y;
+    }
+    }
+}
+use recorded_abi::{OpeningPosition, RecordedPublicValues};
+
+/// Decode recorded public values: the current fields and the recorded opening digest.
+fn recorded(bytes: &[u8]) -> Result<(metis_da_blob::settlement::SettlementPublicValues, B256)> {
+    use alloy_sol_types::SolType;
+    let v = <RecordedPublicValues as SolType>::abi_decode_validate(bytes)?;
+    Ok((
+        metis_da_blob::settlement::SettlementPublicValues {
+            network: v.network,
+            instance: v.instance,
+            profile: v.profile,
+            batch: v.batch,
+            replay: v.replay,
+            historyCheckpointID: v.historyCheckpointID,
+            parent: v.parent,
+            post: v.post,
+        },
+        v.openings,
+    ))
+}
+
 fn rlp_list(mut raw: &[u8]) -> Result<Vec<&[u8]>> {
     let PayloadView::List(items) = Header::decode_raw(&mut raw)? else {
         anyhow::bail!("expected RLP list");
@@ -350,7 +396,6 @@ fn request_histories() -> Result<()> {
 #[ignore = "requires the maximum recovery settlement archive"]
 fn maximum_recovery_settlement() -> Result<()> {
     use alloy_sol_types::SolValue;
-    use metis_da_blob::settlement::SettlementPublicValues;
     let dir = std::path::PathBuf::from(std::env::var("METIS_RECOVERY_SETTLEMENT")?);
     let json = |path: &str| -> Result<serde_json::Value> {
         Ok(serde_json::from_slice(&std::fs::read(dir.join(path))?)?)
@@ -370,7 +415,7 @@ fn maximum_recovery_settlement() -> Result<()> {
     for name in ["parent", "maximum"] {
         let accepted = json(&format!("{name}.accepted.json"))?;
         let bytes: Bytes = serde_json::from_value(accepted["publicValues"].clone())?;
-        let public = SettlementPublicValues::abi_decode_validate(&bytes)?;
+        let (public, _) = recorded(&bytes)?;
         assert_eq!(
             range_anchor(&range).abi_encode(),
             public.parent.abi_encode()
@@ -404,10 +449,7 @@ fn maximum_recovery_settlement() -> Result<()> {
 #[test]
 fn capacity_batch() -> Result<()> {
     use alloy_sol_types::SolValue;
-    use metis_da_blob::{
-        manifest::{BatchManifest, ReplayAccumulator},
-        settlement::{OpeningPosition, SettlementPublicValues, opening_digest},
-    };
+    use metis_da_blob::manifest::{BatchManifest, ReplayAccumulator};
     use metis_protocol::{BlockIDDomain, Hash};
     let work = std::env::var_os("METIS_CAPACITY_RUN").map(std::path::PathBuf::from);
     let archive = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -420,7 +462,7 @@ fn capacity_batch() -> Result<()> {
     let m: BatchManifest = serde_json::from_value(data["Prepared"]["Manifest"].clone())?;
     let accepted = json("gloas.accepted.json")?;
     let bytes: Bytes = serde_json::from_value(accepted["publicValues"].clone())?;
-    let public = SettlementPublicValues::abi_decode_validate(&bytes)?;
+    let (public, openings_digest) = recorded(&bytes)?;
     let manifest = json("source/manifest.json")?;
     let profile: serde_json::Value =
         serde_json::from_str(include_str!("../../../genesis/profile.json"))?;
@@ -489,7 +531,12 @@ fn capacity_batch() -> Result<()> {
         recovered,
         positions.iter().map(|p| (p.z, p.y)).collect::<Vec<_>>()
     );
-    assert_eq!(opening_digest(&positions), public.openings);
+    assert_eq!(
+        alloy_primitives::keccak256(
+            (alloy_primitives::keccak256(b"METIS_OPENINGS_V1"), positions).abi_encode_params()
+        ),
+        openings_digest
+    );
     assert_eq!(
         public.historyCheckpointID,
         serde_json::from_value::<B256>(accepted["checkpoint"].clone())?
@@ -658,7 +705,6 @@ fn range_anchor(range: &replay::RangeReplay) -> metis_da_blob::settlement::State
 fn bridge_ranges() -> Result<()> {
     use alloy_primitives::{U256, keccak256};
     use alloy_sol_types::SolValue;
-    use metis_da_blob::settlement::SettlementPublicValues;
     use metis_protocol::bridge::SourceDomain;
     let dir = std::path::PathBuf::from(std::env::var("METIS_BRIDGE_RUN")?);
     let json = |p: &str| -> Result<serde_json::Value> {
@@ -733,7 +779,7 @@ fn bridge_ranges() -> Result<()> {
     for &(name, count) in batches {
         let accepted = json(&format!("{name}.accepted.json"))?;
         let pv: Bytes = serde_json::from_value(accepted["publicValues"].clone())?;
-        let public = SettlementPublicValues::abi_decode_validate(&pv)?;
+        let (public, _) = recorded(&pv)?;
         assert_eq!(
             range_anchor(&range).abi_encode(),
             public.parent.abi_encode()

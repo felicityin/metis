@@ -24,16 +24,9 @@ sol! {
         bytes32 profile;
         bytes32 batch;
         bytes32 replay;
-        bytes32 openings;
         bytes32 historyCheckpointID;
         StateAnchor parent;
         StateAnchor post;
-    }
-    struct OpeningPosition {
-        uint32 index;
-        bytes32 versionedHash;
-        bytes32 z;
-        bytes32 y;
     }
 }
 
@@ -53,18 +46,13 @@ impl SettlementPublicValues {
     }
 }
 
-pub fn opening_digest(positions: &[OpeningPosition]) -> B256 {
-    keccak256((keccak256(b"METIS_OPENINGS_V1"), positions).abi_encode_params())
-}
-
-/// Fold tags of the per-Batch IDs, replay commitments and opening digests of
-/// one settlement (`SettlementRange.sol`).
+/// Fold tags of the per-Batch IDs and replay commitments of one settlement
+/// (`SettlementRange.sol`).
 pub const BATCHES_TAG: &[u8] = b"METIS_BATCHES_V1";
 pub const REPLAYS_TAG: &[u8] = b"METIS_REPLAYS_V1";
-pub const OPENING_SETS_TAG: &[u8] = b"METIS_OPENING_SETS_V1";
 
 /// Commitment to the ordered per-Batch values of one settlement, as
-/// `L1Settlement.acceptRange` computes `batch`, `replay` and `openings`: the
+/// `L1Settlement.acceptRange` computes `batch` and `replay`: the
 /// first value itself, then `keccak256(abi.encode(keccak256(tag), previous, next))`
 /// for each further value. `None` for no Batches.
 pub fn chain_digest(tag: &[u8], values: &[B256]) -> Option<B256> {
@@ -94,10 +82,6 @@ mod tests {
             (
                 REPLAYS_TAG,
                 b256!("56ffcc711787e70fa38f1f9209aeda3b140a085b24ffecfd7fc8e4ab1adabc41"),
-            ),
-            (
-                OPENING_SETS_TAG,
-                b256!("5d07e3a52a977b974739a52f3429947a4d83044208afbdc4ac90170f0b59ac20"),
             ),
         ] {
             assert_eq!(chain_digest(tag, &[a, b]), Some(expected));

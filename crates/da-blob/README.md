@@ -4,6 +4,6 @@ Processes Ethereum Blobs carrying Canonical Replay Records under the development
 
 - `Position::bind` computes the Opening evaluation point and value from the Blob bytes and checks the field element layout and padding. `decode_segment` decodes NONE or Zstd Segments within resource limits. [Blob Binding and Segment Decoding](src/lib.rs)
 - `BatchManifest::bind_replay` checks the BatchID, carrier length, Record continuity, and Replay Commitment. Callers verify the returned KZG evaluation claim against the versioned hash in the Manifest. [Manifest and ReplayAccumulator](src/manifest.rs)
-- `settlement` defines the development settlement `StateAnchor`, `SettlementPublicValues`, `AcceptedID`, and Opening digest for range settlement and independent Accepted record verification. [Settlement ABI](src/settlement.rs)
+- `settlement` defines the development settlement `StateAnchor`, `SettlementPublicValues`, `AcceptedID`, and the `chain_digest` fold of several Batches for range settlement and independent Accepted record verification. [Settlement ABI](src/settlement.rs)
 
 Run `cargo test --locked -p metis-da-blob` from the repository root to check Segment public values, batch recovery, and settlement encoding against shared vectors. [DA / ZK Specification](../../docs/design/da-settlement/README.md) / [Shared DA Vectors](../../spec/testvectors/da)

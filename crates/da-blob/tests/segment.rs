@@ -194,10 +194,7 @@ fn publication_position_vector() -> anyhow::Result<()> {
 fn accepted_fulu_range_matches_native_blob_and_solidity_record() -> anyhow::Result<()> {
     use alloy_primitives::B256;
     use alloy_sol_types::SolValue;
-    use metis_da_blob::{
-        manifest::BatchManifest,
-        settlement::{OpeningPosition, SettlementPublicValues, opening_digest},
-    };
+    use metis_da_blob::{manifest::BatchManifest, settlement::SettlementPublicValues};
     use metis_protocol::{BlockIDDomain, Hash};
     let vector: serde_json::Value = serde_json::from_str(include_str!(
         "../../../spec/testvectors/da/accepted-range.json"
@@ -224,15 +221,10 @@ fn accepted_fulu_range_matches_native_blob_and_solidity_record() -> anyhow::Resu
         &[blob],
         16 << 20,
     )?;
-    let (z, y) = results[0];
-    let digest = opening_digest(&[OpeningPosition {
-        index: 0,
-        versionedHash: manifest.blobVersionedHashes[0],
-        z,
-        y,
-    }]);
-    assert_eq!(digest, hash("openingDigest")?);
-    assert_eq!(digest, values.openings);
+    // The opening a range proof checks against the blob's versioned hash; the
+    // Solidity test verifies it with the point-evaluation precompile.
+    let opening = |key: &str| vector["opening"][key].as_str().unwrap().parse::<B256>();
+    assert_eq!(results, [(opening("Z")?, opening("Y")?)]);
     assert_eq!(values.accepted_id(), hash("acceptedID")?);
     Ok(())
 }

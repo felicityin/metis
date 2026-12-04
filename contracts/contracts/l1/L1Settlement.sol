@@ -10,19 +10,19 @@ import {
     AcceptedRecord,
     StateAnchor,
     SettlementPublicValues,
-    Opening,
-    verifyOpenings,
     acceptedID,
     chainDigest,
     BATCHES_TAG,
-    REPLAYS_TAG,
-    OPENING_SETS_TAG
+    REPLAYS_TAG
 } from "./SettlementRange.sol";
 
 /// @notice Official publication and settlement registry for the development settlement profile.
 contract L1Settlement is Ownable2StepUpgradeable {
     uint256 internal constant BLOB_CAPACITY = 4096 * 31;
     uint256 internal constant MAX_BATCH_BYTES = 16 << 20;
+    /// @notice Most Batches one settlement may cover. With at most 133 blobs per Batch, each its own publication,
+    ///         any accepted range fits one L1 transaction (SettlementGasEnvelope.t.sol).
+    uint256 public constant MAX_SETTLEMENT_BATCHES = 16;
     uint32 internal constant CODEC_VERSION = 1;
 
     /// @dev Consensus and execution commitments for the fresh-genesis profile at H=0 and E=0 with no Outbox.
@@ -288,29 +288,27 @@ contract L1Settlement is Ownable2StepUpgradeable {
         uint64 start;
         bytes32 batch;
         bytes32 replay;
-        bytes32 openings;
     }
 
     /// @notice As an authorized prover, extend the accepted chain by one or more verified contiguous batches.
-    /// @dev Checks that the batches chain from the current anchor to the post-anchor, their exact registered
-    ///      publication coverage and KZG openings, a registered history checkpoint and the configured range proof
-    ///      before advancing the anchor.
+    /// @dev Checks that the batches chain from the current anchor to the post-anchor under one source profile,
+    ///      their exact registered publication coverage, a registered history checkpoint and the configured range
+    ///      proof before advancing the anchor. The proof, not this contract, checks the blob contents against the
+    ///      versioned hashes each BatchID commits to.
     /// @param manifests Descriptors of the registered batches in height order.
     /// @param publicationLengths Per batch, ordered lengths of the registered publications covering its blobs.
-    /// @param openings Per batch, KZG openings in manifest order.
     /// @param v Public values including the current parent and proposed post-anchor.
     /// @param proof Proof over the ABI-encoded public values.
     function acceptRange(
         BatchManifest[] calldata manifests,
         uint32[][] calldata publicationLengths,
-        Opening[][] calldata openings,
         SettlementPublicValues calldata v,
         bytes calldata proof
     ) external {
         if (!authorizedProvers[msg.sender]) revert Unauthorized();
         if (
-            manifests.length == 0 || publicationLengths.length != manifests.length
-                || openings.length != manifests.length
+            manifests.length == 0 || manifests.length > MAX_SETTLEMENT_BATCHES
+                || publicationLengths.length != manifests.length
         ) revert InvalidRange();
         BatchManifest calldata last = manifests[manifests.length - 1];
         if (
@@ -338,10 +336,10 @@ contract L1Settlement is Ownable2StepUpgradeable {
                     || v.parent.executionStateRoot != v.post.executionStateRoot
                     || keccak256(abi.encode(v.parent.outbox)) != keccak256(abi.encode(v.post.outbox)))
         ) revert InvalidRange();
-        BatchCommitments memory c = verifyBatches(manifests, publicationLengths, openings, v.parent.consensusBlockID);
+        BatchCommitments memory c = verifyBatches(manifests, publicationLengths, v.parent.consensusBlockID);
         if (
-            v.batch != c.batch || v.replay != c.replay || v.openings != c.openings
-                || !historyRegistry.registered(v.historyCheckpointID) || !rangeVerifier.verify(abi.encode(v), proof)
+            v.batch != c.batch || v.replay != c.replay || !historyRegistry.registered(v.historyCheckpointID)
+                || !rangeVerifier.verify(abi.encode(v), proof)
         ) revert InvalidRange();
         AcceptedRecord memory record = AcceptedRecord(c.batch, settlementProfile, v.post);
         acceptedRecords[last.endHeight] = record;
@@ -351,31 +349,30 @@ contract L1Settlement is Ownable2StepUpgradeable {
         );
     }
 
-    /// @dev Require each batch to be registered, to start right after the accepted head or the preceding batch,
-    ///      and to be exactly covered by publications with valid openings. Return the ordered commitments.
+    /// @dev Require each batch to be registered under the first batch's source profile, to start right after the
+    ///      accepted head or the preceding batch, and to be exactly covered by publications. Return the ordered
+    ///      commitments.
     function verifyBatches(
         BatchManifest[] calldata manifests,
         uint32[][] calldata publicationLengths,
-        Opening[][] calldata openings,
         bytes32 parentBlockId
     ) private view returns (BatchCommitments memory c) {
         uint64 next = latestAcceptedHeight + 1;
         c.start = next;
+        bytes32 source = manifests[0].sourceProtocolProfileId;
         for (uint256 j; j < manifests.length; ++j) {
             BatchManifest calldata m = manifests[j];
             bytes32 id = batchId(m);
             if (
                 batchBlobCount[id] == 0 || batchBlobCount[id] != m.blobVersionedHashes.length || m.startHeight != next
-                    || m.parentBlockId != parentBlockId
+                    || m.parentBlockId != parentBlockId || m.sourceProtocolProfileId != source
             ) revert InvalidRange();
             verifyCoverage(id, m.blobVersionedHashes, publicationLengths[j]);
-            bytes32 opened = verifyOpenings(m.blobVersionedHashes, openings[j]);
             if (j == 0) {
-                (c.batch, c.replay, c.openings) = (id, m.replayCommitment, opened);
+                (c.batch, c.replay) = (id, m.replayCommitment);
             } else {
                 c.batch = chainDigest(BATCHES_TAG, c.batch, id);
                 c.replay = chainDigest(REPLAYS_TAG, c.replay, m.replayCommitment);
-                c.openings = chainDigest(OPENING_SETS_TAG, c.openings, opened);
             }
             next = m.endHeight + 1;
             parentBlockId = m.lastBlockId;
