@@ -288,7 +288,7 @@ fn execution(h: &Value) -> Result<Root> {
     Ok(keccak256(&alloy_rlp::encode(encoded)).0)
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Anchor {
     pub finalized: Root,
     pub fork_version: [u8; 4],

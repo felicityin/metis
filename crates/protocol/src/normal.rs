@@ -147,11 +147,12 @@ pub struct ReplayRecord {
     pub signature: Signature,
 }
 
-impl ReplayRecord {
+impl Header {
+    /// The common head this signed header commits to; its BlockID is derived from the header root.
     pub fn head(&self) -> Head {
         use crate::{BlockIDDomain, Hash, HeaderRoot, derive_block_id};
         use tree_hash::TreeHash;
-        let h = &self.header;
+        let h = self;
         Head {
             h: h.height,
             e: h.execution_height,
@@ -166,6 +167,12 @@ impl ReplayRecord {
             execution_hash: h.execution_hash,
             execution_root: h.execution_root,
         }
+    }
+}
+
+impl ReplayRecord {
+    pub fn head(&self) -> Head {
+        self.header.head()
     }
 
     /// Authenticate the validator-signed result and the original input it commits.
