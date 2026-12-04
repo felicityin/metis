@@ -14,6 +14,7 @@ import (
 	"github.com/ethereum/go-ethereum/node"
 	"github.com/ethereum/go-ethereum/rpc"
 
+	"github.com/metisl2/metis/chainview"
 	"github.com/metisl2/metis/execution"
 	"github.com/metisl2/metis/protocol"
 	"github.com/metisl2/metis/state"
@@ -47,6 +48,8 @@ type InstalledView interface {
 	PublishedAnchorAt(uint64, common.Hash) (*protocol.SourcePublication, error)
 	LedgerStateAt(context.Context, uint64) (protocol.Head, state.BidState, error)
 	NativeStateAt(uint64) (protocol.Head, state.BidState, error)
+	ReplayInput(context.Context, uint64) (*chainview.ReplayInput, error)
+	ReplayWitnessPart(ctx context.Context, height, offset, size uint64) ([]byte, error)
 }
 type Clock interface{ Now() uint64 }
 
@@ -62,7 +65,11 @@ type metisAPI struct {
 }
 
 // NewServer binds requests to installed views supplied by the node.
-func NewServer[V InstalledView](view func() V, pool Pool, clock Clock) (*rpc.Server, error) {
+func NewServer[V InstalledView](view func() V, pool Pool, clock Clock, opts ...Option) (*rpc.Server, error) {
+	var o options
+	for _, opt := range opts {
+		opt(&o)
+	}
 	s := rpc.NewServer()
 	s.SetBatchLimits(node.DefaultConfig.BatchRequestLimit, node.DefaultConfig.BatchResponseMaxSize)
 	read := func() InstalledView { return view() }
@@ -83,7 +90,7 @@ func NewServer[V InstalledView](view func() V, pool Pool, clock Clock) (*rpc.Ser
 	if err := s.RegisterName("txpool", &poolAPI{eth}); err != nil {
 		return nil, err
 	}
-	native := nativeAPI{read}
+	native := nativeAPI{read: read, replayConfig: o.replayConfig}
 	if err := s.RegisterName("debug", &debugAPI{read: read, slots: eth.traceSlots}); err != nil {
 		return nil, err
 	}

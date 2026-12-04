@@ -75,7 +75,11 @@ func (s *service) serveAdmin(ctx context.Context, port int) (func(), error) {
 	})
 	if s.pool != nil {
 		n.ConfigureLogIndex(s.retention.Logs, s.retention.DisableLogs)
-		rpc, err := metisrpc.NewServer(s.node.InstalledView, s.pool, wallClock{})
+		var opts []metisrpc.Option
+		if s.replayConfig != nil {
+			opts = append(opts, metisrpc.WithReplayConfig(*s.replayConfig))
+		}
+		rpc, err := metisrpc.NewServer(s.node.InstalledView, s.pool, wallClock{}, opts...)
 		if err != nil {
 			return nil, err
 		}

@@ -20,6 +20,8 @@ type ProofDataSource interface {
 }
 ```
 
+The interface above is not implemented. A node currently serves per-height records, Witness, History and L1 sources over JSON-RPC: see [replay inputs for provers](../protocol/node.md#855-special-results-history-and-unavailable-data).
+
 WitnessRequest: bound network, historical Profile, real parent StateAnchor, H range, Record commitment; Package includes complete CL SMT leaf/proof of existence or absence/auxiliary nodes, EL MPT account/Storage/code/update path, historical BLOCKHASH and other authentication chain materials, external historical reference. Multiple Witnesses can share authenticated nodes, with a continuous update state maintained within the Guest; missing witnesses cannot justify defaulting accounts, Storage, or CL leaves to zero. Unused redundant nodes are not granted any permissions and remain subject to resource boundaries. Code is verified based on the real account codeHash; read, missing, deletion, addition, and update operations must derive the real new root from the authenticated old root. The MPT canonical encoding and standard Header/Trie commitment remain unchanged.
 
 ### 8.2 State Guest Obligations

@@ -1,0 +1,236 @@
+package rpc_test
+
+import (
+	"bytes"
+	"errors"
+	"os"
+	"strconv"
+	"testing"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/hexutil"
+	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/rpc"
+
+	"github.com/metisl2/metis/genesis"
+	"github.com/metisl2/metis/protocol"
+	metisrpc "github.com/metisl2/metis/rpc"
+	"github.com/metisl2/metis/txpool"
+)
+
+func readArchiveFile(t *testing.T, root *os.Root, name string) []byte {
+	t.Helper()
+	raw, err := root.ReadFile(name)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+func equalJSON(t *testing.T, what string, got, want []byte) {
+	t.Helper()
+	if string(got) == "null" {
+		got = nil
+	}
+	if !bytes.Equal(bytes.TrimSpace(got), bytes.TrimSpace(want)) || (got == nil) != (want == nil) {
+		t.Fatalf("%s differs from archive", what)
+	}
+}
+
+func readReplayWitness(t *testing.T, client *rpc.Client, h uint64, in *metisrpc.ReplayInput) []byte {
+	t.Helper()
+	var witness []byte
+	for part := range uint64(in.WitnessParts) {
+		var raw hexutil.Bytes
+		if err := client.CallContext(t.Context(), &raw, "metis_getReplayWitness", hexutil.Uint64(h), hexutil.Uint64(part)); err != nil {
+			t.Fatal(err)
+		}
+		if len(raw) == 0 || len(raw) > int(in.WitnessPartBytes) {
+			t.Fatalf("height %d part %d has %d bytes", h, part, len(raw))
+		}
+		witness = append(witness, raw...)
+	}
+	if uint64(len(witness)) != uint64(in.WitnessLength) || crypto.Keccak256Hash(witness) != in.WitnessHash {
+		t.Fatalf("height %d witness parts differ from length and hash", h)
+	}
+	return witness
+}
+
+func itoa(h uint64) string { return strconv.FormatUint(h, 10) }
+
+func rpcCode(err error) int {
+	var code rpc.Error
+	if errors.As(err, &code) {
+		return code.ErrorCode()
+	}
+	return 0
+}
+
+// The replay inputs served for each height are the bytes the archive was exported as,
+// and the source state matches the node's own replay through that height.
+func TestReplayInputRPC(t *testing.T) {
+	const last = 10
+	defer metisrpc.SetReplayWitnessPartBytes(4096)()
+	n, archive := openIntervalArchive(t, "../spec/testvectors/wallet-interval/history.tar.gz")
+	pool, err := txpool.New(n.InstalledView, common.Address{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pool.Close() })
+	var config metisrpc.ReplayConfig
+	for name, dst := range map[string]*hexutil.Bytes{"manifest.json": &config.Manifest, "authority.json": &config.Authority, "evidence.json": &config.Evidence, "commitments.json": &config.Commitments} {
+		*dst = readArchiveFile(t, archive, name)
+	}
+	server, err := metisrpc.NewServer(n.InstalledView, pool, nil, metisrpc.WithReplayConfig(config))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(server.Stop)
+	client := rpc.DialInProc(server)
+	t.Cleanup(client.Close)
+
+	var gotConfig metisrpc.ReplayConfig
+	if err := client.CallContext(t.Context(), &gotConfig, "metis_getReplayConfig"); err != nil {
+		t.Fatal(err)
+	}
+	for name, got := range map[string][]byte{"manifest.json": gotConfig.Manifest, "authority.json": gotConfig.Authority, "evidence.json": gotConfig.Evidence, "commitments.json": gotConfig.Commitments} {
+		if want := readArchiveFile(t, archive, name); len(want) == 0 || !bytes.Equal(got, want) {
+			t.Fatalf("%s differs from network directory", name)
+		}
+	}
+
+	served := map[uint64]*metisrpc.ReplayInput{}
+	var multipart, pending, normal, history bool
+	for h := uint64(1); h <= last; h++ {
+		if err := n.ReplayDirectory(t.Context(), archive.Name(), h, nil); err != nil {
+			t.Fatal(err)
+		}
+		var in metisrpc.ReplayInput
+		if err := client.CallContext(t.Context(), &in, "metis_getReplayInput", hexutil.Uint64(h)); err != nil {
+			t.Fatalf("height %d: %v", h, err)
+		}
+		served[h] = &in
+		name := func(suffix string) string { return itoa(h) + suffix }
+		if in.Head != n.Head() {
+			t.Fatalf("height %d head differs", h)
+		}
+		if !bytes.Equal(in.Record, readArchiveFile(t, archive, name(".ssz"))) {
+			t.Fatalf("height %d record differs", h)
+		}
+		if !bytes.Equal(readReplayWitness(t, client, h, &in), readArchiveFile(t, archive, name(".witness.rlp"))) {
+			t.Fatalf("height %d witness differs", h)
+		}
+		multipart = multipart || in.WitnessParts > 1
+		r, err := protocol.DecodeRecord(in.Record)
+		if err != nil {
+			t.Fatal(err)
+		}
+		isNormal := protocol.CommitResult(r.Header.Kind) == protocol.Normal
+		normal = normal || isNormal
+		wantHeader := readArchiveFile(t, archive, name(".header.rlp"))
+		var header []byte
+		if in.Header != nil {
+			header = *in.Header
+		}
+		if !bytes.Equal(header, wantHeader) || (in.Header == nil) != (wantHeader == nil) || (in.Header != nil) != isNormal {
+			t.Fatalf("height %d header differs", h)
+		}
+		if in.CandidateHeader != nil {
+			t.Fatalf("height %d candidate header is not retained", h)
+		}
+		wantHistory := readArchiveFile(t, archive, name(".history.json"))
+		equalJSON(t, "history "+itoa(h), in.History, wantHistory)
+		history = history || wantHistory != nil
+
+		// The publication matches the node's replayed source and opens its SSZ input.
+		p, status := in.Published, n.SourceStatus()
+		if p.AnchorRoot != status.Published || uint64(p.Slot) != status.BeaconSlot || uint64(p.Number) != status.ExecutionNumber || uint64(p.Time) != status.ExecutionTime {
+			t.Fatalf("height %d publication differs from replay", h)
+		}
+		if root, err := genesis.AnchorInputRoot(p.Input); err != nil || root != p.AnchorRoot {
+			t.Fatalf("height %d anchor input root: %v", h, err)
+		}
+		if isNormal && p.AnchorRoot != r.Open.PublicationPlan {
+			t.Fatalf("height %d NORMAL did not publish its plan", h)
+		}
+		var anchor protocol.SourcePublication
+		if err := client.CallContext(t.Context(), &anchor, "metis_getPublishedAnchor", hexutil.Uint64(h), p.Execution); err != nil || anchor.AnchorRoot != p.AnchorRoot || anchor.BeaconRoot != p.Finalized || anchor.StateRoot != p.State || anchor.BaseFee.Cmp(p.BaseFee.ToInt()) != 0 || anchor.BlobBaseFee.Cmp(p.BlobFee.ToInt()) != 0 || !bytes.Equal(anchor.ForkVersion[:], p.ForkVersion) {
+			t.Fatalf("height %d publication differs from metis_getPublishedAnchor: %v", h, err)
+		}
+
+		// Pending: the newest archived History at or before h whose planned
+		// source is not yet the one published at h.
+		var wantPending []byte
+		for k := h; k >= 1; k-- {
+			raw := readArchiveFile(t, archive, itoa(k)+".history.json")
+			if raw == nil {
+				continue
+			}
+			planned, err := protocol.DecodeRecord(readArchiveFile(t, archive, itoa(k)+".ssz"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if planned.Open.PublicationPlan != p.AnchorRoot {
+				wantPending = raw
+			}
+			break
+		}
+		equalJSON(t, "pending history "+itoa(h), in.PendingHistory, wantPending)
+		pending = pending || wantPending != nil
+	}
+	if !multipart || !pending || !normal || !history {
+		t.Fatalf("archive coverage: multipart %v pending %v normal %v history %v", multipart, pending, normal, history)
+	}
+
+	// Later heads serve the same inputs for earlier heights.
+	for h, want := range served {
+		var in metisrpc.ReplayInput
+		if err := client.CallContext(t.Context(), &in, "metis_getReplayInput", hexutil.Uint64(h)); err != nil {
+			t.Fatal(err)
+		}
+		if in.Head != want.Head || !bytes.Equal(in.Record, want.Record) || in.WitnessHash != want.WitnessHash || in.Published.AnchorRoot != want.Published.AnchorRoot || !bytes.Equal(in.PendingHistory, want.PendingHistory) {
+			t.Fatalf("height %d replay input changed after later heights", h)
+		}
+	}
+
+	for _, tc := range []struct {
+		method string
+		args   []any
+		code   int
+	}{
+		{"metis_getReplayInput", []any{hexutil.Uint64(0)}, -32602},
+		{"metis_getReplayInput", []any{hexutil.Uint64(last + 1)}, -32602},
+		{"metis_getReplayWitness", []any{hexutil.Uint64(last + 1), hexutil.Uint64(0)}, -32602},
+		{"metis_getReplayWitness", []any{hexutil.Uint64(1), served[1].WitnessParts}, -32602},
+	} {
+		if err := client.CallContext(t.Context(), nil, tc.method, tc.args...); rpcCode(err) != tc.code {
+			t.Fatalf("%s %v: %v", tc.method, tc.args, err)
+		}
+	}
+	if err := n.PruneWitnesses(1, 2); err != nil {
+		t.Fatal(err)
+	}
+	for _, call := range [][]any{{"metis_getReplayInput", hexutil.Uint64(2)}, {"metis_getReplayWitness", hexutil.Uint64(1), hexutil.Uint64(0)}} {
+		if err := client.CallContext(t.Context(), nil, call[0].(string), call[1:]...); rpcCode(err) != -32001 {
+			t.Fatalf("pruned %v: %v", call, err)
+		}
+	}
+	if err := client.CallContext(t.Context(), new(metisrpc.ReplayInput), "metis_getReplayInput", hexutil.Uint64(3)); err != nil {
+		t.Fatal(err)
+	}
+
+	// A server without the startup network files reports that explicitly.
+	bare, err := metisrpc.NewServer(n.InstalledView, pool, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(bare.Stop)
+	bareClient := rpc.DialInProc(bare)
+	t.Cleanup(bareClient.Close)
+	if err := bareClient.CallContext(t.Context(), nil, "metis_getReplayConfig"); err == nil {
+		t.Fatal("replay config served without network files")
+	}
+}

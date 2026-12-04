@@ -13,7 +13,8 @@ import (
 )
 
 type nativeAPI struct {
-	read func() InstalledView
+	read         func() InstalledView
+	replayConfig *ReplayConfig
 }
 
 type SettlementHeads struct {
