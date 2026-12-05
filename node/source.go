@@ -287,7 +287,7 @@ func (n *Node) prepareOpen(ctx context.Context, clock consensus.Clock, s *rolesi
 	var has bool
 	var err error
 	if n.l1Archive != nil {
-		proposed, has, err = n.l1Archive.Select(root, time.Unix(int64(clock.Now()), 0)) // #nosec G115 -- local signing clock
+		proposed, has, err = n.l1Archive.Select(root, time.Unix(int64(clock.Now()), 0), n.l1AnchorMaturity) // #nosec G115 -- local signing clock
 	} else {
 		proposed, has, err = storage.LatestObservedSource(n.cl, root)
 	}
@@ -310,7 +310,8 @@ func (n *Node) prepareOpen(ctx context.Context, clock consensus.Clock, s *rolesi
 	if n.l1Archive != nil && root != n.source.parentRoot {
 		if seen, err := n.l1Archive.CandidateSeen(n.source.parentRoot, root); err == nil {
 			now := time.Unix(int64(clock.Now()), 0) // #nosec G115 -- local signing clock
-			telemetry.Log(ctx, slog.LevelInfo, "L1 UPDATE selected", "beacon_slot", a.BeaconSlot, "execution_number", a.Number, "candidate_age_seconds", now.Sub(seen).Seconds())
+			telemetry.Log(ctx, slog.LevelInfo, "L1 UPDATE selected", "beacon_slot", a.BeaconSlot, "execution_number", a.Number,
+				"candidate_age_seconds", now.Sub(seen).Seconds(), "candidate_maturity_seconds", n.l1AnchorMaturity.Seconds())
 		}
 	}
 	o, err := n.open(clock.Now(), attempt)
@@ -341,7 +342,8 @@ func (n *Node) SourceStatus() SourceStatus {
 }
 
 // OpenL1Archive attaches the rolling source namespace to the existing CL handle.
-func (n *Node) OpenL1Archive() *l1source.Archive {
+func (n *Node) OpenL1Archive(maturity time.Duration) *l1source.Archive {
+	n.l1AnchorMaturity = maturity
 	n.l1Archive = l1source.NewArchive(n.cl, n.image.SourceAuthority())
 	return n.l1Archive
 }

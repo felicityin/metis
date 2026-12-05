@@ -78,39 +78,10 @@ func nodeConfigFlags(cmd *cobra.Command, dir *string) func() (string, *noderun.C
 	}
 	return func() (string, *noderun.Config, error) {
 		cfg = defaults
-		selectedDir := *dir
-		var data []byte
-		if flags.Changed("config") {
-			var err error
-			data, err = os.ReadFile(*configPath) // #nosec G304 -- explicit operator-selected node config.
-			if err != nil {
-				return "", nil, err
-			}
-			if !flags.Changed("dir") {
-				var location struct{ Dir string }
-				if err := json.Unmarshal(data, &location); err != nil {
-					return "", nil, fmt.Errorf("read node config %q: %w", *configPath, err)
-				}
-				selectedDir = location.Dir
-			}
-		}
-		if err := checkNodeDir(selectedDir); err != nil {
-			return "", nil, err
-		}
-		saved, err := noderun.ReadObserverConfig(selectedDir)
-		if err == nil {
-			cfg.Config = saved
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return "", nil, err
-		}
-		if flags.Changed("config") {
-			cfg, err = noderun.DecodeConfig(data, cfg)
-			if err != nil {
-				return "", nil, fmt.Errorf("read node config %q: %w", *configPath, err)
-			}
-		}
-		cfg.Dir = selectedDir
 		provided := flags.Changed("config")
+		if err := cfg.load(*dir, *configPath, provided, flags.Changed("dir")); err != nil {
+			return "", nil, err
+		}
 		for _, apply := range overrides {
 			provided = apply() || provided
 		}
@@ -119,6 +90,42 @@ func nodeConfigFlags(cmd *cobra.Command, dir *string) func() (string, *noderun.C
 		}
 		return cfg.Dir, &cfg.Config, nil
 	}
+}
+
+// load overlays saved settings and an explicit configuration before CLI overrides.
+func (cfg *nodeConfigFile) load(selectedDir, configPath string, hasConfig, hasDir bool) error {
+	var data []byte
+	if hasConfig {
+		var err error
+		data, err = os.ReadFile(configPath) // #nosec G304 -- explicit operator-selected node config.
+		if err != nil {
+			return err
+		}
+		if !hasDir {
+			var location struct{ Dir string }
+			if err := json.Unmarshal(data, &location); err != nil {
+				return fmt.Errorf("read node config %q: %w", configPath, err)
+			}
+			selectedDir = location.Dir
+		}
+	}
+	if err := checkNodeDir(selectedDir); err != nil {
+		return err
+	}
+	saved, err := noderun.ReadObserverConfig(selectedDir)
+	if err == nil {
+		cfg.Config = saved
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if hasConfig {
+		*cfg, err = noderun.DecodeConfig(data, *cfg)
+		if err != nil {
+			return fmt.Errorf("read node config %q: %w", configPath, err)
+		}
+	}
+	cfg.Dir = selectedDir
+	return nil
 }
 
 func bindNodeFlag[T any](flags *pflag.FlagSet, register func(*T, string, T, string), field *T, name, usage string) func() bool {

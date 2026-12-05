@@ -15,8 +15,8 @@ import (
 )
 
 const (
-	PublicationDelay = time.Minute
-	DefaultRetention = 14 * 24 * time.Hour
+	DefaultAnchorMaturity = time.Minute
+	DefaultRetention      = 14 * 24 * time.Hour
 
 	rollingHistoryPrefix = "l1-rolling-history/"
 	entryPrefix          = rollingHistoryPrefix + "slot/"
@@ -366,7 +366,7 @@ func (a *Archive) candidateBefore(prefix []byte, exclude common.Hash, cutoff tim
 }
 
 // Select implements Validator's local publication policy.
-func (a *Archive) Select(parent common.Hash, now time.Time) (common.Hash, bool, error) {
+func (a *Archive) Select(parent common.Hash, now time.Time, maturity time.Duration) (common.Hash, bool, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	prefix := append([]byte(candidateMetaPrefix), parent[:]...)
@@ -374,7 +374,7 @@ func (a *Archive) Select(parent common.Hash, now time.Time) (common.Hash, bool, 
 	if err != nil || !ok {
 		return common.Hash{}, false, err
 	}
-	cutoff := now.Add(-PublicationDelay)
+	cutoff := now.Add(-maturity)
 	other, found, err := a.candidateBefore(prefix, newest.root, cutoff)
 	if err != nil || found {
 		return other.root, found, err

@@ -198,15 +198,17 @@ func TestL1ArchiveSelectionAndPinnedRetention(t *testing.T) {
 	if err := c.Prepare(t.Context(), parent, parent.Finality, identify, proofLimit); err != nil {
 		t.Fatal(err)
 	}
-	assertSelection := func(at time.Time, want common.Hash, eligible bool) {
+	assertSelection := func(at time.Time, maturity time.Duration, want common.Hash, eligible bool) {
 		t.Helper()
-		root, ok, err := a.Select(parent.Finality, at)
+		root, ok, err := a.Select(parent.Finality, at, maturity)
 		if err != nil || ok != eligible || eligible && root != want {
-			t.Fatalf("selection at %s: %s, %t, %v", at, root, ok, err)
+			t.Fatalf("selection at %s with %s maturity: %s, %t, %v", at, maturity, root, ok, err)
 		}
 	}
-	assertSelection(start.Add(59*time.Second), common.Hash{}, false)
-	assertSelection(start.Add(time.Minute), firstAnchor.Finality, true)
+	assertSelection(start.Add(59*time.Second), DefaultAnchorMaturity, common.Hash{}, false)
+	assertSelection(start.Add(time.Minute), DefaultAnchorMaturity, firstAnchor.Finality, true)
+	assertSelection(start.Add(9*time.Second), 10*time.Second, common.Hash{}, false)
+	assertSelection(start.Add(10*time.Second), 10*time.Second, firstAnchor.Finality, true)
 	if err := a.Import(second, start.Add(45*time.Second)); err != nil {
 		t.Fatal(err)
 	}
@@ -235,8 +237,9 @@ func TestL1ArchiveSelectionAndPinnedRetention(t *testing.T) {
 	if err := c.Prepare(t.Context(), parent, parent.Finality, identify, proofLimit); err != nil {
 		t.Fatal(err)
 	}
-	assertSelection(start.Add(time.Minute), firstAnchor.Finality, true)
-	assertSelection(start.Add(5*time.Minute), firstAnchor.Finality, true)
+	assertSelection(start.Add(time.Minute), DefaultAnchorMaturity, firstAnchor.Finality, true)
+	assertSelection(start.Add(5*time.Minute), DefaultAnchorMaturity, firstAnchor.Finality, true)
+	assertSelection(start.Add(5*time.Minute), 10*time.Second, firstAnchor.Finality, true)
 	raw, ok, err := a.Witness(parent.Finality, secondAnchor.Finality)
 	if err != nil || !ok {
 		t.Fatalf("joined witness missing: %v", err)
@@ -468,8 +471,11 @@ func TestPublicationSkipsNewestWithImmatureRunnerUp(t *testing.T) {
 	if err := a.commit(b); err != nil {
 		t.Fatal(err)
 	}
-	if root, ok, err := a.Select(parent, now); err != nil || !ok || root != (common.Hash{1}) {
+	if root, ok, err := a.Select(parent, now, DefaultAnchorMaturity); err != nil || !ok || root != (common.Hash{1}) {
 		t.Fatalf("eligible earlier candidate: %v %t %v", root, ok, err)
+	}
+	if root, ok, err := a.Select(parent, now, 10*time.Second); err != nil || !ok || root != (common.Hash{2}) {
+		t.Fatalf("eligible runner-up with shorter maturity: %v %t %v", root, ok, err)
 	}
 }
 

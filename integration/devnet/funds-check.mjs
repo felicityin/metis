@@ -26,6 +26,7 @@ import { privateKeyToAccount } from "viem/accounts";
 import {
   api,
   exportHistory,
+  fixturePublishedL1,
   prepareFixture,
   publicNodes,
   start,
@@ -63,7 +64,6 @@ const [payer, old, nominee, executorOwner] = [3, 6, 7, 8].map(account);
 assert.equal(old.address, manifest.DAOwner);
 assert.equal(executorOwner.address, manifest.ExecutorOwner);
 const recipient = "0x000000000000000000000000000000000000abcd";
-const livePrice = 5n;
 const daUnits = (input) => 128n + BigInt((input.length - 2) / 2);
 const nonce = new Map([[payer, 1]]);
 const expected = new Map();
@@ -147,12 +147,16 @@ function receiptBytes(r) {
 async function run() {
   prepareFixture(root, "25190", true);
   for (const name of participants) await start(root, name);
-  for (const node of ["full", "sequencer-a"]) {
-    await waitFor(
-      async () => (await api(root, node, "/head")).H >= 3,
-      node + " installed first live NORMAL",
-    );
-  }
+  const { L1Source } = await waitFor(async () => {
+    const status = await api(root, "full", "/status");
+    return status.Head.H >= 3 && status;
+  }, "full installed first live NORMAL");
+  assert.equal(L1Source.ExecutionNumber, fixturePublishedL1.executionNumber);
+  await waitFor(
+    async () => (await api(root, "sequencer-a", "/head")).H >= 3,
+    "sequencer-a installed first live NORMAL",
+  );
+  const livePrice = fixturePublishedL1.daGasPrice;
   assert.equal(Number(await rpc("eth_chainId")), manifest.ChainID);
   for (const who of [old, nominee, executorOwner])
     await send(payer, who.address, "0x", 5000000000000000n, 1);

@@ -26,6 +26,7 @@ import {
 
 const root = mkdtempSync(join(tmpdir(), "metis-rotation-"));
 const json = (p) => JSON.parse(readFileSync(p));
+const anchorMaturitySeconds = 10;
 const manifest = json("spec/genesis/manifest.json");
 const hub = json("genesis/profile.json").SystemAddresses.L2RequestHub;
 const owner = privateKeyToAccount(toHex(3, { size: 32 }));
@@ -46,6 +47,11 @@ const role = () => rpc("full", "metis_getSequencer", "0x1");
 const failures = [];
 try {
   prepareFixture(root, "25600", true);
+  const validatorConfig = join(root, "validator", "operator.json");
+  writeFileSync(
+    validatorConfig,
+    JSON.stringify({ ...json(validatorConfig), L1AnchorMaturity: `${anchorMaturitySeconds}s` }),
+  );
   for (const name of ["relay-a", "relay-b", "archive", "full", "validator"])
     await start(root, name, join(root, "source"), 1);
   await waitFor(
@@ -149,6 +155,18 @@ try {
     120_000,
   );
   const key = history.Evidence.header.hash;
+  const selection = readFileSync(join(root, "validator", "node.log"), "utf8")
+    .split("\n")
+    .find(
+      (line) =>
+        line.includes('msg="L1 UPDATE selected"') &&
+        line.includes(` execution_number=${projection.L1Source.ExecutionNumber} `),
+    );
+  assert.ok(selection, "Validator selected the projected Anchor");
+  const candidateAgeSeconds = Number(/candidate_age_seconds=(\S+)/.exec(selection)?.[1]);
+  const candidateMaturitySeconds = Number(/candidate_maturity_seconds=(\S+)/.exec(selection)?.[1]);
+  assert.equal(candidateMaturitySeconds, anchorMaturitySeconds);
+  assert.ok(candidateAgeSeconds >= anchorMaturitySeconds);
   const installed = await rpc("full", "metis_getPublishedAnchor", toHex(projection.Head.H), key);
   assert.deepEqual(installed.Head, projection.Head);
   assert.equal(installed.ExecutionNumber, projection.L1Source.ExecutionNumber);
@@ -274,6 +292,8 @@ try {
       finalOutstanding: 0,
       confirmedPerSecond: Number((pendingTransfers.length / seconds).toFixed(3)),
       applied: projection.L1Source.ExecutionNumber,
+      anchorMaturitySeconds,
+      candidateAgeSeconds,
       replayedHeight: h.H,
       replacementExecution: rotatedBlock.number,
     }),

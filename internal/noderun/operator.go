@@ -3,6 +3,7 @@ package noderun
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"time"
@@ -20,6 +21,7 @@ import (
 const OperatorConfigFile = "operator.json"
 
 type OperatorConfig struct {
+	L1AnchorMaturity   string `json:",omitempty"`
 	L1HistoryRetention string `json:",omitempty"`
 	L1References       string `json:",omitempty"`
 	PublicKey          hexutil.Bytes
@@ -48,7 +50,7 @@ func signerFinalizedSource(paths []string, img *genesis.Image) (l1source.Archive
 	return source, nil
 }
 
-func (s *service) openSigner(ctx context.Context, dir string, history []string, img *genesis.Image) (*rolesigner.Signer, error) {
+func (s *service) openSigner(ctx context.Context, dir string, role Role, history []string, img *genesis.Image) (*rolesigner.Signer, error) {
 	cfg, err := jsonfile.Read[OperatorConfig](filepath.Join(dir, OperatorConfigFile))
 	if err != nil {
 		return nil, err
@@ -59,7 +61,7 @@ func (s *service) openSigner(ctx context.Context, dir string, history []string, 
 		}
 		return filepath.Join(dir, path)
 	}
-	source, err := s.configureL1Signer(cfg, resolve, history, img)
+	source, err := s.configureL1Signer(cfg, role, resolve, history, img)
 	if err != nil {
 		return nil, err
 	}
@@ -92,16 +94,37 @@ func (s *service) openSigner(ctx context.Context, dir string, history []string, 
 	return operator, nil
 }
 
-func (s *service) configureL1Signer(cfg OperatorConfig, resolve func(string) string, history []string, img *genesis.Image) (rolesigner.FinalizedSource, error) {
-	s.l1Retention = l1source.DefaultRetention
-	if cfg.L1HistoryRetention != "" {
-		retention, err := time.ParseDuration(cfg.L1HistoryRetention)
-		if err != nil || (retention != 0 && retention <= l1source.PublicationDelay) {
-			return nil, errors.New("L1HistoryRetention must be 0 or a duration greater than 60s")
+func (cfg OperatorConfig) l1Policy(role Role) (maturity, retention time.Duration, err error) {
+	maturity = l1source.DefaultAnchorMaturity
+	if cfg.L1AnchorMaturity != "" {
+		if role != ValidatorRole {
+			return 0, 0, errors.New("L1AnchorMaturity is only supported on the Validator")
 		}
-		s.l1Retention = retention
+		maturity, err = time.ParseDuration(cfg.L1AnchorMaturity)
+		if err != nil || maturity <= 0 {
+			return 0, 0, errors.New("L1AnchorMaturity must be a positive duration")
+		}
 	}
-	s.l1Archive = s.node.OpenL1Archive()
+	retention = l1source.DefaultRetention
+	if cfg.L1HistoryRetention != "" {
+		retention, err = time.ParseDuration(cfg.L1HistoryRetention)
+		if err != nil {
+			return 0, 0, fmt.Errorf("invalid L1HistoryRetention: %w", err)
+		}
+	}
+	if retention != 0 && retention <= maturity {
+		return 0, 0, fmt.Errorf("L1HistoryRetention must be 0 or a duration greater than %s", maturity)
+	}
+	return maturity, retention, nil
+}
+
+func (s *service) configureL1Signer(cfg OperatorConfig, role Role, resolve func(string) string, history []string, img *genesis.Image) (rolesigner.FinalizedSource, error) {
+	maturity, retention, err := cfg.l1Policy(role)
+	if err != nil {
+		return nil, err
+	}
+	s.l1Retention = retention
+	s.l1Archive = s.node.OpenL1Archive(maturity)
 	s.l1Wake = make(chan struct{}, 1)
 	if cfg.L1References == "" {
 		return signerFinalizedSource(history, img)

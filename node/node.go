@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	gethconsensus "github.com/ethereum/go-ethereum/consensus"
@@ -82,8 +83,9 @@ type nodeRuntime struct {
 
 // Node's working state is driven serially by its in-process coordinator.
 type Node struct {
-	replaySource *replaySource
-	l1Archive    *l1source.Archive
+	replaySource     *replaySource
+	l1Archive        *l1source.Archive
+	l1AnchorMaturity time.Duration
 	installedView
 	runtime *nodeRuntime
 	source  sourceState

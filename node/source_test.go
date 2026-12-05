@@ -252,7 +252,7 @@ func TestSourceInstallRecovery(t *testing.T) {
 	img := testgenesis.ApprovedFrom(t, dir)
 	dbDir := t.TempDir()
 	n := installed(t, dbDir, img)
-	rolling := n.OpenL1Archive()
+	rolling := n.OpenL1Archive(l1source.DefaultAnchorMaturity)
 	defer func() { _ = n.Close() }()
 	reader := sequencerSigner(t, t.TempDir(), 3)
 	defer func() { _ = reader.Close() }()

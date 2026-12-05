@@ -27,6 +27,10 @@ const memberCommand = ["devnet", "run"];
 
 export const publicNodes = [...nodes, "archive", "archive-b", "full"];
 
+// The replayed Fulu prefix publishes EL #63 (base fee 222082, blob base fee 1).
+// The fixture's DA parameters give ceil(1 + 222082 / 1000) wei per DA gas.
+export const fixturePublishedL1 = { executionNumber: 63, daGasPrice: 224n };
+
 function checkNetworkMode(root, publicNetwork) {
   const members = publicNetwork ? publicNodes : nodes;
   let complete = true;

@@ -20,6 +20,7 @@ import { privateKeyToAccount } from "viem/accounts";
 import {
   api,
   exportHistory,
+  fixturePublishedL1,
   prepareFixture,
   start,
   stop,
@@ -75,7 +76,11 @@ function encodeAccessList(accounts) {
 async function run() {
   prepareFixture(root, "25490", true);
   for (const name of participants) await start(root, name);
-  await waitFor(async () => (await api(root, "full", "/head")).H >= 3, "first live NORMAL");
+  const { L1Source } = await waitFor(async () => {
+    const status = await api(root, "full", "/status");
+    return status.Head.H >= 3 && status;
+  }, "first live NORMAL");
+  assert.equal(L1Source.ExecutionNumber, fixturePublishedL1.executionNumber);
   // Pause signing so both submissions exercise pending nonce even on a fast network.
   await stop(root, "validator");
   const { RPC } = json(join(root, "full", "network.json"));
@@ -222,9 +227,9 @@ async function run() {
     assert.ok(steps.structLogs.some((step) => step.op === "SSTORE" && step.stateGasCost > 0));
     assert.ok(steps.structLogs.some((step) => step.op === "LOG3"));
     const units = 128n + BigInt((row.input.length - 2) / 2);
-    const fee = units * 5n; // Installed Fulu source prefix fixes the live DA price at 5 wei.
+    const fee = units * fixturePublishedL1.daGasPrice;
     assert.equal(BigInt(raw.daGasUsed), units);
-    assert.equal(BigInt(raw.daGasPrice), 5n);
+    assert.equal(BigInt(raw.daGasPrice), fixturePublishedL1.daGasPrice);
     assert.equal(BigInt(raw.daFee), fee);
     const networkFee = receipt.gasUsed * receipt.effectiveGasPrice + fee;
     assert.equal(BigInt(raw.totalNetworkFee), networkFee);

@@ -680,7 +680,6 @@ fn replay_history(steps: &[(&str, u8, u8, u64, u64)], source: bool, case: Networ
                                     "local submitting sequencer won"
                                 );
                                 assert_eq!(metis_protocol::fees::meter(raw).unwrap(), 128);
-                                assert_eq!(body.da_gas_price, 5);
                                 saw_transfer = true;
                             }
                             vault += num_bigint::BigUint::from(

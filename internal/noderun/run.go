@@ -413,7 +413,7 @@ func (s *service) openRole(ctx context.Context, cfg MemberConfig, dir string, im
 		}
 		return err
 	}
-	s.signer, err = s.openSigner(ctx, dir, cfg.FinalizedHistory, img)
+	s.signer, err = s.openSigner(ctx, dir, cfg.Role, cfg.FinalizedHistory, img)
 	if err != nil {
 		return err
 	}

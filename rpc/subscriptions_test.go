@@ -23,6 +23,7 @@ import (
 	"github.com/ethereum/go-ethereum/node"
 	"github.com/ethereum/go-ethereum/p2p"
 	gethrpc "github.com/ethereum/go-ethereum/rpc"
+
 	"github.com/metisl2/metis/execution"
 	"github.com/metisl2/metis/storage"
 )

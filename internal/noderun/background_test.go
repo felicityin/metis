@@ -100,7 +100,6 @@ func TestLoadedGateway(t *testing.T) {
 			return data, err
 		}
 	}
-	s.host.Handle(p2p.Chunk, pause(s.history.Chunk))
 	s.host.Handle(p2p.SubmitTransaction, pause(s.submitTransaction))
 	if s.pool != nil {
 		rpc, err := s.serveRPC(ctx, dir, cfg.RPC)
@@ -142,6 +141,30 @@ func TestLoadedGateway(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	manifestRaw, err := s.history.Manifest("", query)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var manifest p2p.HistoryManifest
+	if err := p2p.Decode(manifestRaw, &manifest); err != nil {
+		t.Fatal(err)
+	}
+	// Hold the final chunk so assembly finishes after release without opening
+	// another stream against the same background quota.
+	lastChunk := p2p.ChunkRequest{Height: h, Position: uint64(len(manifest.Chunks) - 1), Content: manifest.Content}
+	pauseChunk := pause(s.history.Chunk)
+	s.host.Handle(p2p.Chunk, func(id peer.ID, raw []byte) ([]byte, error) {
+		if fixture[id] {
+			var req p2p.ChunkRequest
+			if err := p2p.Decode(raw, &req); err != nil {
+				return nil, err
+			}
+			if req == lastChunk {
+				return pauseChunk(id, raw)
+			}
+		}
+		return s.history.Chunk(id, raw)
+	})
 	// Admit each fixture request at its response barrier. Ordinary discovery may
 	// briefly hold capacity while a fixture peer is still acquiring a stream.
 	calls := make(chan error, 4)
