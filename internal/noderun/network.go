@@ -3,6 +3,7 @@ package noderun
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -14,6 +15,7 @@ import (
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/signing"
 	"github.com/metisl2/metis/internal/telemetry"
+	"github.com/metisl2/metis/l1source"
 	metisnode "github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/p2p"
 	"github.com/metisl2/metis/protocol"
@@ -42,6 +44,12 @@ func (wallClock) WaitUntil(ctx context.Context, at uint64) error {
 }
 
 type service struct {
+	l1Archive       *l1source.Archive
+	collector       *l1source.Collector
+	l1Retention     time.Duration
+	l1Wake          chan struct{}
+	l1Offer         atomic.Pointer[offeredL1Witness]
+	roleRoute       atomic.Pointer[protocol.SignedRoute]
 	usableGateways  int
 	lastSyncState   string
 	metrics         *telemetry.Node
@@ -132,6 +140,9 @@ func (s *service) handlers(ctx context.Context, gateway bool) {
 		return
 	} else if s.index == 0 {
 		s.active.Serve(s.host)
+		if s.l1Archive != nil {
+			s.host.ServeL1Witness(ctx, s.offeredWitness)
+		}
 	} else {
 		s.host.ServeBids(ctx, s.receiveOpen)
 		s.host.ServeSelections(ctx, func(ctx context.Context, id peer.ID, route protocol.SignedRoute, packet *p2p.SelectionPacket) (<-chan []byte, error) {
@@ -204,14 +215,74 @@ func (s *service) receiveOpen(ctx context.Context, id peer.ID, route protocol.Si
 		}
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if err := s.verifyValidator(id, route); err != nil {
+		s.mu.Unlock()
+		return protocol.SignedBid{}, err
+	}
+	if err := s.node.VerifyOpenEnvelope(o); err != nil {
+		s.mu.Unlock()
+		return protocol.SignedBid{}, err
+	}
+	if (wallClock{}).Now() > o.Open.BidDeadline {
+		s.mu.Unlock()
+		return protocol.SignedBid{}, errors.New("bid window elapsed")
+	}
+	ctx, cancel := context.WithDeadline(ctx, (wallClock{}).EndOfSecond(o.Open.BidDeadline))
+	defer cancel()
+	parent, parentRoot := s.node.PublishedL1Anchor()
+	if s.l1Archive != nil && o.Open.PublicationPlan != parentRoot {
+		s.mu.Unlock()
+		if err := s.ensureOpenWitness(ctx, id, o, parent, parentRoot); err != nil {
+			return protocol.SignedBid{}, err
+		}
+		s.mu.Lock()
+		if err := s.verifyValidator(id, route); err != nil {
+			s.mu.Unlock()
+			return protocol.SignedBid{}, err
+		}
+		if err := s.node.VerifyOpenEnvelope(o); err != nil {
+			s.mu.Unlock()
+			return protocol.SignedBid{}, err
+		}
+	}
+	defer s.mu.Unlock()
+	if err := ctx.Err(); err != nil {
 		return protocol.SignedBid{}, err
 	}
 	ctx, end := telemetry.Start(ctx, "auction", "bid")
 	bid, err := s.node.BuildPoolBid(ctx, wallClock{}, s.signer, s.pool, o.Open, o.Signature, s.index, consensus.PoolBidPrices{EmptyGwei: 1, FundedGwei: 2})
 	end(telemetry.Result(err))
 	return bid, err
+}
+
+func (s *service) ensureOpenWitness(ctx context.Context, id peer.ID, o *protocol.SignedOpen, parent l1source.Anchor, parentRoot common.Hash) error {
+	started := time.Now()
+	cached, err := s.node.HasL1Witness(parentRoot, o.Open.PublicationPlan)
+	if err != nil {
+		return err
+	}
+	if !cached {
+		localRoute := s.roleRoute.Load()
+		if localRoute == nil {
+			return errors.New("sequencer has no active Core route")
+		}
+		auction, err := o.Open.AuctionID()
+		if err != nil {
+			return err
+		}
+		raw, err := s.host.FetchL1Witness(ctx, s.gateways, id, *localRoute, auction)
+		if err != nil {
+			return err
+		}
+		if err := s.l1Archive.AcceptWitness(parent, parentRoot, o.Open.PublicationPlan, raw, s.image.AnchorRoot, time.Now()); err != nil {
+			if errors.Is(err, l1source.ErrFinalityConflict) {
+				s.handleL1WorkerError(ctx, "receive witness", err)
+			}
+			return err
+		}
+	}
+	telemetry.Log(ctx, slog.LevelInfo, "auction L1 witness ready", "local", cached, "duration_seconds", time.Since(started).Seconds(), "since_open_seconds", time.Since(time.Unix(int64(o.Open.OpenTime), 0)).Seconds()) // #nosec G115 -- verified Open uses the local auction time profile
+	return nil
 }
 
 func (s *service) recoverDecision(id peer.ID, q protocol.RecoveryRequest) ([]byte, error) {

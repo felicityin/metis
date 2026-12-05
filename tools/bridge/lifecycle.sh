@@ -15,7 +15,8 @@ settle(){
   node tools/da/accepted-evidence.mjs "$work" "$fork" "$name" "${3:-}"
 }
 project(){
-  local target=$1 count=0 target_number el
+  local target=$1 count=0 target_number el exported filename
+  mkdir -p "$work/observations"
   el=$(jq -er .el1 "$work/sources.json")
   target_number=$(cast rpc --rpc-url "$el" eth_getBlockByHash "$target" false | jq -er .number)
   target_number=$((target_number))
@@ -24,8 +25,14 @@ project(){
   fi
   while [[ ! -s "$work/current-origin.json" ]] || (( $(jq -er .Number "$work/current-origin.json") < target_number )); do
     count=$((count+1))
-    go run ./cmd/metis-l1-sync --source "$work/source" --archive "$work/observations" --references "$work/sources.json" --count "$count" > "$work/current-origin.json"
-    step "" "$PWD/$work/observations/$(printf '%06d' "$count").history.json"
+    exported=$(mktemp -d "$work/.l1-project.XXXXXX")
+    filename=$(printf '%06d.history.json' "$count")
+    go run ./cmd/metis-l1-history --source "$work/source" --archive "$work/observations-db" --seed-source-anchor \
+      --references "$work/sources.json" --count "$count" --export "$exported/history" > "$exported/tip.json"
+    step "" "$PWD/$exported/history/$filename"
+    mv "$exported/history/$filename" "$work/observations/$filename"
+    mv "$exported/tip.json" "$work/current-origin.json"
+    rm -r -- "$exported"
   done
   step
 }

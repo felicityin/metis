@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math/big"
 	"net/http"
 
 	"github.com/ethereum/go-ethereum/core/types"
@@ -35,26 +34,30 @@ func (h *History) Successor(a Authority, parent Anchor) (Anchor, error) {
 	if err != nil {
 		return Anchor{}, err
 	}
+	return child, h.checkSuccessor(parent, child)
+}
+
+func (h *History) checkSuccessor(parent, child Anchor) error {
 	order, err := child.CompareFinalized(parent)
 	if err != nil {
-		return child, err
+		return err
 	}
 	if order > 0 && child.Number == parent.Number {
 		if len(h.Execution) > 0 {
-			return child, errors.New("redundant execution ancestry")
+			return errors.New("redundant execution ancestry")
 		}
 		if err := h.verifyBeaconParent(parent); err != nil {
-			return child, err
+			return err
 		}
-		return child, ErrNotSuccessor
+		return ErrNotSuccessor
 	}
 	if order <= 0 {
-		return child, ErrNotSuccessor
+		return ErrNotSuccessor
 	}
 	if err = h.verifyAncestry(parent, child); err != nil {
-		return child, err
+		return err
 	}
-	return child, nil
+	return nil
 }
 
 // CompareFinalized orders authenticated Beacon endpoints. Gloas can advance
@@ -115,6 +118,8 @@ func (h *History) verifyBeaconParent(parent Anchor) error {
 }
 
 func (r Reference) beacon(ctx context.Context, path string, out any) error {
+	ctx, cancel := context.WithTimeout(ctx, referenceRequestTimeout)
+	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, r.BeaconURL+path, nil)
 	if err != nil {
 		return err
@@ -163,10 +168,10 @@ func (r Reference) finalityEvidence(ctx context.Context, a Authority, el *ethcli
 	if err != nil {
 		return nil, err
 	}
-	if e.Header, err = el.HeaderByHash(ctx, payload.BlockHash()); err != nil {
+	if e.Header, err = referenceHeader(ctx, el, payload.BlockHash()); err != nil {
 		return nil, err
 	}
-	if e.ExecutionGenesis, err = el.HeaderByNumber(ctx, big.NewInt(0)); err != nil {
+	if e.ExecutionGenesis, err = referenceHeaderAt(ctx, el, 0); err != nil {
 		return nil, err
 	}
 	return h, nil
@@ -175,39 +180,53 @@ func (r Reference) finalityEvidence(ctx context.Context, a Authority, el *ethcli
 // FinalizedExecution authenticates the execution endpoint used for a fixed-state
 // read without walking the intervening execution headers.
 func (r Reference) FinalizedExecution(ctx context.Context, a Authority) (Anchor, error) {
-	el, err := ethclient.DialContext(ctx, r.ExecutionURL)
+	_, anchor, err := r.FinalizedEvidence(ctx, a)
+	return anchor, err
+}
+
+// FinalizedEvidence authenticates a finalized endpoint without fetching ancestry.
+func (r Reference) FinalizedEvidence(ctx context.Context, a Authority) (*History, Anchor, error) {
+	el, err := r.execution(ctx)
 	if err != nil {
-		return Anchor{}, err
+		return nil, Anchor{}, err
 	}
 	defer el.Close()
 	h, err := r.finalityEvidence(ctx, a, el)
 	if err != nil {
-		return Anchor{}, err
+		return nil, Anchor{}, err
 	}
 	if h == nil {
-		return Anchor{}, ErrReferencePending
+		return nil, Anchor{}, ErrReferencePending
 	}
-	return Authenticate(a, h.Evidence)
+	child, err := Authenticate(a, h.Evidence)
+	if err != nil {
+		return nil, Anchor{}, err
+	}
+	return h, child, nil
 }
 
 // Collect authenticates the observed endpoint and, when it advances, its
 // ancestry. Conflicts retain their evidence. A stale observation contains only
 // its finalized endpoint, which the caller can compare to its archived history.
 func (r Reference) Collect(ctx context.Context, a Authority, parent Anchor) (*History, Anchor, error) {
-	el, err := ethclient.DialContext(ctx, r.ExecutionURL)
+	h, child, err := r.FinalizedEvidence(ctx, a)
+	if errors.Is(err, ErrReferencePending) {
+		return nil, Anchor{}, nil
+	}
 	if err != nil {
-		return nil, Anchor{}, err
+		return h, child, err
 	}
-	defer el.Close()
-	h, err := r.finalityEvidence(ctx, a, el)
-	if err != nil || h == nil {
-		return nil, Anchor{}, err
-	}
-	e := &h.Evidence
-	child, err := Authenticate(a, *e)
-	if err != nil {
-		return nil, Anchor{}, err
-	}
+	return r.connectHistory(ctx, parent, child, h, 0)
+}
+
+// ConnectHistory builds an exact interval from an already authenticated endpoint.
+// The limit bounds the serialized proof while fetching ancestors.
+func (r Reference) ConnectHistory(ctx context.Context, parent, child Anchor, evidence Evidence, limit int) (*History, error) {
+	h, _, err := r.connectHistory(ctx, parent, child, &History{Evidence: evidence}, limit)
+	return h, err
+}
+
+func (r Reference) connectHistory(ctx context.Context, parent, child Anchor, h *History, limit int) (*History, Anchor, error) {
 	order, err := child.CompareFinalized(parent)
 	if err != nil {
 		return h, child, err
@@ -215,15 +234,36 @@ func (r Reference) Collect(ctx context.Context, a Authority, parent Anchor) (*Hi
 	if order <= 0 {
 		return h, child, nil
 	}
+	var size int
+	if limit > 0 {
+		raw, err := json.Marshal(h)
+		if err != nil {
+			return h, child, err
+		}
+		// Account for separators and the replacement of null arrays.
+		size = len(raw)
+		if size > limit {
+			return h, child, ErrHistoryTooLarge
+		}
+	}
 	if child.Number > parent.Number {
-		if err = h.collectExecutionParents(ctx, el, parent); err != nil {
+		el, err := r.execution(ctx)
+		if err != nil {
+			return h, child, err
+		}
+		defer el.Close()
+		if err = h.collectExecutionParents(ctx, el, parent, limit, &size); err != nil {
 			return h, child, err
 		}
 	}
-	b := e.Light.Data.Finalized.Beacon
+	return h, child, r.collectBeaconParents(ctx, h, parent, limit, &size)
+}
+
+func (r Reference) collectBeaconParents(ctx context.Context, h *History, parent Anchor, limit int, size *int) error {
+	b := h.Evidence.Light.Data.Finalized.Beacon
 	for b.ParentRoot != parent.Finality {
 		if b.Slot-parent.BeaconSlot == 1 {
-			return h, child, ErrFinalityConflict
+			return ErrFinalityConflict
 		}
 		var response struct {
 			Data struct {
@@ -231,19 +271,29 @@ func (r Reference) Collect(ctx context.Context, a Authority, parent Anchor) (*Hi
 			}
 		}
 		if err := r.beacon(ctx, "/eth/v1/beacon/headers/"+b.ParentRoot.Hex(), &response); err != nil {
-			return h, child, err
+			return err
 		}
 		prev := response.Data.Header.Message
 		if prev.Hash() != b.ParentRoot || prev.Slot >= b.Slot {
-			return h, child, errors.New("invalid Beacon ancestor response")
+			return errors.New("invalid Beacon ancestor response")
+		}
+		if limit > 0 {
+			data, err := json.Marshal(prev)
+			if err != nil {
+				return err
+			}
+			*size += len(data) + 1
+			if *size > limit {
+				return ErrHistoryTooLarge
+			}
 		}
 		h.Beacon = append(h.Beacon, prev)
 		if prev.Slot <= parent.BeaconSlot {
-			return h, child, ErrFinalityConflict
+			return ErrFinalityConflict
 		}
 		b = prev
 	}
-	return h, child, nil
+	return nil
 }
 
 func (h *History) endpoint() Anchor {
@@ -272,6 +322,20 @@ func (h *History) CompareInterval(other *History) (int, error) {
 		return 0, ErrFinalityConflict
 	}
 	return order, nil
+}
+
+// CheckCoveredEndpoint checks a delayed authenticated endpoint only when this
+// already verified interval demonstrably spans its Beacon slot.
+func (h *History) CheckCoveredEndpoint(child Anchor) (bool, error) {
+	end := h.endpoint()
+	if child.BeaconSlot > end.BeaconSlot || (child.BeaconSlot < end.BeaconSlot &&
+		(len(h.Beacon) == 0 || child.BeaconSlot < h.Beacon[len(h.Beacon)-1].Slot)) {
+		return false, nil
+	}
+	if !h.Contains(child) {
+		return true, ErrFinalityConflict
+	}
+	return true, nil
 }
 
 // Contains checks whether an already authenticated interval includes a previously
@@ -308,15 +372,25 @@ func (h *History) Contains(anchor Anchor) bool {
 	return false
 }
 
-func (h *History) collectExecutionParents(ctx context.Context, el *ethclient.Client, parent Anchor) error {
+func (h *History) collectExecutionParents(ctx context.Context, el *ethclient.Client, parent Anchor, limit int, size *int) error {
 	header := h.Evidence.Header
 	for header.Number.Uint64()-parent.Number > 1 {
-		next, err := el.HeaderByHash(ctx, header.ParentHash)
+		next, err := referenceHeader(ctx, el, header.ParentHash)
 		if err != nil {
 			return err
 		}
 		if next.Hash() != header.ParentHash || next.Number.Uint64() != header.Number.Uint64()-1 {
 			return errors.New("invalid execution ancestor response")
+		}
+		if limit > 0 {
+			data, err := json.Marshal(next)
+			if err != nil {
+				return err
+			}
+			*size += len(data) + 1
+			if *size > limit {
+				return ErrHistoryTooLarge
+			}
 		}
 		h.Execution = append(h.Execution, next)
 		header = next

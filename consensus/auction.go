@@ -62,6 +62,7 @@ type Auction struct {
 	Round
 	PrepareOpen         func(context.Context, Clock, *rolesigner.Signer, uint64) (protocol.Open, error)
 	PublicPlan          func(common.Hash) ([]byte, error)
+	PinSource           func(protocol.Open) error
 	Publish             func(*protocol.Record)
 	HaltOnConflict      func([]byte) error
 	CheckSigningHistory func(*rolesigner.Signer) error
@@ -110,6 +111,11 @@ func (n *Auction) SignBid(ctx context.Context, clock Clock, sequencer *rolesigne
 			return err
 		}
 		if err = sequencer.Confirm(ctx, a); err != nil {
+			return err
+		}
+	}
+	if n.PinSource != nil {
+		if err := n.PinSource(o); err != nil {
 			return err
 		}
 	}
@@ -239,6 +245,11 @@ func (n *Auction) SignOpen(ctx context.Context, clock Clock, s *rolesigner.Signe
 	plan, err := n.PublicPlan(o.PublicationPlan)
 	if err != nil {
 		return
+	}
+	if n.PinSource != nil {
+		if err = n.PinSource(o); err != nil {
+			return
+		}
 	}
 	sig, err = s.SignOpen(ctx, &o, plan)
 	return

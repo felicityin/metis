@@ -125,7 +125,7 @@ func (n *Node) auction() *consensus.Auction {
 	return &consensus.Auction{
 		Round: n.round(), Halted: n.halted,
 		PrepareOpen: n.prepareOpen, PublicPlan: n.PublicPlan,
-		Publish: n.publishAuction, HaltOnConflict: n.haltOnConflict, CheckSigningHistory: n.checkSigningHistory,
+		Publish: n.publishAuction, PinSource: n.pinL1Source, HaltOnConflict: n.haltOnConflict, CheckSigningHistory: n.checkSigningHistory,
 	}
 }
 
@@ -137,4 +137,15 @@ func (n *Node) SelectedInput(s *rolesigner.Signer, r *protocol.Record, plan []by
 }
 func (n *Node) Transactions(pool consensus.TransactionSource, o protocol.Open, beneficiary common.Address) ([][]byte, error) {
 	return n.auction().Transactions(pool, o, beneficiary)
+}
+
+// VerifyOpenEnvelope checks the signed auction context before fetching its witness.
+func (n *Node) VerifyOpenEnvelope(o *protocol.SignedOpen) error {
+	if n.halted {
+		return consensus.ErrSafetyHalt
+	}
+	if err := n.round().ValidateOpenEnvelope(o.Open); err != nil {
+		return err
+	}
+	return protocol.VerifySignature(protocol.OpenSigning, &o.Open, o.Signature, n.native.ValidatorKey[:])
 }

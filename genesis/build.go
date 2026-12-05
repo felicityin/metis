@@ -802,7 +802,12 @@ func (i *Image) SourceAuthority() l1source.Authority { return i.authority }
 
 // AnchorRoot commits the signed source fields. The observing header belongs to the witness.
 func (i *Image) AnchorRoot(a l1source.Anchor) (common.Hash, error) {
-	return codec.HashTreeRoot(anchorRecord(a, i.authority))
+	return AnchorRoot(a, i.authority)
+}
+
+// AnchorRoot commits the consensus Anchor fields under the Ethereum Authority.
+func AnchorRoot(a l1source.Anchor, authority l1source.Authority) (common.Hash, error) {
+	return codec.HashTreeRoot(anchorRecord(a, authority))
 }
 
 // AnchorBytes returns the canonical SSZ preimage independently of all history witnesses.

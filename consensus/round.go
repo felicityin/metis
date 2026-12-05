@@ -87,7 +87,7 @@ func Open(head protocol.Head, image *genesis.Image, parent *types.Header, public
 	return protocol.Open{Instance: image.ConsensusProfile().Instance, ProtocolProfile: proto, ExecutionProfile: exec, Parent: head, Height: head.H + 1, Attempt: attempt, OpenTime: start, ExecutionTime: executionTime, BidDeadline: start + BidWindowSeconds, SelectionDeadline: start + BidWindowSeconds + SelectionWindowSeconds, RevealWindow: revealWindowSeconds, Pacing: 1, PublicationPlan: publication, HeightContext: contextID, MaxCandidateBytes: MaxCandidateBytes}, nil
 }
 
-func (n Round) ValidateOpen(o protocol.Open) error {
+func (n Round) ValidateOpenEnvelope(o protocol.Open) error {
 	expected, err := Open(n.Head, n.Image, n.Chain.CurrentHeader(), o.PublicationPlan, o.OpenTime, o.Attempt)
 	if err != nil {
 		return err
@@ -95,7 +95,14 @@ func (n Round) ValidateOpen(o protocol.Open) error {
 	if expected != o {
 		return errors.New("auction Open differs from frozen parent or development profile")
 	}
-	_, err = n.Planned(o.PublicationPlan)
+	return nil
+}
+
+func (n Round) ValidateOpen(o protocol.Open) error {
+	if err := n.ValidateOpenEnvelope(o); err != nil {
+		return err
+	}
+	_, err := n.Planned(o.PublicationPlan)
 	return err
 }
 

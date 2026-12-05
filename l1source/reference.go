@@ -8,9 +8,11 @@ import (
 	"math/big"
 	"net/http"
 	"strconv"
+	"time"
 
 	ethereum "github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/ethclient"
 	"github.com/ethereum/go-ethereum/rpc"
 
@@ -23,6 +25,33 @@ var ErrReferencePending = errors.New("independent source has not confirmed the a
 // Reference checks an authenticated finalized anchor against an independently operated
 // full Beacon/Execution pair, including the actual local canonical execution header.
 type Reference struct{ BeaconURL, ExecutionURL string }
+
+const referenceRequestTimeout = 20 * time.Second
+
+// Each RPC is bounded independently. Catch-up may require many successful calls.
+func referenceCall[T any](ctx context.Context, call func(context.Context) (T, error)) (T, error) {
+	ctx, cancel := context.WithTimeout(ctx, referenceRequestTimeout)
+	defer cancel()
+	return call(ctx)
+}
+
+func (r Reference) execution(ctx context.Context) (*ethclient.Client, error) {
+	return referenceCall(ctx, func(ctx context.Context) (*ethclient.Client, error) {
+		return ethclient.DialContext(ctx, r.ExecutionURL)
+	})
+}
+
+func referenceHeader(ctx context.Context, el *ethclient.Client, hash common.Hash) (*types.Header, error) {
+	return referenceCall(ctx, func(ctx context.Context) (*types.Header, error) {
+		return el.HeaderByHash(ctx, hash)
+	})
+}
+
+func referenceHeaderAt(ctx context.Context, el *ethclient.Client, number uint64) (*types.Header, error) {
+	return referenceCall(ctx, func(ctx context.Context) (*types.Header, error) {
+		return el.HeaderByNumber(ctx, new(big.Int).SetUint64(number))
+	})
+}
 
 // ReadReferences loads the two independently operated full-node pairs.
 func ReadReferences(path string) (Reference, Reference, error) {
@@ -38,7 +67,9 @@ func ReadReferences(path string) (Reference, Reference, error) {
 }
 
 func (r Reference) Confirm(ctx context.Context, a Anchor) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, r.BeaconURL+"/eth/v1/beacon/headers/"+strconv.FormatUint(a.BeaconSlot, 10), nil)
+	beaconCtx, cancel := context.WithTimeout(ctx, referenceRequestTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(beaconCtx, http.MethodGet, r.BeaconURL+"/eth/v1/beacon/headers/"+strconv.FormatUint(a.BeaconSlot, 10), nil)
 	if err != nil {
 		return err
 	}
@@ -73,12 +104,12 @@ func (r Reference) Confirm(ctx context.Context, a Anchor) error {
 	if !view.Data.Canonical || view.Data.Root != a.Finality {
 		return errors.New("reference canonical finalized Beacon header differs")
 	}
-	el, err := ethclient.DialContext(ctx, r.ExecutionURL)
+	el, err := r.execution(ctx)
 	if err != nil {
 		return err
 	}
 	defer el.Close()
-	header, err := el.HeaderByNumber(ctx, new(big.Int).SetUint64(a.Number))
+	header, err := referenceHeaderAt(ctx, el, a.Number)
 	if errors.Is(err, ethereum.NotFound) {
 		return fmt.Errorf("%w: missing execution header", ErrReferencePending)
 	}

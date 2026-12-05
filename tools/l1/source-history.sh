@@ -16,8 +16,8 @@ if [[ -e "$destination" ]]; then
   fi
   destination=$destination.${work##*.}
 fi
-go build -o "$work/metis-l1-sync" ./cmd/metis-l1-sync
-sync=("$work/metis-l1-sync" --source "$l1/source" --references "$l1/sources.json")
+go build -o "$work/metis-l1-history" ./cmd/metis-l1-history
+l1_history=("$work/metis-l1-history" --source "$l1/source" --references "$l1/sources.json" --seed-source-anchor)
 
 if [[ ${3:-} == gloas ]]; then
   # Sample from the first post-fork attestation; the collector verifies its proof.
@@ -36,15 +36,15 @@ fi
 first=""
 while :; do
   sample=$(mktemp -d "$work/observation.XXXXXX")
-  "${sync[@]}" --archive "$sample" --count 1 > "$sample/anchor.json"
+  "${l1_history[@]}" --archive "$sample" --count 1 --export "$sample/export" > "$sample/anchor.json"
   if [[ ${3:-} == gloas ]]; then
-    if ! jq -e '.Evidence.light.version == "gloas"' "$sample/000001.history.json" >/dev/null; then
+    if ! jq -e '.Evidence.light.version == "gloas"' "$sample/export/000001.history.json" >/dev/null; then
       rm -rf "$sample"
       sleep 1
       continue
     fi
-    if jq -e --argjson start "$fork_slot" '(.Evidence.light.data.finalized_header.beacon.slot|tonumber) < $start' "$sample/000001.history.json" >/dev/null; then
-      cp "$sample/000001.history.json" "$out/transition.history.json"
+    if jq -e --argjson start "$fork_slot" '(.Evidence.light.data.finalized_header.beacon.slot|tonumber) < $start' "$sample/export/000001.history.json" >/dev/null; then
+      cp "$sample/export/000001.history.json" "$out/transition.history.json"
       rm -rf "$sample"
       sleep 1
       continue
@@ -53,8 +53,8 @@ while :; do
   fi
   if [[ -n "$first" ]] && jq -e --slurpfile old "$first/anchor.json" \
     '.Finality == $old[0].Finality and .Observation != $old[0].Observation' "$sample/anchor.json" >/dev/null; then
-    cp "$first/000001.history.json" "$out/1.history.json"
-    cp "$sample/000001.history.json" "$out/1.alternate.history.json"
+    cp "$first/export/000001.history.json" "$out/1.history.json"
+    cp "$sample/export/000001.history.json" "$out/1.alternate.history.json"
     break
   fi
   if [[ -n "$first" ]]; then rm -rf "$first"; fi
@@ -62,8 +62,8 @@ while :; do
   sleep 1
 done
 # Restart the collector and extend the selected history from its archived tip.
-"${sync[@]}" --archive "$first" --count 2
-cp "$first/000002.history.json" "$out/2.history.json"
+"${l1_history[@]}" --archive "$first" --count 2 --export "$first/extended"
+cp "$first/extended/000002.history.json" "$out/2.history.json"
 cp "$l1/source"/{manifest.json,authority.json,evidence.json,commitments.json,execution.l2state} "$out/"
 for runtime in "$l1/source"/0x*.bin; do
   if [[ -f "$runtime" ]]; then cp "$runtime" "$out/"; fi

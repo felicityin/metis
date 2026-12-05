@@ -1,0 +1,182 @@
+package noderun
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"time"
+
+	"github.com/ethereum/go-ethereum/common"
+
+	"github.com/metisl2/metis/internal/telemetry"
+	"github.com/metisl2/metis/l1source"
+	"github.com/metisl2/metis/protocol"
+	"github.com/metisl2/metis/storage"
+)
+
+const l1PollInterval = 3 * time.Second
+
+type offeredL1Witness struct {
+	auction, parent, target common.Hash
+	deadline                uint64
+}
+
+func (s *service) startL1Collection(ctx context.Context) error {
+	if s.l1Archive == nil {
+		return nil
+	}
+	if err := s.l1Archive.ReconcilePins(s.node.Head().H, s.l1SigningIntent); err != nil {
+		return err
+	}
+	if proof, err := s.l1Archive.Conflict(); err != nil {
+		return err
+	} else if proof != nil {
+		_ = s.node.HaltL1Source(proof)
+		s.host.Update(s.node.RouteAuthority())
+		return nil
+	}
+	s.workers.Go(func() { s.maintainL1Candidates(ctx) })
+	s.workers.Go(func() { s.maintainL1Retention(ctx) })
+	if s.collector != nil {
+		s.workers.Go(func() { s.pollL1(ctx) })
+	}
+	return nil
+}
+
+func (s *service) maintainL1Candidates(ctx context.Context) {
+	ticker := time.NewTicker(l1PollInterval)
+	defer ticker.Stop()
+	prepare := l1source.Collector{Archive: s.l1Archive}
+	if s.collector != nil {
+		prepare.Primary = s.collector.Primary
+	}
+	prepare.OnPrepared = func(anchor l1source.Anchor, firstVerified time.Time, size int) {
+		telemetry.Log(ctx, slog.LevelInfo, "L1 publication witness prepared",
+			"beacon_slot", anchor.BeaconSlot, "execution_number", anchor.Number,
+			"age_seconds", time.Since(firstVerified).Seconds(), "bytes", size)
+	}
+	for ctx.Err() == nil {
+		s.mu.Lock()
+		parent, root := s.node.PublishedL1Anchor()
+		halted := s.node.Halted()
+		s.mu.Unlock()
+		if halted {
+			return
+		}
+		started := time.Now()
+		err := prepare.Prepare(ctx, parent, root, s.image.AnchorRoot, storage.ReplaySourceLimit)
+		if s.handleL1WorkerError(ctx, "prepare", err) {
+			return
+		}
+		telemetry.Log(ctx, slog.LevelDebug, "L1 source preparation finished", "duration_seconds", time.Since(started).Seconds(), "result", telemetry.Result(err))
+		select {
+		case <-ctx.Done():
+			return
+		case <-s.l1Wake:
+		case <-ticker.C:
+		}
+	}
+}
+
+func (s *service) maintainL1Retention(ctx context.Context) {
+	ticker := time.NewTicker(time.Hour)
+	defer ticker.Stop()
+	for ctx.Err() == nil {
+		s.mu.Lock()
+		_, root := s.node.PublishedL1Anchor()
+		height, halted := s.node.Head().H, s.node.Halted()
+		s.mu.Unlock()
+		if halted {
+			return
+		}
+		s.pruneL1(ctx, time.Now(), height, root)
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+func (s *service) pruneL1(ctx context.Context, now time.Time, height uint64, root common.Hash) {
+	if err := s.l1Archive.Prune(now, s.l1Retention, height, root); err != nil {
+		telemetry.Log(ctx, slog.LevelWarn, "L1 source pruning failed", "error", err)
+	} else if size, err := s.l1Archive.Size(); err == nil {
+		telemetry.Log(ctx, slog.LevelInfo, "L1 rolling archive measured", "bytes", size)
+	}
+}
+
+func (s *service) pollL1(ctx context.Context) {
+	ticker := time.NewTicker(l1PollInterval)
+	defer ticker.Stop()
+	for ctx.Err() == nil {
+		started := time.Now()
+		advanced, err := s.collector.Poll(ctx)
+		if s.handleL1WorkerError(ctx, "collect", err) {
+			return
+		}
+		if advanced && err == nil {
+			if tip, _, err := s.l1Archive.Tip(); err == nil {
+				telemetry.Log(ctx, slog.LevelInfo, "finalized L1 source committed", "beacon_slot", tip.BeaconSlot,
+					"execution_number", tip.Number, "duration_seconds", time.Since(started).Seconds())
+			}
+			select {
+			case s.l1Wake <- struct{}{}:
+			default:
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+func (s *service) handleL1WorkerError(ctx context.Context, operation string, err error) (halted bool) {
+	if errors.Is(err, l1source.ErrFinalityConflict) {
+		if proof, readErr := s.l1Archive.Conflict(); readErr == nil && proof != nil {
+			s.mu.Lock()
+			err = errors.Join(err, s.node.HaltL1Source(proof))
+			s.host.Update(s.node.RouteAuthority())
+			s.mu.Unlock()
+			halted = true
+		}
+	}
+	if err != nil && !errors.Is(err, l1source.ErrReferencePending) && ctx.Err() == nil {
+		telemetry.Log(ctx, slog.LevelWarn, "L1 source synchronization failed", "operation", operation, "error", err)
+	}
+	return halted
+}
+
+// offeredWitness never takes the node coordinator, which the Validator owns
+// throughout the auction while awaiting the Sequencer's Bid.
+func (s *service) offeredWitness(id common.Hash) ([]byte, error) {
+	o := s.l1Offer.Load()
+	if o == nil || o.auction != id || o.parent == o.target || (wallClock{}).Now() > o.deadline {
+		return nil, l1source.ErrCoverageMissing
+	}
+	if conflict, err := s.l1Archive.Conflict(); err != nil || conflict != nil {
+		return nil, errors.Join(err, l1source.ErrFinalityConflict)
+	}
+	raw, ok, err := s.node.OfferedL1Witness(o.parent, o.target)
+	if err == nil && !ok {
+		err = l1source.ErrCoverageMissing
+	}
+	return raw, err
+}
+
+func (s *service) l1SigningIntent(height, attempt uint64) (bool, error) {
+	if s.index == 0 {
+		active, err := s.signer.ActiveAttempt(height, protocol.FirstAttempt)
+		if err != nil || attempt < active {
+			return false, err
+		}
+		body, _, err := s.signer.Intent(height, protocol.OpenSigning, attempt)
+		return body != nil, err
+	}
+	for _, err := range s.signer.BidIntentQuotes(height, attempt) {
+		return err == nil, err
+	}
+	return false, nil
+}

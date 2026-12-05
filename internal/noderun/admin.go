@@ -19,7 +19,6 @@ import (
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/internal/telemetry"
-	"github.com/metisl2/metis/l1source"
 	metisnode "github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/protocol"
 )
@@ -54,23 +53,6 @@ func (s *service) serveAdmin(ctx context.Context, port int) (func(), error) {
 	metrics := s.metrics
 	metrics.Registry.MustRegister(nodeCollector{s, metrics})
 	mux.Handle("GET /metrics", promhttp.HandlerFor(metrics.Registry, promhttp.HandlerOpts{}))
-	mux.Handle("POST /source", http.NewCrossOriginProtection().Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var history l1source.History
-		if err := json.NewDecoder(r.Body).Decode(&history); err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
-		}
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		if err := s.node.StageHistory(&history); err != nil {
-			if s.node.Halted() {
-				s.host.Update(s.node.RouteAuthority())
-			}
-			http.Error(w, err.Error(), http.StatusConflict)
-			return
-		}
-		_ = json.NewEncoder(w).Encode(s.node.Head())
-	})))
 	mux.Handle("POST /prune/{from}/{to}", http.NewCrossOriginProtection().Handler(http.HandlerFunc(s.prune)))
 	mux.HandleFunc("GET /background", func(w http.ResponseWriter, _ *http.Request) { _ = json.NewEncoder(w).Encode(s.host.BackgroundUsage()) })
 	mux.HandleFunc("GET /head", func(w http.ResponseWriter, _ *http.Request) {

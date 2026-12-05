@@ -86,6 +86,13 @@ The logical acquisition keys must distinguish at least `NetworkInstanceID`, Ethe
 - Wire Profile only defines the transmission and resource boundaries; all native signing preimages use a unified source Schema, and History Witness provides independent authentication for the same fact.
 
 Request interface `FetchHistoryWitness(factRef, budget)` serves as a logical responsibility and can reuse `GetObject/GetObjects`, the independent L1 Synchronizer, or the archived version. There is no requirement to add a new Wire protocol ID. The response materials and statements are not credible; they are independently verified by native source module interfaces such as `VerifyL1PublicationPlan(parentAnchor, plan, historyEvidence)`.
+
+#### Core relay L1 History Witness
+
+When its local store lacks the UPDATE witness for a verified Open, a Sequencer can request it from that Open's Validator over an authorized Core relay circuit. The `auction-l1-witness` development stream request is SSZ with a `SignedRoute` and a 32-byte `AuctionID` under the existing 64 KiB control request limit. The Validator accepts a current Sequencer route bound to the requesting peer and serves only the exact interval pinned for the offered AuctionID. It reads the persisted proof without waiting for the node coordinator held by the auction. The response is the existing History JSON, limited to the 4 MiB Replay Source bound, using the existing NONE or Zstd response frame. The method and limits are defined by the [wire table](../../../p2p/wire.go) and the [request type](../../../p2p/l1_witness.go).
+
+The Sequencer verifies both parents' context and the target root against the signed Open, authenticates the Ethereum proof locally and confirms the same fact against its own CL/EL reference. It can reuse the inbound Validator circuit or resolve the authorized Validator through another relay within the same Bid deadline. Retrieval failure leaves the local node unable to submit a new Bid unless it can obtain a valid witness within that window. The wire exchange creates no signing authorization or independent fault evidence.
+
 ## 6. GossipSub and Real-time Message Propagation
 
 The transaction and installed block Topics for developing Wire are `public/tx/1` and `public/block/1` respectively, with a common prefix to bind instances, dual Genesis, and Wire versions. For StrictNoSign, the MessageID is padded with zeros on the right to 32 bytes, and Keccak-256 is computed in sequence over `METIS_GOSSIP_MESSAGE`, instance, Topic byte length (uint32 little-endian), Topic UTF-8 bytes, and the complete uncompressed content. [Wire vectors](../../../spec/testvectors/public-wire.json)

@@ -12,6 +12,8 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/klauspost/compress/zstd"
 	"github.com/libp2p/go-libp2p/core/network"
+
+	"github.com/metisl2/metis/storage"
 )
 
 const (
@@ -35,6 +37,7 @@ var (
 	lookup      = method{"lookup", controlLimit, controlLimit, false, false}
 	Status      = method{"status", controlLimit, controlLimit, false, false}
 	Open        = method{"open", controlLimit, controlLimit, false, false}
+	l1Witness   = method{"auction-l1-witness", controlLimit, storage.ReplaySourceLimit, false, true}
 	History     = method{"history", controlLimit, controlLimit, false, false}
 	WitnessPage = method{"witness-page", controlLimit, controlLimit, false, false}
 	Chunk       = method{"history-chunk", controlLimit, chunkBytes, false, true}

@@ -36,6 +36,8 @@ type Signer struct {
 	backend        signing.Backend
 	publicKey      [33]byte
 	OnSigningStage func(protocol.SigningPurpose, string)
+	// SigningGuard is installed before the signer begins serving requests.
+	SigningGuard func() error
 }
 
 func Open(dir string, backend signing.Backend, key *ecdsa.PublicKey, source FinalizedSource) (*Signer, error) {
@@ -99,6 +101,9 @@ func (s *Signer) SignNotice(ctx context.Context, n *protocol.RecoveryNotice) ([6
 func seal[T protocol.Open | protocol.Bid | protocol.Selection | protocol.ResultHeader | protocol.RecoveryNotice](ctx context.Context, s *Signer, h uint64, p protocol.SigningPurpose, value *T, materials []byte, cutoff *deadline, scope ...uint64) (sig [65]byte, newlySigned bool, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.checkSigningGuard(); err != nil {
+		return sig, false, err
+	}
 	body, err := protocol.MarshalSSZ(value)
 	if err != nil {
 		return sig, false, err
@@ -126,27 +131,9 @@ func seal[T protocol.Open | protocol.Bid | protocol.Selection | protocol.ResultH
 	if stored != nil {
 		return *stored, false, protocol.VerifySignature(p, value, *stored, s.PublicKey())
 	}
-	// The intent sync or source check may have crossed the hard cutoff.
-	// An existing signed response above can still be retransmitted.
-	if cutoff != nil {
-		if cutoff.clock.Now() > cutoff.end {
-			return sig, false, s.expireIntent(ctx, h, p, fresh)
-		}
-		// Bound SDK retries to the same inclusive deadline when using a wall clock.
-		if live, ok := cutoff.clock.(interface{ EndOfSecond(uint64) time.Time }); ok {
-			var cancel context.CancelFunc
-			ctx, cancel = context.WithDeadline(ctx, live.EndOfSecond(cutoff.end))
-			defer cancel()
-		}
-	}
-	signed, err := s.backend.SignDigest(ctx, common.Hash(d))
+	signed, err := s.signConsensusDigest(ctx, common.Hash(d), cutoff, h, p, fresh)
 	if err != nil {
 		return sig, false, err
-	}
-	// A late remote response cannot prove the signature was made on time.
-	// Keep the reserved intent since the request was already dispatched.
-	if cutoff != nil && cutoff.clock.Now() > cutoff.end {
-		return sig, false, s.expireIntent(ctx, h, p, false)
 	}
 	if s.OnSigningStage != nil {
 		s.OnSigningStage(p, "signed")
@@ -158,6 +145,46 @@ func seal[T protocol.Open | protocol.Bid | protocol.Selection | protocol.ResultH
 		s.OnSigningStage(p, "signature")
 	}
 	return signed, true, nil
+}
+
+func (s *Signer) signConsensusDigest(ctx context.Context, digest common.Hash, cutoff *deadline, h uint64, p protocol.SigningPurpose, fresh bool) ([65]byte, error) {
+	// The intent sync or source check may have crossed the hard cutoff.
+	// An existing signed response above can still be retransmitted.
+	if cutoff != nil {
+		if cutoff.clock.Now() > cutoff.end {
+			return [65]byte{}, s.expireIntent(ctx, h, p, fresh)
+		}
+		// Bound SDK retries to the same inclusive deadline when using a wall clock.
+		if live, ok := cutoff.clock.(interface{ EndOfSecond(uint64) time.Time }); ok {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithDeadline(ctx, live.EndOfSecond(cutoff.end))
+			defer cancel()
+		}
+	}
+	if err := s.checkSigningGuard(); err != nil {
+		return [65]byte{}, err
+	}
+	signed, err := s.backend.SignDigest(ctx, digest)
+	if err != nil {
+		return [65]byte{}, err
+	}
+	// A late remote response cannot prove the signature was made on time.
+	// Keep the reserved intent since the request was already dispatched.
+	if cutoff != nil && cutoff.clock.Now() > cutoff.end {
+		return [65]byte{}, s.expireIntent(ctx, h, p, false)
+	}
+	if err := s.checkSigningGuard(); err != nil {
+		// A concurrent halt keeps the intent reserved and suppresses the response.
+		return [65]byte{}, err
+	}
+	return signed, nil
+}
+
+func (s *Signer) checkSigningGuard() error {
+	if s.SigningGuard == nil {
+		return nil
+	}
+	return s.SigningGuard()
 }
 
 func (s *Signer) expireIntent(ctx context.Context, h uint64, p protocol.SigningPurpose, fresh bool) error {

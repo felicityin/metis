@@ -55,8 +55,18 @@ try {
   const history = json(join(root, "source", "2.history.json"));
   const initialSource = (await api(root, "full", "/status")).L1Source;
   assert.ok(initialSource.ExecutionNumber < Number(BigInt(history.Evidence.header.number)));
-  await api(root, "validator", "/source", history);
   await stop(root, "validator");
+  execFileSync("go", [
+    "run",
+    "./cmd/metis-l1-history",
+    "--source",
+    join(root, "source"),
+    "--archive",
+    join(root, "validator", "genesis", "cl"),
+    "--seed-source-anchor",
+    "--import",
+    join(root, "source", "1.history.json") + "," + join(root, "source", "2.history.json"),
+  ]);
   for (const name of ["sequencer-a", "sequencer-b"]) {
     await start(root, name);
     await waitFor(
@@ -117,7 +127,6 @@ try {
     data,
   });
   const hash = await rpc("full", "eth_sendRawTransaction", tx);
-  for (const name of ["sequencer-a", "sequencer-b"]) await api(root, name, "/source", history);
   await start(root, "validator", join(root, "source"), 1);
   const receipt = await waitFor(
     () => rpc("full", "eth_getTransactionReceipt", hash),
@@ -127,14 +136,18 @@ try {
   assert.deepEqual(await rpc("full", "metis_getSequencer", "0x1", "0x1"), before);
   assert.deepEqual(await rpc("full", "metis_getCustody", "0x1"), custody);
   await waitFor(async () => (await role()).operator === operator, "rotated public operator");
-  const projection = await waitFor(async () => {
-    const s = await api(root, "full", "/status");
-    return (
-      s.L1Source.ExecutionNumber === Number(BigInt(history.Evidence.header.number)) &&
-      s.L1Source.Applied === s.L1Source.Published &&
-      s
-    );
-  }, "successor NORMAL applies updated L1 projection");
+  const projection = await waitFor(
+    async () => {
+      const s = await api(root, "full", "/status");
+      return (
+        s.L1Source.ExecutionNumber === Number(BigInt(history.Evidence.header.number)) &&
+        s.L1Source.Applied === s.L1Source.Published &&
+        s
+      );
+    },
+    "successor NORMAL applies updated L1 projection",
+    120_000,
+  );
   const key = history.Evidence.header.hash;
   const installed = await rpc("full", "metis_getPublishedAnchor", toHex(projection.Head.H), key);
   assert.deepEqual(installed.Head, projection.Head);

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Advance signed L1 history and produce authenticated settlement/publication for new wallet messages.
+# Produce authenticated settlement and publish proofs for new wallet messages.
 set -euo pipefail
 work=$1
 mode=$2
@@ -7,17 +7,8 @@ net(){ node tools/devnet/bridge-network.mjs "$work" "$@"; }
 export METIS_L1_SOURCES="$PWD/$work/sources.json"
 export AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test AWS_DEFAULT_REGION=us-east-1
 unset AWS_SESSION_TOKEN AWS_PROFILE
-mkdir -p "$work/observations" "$work/history" "$work/window"
+mkdir -p "$work/history" "$work/window"
 case "$mode" in
-  observe)
-    while :; do
-      jq -n --arg time "$(date -u +%FT%TZ)" '{state:"observing",since:$time}' > "$work/observe.status.tmp"; mv "$work/observe.status.tmp" "$work/observe.status.json"
-      if "$work/metis-l1-sync" --source "$work/source" --archive "$work/observations" --references "$work/sources.json" 2>"$work/observe.error"; then code=0; else code=$?; fi
-      cat "$work/observe.error" >&2
-      jq -n --arg time "$(date -u +%FT%TZ)" --argjson code "$code" --rawfile reason "$work/observe.error" '{state:"retrying",since:$time,exit:$code,reason:$reason}' > "$work/observe.status.tmp"; mv "$work/observe.status.tmp" "$work/observe.status.json"
-      sleep 3
-    done ;;
-  project) while :; do net sync || echo 'Retrying source projection' >&2; sleep 2; done ;;
   executor) "$work/metis-executor" serve --interval 3s --config "$work/executor.json"; exit ;;
 esac
 settle(){
@@ -74,7 +65,7 @@ case "$mode" in
     node tools/bridge/enable-l1-receive.mjs "$work" asset-bootstrap
     for kind in asset eth metis; do METIS_BRIDGE_ASSET="$kind" net stage asset-prepare-l1; done
     target=$(cast rpc --rpc-url "$(jq -er .el1 "$work/sources.json")" eth_getBlockByHash "$(jq -er .block "$work/asset-prepared.json")" false | jq -er .number)
-    until [[ -s "$work/current-origin.json" ]] && (( $(jq '.Number' "$work/current-origin.json") >= target )); do sleep 2; done
+    net wait-origin "$target"
     for kind in asset eth metis; do METIS_BRIDGE_ASSET="$kind" net stage asset-activate-l2; done
     net stage activate-routes
     settle asset-enabled

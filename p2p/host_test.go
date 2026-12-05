@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"errors"
 	"io"
 	"testing"
 	"time"
 
+	"github.com/ethereum/go-ethereum/common"
 	ethcrypto "github.com/ethereum/go-ethereum/crypto"
 	lpcrypto "github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/peer"
@@ -18,6 +20,7 @@ import (
 	"github.com/metisl2/metis/internal/telemetry"
 	"github.com/metisl2/metis/internal/testsigner"
 	"github.com/metisl2/metis/l1source"
+	"github.com/metisl2/metis/protocol"
 	rolesigner "github.com/metisl2/metis/signer"
 )
 
@@ -63,6 +66,7 @@ func TestDedicatedRelays(t *testing.T) {
 		}
 	})
 	var cores []*Host
+	var routes []protocol.SignedRoute
 	for i := range 2 {
 		h := create(nil, gs)
 		cores = append(cores, h)
@@ -76,6 +80,7 @@ func TestDedicatedRelays(t *testing.T) {
 			t.Fatal(err)
 		}
 		h.SetTelemetry(metrics)
+		routes = append(routes, r)
 		held := make(Reservations)
 		invalid := r
 		invalid.Record.Peer = nil
@@ -123,6 +128,26 @@ func TestDedicatedRelays(t *testing.T) {
 		t.Fatal(err)
 	}
 	dial(gs[1])
+	auction := common.Hash{3}
+	cores[0].ServeL1Witness(ctx, func(id common.Hash) ([]byte, error) {
+		if id != auction {
+			return nil, errors.New("auction witness unavailable")
+		}
+		return payload, nil
+	})
+	if witness, err := cores[1].FetchL1Witness(ctx, gs, cores[0].ID(), routes[1], auction); err != nil || !bytes.Equal(witness, payload) {
+		t.Fatalf("sequencer did not retrieve its exact witness through the surviving relay: %v", err)
+	}
+	circuit := cores[1].Network().ConnsToPeer(cores[0].ID())[0]
+	if _, err := cores[1].FetchL1Witness(ctx, gs, cores[0].ID(), routes[1], common.Hash{4}); err == nil {
+		t.Fatal("validator served evidence for an unknown auction")
+	}
+	if _, err := cores[1].FetchL1Witness(ctx, gs, cores[0].ID(), routes[0], auction); err == nil {
+		t.Fatal("validator route authorized a sequencer witness request")
+	}
+	if circuit.IsClosed() {
+		t.Fatal("failed witness request closed the active auction circuit")
+	}
 	reduced := consensus.RouteAuthority{Instance: auth.Instance, Operators: map[uint64][33]byte{0: auth.Operators[0]}}
 	gateways[1].Update(reduced)
 	if gateways[1].AllowReserve(cores[1].ID(), nil) || gateways[1].AllowConnect(cores[0].ID(), nil, cores[1].ID()) {

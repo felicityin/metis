@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/crypto"
@@ -19,11 +20,12 @@ import (
 const OperatorConfigFile = "operator.json"
 
 type OperatorConfig struct {
-	L1References      string `json:",omitempty"`
-	PublicKey         hexutil.Bytes
-	KMSKeyARN         string `json:",omitempty"`
-	KeystoreDirectory string `json:",omitempty"`
-	PasswordFile      string `json:",omitempty"`
+	L1HistoryRetention string `json:",omitempty"`
+	L1References       string `json:",omitempty"`
+	PublicKey          hexutil.Bytes
+	KMSKeyARN          string `json:",omitempty"`
+	KeystoreDirectory  string `json:",omitempty"`
+	PasswordFile       string `json:",omitempty"`
 }
 
 func signerFinalizedSource(paths []string, img *genesis.Image) (l1source.ArchivedFacts, error) {
@@ -57,17 +59,7 @@ func (s *service) openSigner(ctx context.Context, dir string, history []string, 
 		}
 		return filepath.Join(dir, path)
 	}
-	var source rolesigner.FinalizedSource
-	if cfg.L1References == "" {
-		source, err = signerFinalizedSource(history, img)
-	} else {
-		var validator, sequencer l1source.Reference
-		validator, sequencer, err = l1source.ReadReferences(resolve(cfg.L1References))
-		source = sequencer
-		if s.index == 0 {
-			source = validator
-		}
-	}
+	source, err := s.configureL1Signer(cfg, resolve, history, img)
 	if err != nil {
 		return nil, err
 	}
@@ -92,5 +84,39 @@ func (s *service) openSigner(ctx context.Context, dir string, history []string, 
 	if err != nil {
 		return nil, err
 	}
-	return rolesigner.Open(filepath.Join(dir, "signer"), backend, pub, source)
+	operator, err := rolesigner.Open(filepath.Join(dir, "signer"), backend, pub, source)
+	if err != nil {
+		return nil, err
+	}
+	operator.SigningGuard = s.l1Archive.CheckActive
+	return operator, nil
+}
+
+func (s *service) configureL1Signer(cfg OperatorConfig, resolve func(string) string, history []string, img *genesis.Image) (rolesigner.FinalizedSource, error) {
+	s.l1Retention = l1source.DefaultRetention
+	if cfg.L1HistoryRetention != "" {
+		retention, err := time.ParseDuration(cfg.L1HistoryRetention)
+		if err != nil || (retention != 0 && retention <= l1source.PublicationDelay) {
+			return nil, errors.New("L1HistoryRetention must be 0 or a duration greater than 60s")
+		}
+		s.l1Retention = retention
+	}
+	s.l1Archive = s.node.OpenL1Archive()
+	s.l1Wake = make(chan struct{}, 1)
+	if cfg.L1References == "" {
+		return signerFinalizedSource(history, img)
+	}
+	validator, sequencer, err := l1source.ReadReferences(resolve(cfg.L1References))
+	if err != nil {
+		return nil, err
+	}
+	primary, independent := validator, sequencer
+	if s.index == 0 {
+		primary, independent = sequencer, validator
+	}
+	s.collector = &l1source.Collector{
+		Archive: s.l1Archive, Primary: primary, Independent: independent,
+		Coverage: s.node.PublishedL1Coverage,
+	}
+	return independent, nil
 }

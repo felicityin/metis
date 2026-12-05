@@ -19,10 +19,9 @@ case "$archive" in
     ;;
   source|gloas)
     count=5
-    mkdir "$work/sync"
-    cp "$work/1.history.json" "$work/sync/000001.history.json"
-    cp "$work/2.history.json" "$work/sync/000002.history.json"
-    go run ./cmd/metis-l1-sync --verify --count 2 --source "$work" --archive "$work/sync"
+    l1_history=(go run ./cmd/metis-l1-history --source "$work" --archive "$work/l1-history")
+    "${l1_history[@]}" --seed-source-anchor --import "$work/1.history.json,$work/2.history.json"
+    "${l1_history[@]}" --verify --count 2
     ;;
   distributed|funds)
     count=$(node -p 'JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")).H' "$head")

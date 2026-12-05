@@ -18,6 +18,89 @@ async function listen(t, server) {
   return "http://127.0.0.1:" + server.address().port;
 }
 
+test("stop retired Bridge workers on startup and remaining workers on shutdown", async (t) => {
+  const work = mkdtempSync(join(tmpdir(), "bridge-workers-"));
+  const cwd = fileURLToPath(new URL("../..", import.meta.url));
+  const invoke = promisify(execFile);
+  const worker = (action, ...args) =>
+    invoke(process.execPath, ["tools/devnet/bridge-process.mjs", action, work, ...args], { cwd });
+  const names = ["retired-capture", "retired-delivery", "site"];
+  t.after(async () => {
+    try {
+      for (const name of names) await worker("stop", name);
+    } finally {
+      rmSync(work, { recursive: true, force: true });
+    }
+  });
+  const generator = join(work, "ethgen");
+  writeFileSync(generator, "#!/bin/sh\nexit 42\n", { mode: 0o700 });
+  writeFileSync(join(work, "docker"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+  for (const name of names) await worker("start", name, "sleep", "60");
+  const bridge = (action) =>
+    invoke("bash", ["tools/devnet/bridge.sh", action], {
+      cwd,
+      env: {
+        ...process.env,
+        METIS_BRIDGE_WORK: work,
+        ETHGEN: generator,
+        PATH: work + ":" + process.env.PATH,
+      },
+    });
+  await assert.rejects(bridge("up"), { code: 42 });
+  for (const name of names.slice(0, 2)) {
+    assert.equal((await worker("status", name)).stdout.trim(), "stopped");
+  }
+  assert.equal((await worker("status", "site")).stdout.trim(), "running");
+  await bridge("down");
+  assert.equal((await worker("status", "site")).stdout.trim(), "stopped");
+});
+
+test("wait for both Sequencers to apply the target through a transient RPC failure", async (t) => {
+  const work = mkdtempSync(join(tmpdir(), "bridge-origins-"));
+  t.after(() => rmSync(work, { recursive: true, force: true }));
+  let referenceAttempts = 0;
+  const primary = await listen(
+    t,
+    createServer(async (req, res) => {
+      const { id, method } = await json(req);
+      assert.equal(method, "metis_getAppliedOrigin");
+      res.end(JSON.stringify({ jsonrpc: "2.0", id, result: { BlockNumber: "0x5" } }));
+    }),
+  );
+  const reference = await listen(
+    t,
+    createServer(async (req, res) => {
+      const { id, method } = await json(req);
+      assert.equal(method, "metis_getAppliedOrigin");
+      switch (++referenceAttempts) {
+        case 1:
+          return res.destroy();
+        case 2:
+          return res.end(JSON.stringify({ jsonrpc: "2.0", id, result: { BlockNumber: "0x4" } }));
+        default:
+          return res.end(JSON.stringify({ jsonrpc: "2.0", id, result: { BlockNumber: "0x5" } }));
+      }
+    }),
+  );
+  for (const dir of ["source", "sequencer-a", "sequencer-b"]) mkdirSync(join(work, dir));
+  for (const [name, value] of Object.entries({
+    "bridge.json": {},
+    "route.json": {},
+    "source/manifest.json": { GenericBridge: { L1ChainID: 1 } },
+    "source/commitments.json": {},
+    "sources.json": { el0: primary },
+    "sequencer-a/network.json": { RPC: { HTTPPort: Number(new URL(primary).port) } },
+    "sequencer-b/network.json": { RPC: { HTTPPort: Number(new URL(reference).port) } },
+  }))
+    writeFileSync(join(work, name), JSON.stringify(value));
+  await promisify(execFile)(
+    process.execPath,
+    ["tools/devnet/bridge-network.mjs", work, "wait-origin", "5"],
+    { cwd: fileURLToPath(new URL("../..", import.meta.url)), timeout: 10_000 },
+  );
+  assert.equal(referenceAttempts, 3);
+});
+
 test("serve the historical opening from the archive Ethereum node", async (t) => {
   const work = mkdtempSync(join(tmpdir(), "bridge-rpc-"));
   t.after(() => rmSync(work, { recursive: true, force: true }));

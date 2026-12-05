@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"testing"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	elstate "github.com/ethereum/go-ethereum/core/state"
@@ -210,6 +211,13 @@ func TestReplayDirectoryRequiresNextHeight(t *testing.T) {
 	if err := n.ReplayDirectory(t.Context(), dir, 1, nil); err != nil {
 		t.Fatal(err)
 	}
+	_, published := n.PublishedL1Anchor()
+	if exists, err := n.cl.Has(storage.SourceWitnessKey(n.profile.AnchorRoot, published)); err != nil || exists {
+		t.Fatalf("Replay kept a second durable staged witness: %v", err)
+	}
+	if bundle, err := n.ExportBundle(1); err != nil || len(bundle.Source) == 0 {
+		t.Fatalf("installed Replay Source missing: %v", err)
+	}
 	before := n.Head()
 	if err := os.Rename(filepath.Join(dir, "1.ssz"), filepath.Join(dir, "2.ssz")); err != nil {
 		t.Fatal(err)
@@ -244,6 +252,7 @@ func TestSourceInstallRecovery(t *testing.T) {
 	img := testgenesis.ApprovedFrom(t, dir)
 	dbDir := t.TempDir()
 	n := installed(t, dbDir, img)
+	rolling := n.OpenL1Archive()
 	defer func() { _ = n.Close() }()
 	reader := sequencerSigner(t, t.TempDir(), 3)
 	defer func() { _ = reader.Close() }()
@@ -284,7 +293,15 @@ func TestSourceInstallRecovery(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err = n.StageHistory(&h); err != nil {
+			r, err := protocol.DecodeRecord(record)
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw, err := json.Marshal(h)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = rolling.AcceptWitness(n.source.parent, n.source.parentRoot, r.Open.PublicationPlan, raw, img.AnchorRoot, time.Now()); err != nil {
 				t.Fatal(err)
 			}
 		}

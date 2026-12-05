@@ -2,7 +2,7 @@
 
 ## Use the bridge in a browser
 
-Run the local site and its two chains from the repository root. The first start builds the approved Genesis, funds the bridge and activates its routes. Allow the setup to finish before connecting a wallet.
+Run the local site and its two chains from the repository root. The first start builds the approved Genesis, funds the bridge and activates its routes. Allow the setup to finish before connecting a wallet. The signing nodes collect L1 finality in process. Route activation waits for both Sequencers to report the required applied L1 origin. For a fresh acceptance deployment alongside existing data, set `METIS_BRIDGE_WORK` to a new repository-relative directory and `COMPOSE_PROJECT_NAME` to a fresh lowercase Docker Compose project name. Use the same settings for subsequent commands that target that deployment.
 
 ```sh
 make bootstrap-js bootstrap-contracts
@@ -24,7 +24,7 @@ The review dialog separates principal, service fee, execution fee budget and the
 
 To locate an individual message, run `make bridge-devnet-status MESSAGE_ID=0x…` using its full ID from Activity. The output includes the source receipt, nonce, destination outcome and next stage. For deposits it checks the installed L1 origin and executor delivery. For withdrawals it compares the source execution block to the accepted settlement height and opens the published proof to distinguish authentication from execution. The command also recognizes a retired route's refund entitlement and payment.
 
-The local Ethereum minimal preset uses 128-second sync committee periods. If the entire network is offline across several periods, validators may produce no signed committee updates for the gap. The L1 observer then reports `missing committee update` and cannot authenticate newer history from its stored checkpoint. Preserve that deployment and its wallet records. A fresh local deployment has its own Genesis and separate assets. Keeping the Ethereum validators online preserves continuity for longer interruptions of the bridge workers.
+The local Ethereum minimal preset uses 128-second sync committee periods. If the entire network is offline across several periods, validators may produce no signed committee updates for the gap. A signing node's L1 collector then reports `missing committee update` and cannot authenticate newer history from its stored checkpoint. Preserve that deployment and its wallet records. A fresh local deployment has its own Genesis and separate assets. Keeping the Ethereum validators online preserves continuity for longer interruptions of the bridge workers.
 
 ## Host the static site
 

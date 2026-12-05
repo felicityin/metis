@@ -9,6 +9,8 @@ import (
 	"github.com/ethereum/go-ethereum/ethdb"
 )
 
+var ErrPublishedSourceMissing = errors.New("missing published source interval")
+
 const publishedSourcePrefix = "l1-published-slot/"
 
 func SourceInputKey(root common.Hash) []byte {
@@ -76,12 +78,30 @@ func PublishedSource(db ethdb.KeyValueStore, slot uint64) ([]byte, error) {
 		if err := interval.Error(); err != nil {
 			return nil, err
 		}
-		return nil, errors.New("missing published source interval")
+		return nil, ErrPublishedSourceMissing
 	}
 	return db.Get(interval.Value())
 }
 
+// HasArchivedSourceHistory reports an exact durable replay or staged proof.
+func HasArchivedSourceHistory(db ethdb.KeyValueReader, parent, child common.Hash) (bool, error) {
+	has, err := db.Has(ReplaySourceKey(parent, child))
+	if err != nil || has {
+		return has, err
+	}
+	return db.Has(sourceKey(sourceRefPrefix, parent, child))
+}
+
 func ReadSourceHistory(db ethdb.KeyValueReader, parent, child common.Hash) (history []byte, carried bool, err error) {
+	replay := ReplaySourceKey(parent, child)
+	installed, err := db.Has(replay)
+	if err != nil {
+		return nil, false, err
+	}
+	if installed {
+		history, err := db.Get(replay)
+		return history, false, err
+	}
 	ref, err := db.Get(sourceKey(sourceRefPrefix, parent, child))
 	if err != nil {
 		return nil, false, err
@@ -90,9 +110,24 @@ func ReadSourceHistory(db ethdb.KeyValueReader, parent, child common.Hash) (hist
 	return history, !bytes.Equal(ref, SourceWitnessKey(parent, child)), err
 }
 
+// IndexPublishedReplaySource points historical conflict checks at the installed
+// replay proof. The rolling collector may reclaim its copy independently.
+func IndexPublishedReplaySource(batch ethdb.Batch, parent, child common.Hash, slot uint64) error {
+	key := binary.BigEndian.AppendUint64([]byte(publishedSourcePrefix), slot)
+	return batch.Put(key, ReplaySourceKey(parent, child))
+}
+
 func IndexPublishedSource(db ethdb.KeyValueReader, batch ethdb.Batch, parent, child common.Hash, slot uint64) error {
 	slotKey := binary.BigEndian.AppendUint64([]byte(publishedSourcePrefix), slot)
-	installed, err := db.Get(sourceKey(sourceRefPrefix, parent, child))
+	refKey := sourceKey(sourceRefPrefix, parent, child)
+	has, err := db.Has(refKey)
+	if err != nil {
+		return err
+	}
+	if !has {
+		return IndexPublishedReplaySource(batch, parent, child, slot)
+	}
+	installed, err := db.Get(refKey)
 	if err != nil {
 		return err
 	}

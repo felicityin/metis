@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -15,11 +16,24 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/ethdb/pebble"
 
+	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/internal/testarchive"
 	"github.com/metisl2/metis/l1source"
 )
+
+func TestCaptureRequiresPositiveCount(t *testing.T) {
+	archive := filepath.Join(t.TempDir(), "archive")
+	err := run(t.Context(), options{archive: archive, interval: time.Second})
+	if err == nil || err.Error() != "test capture requires a positive --count" {
+		t.Fatalf("unexpected capture result: %v", err)
+	}
+	if _, err := os.Stat(archive); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("invalid capture touched archive: %v", err)
+	}
+}
 
 func TestArchivedFinality(t *testing.T) {
 	source := t.TempDir()
@@ -37,49 +51,77 @@ func TestArchivedFinality(t *testing.T) {
 		t.Fatal(err)
 	}
 	archive := filepath.Join(t.TempDir(), "archive[1]")
-	if err = os.Mkdir(archive, 0700); err != nil {
+	exported := filepath.Join(t.TempDir(), "export")
+	first := filepath.Join(source, "1.history.json")
+	second := filepath.Join(source, "2.history.json")
+	if err := run(t.Context(), options{source: source, archive: archive, seed: true, imports: []string{first, second}, interval: time.Second}); err != nil {
 		t.Fatal(err)
 	}
-	for i, name := range []string{"1.history.json", "2.history.json"} {
-		if err = os.Rename(filepath.Join(source, name), historyPath(archive, i+1)); err != nil {
+	if err := run(t.Context(), options{source: source, archive: archive, verify: true, interval: time.Second}); err != nil {
+		t.Fatal(err)
+	}
+	if err := run(t.Context(), options{source: source, archive: archive, verify: true, count: 2, export: exported, interval: time.Second}); err != nil {
+		t.Fatal(err)
+	}
+	tip := genesis
+	for index := 1; index <= 2; index++ {
+		h, err := jsonfile.Read[l1source.History](filepath.Join(exported, fmt.Sprintf("%06d.history.json", index)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		tip, err = h.Successor(auth, tip)
+		if err != nil {
 			t.Fatal(err)
 		}
 	}
-	dir, err := os.Open(archive)
+	if tip.Number != 95 {
+		t.Fatalf("unexpected exported execution end %d", tip.Number)
+	}
+}
+
+func TestOfferBeforeCollection(t *testing.T) {
+	source := t.TempDir()
+	testarchive.Extract(t, "../../spec/testvectors/source-history.tar.gz", source, "authority.json", "evidence.json", "1.history.json")
+	archive := t.TempDir()
+	path := filepath.Join(source, "1.history.json")
+	if err := run(t.Context(), options{source: source, archive: archive, offer: path, interval: time.Second}); err != nil {
+		t.Fatal(err)
+	}
+	auth, err := jsonfile.Read[l1source.Authority](filepath.Join(source, "authority.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() {
-		if err := dir.Close(); err != nil {
-			t.Error(err)
-		}
-	}()
-	tips, _, err := restore(options{archive: archive, verify: true, count: 2}, dir, auth, genesis)
+	parentEvidence, err := jsonfile.Read[l1source.Evidence](filepath.Join(source, "evidence.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	h, err := jsonfile.Read[l1source.History](historyPath(archive, 1))
+	history, err := jsonfile.Read[l1source.History](path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	interior := l1source.Anchor{Execution: h.Execution[0].Hash(), Number: h.Execution[0].Number.Uint64(), Finality: h.Beacon[0].Hash(), BeaconSlot: h.Beacon[0].Slot}
-	for _, tc := range []struct {
-		name     string
-		a        l1source.Anchor
-		conflict bool
-	}{
-		{"Genesis", tips[0], false}, {"previous tip", tips[1], false}, {"interval", interior, false},
-		{"different old tip", l1source.Anchor{Number: tips[1].Number, BeaconSlot: tips[1].BeaconSlot}, true},
-		{"different interval execution", l1source.Anchor{Number: interior.Number, BeaconSlot: interior.BeaconSlot, Finality: interior.Finality}, true},
-		{"different interval Beacon", l1source.Anchor{Number: interior.Number, BeaconSlot: interior.BeaconSlot, Execution: interior.Execution}, true},
-		{"earlier slot ahead of Genesis execution", l1source.Anchor{Number: genesis.Number + 1, BeaconSlot: genesis.BeaconSlot - 1}, true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			err := checkArchived(archive, tips, tc.a)
-			if tc.conflict && !errors.Is(err, l1source.ErrFinalityConflict) || !tc.conflict && err != nil {
-				t.Fatalf("archived comparison: %v", err)
-			}
-		})
+	parent, err := l1source.Authenticate(auth, parentEvidence)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target, err := history.Successor(auth, parent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parentRoot, err := genesis.AnchorRoot(parent, auth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	targetRoot, err := genesis.AnchorRoot(target, auth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := pebble.New(archive, 16, 16, "", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	if ok, err := l1source.NewArchive(db, auth).HasWitness(parentRoot, targetRoot); err != nil || !ok {
+		t.Fatalf("missing offered witness: %v", err)
 	}
 }
 
@@ -174,17 +216,22 @@ func TestRetainedBeaconObservation(t *testing.T) {
 		t.Fatal(err)
 	}
 	write("references.json", references)
-	o := options{source: source, archive: archive, references: filepath.Join(source, "references.json"), count: 1, interval: time.Millisecond}
+	o := options{source: source, archive: archive, references: filepath.Join(source, "references.json"), count: 1, interval: time.Millisecond, seed: true}
 	if err := run(ctx, o); !errors.Is(err, context.Canceled) {
 		t.Fatalf("first collector: %v", err)
+	}
+	db, err := pebble.New(archive, 16, 16, "", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	count, err := l1source.NewArchive(db, v.Authority).Count()
+	if err = errors.Join(err, db.Close()); err != nil || count != 0 {
+		t.Fatalf("Beacon-only observation changed the durable UPDATE count to %d: %v", count, err)
 	}
 	if err := run(t.Context(), o); !errors.Is(err, l1source.ErrFinalityConflict) {
 		t.Fatalf("conflicting sibling after restart: %v", err)
 	}
-	if _, err := os.Stat(historyPath(archive, 1)); !errors.Is(err, os.ErrNotExist) {
-		t.Fatal("Beacon-only observation advanced the UPDATE cursor", err)
-	}
-	o.verify, o.count = true, 0
+	o.verify, o.count, o.seed = true, 0, false
 	if err := run(t.Context(), o); !errors.Is(err, l1source.ErrFinalityConflict) {
 		t.Fatal("lost durable halt", err)
 	}

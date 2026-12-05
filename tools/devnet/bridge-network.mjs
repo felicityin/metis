@@ -3,8 +3,9 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { setTimeout as delay } from "node:timers/promises";
 import {
+  HttpRequestError,
+  TimeoutError,
   createPublicClient,
   createWalletClient,
   defineChain,
@@ -22,7 +23,7 @@ import { privateKeyToAccount } from "viem/accounts";
 import { bridgeTreeID } from "@metisl2/sdk/static-execution";
 import { businessOwner } from "../bridge/accounts.mjs";
 import { parseProtocolJSON, stringifyProtocolJSON } from "../da/protocol-json.mjs";
-import { api, prepare, start, writeArchiveRecord } from "./network.mjs";
+import { api, prepare, start, waitFor, writeArchiveRecord } from "./network.mjs";
 
 const [work, action, arg] = process.argv.slice(2);
 const path = (name) => join(work, name);
@@ -46,9 +47,14 @@ const suite = load("bridge.json"),
   sources = load("sources.json");
 const route = load("route.json"),
   genesis = load("source/commitments.json");
-const roles = ["validator", "sequencer-a", "sequencer-b"];
+const sequencers = ["sequencer-a", "sequencer-b"];
+const roles = ["validator", ...sequencers];
 const system = JSON.parse(readFileSync("genesis/profile.json")).SystemAddresses;
 const endpoint = (name) => "http://127.0.0.1:" + load(name + "/network.json").RPC.HTTPPort;
+const appliedOrigin = (role) =>
+  createPublicClient({ transport: http(endpoint(role), { retryCount: 0 }) }).request({
+    method: "metis_getAppliedOrigin",
+  });
 // Status may need a Dispatcher storage opening at an older installed L1 origin.
 const l1 = createPublicClient({ transport: http(action === "status" ? sources.el1 : sources.el0) });
 const l2 =
@@ -106,39 +112,23 @@ if (action === "init") {
     save(receipts + ".signed.json", JSON.parse(raw));
   }
   for (const raw of load(receipts + ".signed.json")) await submitRaw(raw);
-} else if (action === "sync") {
-  const index = existsSync(path("origin-cursor.json")) ? load("origin-cursor.json") : 0;
-  const name = "observations/" + String(index + 1).padStart(6, "0") + ".history.json";
-  if (!existsSync(path(name))) process.exit(0);
-  const history = load(name);
-  const anchor = history.Beacon.at(-1).slot ?? history.Beacon.at(-1).Slot;
-  const block = history.Execution.at(-1);
-  const blockNumber = BigInt(block.number);
-  const clients = roles
-    .slice(1)
-    .map((name) => createPublicClient({ transport: http(endpoint(name)) }));
-  const number = async (client) =>
-    BigInt((await client.request({ method: "metis_getAppliedOrigin" })).BlockNumber);
-  for (const role of [...roles.slice(1), roles[0]]) {
-    try {
-      await api(resolve(work), role, "/source", history);
-    } catch (error) {
-      if (!error.message.endsWith("HTTP 409: UPDATE must advance the finalized anchor"))
-        throw error;
-      // A crash can leave the CL publication ahead of the EL projection or the last persisted cursor.
-      const response = await fetch(
-        "http://127.0.0.1:" + load(role + "/network.json").AdminPort + "/metrics",
+} else if (action === "wait-origin") {
+  const blockNumber = BigInt(arg);
+  await waitFor(
+    async () => {
+      const origins = await Promise.all(
+        sequencers.map((role) =>
+          appliedOrigin(role).catch((error) => {
+            if (error instanceof HttpRequestError || error instanceof TimeoutError) return null;
+            throw error;
+          }),
+        ),
       );
-      if (!response.ok) throw error;
-      const published = /^metis_l1_published_slot (\d+)$/m.exec(await response.text());
-      if (!published || BigInt(published[1]) < BigInt(anchor)) throw error;
-    }
-  }
-  for (const client of clients) {
-    while ((await number(client)) < blockNumber) await delay(750);
-  }
-  save("current-origin.json", { Number: Number(blockNumber), BeaconSlot: Number(anchor) });
-  save("origin-cursor.json", index + 1);
+      return origins.every((origin) => origin && BigInt(origin.BlockNumber) >= blockNumber);
+    },
+    "both Sequencers apply L1 origin " + blockNumber,
+    600_000,
+  );
 } else if (action === "export") {
   const through = Number(arg),
     history = path("history");
@@ -385,12 +375,16 @@ if (action === "init") {
       };
     }
   }
-  status.observer = {
-    ...(existsSync(path("observe.status.json")) && load("observe.status.json")),
-    running:
-      run("node", ["tools/devnet/bridge-process.mjs", "status", work, "observe"]).trim() ===
-      "running",
-  };
+  status.appliedOrigins = Object.fromEntries(
+    await Promise.all(
+      sequencers.map(async (role) => [
+        role,
+        await appliedOrigin(role).catch((error) => ({
+          error: error.shortMessage ?? error.message,
+        })),
+      ]),
+    ),
+  );
   if (arg) {
     const { messageStatus } = await import("./bridge-message.mjs");
     const pair = load("site/bridge-config.json").pairs[0];

@@ -82,11 +82,17 @@ go run ./cmd/metis-replay --network build/l1/source --history "$HISTORY_DIR" --d
 
 The Fulu-to-Gloas acceptance evidence covers devnet construction, cross-checking both sources before signing, and offline replay. [M4 Cross-Fork Source Acceptance](../plans/m4.md#gloas-cross-fork-source-publication)
 
-After running `bash tools/l1/up.sh && make contracts-build && bash tools/l1/capture.sh` on the two-node Fulu/Osaka devnet, capture finalized successors to the authenticated parent Anchor continuously. On restart, the synchronizer verifies the existing archive from Genesis before resuming capture. Each update retains the proof needed from the trusted starting point, complete execution headers, and both successor hash chains.
+Each signing `metis-node` runs its own L1 collector. Configure `L1References` in its `operator.json` with the two-pair sources file produced by `bash tools/l1/up.sh`. The Validator independently confirms through pair zero and the Sequencers through pair one. On an empty database each collector starts at the latest finalized endpoint it can authenticate and cross-confirm. Evidence connecting the installed Metis parent to that endpoint is assembled separately. On restart it resumes from the last committed collection checkpoint. Signers with the archived fixture use that evidence in the offline devnet.
+
+The Validator selects an UPDATE at least 60 seconds after the first verified write and skips the newest endpoint when multiple candidates are available. Sequencers recover the exact evidence for the Open over Core relay when their local cache misses. A successful NORMAL publishes the Anchor and a later NORMAL applies it as `L1Origin`. To check the applied origin, query `metis_getAppliedOrigin` on the Sequencers.
+
+`L1HistoryRetention` in `operator.json` defaults to `"336h"`. Use `"0"` to disable automatic deletion or set a positive duration greater than 60 seconds. Use `metis-l1-history` to verify and export a stopped node's rolling L1 store without Ethereum RPC access.
 
 ```sh
-go run ./cmd/metis-l1-sync --source build/l1/source --references build/l1/sources.json --archive build/l1/history
-go run ./cmd/metis-l1-sync --verify --source build/l1/source --archive build/l1/history
+go run ./cmd/metis-l1-history --verify --source build/bridge-devnet/source \
+  --archive build/bridge-devnet/validator/genesis/cl --export build/l1-history-export
 ```
 
-`bash tools/l1/source-history.sh` uses two successors to drive real auctions and L1Origin user transactions. It publishes the capture directory once Go and Rust replay pass. Pass a nonexistent output path as the second argument to specify the destination. Run `make contracts-build && bash tools/replay/source.sh` offline to reverify the bundled signed history, source replacement, and installation recovery. [M4 Acceptance Evidence](../plans/m4.md#fulu-source-publication-and-parent-projection)
+An export contains its Authority, starting evidence and numbered intervals. If collection pauses on an authenticated sample inside a pruned interval, stop the affected signing process and supply an export spanning both that sample and its retained floor with `--repair-from`. The command verifies the overlap before clearing the pause or recording a conflict. If the direct interval to the current finalized point exceeds the wire budget, the offline `--offer` command accepts a bounded, verified interval from the parent in `--source/evidence.json`; the Validator applies its usual eligibility and independent confirmation rules.
+
+Test capture with `metis-l1-history` requires a positive `--count` and stops when the archive reaches that many intervals. `bash tools/l1/source-history.sh` seeds the capture tool with the supplied Genesis Anchor to produce two reproducible proof intervals. It publishes the capture directory once Go and Rust replay pass. Pass a nonexistent output path as the second argument to specify the destination. Run `make contracts-build && bash tools/replay/source.sh` offline to reverify the bundled signed history, source replacement and installation recovery. [M4 acceptance evidence](../plans/m4.md#embedded-l1-synchronization)

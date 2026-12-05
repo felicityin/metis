@@ -151,3 +151,80 @@ func TestOpenOperatorMismatch(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestL1ConflictGuardStopsInFlightAuction(t *testing.T) {
+	key, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	backend := &interruptedKey{key: testsigner.Key{Private: key}, calls: 1}
+	s, err := signer.Open(t.TempDir(), backend, &key.PublicKey, l1source.ArchivedFacts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+
+	halt := false
+	s.SigningGuard = func() error {
+		if halt {
+			return l1source.ErrFinalityConflict
+		}
+		return nil
+	}
+	open := protocol.Open{Height: 1, Attempt: 1, SelectionDeadline: 10}
+	if _, err := s.SignOpen(t.Context(), &open, nil); err != nil {
+		t.Fatal(err)
+	}
+	s.OnSigningStage = func(p protocol.SigningPurpose, stage string) {
+		if p == protocol.SelectionSigning && stage == "intent" {
+			halt = true
+		}
+	}
+	if _, err := s.SignSelection(t.Context(), &open, &protocol.Selection{}, nil, clock(9)); !errors.Is(err, l1source.ErrFinalityConflict) {
+		t.Fatalf("selection after conflict: %v", err)
+	}
+	if _, err := s.SignResult(t.Context(), &protocol.ResultHeader{Height: open.Height}, nil); !errors.Is(err, l1source.ErrFinalityConflict) {
+		t.Fatalf("result after conflict: %v", err)
+	}
+	if backend.calls != 2 {
+		t.Fatalf("unexpected dispatch after opening the auction: calls=%d", backend.calls)
+	}
+}
+
+type notifyingKey struct {
+	testsigner.Key
+	beforeResponse func()
+}
+
+func (k notifyingKey) SignDigest(ctx context.Context, digest common.Hash) ([65]byte, error) {
+	sig, err := k.Key.SignDigest(ctx, digest)
+	k.beforeResponse()
+	return sig, err
+}
+
+func TestL1ConflictSuppressesSignatureReturnedByBackend(t *testing.T) {
+	key, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	halt := false
+	backend := notifyingKey{testsigner.Key{Private: key}, func() { halt = true }}
+	s, err := signer.Open(t.TempDir(), backend, &key.PublicKey, l1source.ArchivedFacts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+	s.SigningGuard = func() error {
+		if halt {
+			return l1source.ErrFinalityConflict
+		}
+		return nil
+	}
+	h := protocol.ResultHeader{Height: 1}
+	if sig, err := s.SignResult(t.Context(), &h, nil); sig != ([65]byte{}) || !errors.Is(err, l1source.ErrFinalityConflict) {
+		t.Fatalf("backend result escaped the safety halt: sig=%x err=%v", sig, err)
+	}
+	if body, _, err := s.Intent(h.Height, protocol.ResultSigning); body == nil || err != nil {
+		t.Fatalf("backend request must retain its reserved intent: %v", err)
+	}
+}

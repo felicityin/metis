@@ -132,19 +132,16 @@ func run(ctx context.Context, dir string, cfg MemberConfig, obs telemetry.Config
 			}
 		}()
 	}
-	s.handlers(ctx, gateway)
-	if s.pool != nil {
-		closeRPC, err := s.serveRPC(ctx, dir, cfg.RPC)
-		if err != nil {
-			return err
-		}
-		defer closeRPC()
+	if err := s.startL1Collection(ctx); err != nil {
+		return err
 	}
-	closeAdmin, err := s.serveAdmin(ctx, cfg.AdminPort)
+	s.handlers(ctx, gateway)
+	defer func() { cancel(); s.workers.Wait() }()
+	closeListeners, err := s.serveNodeListeners(ctx, dir, cfg.Config)
 	if err != nil {
 		return err
 	}
-	defer closeAdmin()
+	defer closeListeners()
 	telemetry.Log(ctx, slog.LevelInfo, "node ready")
 	var historyWorkers sync.WaitGroup
 	historyWorkers.Go(func() { s.maintainHistory(ctx) })
@@ -155,6 +152,23 @@ func run(ctx context.Context, dir string, cfg MemberConfig, obs telemetry.Config
 		return nil
 	}
 	return s.operate(ctx, gateway)
+}
+
+func (s *service) serveNodeListeners(ctx context.Context, dir string, cfg Config) (func(), error) {
+	closeRPC := func() {}
+	if s.pool != nil {
+		var err error
+		closeRPC, err = s.serveRPC(ctx, dir, cfg.RPC)
+		if err != nil {
+			return nil, err
+		}
+	}
+	closeAdmin, err := s.serveAdmin(ctx, cfg.AdminPort)
+	if err != nil {
+		closeRPC()
+		return nil, err
+	}
+	return func() { closeAdmin(); closeRPC() }, nil
 }
 
 func (s *service) openHost(cfg MemberConfig, dir string) error {
@@ -238,6 +252,8 @@ func (s *service) operate(ctx context.Context, gateway bool) error {
 			}
 			continue
 		}
+		route := r
+		s.roleRoute.Store(&route)
 		available := s.maintainGateways(ctx, renew, r)
 		if available && s.index == 0 {
 			_ = s.produce(ctx, auth, r)
@@ -298,16 +314,8 @@ func (s *service) produce(ctx context.Context, auth consensus.RouteAuthority, r 
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.node.OnPublicAuction = func(a protocol.PublicAuction) {
-		ref, err := p2p.AuctionReference(&a)
-		if err != nil {
-			return
-		}
-		if _, err = s.active.PutVerified(ref, &a); err != nil {
-			return
-		}
-		_ = s.auctionOut.Publish(ref, &p2p.AuctionEnvelope{Route: r, Auction: a})
-	}
+	defer s.l1Offer.Store(nil)
+	s.node.OnPublicAuction = func(a protocol.PublicAuction) { s.offerAuction(a, r) }
 	height := s.node.Head().H + 1
 	telemetry.Height(ctx, height)
 	defer func() {
@@ -320,6 +328,9 @@ func (s *service) produce(ctx context.Context, auth consensus.RouteAuthority, r 
 		}
 	}()
 	raw, err := s.node.ProduceAuction(ctx, wallClock{}, s.signer, offers)
+	if errors.Is(err, rolesigner.ErrAttemptClosed) && s.l1Archive != nil {
+		return errors.Join(err, s.l1Archive.ReconcilePins(s.node.Head().H, s.l1SigningIntent))
+	}
 	if err != nil {
 		return err
 	}
@@ -331,6 +342,23 @@ func (s *service) produce(ctx context.Context, auth consensus.RouteAuthority, r 
 	s.host.Update(s.node.RouteAuthority())
 	return nil
 }
+func (s *service) offerAuction(a protocol.PublicAuction, route protocol.SignedRoute) {
+	if s.l1Archive != nil {
+		_, parent := s.node.PublishedL1Anchor()
+		if id, err := a.Open.AuctionID(); err == nil {
+			s.l1Offer.Store(&offeredL1Witness{id, parent, a.Open.PublicationPlan, a.Open.BidDeadline})
+		}
+	}
+	ref, err := p2p.AuctionReference(&a)
+	if err != nil {
+		return
+	}
+	if _, err = s.active.PutVerified(ref, &a); err != nil {
+		return
+	}
+	_ = s.auctionOut.Publish(ref, &p2p.AuctionEnvelope{Route: route, Auction: a})
+}
+
 func (s *service) close() {
 	s.mu.Lock()
 	s.stopping = true

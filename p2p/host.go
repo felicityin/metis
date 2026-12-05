@@ -437,7 +437,7 @@ func (h *Host) serve(ctx context.Context, s network.Stream, m method, fn func(co
 func routeTime() uint64 { return uint64(time.Now().Unix()) } // #nosec G115 -- development routing uses current Unix seconds
 
 func (h *Host) allowsStream(s network.Stream, m method) bool {
-	if (m == Open || m == deliveryStream) && (h.gate == nil || !h.gate.circuit(s.Conn().RemoteMultiaddr())) {
+	if (m == Open || m == deliveryStream || m == l1Witness) && (h.gate == nil || !h.gate.circuit(s.Conn().RemoteMultiaddr())) {
 		return false
 	}
 	if h.gate != nil && (m == AnnounceTransactions || m == TransactionInventory || m == TransactionsByHash || m == SubmitTransaction) && h.gate[s.Conn().RemotePeer()] == nil {

@@ -4,12 +4,32 @@ set -euo pipefail
 work=$(cd "${1:?Generic work directory required}" && pwd)
 archive="$work/eviction-observations"
 out="$work/eviction"
+db="$work/eviction-observations-db"
 mkdir -p "$archive" "$out"
-for file in "$work"/observations/*.history.json; do
-  cp -n "$file" "$archive/"
-done
+l1_history=(go run ./cmd/metis-l1-history --source "$work/source" --seed-source-anchor)
+if [[ ! -f "$out/collector-initialized" ]]; then
+  sources=("$work"/observations/*.history.json)
+  if [[ -f "${sources[0]}" ]]; then
+    if [[ ! -d "$db" ]]; then
+      # Publish the imported prefix only after every interval verifies.
+      (
+        staging=$(mktemp -d "$work/.l1-eviction-import.XXXXXX")
+        trap 'rm -r -- "$staging"' EXIT
+        IFS=,
+        "${l1_history[@]}" --archive "$staging/archive" --import "${sources[*]}"
+        mv "$staging/archive" "$db"
+      )
+    fi
+    cp "${sources[@]}" "$archive/"
+  fi
+  touch "$out/collector-initialized"
+fi
 capture(){
-  go run ./cmd/metis-l1-sync --source "$work/source" --archive "$archive" --references "$work/sources.json" --count "$1"
+  local exported
+  exported=$(mktemp -d "$work/.l1-eviction.XXXXXX")
+  "${l1_history[@]}" --archive "$db" --references "$work/sources.json" --count "$1" --export "$exported/history"
+  cp "$exported"/history/*.history.json "$archive/"
+  rm -r -- "$exported"
 }
 if [[ ! -f "$out/first.json" ]]; then
   node tools/bridge/eviction-send.mjs "$work" "$out/first.json"

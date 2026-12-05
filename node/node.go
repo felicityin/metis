@@ -82,6 +82,8 @@ type nodeRuntime struct {
 
 // Node's working state is driven serially by its in-process coordinator.
 type Node struct {
+	replaySource *replaySource
+	l1Archive    *l1source.Archive
 	installedView
 	runtime *nodeRuntime
 	source  sourceState
@@ -376,7 +378,8 @@ func (n *Node) importRecord(ctx context.Context, data []byte, r *protocol.Record
 	if expected != nil && next.head != *expected {
 		return errors.New("independent replay differs")
 	}
-	if err = storage.PrepareRecord(n.cl, data); err != nil {
+	plan := r.Open.PublicationPlan
+	if err := n.prepareRecord(data, plan); err != nil {
 		return err
 	}
 	if n.afterSync != nil {
@@ -387,11 +390,38 @@ func (n *Node) importRecord(ctx context.Context, data []byte, r *protocol.Record
 	}
 	telemetry.Height(ctx, next.head.H)
 	previousPublication := n.source.parentRoot
-	if err = n.publish(next, data); err != nil {
+	if err = n.publish(next, plan, data); err != nil {
 		return err
 	}
 	telemetry.From(ctx).InstalledHead(ctx, &r.Header, n.source.parentRoot != previousPublication)
 	return nil
+}
+
+func (n *Node) prepareRecord(data []byte, plan common.Hash) error {
+	rows := n.cl.NewBatch()
+	defer rows.Close()
+	if plan != n.source.parentRoot {
+		key := storage.ReplaySourceKey(n.source.parentRoot, plan)
+		has, err := n.cl.Has(key)
+		if err != nil {
+			return err
+		}
+		if !has {
+			h, err := n.sourceHistory(plan)
+			if err != nil {
+				return err
+			}
+			raw, err := json.Marshal(h)
+			if err != nil {
+				return err
+			}
+			if err := rows.Put(key, raw); err != nil {
+				return err
+			}
+		}
+	}
+	// The exact proof must survive the WAL before either chain is installed.
+	return storage.PrepareRecord(n.cl, rows, data)
 }
 
 func (n *Node) installExecution(next transition) error {
@@ -514,7 +544,7 @@ func (n *Node) archiveVaultFlows(rows ethdb.KeyValueWriter, c *execution.Candida
 	return rows.Put(storage.VaultFlowKey(c.Block.Hash()), raw)
 }
 
-func (n *Node) archiveTransition(next transition, data []byte) error {
+func (n *Node) archiveTransition(next transition, plan common.Hash, data []byte) error {
 	var elWitness *stateless.Witness
 	if next.candidate != nil {
 		elWitness = next.candidate.Witness
@@ -539,7 +569,7 @@ func (n *Node) archiveTransition(next transition, data []byte) error {
 	if err = rows.Put(storage.RecordKey(next.head.H), data); err != nil {
 		return err
 	}
-	if err = n.archiveSource(rows, next); err != nil {
+	if err = n.archiveRecordSource(rows, next, plan); err != nil {
 		return err
 	}
 	if err = storage.PutWitness(rows, next.head.H, witness); err != nil {
@@ -557,12 +587,30 @@ func (n *Node) archiveTransition(next transition, data []byte) error {
 	return n.cl.SyncKeyValue()
 }
 
-func (n *Node) publish(next transition, data []byte) error {
+func (n *Node) archiveRecordSource(rows ethdb.Batch, next transition, plan common.Hash) error {
+	if plan != n.source.parentRoot {
+		if err := rows.Put(storage.ArchiveSourceKey(next.head.H), storage.ReplaySourceKey(n.source.parentRoot, plan)); err != nil {
+			return err
+		}
+	}
+	if next.root != n.source.parentRoot {
+		input, err := n.image.AnchorBytes(next.anchor)
+		if err != nil {
+			return err
+		}
+		if err := rows.Put(storage.SourceInputKey(next.root), input); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (n *Node) publish(next transition, plan common.Hash, data []byte) error {
 	encoded, err := protocol.MarshalSSZ(&next.head)
 	if err != nil {
 		return err
 	}
-	if err := n.archiveTransition(next, data); err != nil {
+	if err := n.archiveTransition(next, plan, data); err != nil {
 		return err
 	}
 	if n.afterSync != nil {
@@ -644,33 +692,6 @@ func (n *Node) restoreHead() error {
 
 func (n *Node) daPrice() uint64 {
 	return n.round().DAPrice()
-}
-
-func (n *Node) archiveSource(rows ethdb.Batch, next transition) error {
-	if next.root != n.source.parentRoot {
-		ref := storage.ReplaySourceKey(n.source.parentRoot, next.root)
-		has, err := n.cl.Has(ref)
-		if err != nil {
-			return err
-		}
-		if !has {
-			h, err := n.sourceHistory(next.root)
-			if err != nil {
-				return err
-			}
-			raw, err := json.Marshal(h)
-			if err != nil {
-				return err
-			}
-			if err = rows.Put(ref, raw); err != nil {
-				return err
-			}
-		}
-		if err = rows.Put(storage.ArchiveSourceKey(next.head.H), ref); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 func (n *Node) frozenExecution() execution.NormalContext {

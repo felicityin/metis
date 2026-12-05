@@ -1,16 +1,28 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-work=build/bridge-devnet
+work=${METIS_BRIDGE_WORK:-build/bridge-devnet}
 port=25110
 site=http://127.0.0.1:$port
-project=metis-bridge-devnet-live
+project=${COMPOSE_PROJECT_NAME:-metis-bridge-devnet-live}
 export COMPOSE_PROJECT_NAME="$project" METIS_L1_DATA="$PWD/$work" METIS_L1_SOURCES="$PWD/$work/sources.json"
 export METIS_REFERENCE_STATE_SCHEME=hash METIS_REFERENCE_GCMODE=archive
 export AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test AWS_DEFAULT_REGION=us-east-1
 unset AWS_SESSION_TOKEN AWS_PROFILE
 worker(){ node tools/devnet/bridge-process.mjs "$1" "$work" "${@:2}"; }
 net(){ node tools/devnet/bridge-network.mjs "$work" "$@"; }
+stop_workers(){
+  local record name keep
+  for record in "$work"/*.process.json; do
+    [[ -f "$record" ]] || continue
+    name=${record##*/}
+    name=${name%.process.json}
+    for keep in "$@"; do
+      if [[ "$name" == "$keep" ]]; then continue 2; fi
+    done
+    worker stop "$name"
+  done
+}
 case "${1:-}" in
   fund) [[ -n ${2:-} ]] || { echo 'Pass ADDRESS=0x…' >&2; exit 2; }; net fund "$2"; exit ;;
   status)
@@ -21,7 +33,7 @@ case "${1:-}" in
     exit ;;
   down)
     [[ -d "$work" ]] || exit 0
-    for name in site publish executor project observe; do worker stop "$name"; done
+    stop_workers
     if [[ -d "$work/validator" ]]; then node tools/devnet/network.mjs stop --dir "$work"; fi
     for name in origin mirror; do
       if docker container inspect "$project-$name" >/dev/null 2>&1; then docker stop -t 45 "$project-$name" >/dev/null; fi
@@ -31,7 +43,7 @@ case "${1:-}" in
     fi
     docker compose -p "$project" -f tools/l1/compose.yaml stop
     exit ;;
-  up) ;;
+  up) stop_workers site publish executor ;;
   *) echo 'usage: bridge.sh up|status|fund ADDRESS|down' >&2; exit 2 ;;
 esac
 mkdir -p "$work" "$work/site" "$work/window"
@@ -57,9 +69,8 @@ fi
 # Compose may allocate new host ports after a stop. Settlement identity stays pinned to Genesis.
 jq --slurpfile s "$work/sources.json" '.execution=$s[0].el1 | .beacon=$s[0].bn1' "$work/route.json" > "$work/route.tmp"
 mv "$work/route.tmp" "$work/route.json"
-for cmd in metis-replay metis-l1-sync metis-executor; do go build -o "$work/$cmd" "./cmd/$cmd"; done
+for cmd in metis-replay metis-executor; do go build -o "$work/$cmd" "./cmd/$cmd"; done
 net init
-for name in observe project; do worker start "$name" bash tools/devnet/bridge-maintain.sh "$work" "$name"; done
 if [[ ! -f "$work/routes-ready" ]]; then bash tools/devnet/bridge-maintain.sh "$work" setup; fi
 stores=()
 for name in origin mirror; do

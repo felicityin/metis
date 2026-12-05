@@ -17,6 +17,44 @@ import (
 	"github.com/metisl2/metis/storage"
 )
 
+// Replay evidence stays scoped to verification and the WAL installation.
+type replaySource struct {
+	root    common.Hash
+	anchor  l1source.Anchor
+	history l1source.History
+}
+
+func (n *Node) prepareReplaySource(raw []byte, target common.Hash) error {
+	if len(raw) == 0 {
+		return nil
+	}
+	var h l1source.History
+	if err := json.Unmarshal(raw, &h); err != nil {
+		return err
+	}
+	source, err := n.verifySourceHistory(&h)
+	if err != nil {
+		return err
+	}
+	if source.beaconOnly || source.root != target {
+		return errors.New("replay source differs from signed publication plan")
+	}
+	if n.l1Archive != nil {
+		if err := n.l1Archive.CheckReplayWitness(n.source.parentRoot, source.root, &h); err != nil {
+			if errors.Is(err, l1source.ErrFinalityConflict) {
+				proof, readErr := n.l1Archive.Conflict()
+				if proof != nil {
+					return errors.Join(err, n.haltSource(proof))
+				}
+				return errors.Join(err, readErr)
+			}
+			return err
+		}
+	}
+	n.replaySource = &replaySource{source.root, source.anchor, h}
+	return nil
+}
+
 // ReplayBundle checks already installed records for signed conflicts and
 // independently verifies the witness before installing a consecutive successor.
 func (n *Node) ReplayBundle(ctx context.Context, b storage.ReplayBundle, signer *rolesigner.Signer, observed *protocol.PublicAuction) (protocol.SignedHeader, error) {
@@ -38,26 +76,17 @@ func (n *Node) ReplayBundle(ctx context.Context, b storage.ReplayBundle, signer 
 }
 
 func (n *Node) replayNext(ctx context.Context, b storage.ReplayBundle, r *protocol.Record, signer *rolesigner.Signer, observed *protocol.PublicAuction) error {
+	if err := n.prepareReplaySource(b.Source, r.Open.PublicationPlan); err != nil {
+		return err
+	}
+	defer func() { n.replaySource = nil }()
 	verifyCtx, end := telemetry.Start(ctx, "sync", "replay_verify")
-	expected, err := n.verifyReplayBundle(verifyCtx, b, r, signer, observed)
+	expected, err := n.verifyAuctionWitness(verifyCtx, r, b.Witness, signer, observed)
 	end(telemetry.Result(err))
 	if err != nil {
 		return err
 	}
 	return n.importRecord(ctx, b.Record, r, &expected)
-}
-
-func (n *Node) verifyReplayBundle(ctx context.Context, b storage.ReplayBundle, r *protocol.Record, signer *rolesigner.Signer, observed *protocol.PublicAuction) (protocol.Head, error) {
-	if len(b.Source) > 0 {
-		var h l1source.History
-		if err := json.Unmarshal(b.Source, &h); err != nil {
-			return protocol.Head{}, err
-		}
-		if err := n.StageHistory(&h); err != nil {
-			return protocol.Head{}, err
-		}
-	}
-	return n.verifyAuctionWitness(ctx, r, b.Witness, signer, observed)
 }
 
 // ReplayDirectory resumes at the installed head and binds each file to its height.

@@ -16,6 +16,9 @@ import (
 	"github.com/metisl2/metis/protocol"
 )
 
+// ReplaySourceLimit is the SSZ source byte limit in ReplayBundle.
+const ReplaySourceLimit = 4 << 20
+
 type ReplayBundle struct {
 	Record  []byte `ssz-max:"2097152"`
 	Witness []byte `ssz-max:"8388608"`
@@ -101,8 +104,11 @@ func PendingRecord(db ethdb.KeyValueReader) ([]byte, error) {
 	return readOptional(db, []byte(PendingRecordKey))
 }
 
-func PrepareRecord(db ethdb.KeyValueStore, record []byte) error {
-	if err := db.Put([]byte(PendingRecordKey), record); err != nil {
+func PrepareRecord(db ethdb.KeyValueStore, rows ethdb.Batch, record []byte) error {
+	if err := rows.Put([]byte(PendingRecordKey), record); err != nil {
+		return err
+	}
+	if err := rows.Write(); err != nil {
 		return err
 	}
 	return db.SyncKeyValue()

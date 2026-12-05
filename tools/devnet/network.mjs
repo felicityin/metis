@@ -179,8 +179,8 @@ export async function stop(root, name) {
   rmSync(join(directory, "pid"), { force: true });
 }
 
-export async function waitFor(check, description) {
-  const deadline = performance.now() + 90_000;
+export async function waitFor(check, description, timeout = 90_000) {
+  const deadline = performance.now() + timeout;
   while (performance.now() < deadline) {
     try {
       const result = await check();

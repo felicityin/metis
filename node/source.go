@@ -4,11 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/ethdb"
 
 	"github.com/metisl2/metis/consensus"
+	"github.com/metisl2/metis/internal/telemetry"
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/protocol"
 	rolesigner "github.com/metisl2/metis/signer"
@@ -20,11 +23,15 @@ type sourceState struct {
 	parentRoot, applied common.Hash
 }
 
-// StageHistory independently verifies the exact finalized successor before
-// making its witness available to new attempts and historical replay.
-func (n *Node) StageHistory(h *l1source.History) error {
+type verifiedSource struct {
+	anchor       l1source.Anchor
+	root, newest common.Hash
+	beaconOnly   bool
+}
+
+func (n *Node) verifySourceHistory(h *l1source.History) (verifiedSource, error) {
 	if n.halted {
-		return consensus.ErrSafetyHalt
+		return verifiedSource{}, consensus.ErrSafetyHalt
 	}
 	child, err := h.Successor(n.image.SourceAuthority(), n.source.parent)
 	sameExecution := errors.Is(err, l1source.ErrNotSuccessor) && child.BeaconSlot > n.source.parent.BeaconSlot
@@ -39,19 +46,25 @@ func (n *Node) StageHistory(h *l1source.History) error {
 		}
 	}
 	if errors.Is(err, l1source.ErrFinalityConflict) {
-		return n.haltSource(h)
+		return verifiedSource{}, n.haltSource(h)
 	}
 	if err != nil {
-		return err
+		return verifiedSource{}, err
 	}
 	root, err := n.image.AnchorRoot(child)
 	if err != nil {
-		return err
+		return verifiedSource{}, err
 	}
 	newest, err := n.preferredSource(root, child, h)
 	if errors.Is(err, l1source.ErrFinalityConflict) {
-		return n.haltSource(h)
+		return verifiedSource{}, n.haltSource(h)
 	}
+	return verifiedSource{child, root, newest, sameExecution}, err
+}
+
+// StageHistory independently verifies a pre-installation source observation.
+func (n *Node) StageHistory(h *l1source.History) error {
+	source, err := n.verifySourceHistory(h)
 	if err != nil {
 		return err
 	}
@@ -59,14 +72,14 @@ func (n *Node) StageHistory(h *l1source.History) error {
 	if err != nil {
 		return err
 	}
-	input, err := n.image.AnchorBytes(child)
+	input, err := n.image.AnchorBytes(source.anchor)
 	if err != nil {
 		return err
 	}
-	if err := storage.StoreSource(n.cl, n.source.parentRoot, root, newest, input, raw); err != nil {
+	if err := storage.StoreSource(n.cl, n.source.parentRoot, source.root, source.newest, input, raw); err != nil {
 		return err
 	}
-	if sameExecution {
+	if source.beaconOnly {
 		return l1source.ErrNotSuccessor
 	}
 	return nil
@@ -143,7 +156,20 @@ func (n *Node) preferredSource(root common.Hash, child l1source.Anchor, h *l1sou
 // authenticated interval starting before the current parent. Drop that prefix
 // and let Successor verify the remaining links against the actual parent.
 func (n *Node) sourceHistory(root common.Hash) (l1source.History, error) {
+	if source := n.replaySource; source != nil && source.root == root {
+		return source.history, nil
+	}
 	var h l1source.History
+	if n.l1Archive != nil {
+		data, ok, err := n.l1Archive.Witness(n.source.parentRoot, root)
+		if err != nil {
+			return h, err
+		}
+		if ok {
+			err = json.Unmarshal(data, &h)
+			return h, err
+		}
+	}
 	data, carried, err := storage.ReadSourceHistory(n.cl, n.source.parentRoot, root)
 	if err != nil {
 		return h, err
@@ -152,19 +178,7 @@ func (n *Node) sourceHistory(root common.Hash) (l1source.History, error) {
 		return h, err
 	}
 	if carried {
-		parent := n.source.parent
-		for i, header := range h.Execution {
-			if header.Number.Uint64() <= parent.Number {
-				h.Execution = h.Execution[:i]
-				break
-			}
-		}
-		for i, header := range h.Beacon {
-			if header.Slot <= parent.BeaconSlot {
-				h.Beacon = h.Beacon[:i]
-				break
-			}
-		}
+		h = h.TrimAncestry(n.source.parent)
 	}
 	return h, nil
 }
@@ -172,6 +186,9 @@ func (n *Node) sourceHistory(root common.Hash) (l1source.History, error) {
 func (n *Node) observation(root common.Hash) (l1source.Anchor, error) {
 	if root == n.source.parentRoot {
 		return n.source.parent, nil
+	}
+	if source := n.replaySource; source != nil && source.root == root {
+		return source.anchor, nil
 	}
 	if a, ok := n.verified[root]; ok {
 		return a, nil
@@ -211,6 +228,9 @@ func (n *Node) carrySource(next transition, batch ethdb.Batch) error {
 	if next.head.E == n.head.E || next.root == n.source.parentRoot {
 		return nil
 	}
+	if n.l1Archive != nil {
+		return storage.IndexPublishedReplaySource(batch, n.source.parentRoot, next.root, next.anchor.BeaconSlot)
+	}
 	return storage.IndexPublishedSource(n.cl, batch, n.source.parentRoot, next.root, next.anchor.BeaconSlot)
 }
 
@@ -230,6 +250,19 @@ func (n *Node) advance(t transition) {
 
 // SourceInput reads a node's source preimage, including a staged auction proposal.
 func (n *Node) SourceInput(root common.Hash) ([]byte, error) {
+	if n.l1Archive != nil && root != n.source.parentRoot {
+		has, err := n.cl.Has(storage.SourceInputKey(root))
+		if err != nil {
+			return nil, err
+		}
+		if !has {
+			a, err := n.planned(root)
+			if err != nil {
+				return nil, err
+			}
+			return n.image.AnchorBytes(a)
+		}
+	}
 	return n.image.ReadAnchorInput(n.cl, root)
 }
 
@@ -250,7 +283,14 @@ func (n *Node) PublicPlan(root common.Hash) ([]byte, error) {
 // New attempts may select a newly authenticated successor. Recovery uses the stored Open.
 func (n *Node) prepareOpen(ctx context.Context, clock consensus.Clock, s *rolesigner.Signer, attempt uint64) (protocol.Open, error) {
 	root := n.source.parentRoot
-	proposed, has, err := storage.LatestObservedSource(n.cl, root)
+	var proposed common.Hash
+	var has bool
+	var err error
+	if n.l1Archive != nil {
+		proposed, has, err = n.l1Archive.Select(root, time.Unix(int64(clock.Now()), 0)) // #nosec G115 -- local signing clock
+	} else {
+		proposed, has, err = storage.LatestObservedSource(n.cl, root)
+	}
 	if err != nil {
 		return protocol.Open{}, err
 	}
@@ -266,6 +306,12 @@ func (n *Node) prepareOpen(ctx context.Context, clock consensus.Clock, s *rolesi
 	}
 	if err = s.Confirm(ctx, a); err != nil {
 		return protocol.Open{}, err
+	}
+	if n.l1Archive != nil && root != n.source.parentRoot {
+		if seen, err := n.l1Archive.CandidateSeen(n.source.parentRoot, root); err == nil {
+			now := time.Unix(int64(clock.Now()), 0) // #nosec G115 -- local signing clock
+			telemetry.Log(ctx, slog.LevelInfo, "L1 UPDATE selected", "beacon_slot", a.BeaconSlot, "execution_number", a.Number, "candidate_age_seconds", now.Sub(seen).Seconds())
+		}
 	}
 	o, err := n.open(clock.Now(), attempt)
 	o.PublicationPlan = root
@@ -292,4 +338,84 @@ func (n *History) SourceStatus() SourceStatus { return n.sourceStatus }
 func (n *Node) SourceStatus() SourceStatus {
 	a := n.source.parent
 	return SourceStatus{n.source.parentRoot, n.source.applied, a.BeaconSlot, a.Number, a.Time}
+}
+
+// OpenL1Archive attaches the rolling source namespace to the existing CL handle.
+func (n *Node) OpenL1Archive() *l1source.Archive {
+	n.l1Archive = l1source.NewArchive(n.cl, n.image.SourceAuthority())
+	return n.l1Archive
+}
+
+func (n *Node) PublishedL1Anchor() (l1source.Anchor, common.Hash) {
+	return n.source.parent, n.source.parentRoot
+}
+
+func (n *Node) HaltL1Source(h *l1source.History) error {
+	return n.haltSource(h)
+}
+
+// PublishedL1Coverage compares a delayed observation with an installed replay
+// proof. A proof that starts above the observation supplies no coverage.
+func (n *Node) PublishedL1Coverage(child l1source.Anchor) (bool, error) {
+	raw, err := storage.PublishedSource(n.cl, child.BeaconSlot)
+	if errors.Is(err, storage.ErrPublishedSourceMissing) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	var h l1source.History
+	if err = json.Unmarshal(raw, &h); err != nil {
+		return false, err
+	}
+	return h.CheckCoveredEndpoint(child)
+}
+
+// HasL1Witness checks local rolling and durable Replay evidence for this interval.
+func (n *Node) HasL1Witness(parent, target common.Hash) (bool, error) {
+	if n.l1Archive != nil {
+		has, err := n.l1Archive.HasWitness(parent, target)
+		if err != nil || has {
+			return has, err
+		}
+	}
+	return storage.HasArchivedSourceHistory(n.cl, parent, target)
+}
+
+// OfferedL1Witness serves exact bytes without reading working consensus state.
+func (n *Node) OfferedL1Witness(parent, target common.Hash) ([]byte, bool, error) {
+	raw, ok, err := n.l1Archive.Witness(parent, target)
+	if err != nil || ok {
+		return raw, ok, err
+	}
+	key := storage.ReplaySourceKey(parent, target)
+	has, err := n.cl.Has(key)
+	if err != nil || !has {
+		return nil, false, err
+	}
+	raw, err = n.cl.Get(key)
+	return raw, err == nil, err
+}
+
+func (n *Node) pinL1Source(open protocol.Open) error {
+	if n.l1Archive == nil {
+		return nil
+	}
+	parent, target := n.source.parentRoot, open.PublicationPlan
+	if parent == target {
+		return n.l1Archive.Pin(open.Height, open.Attempt, common.Hash{}, parent, target)
+	}
+	id, err := open.AuctionID()
+	if err != nil {
+		return err
+	}
+	archived, err := storage.HasArchivedSourceHistory(n.cl, parent, target)
+	if err != nil {
+		return err
+	}
+	if archived {
+		// Replay already owns the bytes through collection expiry.
+		target = parent
+	}
+	return n.l1Archive.Pin(open.Height, open.Attempt, id, parent, target)
 }
