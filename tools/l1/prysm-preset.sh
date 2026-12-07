@@ -1,12 +1,12 @@
-# Select the Prysm v7.3.2 binaries compiled for this genesis.
+# Select the Prysm v7.3.3 builds compiled for this genesis preset.
 config="$work/network/consensus/config.yaml"
 preset=$(sed -n 's/^PRESET_BASE: "\([^"]*\)"$/\1/p' "$config")
 [[ "$preset" == "${L1_PRESET:-$preset}" ]] || { echo "L1_PRESET differs from the existing genesis" >&2; exit 1; }
 case "$preset" in
   minimal)
     export PRYSM_ARCHIVE_SLOTS=8
-    export PRYSM_BEACON_IMAGE=ethpandaops/prysm-beacon-chain:develop-minimal-844d8b8
-    export PRYSM_VALIDATOR_IMAGE=ethpandaops/prysm-validator:develop-minimal-844d8b8
+    export PRYSM_BEACON_IMAGE=ethpandaops/prysm-beacon-chain:develop-minimal-5b7e511
+    export PRYSM_VALIDATOR_IMAGE=ethpandaops/prysm-validator:develop-minimal-5b7e511
     export PRYSM_BEACON_ENTRY=/entrypoint.sh
     ;;
   mainnet) unset PRYSM_ARCHIVE_SLOTS PRYSM_BEACON_IMAGE PRYSM_VALIDATOR_IMAGE PRYSM_BEACON_ENTRY ;;

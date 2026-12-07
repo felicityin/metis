@@ -12,7 +12,7 @@ x-geth: &geth
         --authrpc.addr 0.0.0.0 --authrpc.vhosts '*' --authrpc.jwtsecret /work/jwt
 
 x-beacon: &beacon
-  image: ${PRYSM_BEACON_IMAGE:-gcr.io/prysmaticlabs/prysm/beacon-chain:v7.3.2}
+  image: ${PRYSM_BEACON_IMAGE:-gcr.io/offchainlabs/prysm/beacon-chain:v7.3.3}
   ports: ["127.0.0.1::3500"]
   entrypoint:
     - ${PRYSM_BEACON_ENTRY:-/beacon-chain}
@@ -46,13 +46,14 @@ services:
   bn0:
     <<: *beacon
     volumes: ["${METIS_L1_DATA:-../../build/l1}:/work", "bn0-chain:/beacon"]
-    command: ["--datadir=/beacon", "--execution-endpoint=http://el0:8551"]
+    # Restore the saved head so the validator resumes from its existing vote history.
+    command: ["--datadir=/beacon", "--execution-endpoint=http://el0:8551", "--sync-from=head"]
   bn1:
     <<: *beacon
     volumes: ["${METIS_L1_DATA:-../../build/l1}:/work", "bn1-chain:/beacon"]
-    command: ["--datadir=/beacon", "--execution-endpoint=http://el1:8551", "--peer=${BOOTNODE:-}"]
+    command: ["--datadir=/beacon", "--execution-endpoint=http://el1:8551", "--peer=${BOOTNODE:-}", "--sync-from=head"]
   validator:
-    image: ${PRYSM_VALIDATOR_IMAGE:-gcr.io/prysmaticlabs/prysm/validator:v7.3.2}
+    image: ${PRYSM_VALIDATOR_IMAGE:-gcr.io/offchainlabs/prysm/validator:v7.3.3}
     volumes: ["${METIS_L1_DATA:-../../build/l1}:/work", "validator-data:/validator-data"]
     command:
       - --accept-terms-of-use
