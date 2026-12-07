@@ -136,18 +136,11 @@ contract L1SettlementTest is Test {
         r.v.post.outbox.root = keccak256("epoch root");
         r.v.post.outbox.count = 1;
         DevelopmentProofFixtures fixture = DevelopmentProofFixtures(address(registry.rangeVerifier()));
-        r.v.post.outbox.identity = NETWORK;
-        fixture.pin(abi.encode(r.v), hex"aa");
-        reject(r, L1Settlement.InvalidRange.selector);
-        r.v.post.outbox.identity = domain;
+        // The proof, not the contract, binds the Outbox identity and its count and root across heights.
         fixture.pin(abi.encode(r.v), hex"aa");
         accept(r, hex"aa");
         (, bytes32 first) = registry.readAcceptedRecord(1);
         r = rangeFixture();
-        r.v.post.outbox.count++;
-        fixture.pin(abi.encode(r.v), hex"aa");
-        reject(r, L1Settlement.InvalidRange.selector);
-        r.v.post.outbox.count--;
         fixture.pin(abi.encode(r.v), hex"aa");
         accept(r, hex"aa");
         (AcceptedRecord memory inherited, bytes32 second) = registry.readAcceptedRecord(2);
@@ -170,38 +163,30 @@ contract L1SettlementTest is Test {
         );
         DevelopmentProofFixtures fixture = DevelopmentProofFixtures(address(registry.rangeVerifier()));
 
-        // H1/E1 opens the old outbox. Even a verifier-approved successor is premature.
+        // The proof, not the contract, selects the Outbox identity by execution height.
+        // H1/E1 opens the old outbox.
         Range memory r = rangeFixture();
         r.v.post.executionHeight = 1;
         r.v.post.executionBlockHash = keccak256("E1");
         r.v.post.executionStateRoot = keccak256("state E1");
         r.v.post.outbox.present = true;
-        r.v.post.outbox.identity = nextDomain;
+        r.v.post.outbox.identity = oldDomain;
         r.v.post.outbox.count = 3;
         r.v.post.outbox.root = oldRoot;
-        fixture.pin(abi.encode(r.v), hex"aa");
-        reject(r, L1Settlement.InvalidRange.selector);
-        r.v.post.outbox.identity = oldDomain;
         fixture.pin(abi.encode(r.v), hex"aa");
         accept(r, hex"aa");
         (, bytes32 historicalID) = registry.readAcceptedRecord(1);
 
         // H2/E1 inherits the primary despite H reaching the numeric boundary.
         r = rangeFixture();
-        r.v.post.outbox.identity = nextDomain;
-        fixture.pin(abi.encode(r.v), hex"aa");
-        reject(r, L1Settlement.InvalidRange.selector);
-        r.v.post.outbox.identity = oldDomain;
         fixture.pin(abi.encode(r.v), hex"aa");
         accept(r, hex"aa");
 
-        // H3/E2 may reset the count only while binding the approved new identity.
+        // H3/E2 resets the count under the new identity.
         r = rangeFixture();
         r.v.post.executionHeight = 2;
         r.v.post.executionBlockHash = keccak256("E2");
         r.v.post.executionStateRoot = keccak256("state E2");
-        fixture.pin(abi.encode(r.v), hex"aa");
-        reject(r, L1Settlement.InvalidRange.selector);
         r.v.post.outbox.identity = nextDomain;
         r.v.post.outbox.count = 0;
         r.v.post.outbox.root = newRoot;
@@ -218,10 +203,6 @@ contract L1SettlementTest is Test {
         assertEq(next.postAnchor.outbox.identity, nextDomain);
         assertEq(next.postAnchor.outbox.root, newRoot);
         assertEq(next.postAnchor.outbox.count, 0);
-        r = rangeFixture();
-        r.v.post.outbox.identity = oldDomain;
-        fixture.pin(abi.encode(r.v), hex"aa");
-        reject(r, L1Settlement.InvalidRange.selector);
     }
 
     function testWrapperAuthorizationAndActualCarrierIdentity() public {
@@ -378,16 +359,7 @@ contract L1SettlementTest is Test {
         vm.expectRevert(L1Settlement.InvalidRange.selector);
         accept(later, hex"01");
         accept(ranges[0], hex"01");
-        // Contiguous Batches under different source profiles cannot share one settlement, even with a proof.
-        assertNotEq(ranges[1].m.sourceProtocolProfileId, ranges[2].m.sourceProtocolProfileId);
-        SettlementPublicValues memory across = abi.decode(abi.encode(ranges[1].v), (SettlementPublicValues));
-        across.batch = chainDigest(BATCHES_TAG, ranges[1].v.batch, ranges[2].v.batch);
-        across.replay = chainDigest(REPLAYS_TAG, ranges[1].v.replay, ranges[2].v.replay);
-        across.post = ranges[2].v.post;
-        fixture.pin(abi.encode(across), hex"01");
-        Range[] memory pair = new Range[](2);
-        (pair[0], pair[1]) = (ranges[1], ranges[2]);
-        rejectBatches(pair, across, hex"01", L1Settlement.InvalidRange.selector);
+        // The proof, not the contract, keeps Batches under different source profiles out of one settlement.
         for (uint256 i = 1; i < ranges.length; ++i) {
             Range memory r = ranges[i];
             accept(r, hex"01");
@@ -534,11 +506,6 @@ contract L1SettlementTest is Test {
         r.lengths[0] = 0;
         reject(r, L1Settlement.InvalidPublication.selector);
         r.lengths[0] = 1;
-        bytes32 replay = r.v.replay;
-        r.v.replay = 0;
-        fixture.pin(abi.encode(r.v), hex"aa");
-        reject(r, L1Settlement.InvalidRange.selector);
-        r.v.replay = replay;
         vm.expectRevert(L1Settlement.InvalidRange.selector);
         accept(r, hex"ab");
         assertEq(registry.latestAcceptedHeight(), 0);

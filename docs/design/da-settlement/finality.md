@@ -35,28 +35,31 @@ The GenesisAnchor and SettlementInstanceID are authenticated by the deployed Pro
 acceptRange(manifests[], publications[][], publicValues, proof):
     require authorizedProvers[msg.sender]
     require protected settlement route enabled
-    require 0 < k = len(manifests) <= MAX_SETTLEMENT_BATCHES (16), one publications list per manifest
+    require 0 < k = len(manifests), one publications list per manifest
+    require publicValues network/instance/profile == this settlement's
     require publicValues.parent_anchor == currentAcceptedOrGenesisAnchor() // all fields
-    require manifests[k-1].end_height == publicValues.post_anchor.consensus_height
-    require manifests[k-1].last_block_id == publicValues.post_anchor.consensus_block_id
-    require valid H/E bounds (full equality/transition certified by final proof)
     for each manifest j in height order:
-        parse strict manifest; compute BatchID; check network/profile/resource limits
-        require source_protocol_profile_id == manifests[0].source_protocol_profile_id
+        compute BatchID
         require registeredBatchBlobCounts[BatchID] == len(manifest.blob_versioned_hashes) > 0
-        require start_height == previous end (latestAcceptedHeight for j = 0) + 1 (checked)
-        require parent_block_id == previous last_block_id (parent.consensus_block_id for j = 0)
         verify ordered Publication coverage for complete Manifest from registered IDs
-        fold BatchID, ReplayCommitment
-    require publicValues batch/replay == folded values, domain, authorized profiles
+        fold BatchID
+    require publicValues batch == folded BatchID
     require approved HistoryRegistry authenticates exact historyCheckpointID
     require approved historical verifier validates proof over exact PublicValues
-    store immutable AcceptedRecord(folded BatchID) at manifests[k-1].end_height
+    store immutable AcceptedRecord(folded BatchID) at publicValues.post_anchor.consensus_height
     advance latestAcceptedHeight atomically
     emit RangeAccepted(start, end, AcceptedID, folded BatchID, authenticated anchors)
+
+certified by the final proof for the Manifests of the folded BatchID, not repeated on L1:
+    manifests[0] starts at parent_anchor.consensus_height + 1 with parent_block_id == parent_anchor.consensus_block_id
+    each next manifest starts at the previous end_height + 1 with parent_block_id == previous last_block_id
+    all manifests share manifests[0].source_protocol_profile_id
+    manifests[k-1].end_height and last_block_id == post_anchor consensus height and block ID
+    publicValues.replay == fold of the ReplayCommitments
+    H/E bounds and Outbox identity/count/root transitions from parent_anchor to post_anchor
 ```
 
-Any failure will trigger a rollback of the entire call, with no PendingAccepted, challenge period, or manual approval. The verification entry prevents external calls from re-entering and errors; Verifier routing is used for controlled verification calls. The system must not show a semi-accepted state before or after a unique atomic commit. Multiple authorizations exist; only complete contiguous Batches that meet the current cursor and parent anchor can succeed at the same time. Duplicate acceptations, jumps, partial Batches, non-contiguous or reordered Batches, Batches of different source Profiles, and more than `MAX_SETTLEMENT_BATCHES` Batches are all rejected. Blob contents are not opened on L1: the proof checks every Blob against the versioned hashes its BatchID commits to (§6), and coverage by registered publications ties those hashes to real BLOBHASH. For k > 1 Batches, `batch` and `replay` are left folds `d_1 = x_1`, `d_j = Keccak256(abi.encode(Keccak256(tag), d_{j-1}, x_j))` over the per-Batch BatchID and ReplayCommitment, with tags `METIS_BATCHES_V1` and `METIS_REPLAYS_V1`; for one Batch they are that Batch's own values, so its AcceptedID is unchanged. AcceptedRecord.batchID stores the folded `batch`. The competitive release does not equal the fork selection rules. If an accepted H causes the local Batch prefix to expire, the remaining unaccepted history that has not been covered by a valid continuous task will be replanned according to §7.1.2, without retaining the old Batch acceptance. The authorization Prover can use the historical registrations of other authorization DA Publishers without additional DA rights. The proof calculator can be different from the submitter.
+Any failure will trigger a rollback of the entire call, with no PendingAccepted, challenge period, or manual approval. The verification entry prevents external calls from re-entering and errors; Verifier routing is used for controlled verification calls. The system must not show a semi-accepted state before or after a unique atomic commit. Multiple authorizations exist; only complete contiguous Batches that meet the current cursor and parent anchor can succeed at the same time. Duplicate acceptations, jumps, partial Batches, non-contiguous or reordered Batches and Batches of different source Profiles are all rejected: the contract rejects what contradicts its cursor, parent anchor, registrations or the folded BatchID, and the final proof rejects the rest (Batch contiguity, source Profile, H/E and Outbox transitions). The contract sets no cap on k; the Prover groups Batches so that the transaction fits L1's gas and transaction-size limits. Blob contents are not opened on L1: the proof checks every Blob against the versioned hashes its BatchID commits to (§6), and coverage by registered publications ties those hashes to real BLOBHASH. For k > 1 Batches, `batch` and `replay` are left folds `d_1 = x_1`, `d_j = Keccak256(abi.encode(Keccak256(tag), d_{j-1}, x_j))` over the per-Batch BatchID and ReplayCommitment, with tags `METIS_BATCHES_V1` and `METIS_REPLAYS_V1`; for one Batch they are that Batch's own values, so its AcceptedID is unchanged. AcceptedRecord.batchID stores the folded `batch`. The competitive release does not equal the fork selection rules. If an accepted H causes the local Batch prefix to expire, the remaining unaccepted history that has not been covered by a valid continuous task will be replanned according to §7.1.2, without retaining the old Batch acceptance. The authorization Prover can use the historical registrations of other authorization DA Publishers without additional DA rights. The proof calculator can be different from the submitter.
 
 The acceptance does not require the current transaction to be in an Ethereum Safe/Finalized state, nor does it require the local node to have advanced the strict DA Safe Head. If the necessary checkpoint registration, approval routing, or historical evidence for State/History Proof is missing, acceptRange must be rejected; legitimate L2 production and DA releases that do not rely on the missing items can continue. The L1 reorganization allows for the revocation of unfinalized Publication/Accepted items. Nodes and operators will rebuild the index based on the actual L1, without rolling back the authenticated history or Signer of the L2. An invalid L1 or proof cannot be bypassed through the owner's permissions.
 ## 12. Accepted Finality Verification

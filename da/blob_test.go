@@ -90,7 +90,7 @@ func TestBlobOpening(t *testing.T) {
 	}
 }
 
-// Maximum canonical acceptRange envelope for the development verifier: MAX_SETTLEMENT_BATCHES (16)
+// Maximum measured acceptRange envelope for the development verifier: 16
 // Batches of MaxBatchBlobs blobs, each blob its own publication. The Solidity ABI, the execution gas
 // and the full nonzero Accepted storage write set are checked in SettlementGasEnvelope.t.sol. The
 // proof, not the contract, checks blob contents, so there are no point-evaluation calls.

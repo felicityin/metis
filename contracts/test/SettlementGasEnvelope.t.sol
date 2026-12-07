@@ -46,12 +46,14 @@ contract SettlementGasEnvelopeTest is SignedTransaction {
         bool increment;
     }
 
-    /// @dev Settlement shapes `[Batches, blobs per Batch]`: one full Batch, and the Batch cap with full and with
-    ///      one-blob Batches. Cost grows with both counts, so the cap of full Batches is the worst case. Every blob
-    ///      is its own publication.
-    function _shapes() private view returns (uint32[2][3] memory) {
-        uint32 cap = uint32(registry.MAX_SETTLEMENT_BATCHES());
-        return [[uint32(1), MAX_BATCH_BLOBS], [cap, MAX_BATCH_BLOBS], [cap, uint32(1)]];
+    /// @dev Most Batches measured in one settlement. The contract sets no cap: the prover groups Batches so that
+    ///      the transaction fits L1.
+    uint32 private constant BATCHES = 16;
+
+    /// @dev Settlement shapes `[Batches, blobs per Batch]`: one full Batch, and `BATCHES` full and one-blob
+    ///      Batches. Cost grows with both counts. Every blob is its own publication.
+    function _shapes() private pure returns (uint32[2][3] memory) {
+        return [[uint32(1), MAX_BATCH_BLOBS], [BATCHES, MAX_BATCH_BLOBS], [BATCHES, uint32(1)]];
     }
 
     function testMaximumSettlementTransactionOsaka() external {
@@ -64,16 +66,6 @@ contract SettlementGasEnvelopeTest is SignedTransaction {
         vm.expectCall(address(0x0a), bytes(""), 0);
         _run("amsterdam", true);
         _run("amsterdam", false);
-    }
-
-    function testSettlementAboveBatchCapRejected() external {
-        _deploy(true);
-        uint32 cap = uint32(registry.MAX_SETTLEMENT_BATCHES());
-        (bytes memory data,) = _settlement(Path(0, 1, 0, INITIAL, false), cap + 1, 1);
-        vm.prank(vm.addr(PROVER_KEY));
-        (bool ok, bytes memory reason) = address(registry).call(data);
-        assertFalse(ok);
-        assertEq(bytes4(reason), L1Settlement.InvalidRange.selector);
     }
 
     function _deploy(bool scheduled) private {

@@ -12,17 +12,13 @@ import {
     SettlementPublicValues,
     acceptedID,
     chainDigest,
-    BATCHES_TAG,
-    REPLAYS_TAG
+    BATCHES_TAG
 } from "./SettlementRange.sol";
 
 /// @notice Official publication and settlement registry for the development settlement profile.
 contract L1Settlement is Ownable2StepUpgradeable {
     uint256 internal constant BLOB_CAPACITY = 4096 * 31;
     uint256 internal constant MAX_BATCH_BYTES = 16 << 20;
-    /// @notice Most Batches one settlement may cover. With at most 133 blobs per Batch, each its own publication,
-    ///         any accepted range fits one L1 transaction (SettlementGasEnvelope.t.sol).
-    uint256 public constant MAX_SETTLEMENT_BATCHES = 16;
     uint32 internal constant CODEC_VERSION = 1;
 
     /// @dev Consensus and execution commitments for the fresh-genesis profile at H=0 and E=0 with no Outbox.
@@ -283,18 +279,13 @@ contract L1Settlement is Ownable2StepUpgradeable {
         anchor.executionStateRoot = g.executionStateRoot;
     }
 
-    /// @dev Ordered commitments and height interval of the Batches in one settlement.
-    struct BatchCommitments {
-        uint64 start;
-        bytes32 batch;
-        bytes32 replay;
-    }
-
     /// @notice As an authorized prover, extend the accepted chain by one or more verified contiguous batches.
-    /// @dev Checks that the batches chain from the current anchor to the post-anchor under one source profile,
-    ///      their exact registered publication coverage, a registered history checkpoint and the configured range
-    ///      proof before advancing the anchor. The proof, not this contract, checks the blob contents against the
-    ///      versioned hashes each BatchID commits to.
+    /// @dev Checks what only L1 knows: the prover's permission, that the public values name this settlement and
+    ///      start at its current anchor, that every batch is registered and exactly covered by publications, that
+    ///      the proof was made for exactly these batches in this order, a registered history checkpoint and the
+    ///      configured range proof. The proof, not this contract, checks that the batches are contiguous from the
+    ///      parent anchor to the post-anchor under one source profile, that the execution height and Outbox move
+    ///      forward consistently, and the blob contents against the versioned hashes each BatchID commits to.
     /// @param manifests Descriptors of the registered batches in height order.
     /// @param publicationLengths Per batch, ordered lengths of the registered publications covering its blobs.
     /// @param v Public values including the current parent and proposed post-anchor.
@@ -306,76 +297,37 @@ contract L1Settlement is Ownable2StepUpgradeable {
         bytes calldata proof
     ) external {
         if (!authorizedProvers[msg.sender]) revert Unauthorized();
-        if (
-            manifests.length == 0 || manifests.length > MAX_SETTLEMENT_BATCHES
-                || publicationLengths.length != manifests.length
-        ) revert InvalidRange();
-        BatchManifest calldata last = manifests[manifests.length - 1];
+        if (manifests.length == 0 || publicationLengths.length != manifests.length) revert InvalidRange();
         if (
             v.network != network || v.instance != settlementInstance || v.profile != settlementProfile
                 || keccak256(abi.encode(v.parent)) != keccak256(abi.encode(currentAnchor()))
-                || last.endHeight != v.post.consensusHeight || last.lastBlockId != v.post.consensusBlockID
-                || v.post.executionHeight < v.parent.executionHeight
-                || v.post.executionHeight - v.parent.executionHeight > last.endHeight - v.parent.consensusHeight
-                || (v.post.outbox.present
-                        ? outboxDomain == 0 || v.post.outbox.identity != outboxDomainAt(v.post.executionHeight)
-                        : v.post.outbox.identity != 0 || v.post.outbox.root != 0 || v.post.outbox.count != 0)
-                || (v.parent.outbox.present
-                    && (!v.post.outbox.present
-                        || (v.post.outbox.identity == v.parent.outbox.identity
-                            && v.post.outbox.count < v.parent.outbox.count)
-                        || (v.post.outbox.identity == v.parent.outbox.identity
-                            && v.post.outbox.count == v.parent.outbox.count
-                            && v.post.outbox.root != v.parent.outbox.root)))
-        ) {
-            revert InvalidRange();
-        }
-        if (
-            v.parent.executionHeight == v.post.executionHeight
-                && (v.parent.executionBlockHash != v.post.executionBlockHash
-                    || v.parent.executionStateRoot != v.post.executionStateRoot
-                    || keccak256(abi.encode(v.parent.outbox)) != keccak256(abi.encode(v.post.outbox)))
         ) revert InvalidRange();
-        BatchCommitments memory c = verifyBatches(manifests, publicationLengths, v.parent.consensusBlockID);
+        bytes32 batch = verifyBatches(manifests, publicationLengths);
         if (
-            v.batch != c.batch || v.replay != c.replay || !historyRegistry.registered(v.historyCheckpointID)
+            v.batch != batch || !historyRegistry.registered(v.historyCheckpointID)
                 || !rangeVerifier.verify(abi.encode(v), proof)
         ) revert InvalidRange();
-        AcceptedRecord memory record = AcceptedRecord(c.batch, settlementProfile, v.post);
-        acceptedRecords[last.endHeight] = record;
-        latestAcceptedHeight = last.endHeight;
-        emit RangeAccepted(
-            c.start, last.endHeight, acceptedID(network, settlementInstance, record), c.batch, v.parent, v.post
-        );
+        uint64 start = latestAcceptedHeight + 1;
+        uint64 end = v.post.consensusHeight;
+        AcceptedRecord memory record = AcceptedRecord(batch, settlementProfile, v.post);
+        acceptedRecords[end] = record;
+        latestAcceptedHeight = end;
+        emit RangeAccepted(start, end, acceptedID(network, settlementInstance, record), batch, v.parent, v.post);
     }
 
-    /// @dev Require each batch to be registered under the first batch's source profile, to start right after the
-    ///      accepted head or the preceding batch, and to be exactly covered by publications. Return the ordered
-    ///      commitments.
-    function verifyBatches(
-        BatchManifest[] calldata manifests,
-        uint32[][] calldata publicationLengths,
-        bytes32 parentBlockId
-    ) private view returns (BatchCommitments memory c) {
-        uint64 next = latestAcceptedHeight + 1;
-        c.start = next;
-        bytes32 source = manifests[0].sourceProtocolProfileId;
+    /// @dev Require each batch to be registered and exactly covered by publications. Return the ordered commitment
+    ///      to the BatchIDs, which the proof must have been made for.
+    function verifyBatches(BatchManifest[] calldata manifests, uint32[][] calldata publicationLengths)
+        private
+        view
+        returns (bytes32 batch)
+    {
         for (uint256 j; j < manifests.length; ++j) {
             BatchManifest calldata m = manifests[j];
             bytes32 id = batchId(m);
-            if (
-                batchBlobCount[id] == 0 || batchBlobCount[id] != m.blobVersionedHashes.length || m.startHeight != next
-                    || m.parentBlockId != parentBlockId || m.sourceProtocolProfileId != source
-            ) revert InvalidRange();
+            if (batchBlobCount[id] == 0 || batchBlobCount[id] != m.blobVersionedHashes.length) revert InvalidRange();
             verifyCoverage(id, m.blobVersionedHashes, publicationLengths[j]);
-            if (j == 0) {
-                (c.batch, c.replay) = (id, m.replayCommitment);
-            } else {
-                c.batch = chainDigest(BATCHES_TAG, c.batch, id);
-                c.replay = chainDigest(REPLAYS_TAG, c.replay, m.replayCommitment);
-            }
-            next = m.endHeight + 1;
-            parentBlockId = m.lastBlockId;
+            batch = j == 0 ? id : chainDigest(BATCHES_TAG, batch, id);
         }
     }
 

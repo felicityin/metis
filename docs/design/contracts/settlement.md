@@ -101,27 +101,37 @@ SettlementPublicValues binds network/settlement instance/Profile, BatchID, Repla
 ```text
 acceptRange:
     require authorizedProvers[msg.sender], approved enabled historical route
-    require 0 < k = len(manifests) <= MAX_SETTLEMENT_BATCHES (16) and one publications list per manifest
+    require 0 < k = len(manifests) and one publications list per manifest
+    require PublicValues network/instance/profile == this settlement's
     require PublicValues.parentAnchor == currentAcceptedOrGenesisAnchor() (all fields)
-    require manifests[k-1].endHeight == postAnchor.H && manifests[k-1].lastBlockID == postAnchor.BlockID
-    check H/E bounds against manifests[k-1].endHeight
     for each manifest j in order:
-        parse strict Manifest; recompute BatchID; check domains, source/codec/profile and bounds
-        require sourceProtocolProfileId == manifests[0].sourceProtocolProfileId
+        recompute BatchID
         require registeredBatchBlobCounts[BatchID] == manifest.blob_count > 0
-        require startHeight == (j == 0 ? latestAcceptedHeight : manifests[j-1].endHeight) + 1 (checked)
-        require parentBlockID == (j == 0 ? parent.consensusBlockID : manifests[j-1].lastBlockID)
         verify ordered complete coverage of all Blob positions by real registered PublicationIDs
-        fold BatchID and ReplayCommitment
-    require PublicValues batch/replay == folded values
+        fold BatchID
+    require PublicValues batch == folded BatchID
     require fixed HistoryRegistry has exact authenticated historyCheckpointID
     verify approved immutable aggregation verifier over exact canonical PublicValues
-    require no preexisting record at endHeight
-    store AcceptedRecord(folded batch, ...) at manifests[k-1].endHeight; advance latestAcceptedHeight atomically
-    emit RangeAccepted(startHeight,endHeight,AcceptedID,folded batch,authenticated anchors)
+    store AcceptedRecord(folded batch, ...) at postAnchor.H; advance latestAcceptedHeight atomically
+    emit RangeAccepted(parentAnchor.H + 1,postAnchor.H,AcceptedID,folded batch,authenticated anchors)
 ```
 
-The coverage must be precisely partitioned in order across all Blob locations specified in the Manifest, with no gaps or overlaps, recalculating the PublicationID segment by segment and querying the actual Storage; the same hash is valid at different actual locations. The contract does not read or open Blob contents: the BatchID commits to the full Manifest including `blobVersionedHashes`, and the DA Guest checks every Blob against those hashes (`sha256(commitment)` with version byte `0x01` equals the versioned hash, and the KZG opening at the challenge `z` verifies, batched into one pairing check per Batch with the trusted-setup G2 point as a Guest constant). Registration with the exact Blob count plus exact coverage by registered publications (real BLOBHASH at publishDA) ties the proof to the L1 Blobs through the BatchID. All Batches of one call share one `sourceProtocolProfileId`, so a settlement does not cross a source Profile transition; at most `MAX_SETTLEMENT_BATCHES = 16` Batches (with ≤133 Blobs per Batch, at most 2128 Blobs) fit one call. For Guest authentication, the `z` value is derived via Keccak-256 wide Hash-to-Field from the Fiat–Shamir transcript binding the complete Blob Keccak-256 digest, BatchID/location/network instance, etc., through evaluation on the same Blob and Replay decoding, and does not accept Prover-selected challenges or independent digests as substitutes for data equivalence. Precise HashToField, KZG transcript, proof parameters, and security proofs are frozen by DA/ZK.
+The contract checks what only L1 knows. The aggregated Proof, bound to the submitted Manifests through the folded BatchID, certifies the rest; the contract does not repeat it:
+
+```text
+certified by the Proof (DA/ZK §9.2):
+    manifests[0].startHeight == parentAnchor.H + 1 and manifests[0].parentBlockID == parentAnchor.BlockID
+    manifests[j].startHeight == manifests[j-1].endHeight + 1 and manifests[j].parentBlockID == manifests[j-1].lastBlockID
+    every manifest has manifests[0].sourceProtocolProfileId
+    manifests[k-1].endHeight == postAnchor.H and manifests[k-1].lastBlockID == postAnchor.BlockID
+    PublicValues.replay == fold of the ReplayCommitments
+    H/E bounds: postAnchor.E >= parentAnchor.E and postAnchor.E - parentAnchor.E <= postAnchor.H - parentAnchor.H;
+        an unchanged E keeps the execution block, state and Outbox
+    Outbox: identity is the configured domain at postAnchor.E; an absent Outbox is zero; a present Outbox stays
+        present and, within one identity, its count does not decrease and its root changes only with the count
+```
+
+The coverage must be precisely partitioned in order across all Blob locations specified in the Manifest, with no gaps or overlaps, recalculating the PublicationID segment by segment and querying the actual Storage; the same hash is valid at different actual locations. The contract does not read or open Blob contents: the BatchID commits to the full Manifest including `blobVersionedHashes`, and the DA Guest checks every Blob against those hashes (`sha256(commitment)` with version byte `0x01` equals the versioned hash, and the KZG opening at the challenge `z` verifies, batched into one pairing check per Batch with the trusted-setup G2 point as a Guest constant). Registration with the exact Blob count plus exact coverage by registered publications (real BLOBHASH at publishDA) ties the proof to the L1 Blobs through the BatchID. The Proof requires all Batches of one call to share one `sourceProtocolProfileId`, so a settlement does not cross a source Profile transition. The contract sets no cap on the Batches of one call; the Prover groups Batches so that the transaction, including the Proof, fits L1's gas and transaction-size limits. For Guest authentication, the `z` value is derived via Keccak-256 wide Hash-to-Field from the Fiat–Shamir transcript binding the complete Blob Keccak-256 digest, BatchID/location/network instance, etc., through evaluation on the same Blob and Replay decoding, and does not accept Prover-selected challenges or independent digests as substitutes for data equivalence. Precise HashToField, KZG transcript, proof parameters, and security proofs are frozen by DA/ZK.
 
 The Verifier uses controlled `STATICCALL` / equivalent read-only verification to strictly check the actual returns; unknown/disabled routes, exceptions, incorrect PublicValues, and failures are all rejected. A full acceptRange rollback occurs, with no partial acceptance or manual approval; only complete continuous Batches can be accepted; interior Batch ends of a multi-Batch range get no AcceptedRecord. Pure consensus Batches can be legally advanced to H while E does not increase; precise conversion and Outbox inheritance are based on a complete proof authentication. Multiple Prover competitors only allow the success of a verifiable parent anchor and cursor validators, and cannot capture the suffix of an old Batch. The Accepted transaction itself does not need to be finalized/DA-safe; unfinalized L1 Reorg can revert actual records, and the already authenticated Metis history cannot be rewritten based on this. Rejection occurs if the necessary History checkpoint/route/proof is missing; only the exclusive materials for Executor are missing, which does not block other legal paths. SC07, T15/T16; DZ03/07/09/12/13, V16–V20/V73.
 <a id="sc-6"></a>
