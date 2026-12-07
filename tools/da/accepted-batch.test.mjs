@@ -77,8 +77,7 @@ test("a Batch is accepted only by a settlement that names it", async () => {
   const d = manifest(7n, 9n);
   // One settlement of a alone, then one of b, c and d together.
   const l1 = chain([[a], [b, c, d]]);
-  const find = (m, id = batchID(abi, m)) =>
-    acceptedBatch({ abi, ...l1, height: m.endHeight, id });
+  const find = (m, id = batchID(abi, m)) => acceptedBatch({ abi, ...l1, height: m.endHeight, id });
 
   // Alone, in the middle of a multi-Batch settlement and at its end.
   assert.equal((await find(a)).event, l1.events[0]);
@@ -108,7 +107,11 @@ test("a settlement through another contract is not read as a direct call", async
   const a = manifest(1n, 2n);
   const l1 = chain([[a]]);
   const transaction = async () => ({
-    input: encodeFunctionData({ abi, functionName: "setProver", args: [word(1).slice(0, 42), true] }),
+    input: encodeFunctionData({
+      abi,
+      functionName: "setProver",
+      args: [word(1).slice(0, 42), true],
+    }),
   });
   await assert.rejects(
     acceptedBatch({ abi, events: l1.events, transaction, height: 2n, id: batchID(abi, a) }),
