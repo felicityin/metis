@@ -43,6 +43,10 @@ if [[ ${1:-} == maximum-recovery ]]; then
   bash tools/da/settlement-maximum-recovery.sh "$work"
   exit
 fi
+if [[ ${1:-} == resume ]]; then
+  bash tools/da/settlement-resume.sh "$work"
+  exit
+fi
 if [[ ${1:-} == capacity ]]; then
   METIS_GENESIS_SOURCE_DIR="$PWD/$work/source" METIS_CAPACITY_HISTORY="$PWD/$work/history" go test -count=1 -v ./node -run '^TestSettlementBlobCapacity$'
   height=$(find "$work/history" -name '*.ssz' | wc -l | tr -d ' ')
