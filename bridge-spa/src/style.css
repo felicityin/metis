@@ -9,16 +9,31 @@
 }
 
 @theme {
-  --color-primary: #116b58;
-  --color-primary-foreground: white;
-  --color-ring: #5fc9a8;
+  --color-primary: #2563eb;
+  --color-primary-hover: #1d4ed8;
+  --color-primary-foreground: #fff;
+  --color-ring: #3b82f6;
   --color-background: #fff;
-  --color-accent: #e8f4ef;
+  --color-accent: #eff6ff;
+  --color-accent-foreground: #1e40af;
 }
 :root {
   font-family: "DM Sans", Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  color: #15382f;
-  background: #f4f7f5;
+  --page-background: #f5f8ff;
+  --text: #1e293b;
+  --text-secondary: #475569;
+  --text-muted: #64748b;
+  --border: #dbe4f0;
+  --border-subtle: #e2e8f0;
+  --surface-muted: #f1f5f9;
+  --navy: #0f172a;
+  --on-navy: #f8fafc;
+  --on-navy-muted: #bfdbfe;
+  --on-navy-border: #334e78;
+  --blue-soft: #dbeafe;
+  --blue-highlight: #93c5fd;
+  color: var(--text);
+  background: var(--page-background);
   font-synthesis: none;
 }
 * {
@@ -46,12 +61,12 @@ select:focus-visible,
 input:focus-visible,
 textarea:focus-visible,
 summary:focus-visible {
-  outline: 3px solid #58b895;
+  outline: 3px solid var(--color-ring);
   outline-offset: 2px;
 }
 header {
-  background: #102f2a;
-  color: #f8fffa;
+  background: var(--navy);
+  color: var(--on-navy);
 }
 .bar,
 main {
@@ -93,7 +108,7 @@ footer span {
 .brand-sep {
   height: 19px;
   width: 1px;
-  background: #607a6d;
+  background: var(--on-navy-border);
 }
 .brand-mark {
   display: flex;
@@ -105,7 +120,7 @@ footer span {
 .brand-mark i {
   width: 6px;
   height: 21px;
-  background: #80e4bc;
+  background: var(--blue-highlight);
   border-radius: 2px;
 }
 .brand-mark i:nth-child(2) {
@@ -121,14 +136,14 @@ footer span {
   font-weight: 600;
 }
 .wallet-btn {
-  background: #dcf6e9;
-  border: 1px solid #bedfcd;
-  color: #164838;
+  background: var(--blue-soft);
+  border: 1px solid var(--on-navy-muted);
+  color: var(--color-accent-foreground);
   padding: 10px 14px;
   border-radius: 8px;
 }
 .lang {
-  color: #dae7df;
+  color: var(--on-navy-muted);
 }
 main {
   padding: 48px 0 25px;
@@ -165,16 +180,16 @@ h3 {
 .pair-picker {
   display: grid;
   gap: 5px;
-  color: #576d62;
+  color: var(--text-secondary);
   font-size: 11px;
 }
 .pair-picker > span:last-child {
   gap: 6px;
   background: #fff;
   padding: 8px 11px;
-  border: 1px solid #cfdbd3;
+  border: 1px solid var(--border);
   border-radius: 8px;
-  color: #234537;
+  color: var(--text);
 }
 .pair-picker select,
 .asset-select select {
@@ -185,7 +200,7 @@ h3 {
 }
 nav {
   gap: 26px;
-  border-bottom: 1px solid #d8e2da;
+  border-bottom: 1px solid var(--border);
   margin-bottom: 22px;
 }
 nav button {
@@ -193,13 +208,13 @@ nav button {
   gap: 8px;
   align-items: center;
   padding: 12px 1px;
-  color: #667a70;
+  color: var(--text-muted);
   font-size: 14px;
   border-bottom: 2px solid transparent;
 }
 nav button[aria-current] {
-  color: #116b53;
-  border-color: #116b53;
+  color: var(--color-primary);
+  border-color: var(--color-primary);
   font-weight: 650;
 }
 .workspace {
@@ -211,14 +226,14 @@ nav button[aria-current] {
 .card,
 .route-card,
 .recent {
-  border: 1px solid #d7e2da;
+  border: 1px solid var(--border);
   border-radius: 16px;
   background: #fff;
 }
 .card {
   padding: 26px;
   min-width: 0;
-  box-shadow: 0 4px 17px #15382f04;
+  box-shadow: 0 4px 17px #0f172a06;
 }
 .card-head,
 .recent-head,
@@ -230,22 +245,22 @@ nav button[aria-current] {
 }
 .seg {
   display: inline-flex;
-  background: #f0f4f0;
+  background: var(--surface-muted);
   border-radius: 8px;
   padding: 3px;
-  border: 1px solid #dde6df;
+  border: 1px solid var(--border-subtle);
 }
 .seg button {
   font-size: 12px;
   font-weight: 550;
   padding: 6px 10px;
-  color: #60746a;
+  color: var(--text-muted);
   border-radius: 5px;
 }
 .seg button[aria-pressed="true"] {
   background: white;
-  color: #17523c;
-  box-shadow: 0 1px 4px #112e2420;
+  color: var(--color-primary);
+  box-shadow: 0 1px 4px #0f172a14;
 }
 .seg.small button {
   padding: 3px 8px;
@@ -255,8 +270,8 @@ nav button[aria-current] {
   grid-template-columns: 1fr 34px 1fr;
   align-items: center;
   gap: 14px;
-  background: #f5f8f5;
-  border: 1px solid #dce7de;
+  background: var(--color-accent);
+  border: 1px solid var(--blue-soft);
   border-radius: 10px;
   padding: 16px 18px;
   margin: 22px 0;
@@ -267,7 +282,7 @@ nav button[aria-current] {
 .network-strip small,
 .route-map small {
   display: block;
-  color: #637a6d;
+  color: var(--text-muted);
   font-size: 11px;
   margin-bottom: 6px;
 }
@@ -292,8 +307,8 @@ nav button[aria-current] {
   background: #e3e7fa;
 }
 .coin.metis {
-  color: #17634f;
-  background: #c3efd9;
+  color: var(--color-primary-hover);
+  background: var(--blue-soft);
 }
 .swap {
   display: grid;
@@ -302,15 +317,15 @@ nav button[aria-current] {
   height: 31px;
   border-radius: 50%;
   background: white;
-  border: 1px solid #cedcd2;
-  color: #4a6654;
+  border: 1px solid var(--border);
+  color: var(--color-primary);
 }
 .card label,
 .modal label {
   display: grid;
   gap: 8px;
   margin-top: 16px;
-  color: #4d6558;
+  color: var(--text-secondary);
   font-size: 13px;
   font-weight: 550;
 }
@@ -319,8 +334,8 @@ nav button[aria-current] {
 .card select,
 .modal select {
   background: white;
-  color: #1a382a;
-  border: 1px solid #cfdcd2;
+  color: var(--text);
+  border: 1px solid var(--border);
   border-radius: 8px;
   padding: 11px 12px;
   min-width: 0;
@@ -329,7 +344,7 @@ nav button[aria-current] {
 }
 .card input::placeholder,
 .card textarea::placeholder {
-  color: #899b91;
+  color: var(--text-muted);
 }
 .card textarea {
   resize: vertical;
@@ -339,7 +354,7 @@ nav button[aria-current] {
 .amount-box {
   display: flex;
   align-items: center;
-  border: 1px solid #cfdbd0;
+  border: 1px solid var(--border);
   border-radius: 10px;
   padding: 13px;
 }
@@ -353,7 +368,7 @@ nav button[aria-current] {
   display: flex;
   gap: 3px;
   align-items: center;
-  background: #f0f5f0;
+  background: var(--surface-muted);
   border-radius: 25px;
   padding: 6px 10px;
 }
@@ -376,12 +391,12 @@ nav button[aria-current] {
   padding: 0 16px;
   font-size: 14px;
   border-radius: 9px;
-  background: #176748;
+  background: var(--color-primary);
   color: white;
   font-weight: 600;
 }
 .primary:hover {
-  background: #12573d;
+  background: var(--color-primary-hover);
 }
 .primary:disabled {
   opacity: 0.5;
@@ -395,7 +410,7 @@ nav button[aria-current] {
   line-height: 1.55;
 }
 .hint {
-  color: #62776b;
+  color: var(--text-muted);
 }
 .error {
   color: #973727;
@@ -403,19 +418,24 @@ nav button[aria-current] {
 }
 .notice,
 .working {
-  color: #1b674a;
   gap: 8px;
 }
+.notice {
+  color: #1b674a;
+}
+.working {
+  color: var(--color-primary);
+}
 .route-card {
-  background: #153d33;
-  color: #edfff4;
+  background: linear-gradient(135deg, #172554, #1e3a8a);
+  color: var(--on-navy);
   overflow: hidden;
-  border-color: #153d33;
+  border-color: var(--on-navy-border);
 }
 .route-heading {
   gap: 8px;
   padding: 20px 22px 0;
-  color: #bfe5ce;
+  color: var(--on-navy-muted);
 }
 .route-heading h2 {
   font-size: 16px;
@@ -425,7 +445,7 @@ nav button[aria-current] {
 .route-map {
   padding: 23px 22px;
   position: relative;
-  background-image: radial-gradient(circle, #abd8bc23 0.8px, transparent 1px);
+  background-image: radial-gradient(circle, #93c5fd26 0.8px, transparent 1px);
   background-size: 13px 13px;
 }
 .route-point {
@@ -434,7 +454,7 @@ nav button[aria-current] {
   gap: 11px;
 }
 .route-map small {
-  color: #b0d4bd;
+  color: var(--on-navy-muted);
   font-size: 9px;
   letter-spacing: 0.12em;
   margin: 0;
@@ -450,7 +470,7 @@ nav button[aria-current] {
 .route-track {
   width: 1px;
   height: 27px;
-  border-left: 2px dashed #69967e;
+  border-left: 2px dashed var(--blue-highlight);
   margin: 2px 0 2px 17px;
 }
 .route-foot {
@@ -458,12 +478,12 @@ nav button[aria-current] {
   justify-content: space-between;
   gap: 10px;
   padding: 13px 22px;
-  border-top: 1px solid #43705a;
+  border-top: 1px solid var(--on-navy-border);
   font-size: 11px;
-  color: #b6d2c0;
+  color: var(--on-navy-muted);
 }
 .route-foot b {
-  color: #e8f8ed;
+  color: var(--on-navy);
   font-weight: 550;
 }
 .recent {
@@ -474,20 +494,20 @@ nav button[aria-current] {
 .empty p {
   font-size: 13px;
   line-height: 1.6;
-  color: #6b7e71;
+  color: var(--text-muted);
   margin-top: 12px;
 }
 .history-link {
   width: 100%;
   gap: 9px;
   padding: 13px 0;
-  border-top: 1px solid #e2e9e2;
+  border-top: 1px solid var(--border-subtle);
   font-size: 13px;
   text-align: left;
 }
 .history-link code {
   margin-left: auto;
-  color: #597261;
+  color: var(--text-secondary);
 }
 .recent-head {
   margin-bottom: 8px;
@@ -512,7 +532,7 @@ code {
 }
 .status-line {
   gap: 8px;
-  background: #eff7ef;
+  background: var(--color-accent);
   border-radius: 8px;
   padding: 12px;
   margin: 16px 0;
@@ -525,19 +545,19 @@ code {
   width: 7px;
   height: 7px;
   border-radius: 50%;
-  background: #2e9967;
+  background: var(--color-primary);
 }
 .row {
   display: flex;
   align-items: baseline;
   justify-content: space-between;
   gap: 18px;
-  border-bottom: 1px solid #e3eae3;
+  border-bottom: 1px solid var(--border-subtle);
   padding: 10px 0;
   font-size: 13px;
 }
 .row span {
-  color: #667d6d;
+  color: var(--text-muted);
   flex-shrink: 0;
 }
 .row strong {
@@ -552,16 +572,16 @@ code {
 }
 .empty svg {
   margin-bottom: 12px;
-  color: #247d5d;
+  color: var(--color-primary);
 }
 footer {
   display: flex;
   justify-content: space-between;
   gap: 10px;
-  border-top: 1px solid #d7e1d9;
+  border-top: 1px solid var(--border);
   margin-top: 34px;
   padding-top: 17px;
-  color: #687d6f;
+  color: var(--text-muted);
   font-size: 11px;
 }
 footer span {
@@ -570,7 +590,7 @@ footer span {
 .modal-overlay {
   position: fixed;
   inset: 0;
-  background: #092b2180;
+  background: #0f172a80;
   z-index: 10;
 }
 .modal {
@@ -582,14 +602,14 @@ footer span {
   max-height: 88dvh;
   overflow: auto;
   background: #fff;
-  border: 1px solid #d4dfd4;
+  border: 1px solid var(--border);
   border-radius: 15px;
   padding: 26px;
   z-index: 11;
-  box-shadow: 0 18px 70px #10392c38;
+  box-shadow: 0 18px 70px #0f172a38;
 }
 .modal > p:first-of-type {
-  color: #607566;
+  color: var(--text-muted);
   margin: 8px 0 14px;
   font-size: 12px;
   overflow-wrap: anywhere;
@@ -614,14 +634,14 @@ footer span {
 }
 summary {
   cursor: pointer;
-  color: #4b6f58;
+  color: var(--text-secondary);
 }
 .modal details code,
 .detail details code {
   display: block;
   padding: 10px;
   border-radius: 6px;
-  background: #edf4ee;
+  background: var(--surface-muted);
   margin-top: 8px;
 }
 @media (max-width: 760px) {

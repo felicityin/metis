@@ -52,6 +52,37 @@ const config = {
     finality: addr(9),
   },
 };
+for (const width of [1280, 390]) {
+  test(`blue theme renders controls and wallet dialog at ${width}px`, async ({ page }, testInfo) => {
+    await page.setViewportSize({ width, height: 900 });
+    await page.route("**/bridge-config.json", (route) =>
+      route.fulfill({ json: { pairs: [config] } }),
+    );
+    await page.route("**/rpc/*", (route) => route.abort());
+    await page.goto("/");
+    await expect(page.locator("header")).toHaveCSS("background-color", "rgb(15, 23, 42)");
+    await expect(page.locator("nav [aria-current]")).toHaveCSS("color", "rgb(37, 99, 235)");
+    await expect(page.locator(".network-strip")).toHaveCSS("background-color", "rgb(239, 246, 255)");
+    const primary = page.locator(".primary");
+    await expect(primary).toHaveCSS("background-color", "rgb(37, 99, 235)");
+    await expect(primary).toHaveCSS("color", "rgb(255, 255, 255)");
+    await primary.hover();
+    await expect(primary).toHaveCSS("background-color", "rgb(29, 78, 216)");
+    const amount = page.getByLabel("Amount", { exact: true });
+    await amount.focus();
+    await expect(amount).toHaveCSS("outline-color", "rgb(59, 130, 246)");
+    await expect(amount).toHaveCSS("outline-style", "solid");
+    await expect(page.locator(".route-card")).toBeVisible();
+    await page.screenshot({ path: testInfo.outputPath("blue-theme.png"), fullPage: true });
+    await page.locator(".wallet-btn").click();
+    await expect(page.getByRole("dialog")).toBeVisible();
+    await expect(page.locator(".modal")).toHaveCSS("color", "rgb(30, 41, 59)");
+    await expect(page.locator(".modal-overlay")).toHaveCSS("background-color", "rgba(15, 23, 42, 0.5)");
+    await page.keyboard.press("Escape");
+    await expect(page.getByRole("dialog")).not.toBeVisible();
+  });
+}
+
 test("built app recovers both messages, isolates deployments and supports injected wallets on mobile", async ({
   page,
 }) => {
