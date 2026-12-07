@@ -1,6 +1,7 @@
 import { beaconPreset } from "../l1/preset.mjs";
 // Pin a native replay result on the isolated development verifier, then submit as the separate Prover.
 import { parseProtocolJSON, stringifyProtocolJSON } from "./protocol-json.mjs";
+import { acceptedBatch } from "./accepted-batch.mjs";
 import { publicationCover } from "./publication-cover.mjs";
 import { verifyRangeHistory } from "./range-history.mjs";
 import { saveTask } from "../genesis/registration-task.mjs";
@@ -11,7 +12,6 @@ import {
   createPublicClient,
   createWalletClient,
   defineChain,
-  decodeFunctionData,
   encodeAbiParameters,
   http,
   keccak256,
@@ -67,18 +67,26 @@ const values = {
   parent: anchor(Parent, ParentOutbox),
   post: anchor(Post, PostOutbox),
 };
+// On resume, latestAcceptedHeight reaching this Batch's end only ends the retries: some settlement covers the
+// height. The Batch counts as accepted only if that settlement's transaction names it. A settlement of several
+// Batches emits the fold of their IDs, so the event cannot be found by this Batch's ID.
+const end = BigInt(m.endHeight);
 const previous =
-  resume === "--resume"
-    ? await reader.getContractEvents({
-        ...settlement,
-        eventName: "RangeAccepted",
-        args: { batch: Prepared.ID },
-        fromBlock: BigInt(route.fromBlock),
-        strict: true,
+  resume === "--resume" && (await read("latestAcceptedHeight")) >= end
+    ? await acceptedBatch({
+        abi: settlement.abi,
+        events: await reader.getContractEvents({
+          ...settlement,
+          eventName: "RangeAccepted",
+          fromBlock: BigInt(route.fromBlock),
+          strict: true,
+        }),
+        height: end,
+        id: Prepared.ID,
+        transaction: (hash) => reader.getTransaction({ hash }),
       })
-    : [];
-assert(previous.length <= 1);
-if (!previous.length) assert.deepEqual(await read("currentAnchor"), values.parent);
+    : undefined;
+if (!previous) assert.deepEqual(await read("currentAnchor"), values.parent);
 const types = settlement.abi.find((v) => v.name === "acceptRange").inputs;
 // The prover submits only what the settlement cannot derive from its own state.
 const claim = {
@@ -105,12 +113,18 @@ async function send(contract, signer, functionName, args) {
 // configuration and program key commitments of the proof configuration it names: the one the settlement was
 // initialized with. One Batch per local settlement, so batch and replay are that Batch's own values.
 const configName = keccak256(stringToHex("metis_genesis_proof_config"));
-// The settlement builds these bytes from its current anchor, so they are only read before it accepts the range.
-const publicValues = previous.length
-  ? null
+// The settlement builds these bytes from its current anchor. For a settlement found on resume they are read as of
+// the block before it, with the configuration, Batch commitment and claim that settlement used.
+const publicValues = previous
+  ? await reader.readContract({
+      ...settlement,
+      functionName: "proofPublicValues",
+      args: [previous.call.args[0], previous.event.args.batch, previous.call.args[3]],
+      blockNumber: previous.event.blockNumber - 1n,
+    })
   : await read("proofPublicValues", [configName, values.batch, claim]);
-const proof = previous.length ? null : keccak256(publicValues);
-if (!previous.length)
+const proof = previous ? previous.call.args[4] : keccak256(publicValues);
+if (!previous)
   await send({ address: route.rangeVerifier, abi: abi("DevelopmentProofFixtures") }, 0, "pin", [
     publicValues,
     proof,
@@ -126,8 +140,8 @@ const publications = await reader.getContractEvents({
 const cover = publicationCover(m.blobVersionedHashes, publications);
 assert.ok(cover, "incomplete canonical publication coverage");
 // One Batch per local settlement, so batch and replay are that Batch's own values.
-const receipt = previous.length
-  ? await reader.getTransactionReceipt({ hash: previous[0].transactionHash })
+const receipt = previous
+  ? await reader.getTransactionReceipt({ hash: previous.event.transactionHash })
   : await send(settlement, 1, "acceptRange", [
       configName,
       [m],
@@ -135,17 +149,24 @@ const receipt = previous.length
       claim,
       proof,
     ]);
-if (previous.length) {
-  const included = await reader.getTransaction({ hash: receipt.transactionHash });
-  const call = decodeFunctionData({ abi: settlement.abi, data: included.input });
-  assert.equal(call.functionName, "acceptRange");
+// The Accepted record is at the end of the settlement and commits to all its Batches. A settlement found on
+// resume may hold other Batches too: then its record is not at this Batch's end and its claim is the range's.
+const accepted = previous
+  ? {
+      height: previous.event.args.end,
+      batch: previous.event.args.batch,
+      post: previous.event.args.post,
+    }
+  : { height: end, batch: Prepared.ID, post: values.post };
+if (previous && previous.call.args[1].length === 1) {
+  assert.equal(accepted.batch, Prepared.ID);
   assert.equal(
-    encodeAbiParameters([types[3]], [call.args[3]]),
+    encodeAbiParameters([types[3]], [previous.call.args[3]]),
     encodeAbiParameters([types[3]], [claim]),
   );
 }
-const [record, id] = await read("readAcceptedRecord", [m.endHeight]);
-assert.deepEqual(record.postAnchor, values.post);
+const [record, id] = await read("readAcceptedRecord", [accepted.height]);
+assert.deepEqual(record.postAnchor, accepted.post);
 const acceptedID = keccak256(
   encodeAbiParameters(
     [...parseAbiParameters("bytes32,bytes32,bytes32,bytes32,bytes32"), types[3].components.at(-1)],
@@ -153,9 +174,9 @@ const acceptedID = keccak256(
       domain("METIS_ACCEPTED_V1"),
       values.network,
       values.instance,
-      Prepared.ID,
+      accepted.batch,
       values.profile,
-      values.post,
+      accepted.post,
     ],
   ),
 );
@@ -188,7 +209,7 @@ saveTask(
     blobCount: m.blobVersionedHashes.length,
     publicationCount: cover.length,
     slot: String(slot),
-    height: m.endHeight,
+    height: accepted.height,
   },
   stringifyProtocolJSON,
 );
