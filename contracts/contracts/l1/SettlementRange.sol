@@ -66,8 +66,64 @@ struct ProofConfig {
     ///        successor Outbox domain (`outboxActivationE`, `successorOutboxDomain`).
     ///      - `authority` (string): exact JSON text of the L1 light-client authority that authenticates the L1
     ///        source and History.
-    ///      The tag is a draft: the protocol defines no rollup configuration hash yet.
+    ///      The tag is a draft: the protocol defines no rollup configuration hash yet. Computed by
+    ///      `rollupConfigHash(RollupConfig)`.
     bytes32 rollupConfigHash;
+}
+
+/// @dev Network configuration the range program replays under, the preimage of `ProofConfig.rollupConfigHash`.
+struct RollupConfig {
+    /// @dev Metis network instance ID.
+    bytes32 instance;
+    /// @dev Execution chain ID.
+    uint64 chainId;
+    /// @dev Execution profile ID of the Genesis manifest.
+    bytes32 executionProfile;
+    /// @dev Hub upgrade heights, zero for none.
+    uint64[2] hubUpgrades;
+    /// @dev Execution height of Genesis.
+    uint64 executionGenesis;
+    /// @dev Whether the network has an Outbox.
+    bool hasOutbox;
+    /// @dev Initial Outbox domain (`L1Settlement.outboxDomain`). Ignored without an Outbox.
+    bytes32 outboxInitial;
+    /// @dev Whether a successor Outbox domain is scheduled. Ignored without an Outbox.
+    bool hasSuccessor;
+    /// @dev Execution height at which the successor takes effect (`outboxActivationE`). Ignored without a successor.
+    uint64 successorActivationE;
+    /// @dev Successor Outbox domain (`successorOutboxDomain`). Ignored without a successor.
+    bytes32 successorDomain;
+    /// @dev Exact JSON text of the L1 light-client authority.
+    string authority;
+}
+
+/// @dev Domain tag of `rollupConfigHash`. Draft: the protocol defines no rollup configuration hash yet.
+bytes32 constant ROLLUP_CONFIG_TAG = keccak256("OPSUCCINCT_METIS_ROLLUP_CONFIG_DRAFT");
+
+/// @dev Hash the range program commits for its configuration, and `ProofConfig.rollupConfigHash` pins. Thirteen
+///      words; an absent Outbox or successor hashes as zero words. Same as OPSuccinct-zkm `RollupConfig::hash`,
+///      with shared vectors.
+/// @param c Network configuration.
+/// @return Rollup configuration hash.
+function rollupConfigHash(RollupConfig memory c) pure returns (bytes32) {
+    bool successor = c.hasOutbox && c.hasSuccessor;
+    return keccak256(
+        abi.encode(
+            ROLLUP_CONFIG_TAG,
+            c.instance,
+            c.chainId,
+            c.executionProfile,
+            c.hubUpgrades[0],
+            c.hubUpgrades[1],
+            c.executionGenesis,
+            c.hasOutbox,
+            c.hasOutbox ? c.outboxInitial : bytes32(0),
+            successor,
+            successor ? c.successorActivationE : 0,
+            successor ? c.successorDomain : bytes32(0),
+            keccak256(bytes(c.authority))
+        )
+    );
 }
 
 /// @dev Public values the aggregation program commits: `SettlementPublicValues` with the profile's rollup

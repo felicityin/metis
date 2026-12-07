@@ -9,6 +9,7 @@ import {HistoryRegistry} from "../contracts/l1/HistoryRegistry.sol";
 import {MockProofVerifier} from "../contracts/dev/l1/MockProofVerifier.sol";
 import {IZKMVerifier} from "../contracts/l1/IZKMVerifier.sol";
 import {OutboxCheckpoint, SettlementProofValues} from "../contracts/l1/SettlementRange.sol";
+import {RollupConfig, rollupConfigHash} from "../contracts/l1/SettlementRange.sol";
 import {SettlementPublicValues, StateAnchor, AcceptedRecord, ProofConfig} from "../contracts/l1/SettlementRange.sol";
 import {DevelopmentProofFixtures} from "../contracts/dev/l1/DevelopmentProofFixtures.sol";
 import {acceptedID, chainDigest, BATCHES_TAG, REPLAYS_TAG} from "../contracts/l1/SettlementRange.sol";
@@ -761,6 +762,45 @@ contract L1SettlementTest is Test {
             new L1Settlement(history, verifier, config, 0, 0, 0);
         }
         new L1Settlement(history, verifier, proofConfig(), 0, 0, 0);
+    }
+
+    /// @dev Also pinned in OPSuccinct-zkm `rollup_config_hash_vectors`; the hashes are of `cast abi-encode` of the
+    ///      same words.
+    function testRollupConfigHashVectors() public pure {
+        RollupConfig memory c = RollupConfig({
+            instance: bytes32(uint256(0x1111111111111111111111111111111111111111111111111111111111111111)),
+            chainId: 1088,
+            executionProfile: bytes32(uint256(0x2222222222222222222222222222222222222222222222222222222222222222)),
+            hubUpgrades: [uint64(5), 9],
+            executionGenesis: 7,
+            hasOutbox: true,
+            outboxInitial: bytes32(uint256(0x3333333333333333333333333333333333333333333333333333333333333333)),
+            hasSuccessor: true,
+            successorActivationE: 20,
+            successorDomain: bytes32(uint256(0x4444444444444444444444444444444444444444444444444444444444444444)),
+            authority: '{"genesis":"0x01"}'
+        });
+        bytes32 full = 0x82cbb024060de548f0379ddb1aca91812f7aa0e4ff367dd8228fe8c37511a850;
+        assertEq(rollupConfigHash(c), full);
+
+        // No successor: its flag, height and domain hash as zero, whatever the fields hold.
+        c.hasSuccessor = false;
+        bytes32 noSuccessor = 0x3e818dcc7c536ac0c68ecf30b625cc49c3ca2863b459e06694fee8f4aa0d3364;
+        assertEq(rollupConfigHash(c), noSuccessor);
+        (c.successorActivationE, c.successorDomain) = (0, 0);
+        assertEq(rollupConfigHash(c), noSuccessor);
+
+        // No Outbox and no Hub upgrade.
+        c.hubUpgrades = [uint64(0), 0];
+        c.hasOutbox = false;
+        bytes32 bare = 0xc59f54fcad0df2fe1e86f38f20fc80ae731f93dd7db76238fab1fc53cc07eb52;
+        assertEq(rollupConfigHash(c), bare);
+        c.hasSuccessor = true;
+        assertEq(rollupConfigHash(c), bare);
+
+        // The authority is bound by its exact text.
+        c.authority = '{"genesis":"0x01"} ';
+        assertNotEq(rollupConfigHash(c), bare);
     }
 
     function testChainDigestVector() public pure {
