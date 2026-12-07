@@ -14,7 +14,9 @@ import {
     SettlementPublicValues,
     acceptedID,
     chainDigest,
-    BATCHES_TAG
+    isValidProofConfig,
+    BATCHES_TAG,
+    GENESIS_PROOF_CONFIG
 } from "./SettlementRange.sol";
 
 /// @notice Official publication and settlement registry for the development settlement profile.
@@ -82,22 +84,18 @@ contract L1Settlement is Ownable2StepUpgradeable {
     /// @notice Whether an address may submit a range for acceptance.
     mapping(address => bool) public authorizedProvers;
     mapping(uint64 => AcceptedRecord) private acceptedRecords;
+    /// @notice Proof configurations by name. A name that is not set reads as all zero.
+    /// @dev Named and Owner-managed, not fixed by `settlementProfile`: Ziren is upgraded more often than the
+    ///      settlement profile changes, and every upgrade gives the programs new keys. Under one profile an old and
+    ///      a new configuration are both accepted until the Owner deletes the old one.
+    /// @dev The rollup configuration hash of each must carry this contract's Outbox schedule (`outboxDomain`,
+    ///      `successorOutboxDomain`, `outboxActivationE`): the proof, not `acceptRange`, checks the Outbox identity
+    ///      against it. See `ProofConfig.rollupConfigHash` for the preimage.
+    mapping(bytes32 => ProofConfig) public proofConfigs;
     /// @notice Registry of Ethereum finality checkpoints accepted for range proofs.
     HistoryRegistry public immutable historyRegistry;
     /// @notice Ziren verifier of the range proof.
     IZKMVerifier public immutable rangeVerifier;
-    /// @notice Ziren key of the aggregation program whose proof `acceptRange` verifies.
-    bytes32 public immutable aggregationVkey;
-    /// @notice Commitment to the range program key the aggregation program verifies state proofs against.
-    bytes32 public immutable rangeVkeyCommitment;
-    /// @notice Commitment to the DA program key the aggregation program verifies DA proofs against.
-    bytes32 public immutable daVkeyCommitment;
-    /// @notice Hash of the network configuration the range program replays under: network instance, chain ID,
-    ///         execution profile, Hub upgrade heights, execution Genesis height, Outbox domain schedule and L1
-    ///         light-client authority. See `ProofConfig.rollupConfigHash` for the exact preimage.
-    /// @dev The Outbox schedule in it must be this contract's `outboxDomain`, `successorOutboxDomain` and
-    ///      `outboxActivationE`: the proof, not `acceptRange`, checks the Outbox identity against it.
-    bytes32 public immutable rollupConfigHash;
     /// @notice Initial outbox identity used for present checkpoints. Zero disables present checkpoints.
     bytes32 public immutable outboxDomain;
     /// @notice Successor outbox identity, or zero when no transition is scheduled.
@@ -128,18 +126,25 @@ contract L1Settlement is Ownable2StepUpgradeable {
     );
     /// @notice The range, anchor, proof inputs or verifier configuration fail settlement validation.
     error InvalidRange();
+    /// @notice Emitted when a proof configuration is added.
+    /// @param configName Name of the configuration.
+    /// @param config Program keys and rollup configuration hash stored under the name.
+    event ProofConfigUpdated(bytes32 indexed configName, ProofConfig config);
+    /// @notice Emitted when a proof configuration is deleted.
+    /// @param configName Name of the deleted configuration.
+    event ProofConfigDeleted(bytes32 indexed configName);
+    /// @notice The configuration name is zero or taken, or a configuration value is zero.
+    error InvalidProofConfig();
 
     /// @notice Set the implementation's proof dependencies and execution Outbox identity schedule.
     /// @param history Ethereum history registry.
     /// @param verifier Ziren verifier of the range proof.
-    /// @param proofConfig Approved program keys and rollup configuration of the settlement profile, all nonzero.
     /// @param outboxDomain_ Initial Outbox identity or zero.
     /// @param successor_ Scheduled successor identity or zero.
     /// @param activationE_ Successor activation execution height or zero.
     constructor(
         HistoryRegistry history,
         IZKMVerifier verifier,
-        ProofConfig memory proofConfig,
         bytes32 outboxDomain_,
         bytes32 successor_,
         uint64 activationE_
@@ -147,14 +152,6 @@ contract L1Settlement is Ownable2StepUpgradeable {
         if (address(history).code.length == 0 || address(verifier).code.length == 0) {
             revert InvalidRange();
         }
-        if (
-            proofConfig.aggregationVkey == 0 || proofConfig.rangeVkeyCommitment == 0
-                || proofConfig.daVkeyCommitment == 0 || proofConfig.rollupConfigHash == 0
-        ) revert InvalidRange();
-        aggregationVkey = proofConfig.aggregationVkey;
-        rangeVkeyCommitment = proofConfig.rangeVkeyCommitment;
-        daVkeyCommitment = proofConfig.daVkeyCommitment;
-        rollupConfigHash = proofConfig.rollupConfigHash;
         if (
             (successor_ == 0) != (activationE_ == 0)
                 || (successor_ != 0 && (outboxDomain_ == 0 || successor_ == outboxDomain_))
@@ -174,6 +171,7 @@ contract L1Settlement is Ownable2StepUpgradeable {
     /// @param settlementProfile_ Settlement proof profile ID.
     /// @param profiles Ordered source profile activation heights, starting at H1.
     /// @param anchor Genesis consensus and execution commitments.
+    /// @param genesisProofConfig Proof configuration stored under `GENESIS_PROOF_CONFIG`.
     // A malformed entry invalidates the entire profile, manifest or publication range.
     // forge-lint: disable-next-item(require-revert-in-loop)
     function initialize(
@@ -182,7 +180,8 @@ contract L1Settlement is Ownable2StepUpgradeable {
         bytes32 instance_,
         bytes32 settlementProfile_,
         SourceProfileRange[] calldata profiles,
-        GenesisAnchor calldata anchor
+        GenesisAnchor calldata anchor,
+        ProofConfig calldata genesisProofConfig
     ) external initializer {
         if (
             network_ == 0 || instance_ == 0 || settlementProfile_ == 0 || profiles.length == 0 || profiles[0].start != 1
@@ -193,6 +192,7 @@ contract L1Settlement is Ownable2StepUpgradeable {
         ) revert InvalidManifest();
         genesisAnchor = anchor;
         __Ownable_init(owner_);
+        _addProofConfig(GENESIS_PROOF_CONFIG, genesisProofConfig);
         network = network_;
         settlementInstance = instance_;
         settlementProfile = settlementProfile_;
@@ -271,6 +271,30 @@ contract L1Settlement is Ownable2StepUpgradeable {
         emit DAPublished(id, publication, offset, hashes);
     }
 
+    /// @notice As owner, add a proof configuration under a new name, for example for a new program version.
+    /// @dev An existing name cannot be overwritten: delete it first. Proofs under every stored configuration are
+    ///      accepted, so an old and a new one can overlap during a rollout.
+    /// @param configName Nonzero name that is not set.
+    /// @param config Program keys and rollup configuration hash, all nonzero.
+    function addProofConfig(bytes32 configName, ProofConfig calldata config) external onlyOwner {
+        _addProofConfig(configName, config);
+    }
+
+    /// @notice As owner, delete a proof configuration, so that no further proof under it is accepted.
+    /// @param configName Name of the configuration.
+    function deleteProofConfig(bytes32 configName) external onlyOwner {
+        delete proofConfigs[configName];
+        emit ProofConfigDeleted(configName);
+    }
+
+    function _addProofConfig(bytes32 configName, ProofConfig calldata config) private {
+        if (configName == 0 || isValidProofConfig(proofConfigs[configName]) || !isValidProofConfig(config)) {
+            revert InvalidProofConfig();
+        }
+        proofConfigs[configName] = config;
+        emit ProofConfigUpdated(configName, config);
+    }
+
     /// @notice As owner, grant or revoke range submission authority.
     /// @param prover Nonzero prover address.
     /// @param authorized Whether range submission is permitted.
@@ -307,14 +331,16 @@ contract L1Settlement is Ownable2StepUpgradeable {
     /// @dev Checks what only L1 knows: the prover's permission, that the public values name this settlement and
     ///      start at its current anchor, that every batch is registered and exactly covered by publications, that
     ///      the proof was made for exactly these batches in this order, a registered history checkpoint and a Ziren
-    ///      proof of this profile's aggregation program over `proofPublicValues(v)`. The proof, not this contract, checks that the batches are contiguous from the
+    ///      proof of the named configuration's aggregation program over `proofPublicValues(configName, v)`. The proof, not this contract, checks that the batches are contiguous from the
     ///      parent anchor to the post-anchor under one source profile, that the execution height and Outbox move
     ///      forward consistently, and the blob contents against the versioned hashes each BatchID commits to.
+    /// @param configName Name of the proof configuration the proof was made under.
     /// @param manifests Descriptors of the registered batches in height order.
     /// @param publicationLengths Per batch, ordered lengths of the registered publications covering its blobs.
     /// @param v Public values including the current parent and proposed post-anchor.
-    /// @param proof Proof over the ABI-encoded public values.
+    /// @param proof Ziren proof of the configuration's aggregation program over `proofPublicValues(configName, v)`.
     function acceptRange(
+        bytes32 configName,
         BatchManifest[] calldata manifests,
         uint32[][] calldata publicationLengths,
         SettlementPublicValues calldata v,
@@ -328,7 +354,9 @@ contract L1Settlement is Ownable2StepUpgradeable {
         ) revert InvalidRange();
         bytes32 batch = verifyBatches(manifests, publicationLengths);
         if (v.batch != batch || !historyRegistry.registered(v.historyCheckpointID)) revert InvalidRange();
-        try rangeVerifier.verifyProof(aggregationVkey, proofPublicValues(v), proof) {}
+        try rangeVerifier.verifyProof(
+            proofConfigs[configName].aggregationVkey, proofPublicValues(configName, v), proof
+        ) {}
         catch {
             revert InvalidRange();
         }
@@ -340,13 +368,21 @@ contract L1Settlement is Ownable2StepUpgradeable {
         emit RangeAccepted(start, end, acceptedID(network, settlementInstance, record), batch, v.parent, v.post);
     }
 
-    /// @notice The exact bytes a range proof of `v` must commit: `v` with this settlement's rollup configuration and
-    ///         program key commitments.
-    /// @dev The prover does not supply these three values. A proof made under another rollup configuration, or by
-    ///      an aggregation program that verified other range or DA programs, commits other bytes and is rejected.
+    /// @notice The exact bytes a range proof of `v` under a configuration must commit: `v` with the configuration's
+    ///         rollup configuration hash and program key commitments.
+    /// @dev The prover names a configuration but does not supply its values. A proof made under another rollup
+    ///      configuration, or by an aggregation program that verified other range or DA programs, commits other
+    ///      bytes and is rejected. Reverts for a name that is not set.
+    /// @param configName Name of the proof configuration.
     /// @param v Public values submitted to `acceptRange`.
     /// @return ABI encoding of the `SettlementProofValues`.
-    function proofPublicValues(SettlementPublicValues calldata v) public view returns (bytes memory) {
+    function proofPublicValues(bytes32 configName, SettlementPublicValues calldata v)
+        public
+        view
+        returns (bytes memory)
+    {
+        ProofConfig memory config = proofConfigs[configName];
+        if (!isValidProofConfig(config)) revert InvalidRange();
         return abi.encode(
             SettlementProofValues({
                 network: v.network,
@@ -355,9 +391,9 @@ contract L1Settlement is Ownable2StepUpgradeable {
                 batch: v.batch,
                 replay: v.replay,
                 historyCheckpointID: v.historyCheckpointID,
-                rollupConfigHash: rollupConfigHash,
-                rangeVkeyCommitment: rangeVkeyCommitment,
-                daVkeyCommitment: daVkeyCommitment,
+                rollupConfigHash: config.rollupConfigHash,
+                rangeVkeyCommitment: config.rangeVkeyCommitment,
+                daVkeyCommitment: config.daVkeyCommitment,
                 parent: v.parent,
                 post: v.post
             })

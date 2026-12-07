@@ -32,7 +32,7 @@ The GenesisAnchor and SettlementInstanceID are authenticated by the deployed Pro
 ### 11.2 Acceptance Algorithm
 
 ```text
-acceptRange(manifests[], publications[][], publicValues, proof):
+acceptRange(configName, manifests[], publications[][], publicValues, proof):
     require authorizedProvers[msg.sender]
     require protected settlement route enabled
     require 0 < k = len(manifests), one publications list per manifest
@@ -45,8 +45,9 @@ acceptRange(manifests[], publications[][], publicValues, proof):
         fold BatchID
     require publicValues batch == folded BatchID
     require approved HistoryRegistry authenticates exact historyCheckpointID
-    proofValues = publicValues + this settlement's rollupConfigHash, rangeVkeyCommitment, daVkeyCommitment
-    require Ziren verifier validates proof of this settlement's aggregationVkey over exact proofValues
+    config = Owner-managed proofConfigs[configName], all values nonzero
+    proofValues = publicValues + config's rollupConfigHash, rangeVkeyCommitment, daVkeyCommitment
+    require Ziren verifier validates proof of config's aggregationVkey over exact proofValues
     store immutable AcceptedRecord(folded BatchID) at publicValues.post_anchor.consensus_height
     advance latestAcceptedHeight atomically
     emit RangeAccepted(start, end, AcceptedID, folded BatchID, authenticated anchors)

@@ -80,7 +80,7 @@ const previous =
 assert(previous.length <= 1);
 if (!previous.length) assert.deepEqual(await read("currentAnchor"), values.parent);
 const types = settlement.abi.find((v) => v.name === "acceptRange").inputs;
-const publicValues = encodeAbiParameters([types[2]], [values]);
+const publicValues = encodeAbiParameters([types[3]], [values]);
 const proof = keccak256(publicValues);
 async function send(contract, signer, functionName, args) {
   const hash = await wallet.writeContract({
@@ -97,10 +97,12 @@ async function send(contract, signer, functionName, args) {
   assert.equal(receipt.status, "success");
   return receipt;
 }
-// The proof commits the public values with the settlement's rollup configuration and program key commitments.
+// The proof commits the public values with the rollup configuration and program key commitments of the proof
+// configuration it names: the one the settlement was initialized with.
+const configName = keccak256(stringToHex("metis_genesis_proof_config"));
 if (!previous.length)
   await send({ address: route.rangeVerifier, abi: abi("DevelopmentProofFixtures") }, 0, "pin", [
-    await read("proofPublicValues", [values]),
+    await read("proofPublicValues", [configName, values]),
     proof,
   ]);
 const publications = await reader.getContractEvents({
@@ -117,6 +119,7 @@ assert.ok(cover, "incomplete canonical publication coverage");
 const receipt = previous.length
   ? await reader.getTransactionReceipt({ hash: previous[0].transactionHash })
   : await send(settlement, 1, "acceptRange", [
+      configName,
       [m],
       [cover.map((event) => event.args.versionedHashes.length)],
       values,
@@ -126,13 +129,13 @@ if (previous.length) {
   const included = await reader.getTransaction({ hash: receipt.transactionHash });
   const call = decodeFunctionData({ abi: settlement.abi, data: included.input });
   assert.equal(call.functionName, "acceptRange");
-  assert.equal(encodeAbiParameters([types[2]], [call.args[2]]), publicValues);
+  assert.equal(encodeAbiParameters([types[3]], [call.args[3]]), publicValues);
 }
 const [record, id] = await read("readAcceptedRecord", [m.endHeight]);
 assert.deepEqual(record.postAnchor, values.post);
 const acceptedID = keccak256(
   encodeAbiParameters(
-    [...parseAbiParameters("bytes32,bytes32,bytes32,bytes32,bytes32"), types[2].components.at(-1)],
+    [...parseAbiParameters("bytes32,bytes32,bytes32,bytes32,bytes32"), types[3].components.at(-1)],
     [
       domain("METIS_ACCEPTED_V1"),
       values.network,

@@ -43,3 +43,31 @@ Read, request, and reuse historical evidence by AcceptedID. Run `node tools/da/a
 Call `metis_getSettlementHeads` on the Full node's RPC. Applications read the `number` and `hash` in `executionTags.safe` and `executionTags.finalized` and can compare them with the corresponding `eth_getBlockByNumber` tags. Operators read `officialDARecovery.height`, the highest contiguous recovered consensus height H, and `next`. If `next` identifies H1–H2 with `reason=dataUnavailable` and `blobIndex=0`, retrieve the first Blob from the archive using the returned BatchID. For `publicationIncomplete`, check the official publications within that Safe view. For `validationFailed`, check the original copies and Replay inputs. A response with only the next height means the observer has yet to identify the blocking Batch. After recovery, query the same API to see the advanced cursor and new next height.
 
 The controlled Fulu runs cover real Blob publication, recovery against a separate CL/EL pair, continuous settlement from Fulu to Gloas, and rollback on reorg. [M5 Acceptance Evidence](../plans/m5.md#acceptance-evidence)
+
+## Rolling Out a Proof Configuration
+
+`L1Settlement` accepts a range proof under any proof configuration it stores (`proofConfigs`); the Prover names one in `acceptRange`. A configuration holds the aggregation program key, the range and DA program key commitments and the rollup configuration hash. Any of them changing — a rebuilt program, a new Ziren version, a Hub upgrade height, a scheduled Outbox successor, a new L1 authority — needs a new configuration. Stored configurations do not expire: an old one keeps settling until the Owner deletes it, so the rollout ends with a deletion. [Settlement Design](../design/contracts/settlement.md#53-stateanchor-and-atomic-acceptrange)
+
+1. **Compute the values.** Start the Prover built with the new programs against the new network configuration; it logs `da_vkey`, `range_vkey`, `aggregation_vkey` and `rollup_config_hash` as `programs set up` before it checks the settlement, then stops because the name is not set. The rollup configuration hash is `rollupConfigHash(RollupConfig)` of `SettlementRange.sol` and must carry this settlement's `outboxDomain`, `successorOutboxDomain` and `outboxActivationE`; the contract does not check that.
+2. **Add the configuration** under a new name, as Owner. A name cannot be overwritten.
+
+    ```sh
+    NAME=$(cast keccak "metis_2026_12_ziren_2_2")
+    cast send "$SETTLEMENT" "addProofConfig(bytes32,(bytes32,bytes32,bytes32,bytes32))" \
+      "$NAME" "($AGGREGATION_VKEY,$RANGE_VKEY_COMMITMENT,$DA_VKEY_COMMITMENT,$ROLLUP_CONFIG_HASH)"
+    cast call "$SETTLEMENT" "proofConfigs(bytes32)(bytes32,bytes32,bytes32,bytes32)" "$NAME"
+    ```
+
+    For an Owner that is not an EOA, produce the call with `cast calldata` and execute it from the Owner account.
+3. **Start a Prover on the new configuration** (`PROOF_CONFIG_NAME=$NAME`). With a real backend it refuses to start unless its own keys and rollup configuration hash equal the stored ones. Both configurations are accepted during the overlap, so settlement does not pause.
+4. **Stop the old Prover** once the new one has settled a range (`RangeAccepted`). Proofs the old Prover had not submitted are made again under the new configuration.
+5. **Delete the old configuration**, as Owner. Until this step a proof of the old programs still settles.
+
+    ```sh
+    cast send "$SETTLEMENT" "deleteProofConfig(bytes32)" "$OLD_NAME"
+    cast call "$SETTLEMENT" "proofConfigs(bytes32)(bytes32,bytes32,bytes32,bytes32)" "$OLD_NAME"   # all zero
+    ```
+
+    The configuration set at initialization is named `keccak256("metis_genesis_proof_config")`.
+
+To withdraw a configuration at once, for example for a faulty program, do step 5 first: deletion takes effect in the same block, and settlement stops until a Prover runs on another stored configuration. To see which configurations are stored, read the `ProofConfigUpdated` and `ProofConfigDeleted` events of the settlement. Only approved Provers (`setProver`) can submit under any configuration.

@@ -99,7 +99,8 @@ contract DeployL1 is Script {
         return record(name, deployCode(path, abi.encode(implementation, adminOwner, init)), false);
     }
 
-    /// @dev Programs and rollup configuration of the settlement's range proof. The development verifier accepts
+    /// @dev Proof configuration the settlement is initialized with: programs and rollup configuration of its range
+    ///      proof. The development verifier accepts
     ///      pinned pairs whatever the program keys, so a development deployment only needs nonzero values.
     function proofConfig() private view returns (ProofConfig memory) {
         if (development) {
@@ -139,7 +140,6 @@ contract DeployL1 is Script {
             abi.encode(
                 history,
                 range,
-                proofConfig(),
                 configHash(".outboxDomain"),
                 configHash(".successorOutboxDomain"),
                 configUint64(".outboxActivationE")
@@ -165,7 +165,8 @@ contract DeployL1 is Script {
                     instance,
                     configHash(".settlementProfile"),
                     schedule,
-                    L1Settlement.GenesisAnchor(anchor[0], anchor[1], anchor[2], anchor[3])
+                    L1Settlement.GenesisAnchor(anchor[0], anchor[1], anchor[2], anchor[3]),
+                    proofConfig()
                 )
             )
         );
