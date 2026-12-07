@@ -12,10 +12,10 @@ fi
 export METIS_L1_SOURCES="$PWD/$work/sources.json"
 export COMPOSE_PROJECT_NAME="metis-$(basename "$work" | tr '[:upper:].' '[:lower:]-')"
 trap 'if [[ $? == 0 ]]; then docker compose -p "$COMPOSE_PROJECT_NAME" -f tools/l1/compose.yaml down --volumes; else echo "Retained failed gate in $work" >&2; fi' EXIT
-generator=${ETHGEN:-.local/bin/v0.0.3/ethgen}
+generator=${ETHGEN:-.local/bin/ethgen}
 if [[ ! -x "$generator" && -z ${ETHGEN:-} ]]; then
-  mkdir -p .local/bin/v0.0.3
-  GOBIN="$PWD/.local/bin/v0.0.3" go install github.com/islishude/eth-genesis-generator/cmd/ethgen@v0.0.3
+  mkdir -p .local/bin
+  GOBIN="$PWD/.local/bin" go install github.com/islishude/eth-genesis-generator/cmd/ethgen@v0.0.3
 fi
 # Leave time for the funded deployment and the first settlement before Gloas.
 fork_epoch=8

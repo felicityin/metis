@@ -12,10 +12,10 @@ cleanup(){
   docker compose -p "$COMPOSE_PROJECT_NAME" -f tools/l1/compose.yaml down --volumes
 }
 trap cleanup EXIT
-generator=${ETHGEN:-.local/bin/v0.0.3/ethgen}
+generator=${ETHGEN:-.local/bin/ethgen}
 if [[ ! -x "$generator" ]]; then
-  mkdir -p .local/bin/v0.0.3
-  GOBIN="$PWD/.local/bin/v0.0.3" go install github.com/islishude/eth-genesis-generator/cmd/ethgen@v0.0.3
+  mkdir -p .local/bin
+  GOBIN="$PWD/.local/bin" go install github.com/islishude/eth-genesis-generator/cmd/ethgen@v0.0.3
 fi
 "$generator" init --preset-base "${L1_PRESET:-minimal}" --out "$work" --chain-id 754157 --validator-count 64 --fork fulu \
   --execution-contracts system,utils --consensus-param SLOT_DURATION_MS=2000 \

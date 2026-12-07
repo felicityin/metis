@@ -22,7 +22,7 @@ if [[ ! -e "$work/network/consensus/genesis.ssz" ]]; then
   mkdir -p build
   stage=$(mktemp -d build/l1-init.XXXXXX)
   trap 'rm -rf "$stage"' EXIT
-  generator=${ETHGEN:-"$PWD/.local/bin/$ethgen_version/ethgen"}
+  generator=${ETHGEN:-"$PWD/.local/bin/ethgen"}
   if [[ ! -x "$generator" && -z "${ETHGEN:-}" ]]; then
     mkdir -p "${generator%/*}"
     GOBIN="${generator%/*}" go install "github.com/islishude/eth-genesis-generator/cmd/ethgen@$ethgen_version"
