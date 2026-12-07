@@ -14,6 +14,7 @@ import {L1BridgeEscrow} from "../contracts/l1/L1BridgeEscrow.sol";
 import {L1BridgeDispatcher} from "../contracts/l1/L1BridgeDispatcher.sol";
 import {L1AcceptedFinalityVerifier} from "../contracts/l1/L1AcceptedFinalityVerifier.sol";
 import {L1Settlement} from "../contracts/l1/L1Settlement.sol";
+import {ProofConfig} from "../contracts/l1/SettlementRange.sol";
 
 /// @notice Simulate or broadcast one fresh deployment stage using the pinned build artifacts.
 contract DeployL1 is Script {
@@ -98,6 +99,25 @@ contract DeployL1 is Script {
         return record(name, deployCode(path, abi.encode(implementation, adminOwner, init)), false);
     }
 
+    /// @dev Programs and rollup configuration of the settlement's range proof. The development verifier accepts
+    ///      pinned pairs whatever the program keys, so a development deployment only needs nonzero values.
+    function proofConfig() private view returns (ProofConfig memory) {
+        if (development) {
+            return ProofConfig(
+                keccak256("Metis.Dev.AggregationVkey"),
+                keccak256("Metis.Dev.RangeVkeyCommitment"),
+                keccak256("Metis.Dev.DaVkeyCommitment"),
+                keccak256("Metis.Dev.RollupConfigHash")
+            );
+        }
+        return ProofConfig(
+            configHash(".proofConfig.aggregationVkey"),
+            configHash(".proofConfig.rangeVkeyCommitment"),
+            configHash(".proofConfig.daVkeyCommitment"),
+            configHash(".proofConfig.rollupConfigHash")
+        );
+    }
+
     function settlement() external stage {
         address history = deploy(
             "HistoryRegistry",
@@ -119,6 +139,7 @@ contract DeployL1 is Script {
             abi.encode(
                 history,
                 range,
+                proofConfig(),
                 configHash(".outboxDomain"),
                 configHash(".successorOutboxDomain"),
                 configUint64(".outboxActivationE")

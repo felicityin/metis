@@ -97,9 +97,10 @@ async function send(contract, signer, functionName, args) {
   assert.equal(receipt.status, "success");
   return receipt;
 }
+// The proof commits the public values with the settlement's rollup configuration and program key commitments.
 if (!previous.length)
   await send({ address: route.rangeVerifier, abi: abi("DevelopmentProofFixtures") }, 0, "pin", [
-    publicValues,
+    await read("proofPublicValues", [values]),
     proof,
   ]);
 const publications = await reader.getContractEvents({

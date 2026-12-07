@@ -10,6 +10,7 @@ import {BatchManifest, batchId, publicationId} from "../contracts/l1/BatchManife
 import {
     StateAnchor,
     OutboxCheckpoint,
+    ProofConfig,
     SettlementPublicValues,
     chainDigest,
     BATCHES_TAG,
@@ -71,8 +72,16 @@ contract SettlementGasEnvelopeTest is SignedTransaction {
     function _deploy(bool scheduled) private {
         HistoryRegistry history = new HistoryRegistry(NETWORK, INSTANCE, PROFILE, type(uint64).max, 32);
         verifier = new DevelopmentProofFixtures();
-        L1Settlement implementation =
-            new L1Settlement(history, verifier, INITIAL, scheduled ? NEXT : bytes32(0), scheduled ? ACTIVATION : 0);
+        L1Settlement implementation = new L1Settlement(
+            history,
+            verifier,
+            ProofConfig(
+                keccak256("aggregation vkey"), keccak256("range vkey"), keccak256("da vkey"), keccak256("rollup config")
+            ),
+            INITIAL,
+            scheduled ? NEXT : bytes32(0),
+            scheduled ? ACTIVATION : 0
+        );
         L1Settlement.SourceProfileRange[] memory profiles = new L1Settlement.SourceProfileRange[](1);
         profiles[0] = L1Settlement.SourceProfileRange(1, PROFILE);
         registry = L1Settlement(
@@ -160,7 +169,7 @@ contract SettlementGasEnvelopeTest is SignedTransaction {
         postH = values.post.consensusHeight;
         (BatchManifest[] memory manifests, uint32[][] memory covers) = _chain(values, parentH, count, blobs);
         bytes memory proof = abi.encode(keccak256(abi.encode(values)));
-        verifier.pin(abi.encode(values), proof);
+        verifier.pin(registry.proofPublicValues(values), proof);
         data = abi.encodeCall(L1Settlement.acceptRange, (manifests, covers, values, proof));
         emit log_named_uint("  calldata bytes", data.length);
     }

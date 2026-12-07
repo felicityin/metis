@@ -45,7 +45,8 @@ acceptRange(manifests[], publications[][], publicValues, proof):
         fold BatchID
     require publicValues batch == folded BatchID
     require approved HistoryRegistry authenticates exact historyCheckpointID
-    require approved historical verifier validates proof over exact PublicValues
+    proofValues = publicValues + this settlement's rollupConfigHash, rangeVkeyCommitment, daVkeyCommitment
+    require Ziren verifier validates proof of this settlement's aggregationVkey over exact proofValues
     store immutable AcceptedRecord(folded BatchID) at publicValues.post_anchor.consensus_height
     advance latestAcceptedHeight atomically
     emit RangeAccepted(start, end, AcceptedID, folded BatchID, authenticated anchors)

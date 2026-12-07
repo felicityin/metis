@@ -111,10 +111,13 @@ acceptRange:
         fold BatchID
     require PublicValues batch == folded BatchID
     require fixed HistoryRegistry has exact authenticated historyCheckpointID
-    verify approved immutable aggregation verifier over exact canonical PublicValues
+    proofValues = PublicValues with this settlement's rollupConfigHash, rangeVkeyCommitment, daVkeyCommitment
+    verify Ziren proof of this settlement's aggregationVkey over exact canonical proofValues
     store AcceptedRecord(folded batch, ...) at postAnchor.H; advance latestAcceptedHeight atomically
     emit RangeAccepted(parentAnchor.H + 1,postAnchor.H,AcceptedID,folded batch,authenticated anchors)
 ```
+
+The settlement Profile pins its proof configuration in the L1Settlement implementation as immutables, next to the Ziren verifier address: `aggregationVkey` (the aggregation program), `rangeVkeyCommitment` and `daVkeyCommitment` (the state and DA programs the aggregation program verifies its sub-proofs against) and `rollupConfigHash`. All four are nonzero; there is no named or Owner-managed configuration and the Prover does not choose one. The aggregation program commits `SettlementProofValues`, which is `SettlementPublicValues` with these last three values after `historyCheckpointID`. `acceptRange` builds those bytes itself (`proofPublicValues`) from the submitted PublicValues and its own immutables and calls `verifyProof(aggregationVkey, proofValues, proof)`, so a proof made under another rollup configuration, or by an aggregation program that verified another range or DA program, commits other bytes and is rejected. Since the DA program checks every Blob's KZG binding, pinning `daVkeyCommitment` is what fixes that check for the Profile. A new program version or rollup configuration is a new implementation behind the proxy.
 
 The contract checks what only L1 knows. The aggregated Proof, bound to the submitted Manifests through the folded BatchID, certifies the rest; the contract does not repeat it:
 

@@ -5,10 +5,12 @@ import {Ownable2StepUpgradeable} from "@openzeppelin/contracts-upgradeable/acces
 import {BatchManifest, batchId, publicationId} from "./BatchManifest.sol";
 
 import {HistoryRegistry} from "./HistoryRegistry.sol";
-import {IProofVerifier} from "./IProofVerifier.sol";
+import {IZKMVerifier} from "./IZKMVerifier.sol";
 import {
     AcceptedRecord,
+    ProofConfig,
     StateAnchor,
+    SettlementProofValues,
     SettlementPublicValues,
     acceptedID,
     chainDigest,
@@ -82,8 +84,20 @@ contract L1Settlement is Ownable2StepUpgradeable {
     mapping(uint64 => AcceptedRecord) private acceptedRecords;
     /// @notice Registry of Ethereum finality checkpoints accepted for range proofs.
     HistoryRegistry public immutable historyRegistry;
-    /// @notice Verifier for the range proof and its public values.
-    IProofVerifier public immutable rangeVerifier;
+    /// @notice Ziren verifier of the range proof.
+    IZKMVerifier public immutable rangeVerifier;
+    /// @notice Ziren key of the aggregation program whose proof `acceptRange` verifies.
+    bytes32 public immutable aggregationVkey;
+    /// @notice Commitment to the range program key the aggregation program verifies state proofs against.
+    bytes32 public immutable rangeVkeyCommitment;
+    /// @notice Commitment to the DA program key the aggregation program verifies DA proofs against.
+    bytes32 public immutable daVkeyCommitment;
+    /// @notice Hash of the network configuration the range program replays under: network instance, chain ID,
+    ///         execution profile, Hub upgrade heights, execution Genesis height, Outbox domain schedule and L1
+    ///         light-client authority. See `ProofConfig.rollupConfigHash` for the exact preimage.
+    /// @dev The Outbox schedule in it must be this contract's `outboxDomain`, `successorOutboxDomain` and
+    ///      `outboxActivationE`: the proof, not `acceptRange`, checks the Outbox identity against it.
+    bytes32 public immutable rollupConfigHash;
     /// @notice Initial outbox identity used for present checkpoints. Zero disables present checkpoints.
     bytes32 public immutable outboxDomain;
     /// @notice Successor outbox identity, or zero when no transition is scheduled.
@@ -117,13 +131,15 @@ contract L1Settlement is Ownable2StepUpgradeable {
 
     /// @notice Set the implementation's proof dependencies and execution Outbox identity schedule.
     /// @param history Ethereum history registry.
-    /// @param verifier Range-proof verifier.
+    /// @param verifier Ziren verifier of the range proof.
+    /// @param proofConfig Approved program keys and rollup configuration of the settlement profile, all nonzero.
     /// @param outboxDomain_ Initial Outbox identity or zero.
     /// @param successor_ Scheduled successor identity or zero.
     /// @param activationE_ Successor activation execution height or zero.
     constructor(
         HistoryRegistry history,
-        IProofVerifier verifier,
+        IZKMVerifier verifier,
+        ProofConfig memory proofConfig,
         bytes32 outboxDomain_,
         bytes32 successor_,
         uint64 activationE_
@@ -131,6 +147,14 @@ contract L1Settlement is Ownable2StepUpgradeable {
         if (address(history).code.length == 0 || address(verifier).code.length == 0) {
             revert InvalidRange();
         }
+        if (
+            proofConfig.aggregationVkey == 0 || proofConfig.rangeVkeyCommitment == 0
+                || proofConfig.daVkeyCommitment == 0 || proofConfig.rollupConfigHash == 0
+        ) revert InvalidRange();
+        aggregationVkey = proofConfig.aggregationVkey;
+        rangeVkeyCommitment = proofConfig.rangeVkeyCommitment;
+        daVkeyCommitment = proofConfig.daVkeyCommitment;
+        rollupConfigHash = proofConfig.rollupConfigHash;
         if (
             (successor_ == 0) != (activationE_ == 0)
                 || (successor_ != 0 && (outboxDomain_ == 0 || successor_ == outboxDomain_))
@@ -282,8 +306,8 @@ contract L1Settlement is Ownable2StepUpgradeable {
     /// @notice As an authorized prover, extend the accepted chain by one or more verified contiguous batches.
     /// @dev Checks what only L1 knows: the prover's permission, that the public values name this settlement and
     ///      start at its current anchor, that every batch is registered and exactly covered by publications, that
-    ///      the proof was made for exactly these batches in this order, a registered history checkpoint and the
-    ///      configured range proof. The proof, not this contract, checks that the batches are contiguous from the
+    ///      the proof was made for exactly these batches in this order, a registered history checkpoint and a Ziren
+    ///      proof of this profile's aggregation program over `proofPublicValues(v)`. The proof, not this contract, checks that the batches are contiguous from the
     ///      parent anchor to the post-anchor under one source profile, that the execution height and Outbox move
     ///      forward consistently, and the blob contents against the versioned hashes each BatchID commits to.
     /// @param manifests Descriptors of the registered batches in height order.
@@ -303,16 +327,41 @@ contract L1Settlement is Ownable2StepUpgradeable {
                 || keccak256(abi.encode(v.parent)) != keccak256(abi.encode(currentAnchor()))
         ) revert InvalidRange();
         bytes32 batch = verifyBatches(manifests, publicationLengths);
-        if (
-            v.batch != batch || !historyRegistry.registered(v.historyCheckpointID)
-                || !rangeVerifier.verify(abi.encode(v), proof)
-        ) revert InvalidRange();
+        if (v.batch != batch || !historyRegistry.registered(v.historyCheckpointID)) revert InvalidRange();
+        try rangeVerifier.verifyProof(aggregationVkey, proofPublicValues(v), proof) {}
+        catch {
+            revert InvalidRange();
+        }
         uint64 start = latestAcceptedHeight + 1;
         uint64 end = v.post.consensusHeight;
         AcceptedRecord memory record = AcceptedRecord(batch, settlementProfile, v.post);
         acceptedRecords[end] = record;
         latestAcceptedHeight = end;
         emit RangeAccepted(start, end, acceptedID(network, settlementInstance, record), batch, v.parent, v.post);
+    }
+
+    /// @notice The exact bytes a range proof of `v` must commit: `v` with this settlement's rollup configuration and
+    ///         program key commitments.
+    /// @dev The prover does not supply these three values. A proof made under another rollup configuration, or by
+    ///      an aggregation program that verified other range or DA programs, commits other bytes and is rejected.
+    /// @param v Public values submitted to `acceptRange`.
+    /// @return ABI encoding of the `SettlementProofValues`.
+    function proofPublicValues(SettlementPublicValues calldata v) public view returns (bytes memory) {
+        return abi.encode(
+            SettlementProofValues({
+                network: v.network,
+                instance: v.instance,
+                profile: v.profile,
+                batch: v.batch,
+                replay: v.replay,
+                historyCheckpointID: v.historyCheckpointID,
+                rollupConfigHash: rollupConfigHash,
+                rangeVkeyCommitment: rangeVkeyCommitment,
+                daVkeyCommitment: daVkeyCommitment,
+                parent: v.parent,
+                post: v.post
+            })
+        );
     }
 
     /// @dev Require each batch to be registered and exactly covered by publications. Return the ordered commitment

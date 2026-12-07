@@ -42,6 +42,50 @@ struct SettlementPublicValues {
     StateAnchor post;
 }
 
+/// @dev Approved programs and configuration of a settlement profile's range proof.
+struct ProofConfig {
+    /// @dev Ziren key of the aggregation program, whose proof `acceptRange` verifies.
+    bytes32 aggregationVkey;
+    /// @dev Commitment to the range program key the aggregation program verifies every state proof against.
+    bytes32 rangeVkeyCommitment;
+    /// @dev Commitment to the DA program key the aggregation program verifies every DA proof against.
+    bytes32 daVkeyCommitment;
+    /// @dev Hash of the network configuration the range program replays under. The program takes the configuration
+    ///      as input and commits this hash, so pinning it fixes every field:
+    ///      `keccak256(abi.encode(keccak256("OPSUCCINCT_METIS_ROLLUP_CONFIG_DRAFT"), instance, chainId,
+    ///      executionProfile, hubUpgrade0, hubUpgrade1, executionGenesis, hasOutbox, outboxInitial, hasSuccessor,
+    ///      successorActivationE, successorDomain, keccak256(authority)))`, absent values zero.
+    ///      - `instance` (bytes32): Metis network instance ID.
+    ///      - `chainId` (uint64): execution chain ID.
+    ///      - `executionProfile` (bytes32): execution profile ID of the Genesis manifest.
+    ///      - `hubUpgrade0`, `hubUpgrade1` (uint64): Hub upgrade heights, zero for none.
+    ///      - `executionGenesis` (uint64): execution height of Genesis.
+    ///      - `hasOutbox` (bool), `outboxInitial` (bytes32): whether the network has an Outbox, and its initial
+    ///        domain (`outboxDomain`).
+    ///      - `hasSuccessor` (bool), `successorActivationE` (uint64), `successorDomain` (bytes32): the scheduled
+    ///        successor Outbox domain (`outboxActivationE`, `successorOutboxDomain`).
+    ///      - `authority` (string): exact JSON text of the L1 light-client authority that authenticates the L1
+    ///        source and History.
+    ///      The tag is a draft: the protocol defines no rollup configuration hash yet.
+    bytes32 rollupConfigHash;
+}
+
+/// @dev Public values the aggregation program commits: `SettlementPublicValues` with the profile's rollup
+///      configuration and the keys of the programs it verified, which the settlement contract fills in.
+struct SettlementProofValues {
+    bytes32 network;
+    bytes32 instance;
+    bytes32 profile;
+    bytes32 batch;
+    bytes32 replay;
+    bytes32 historyCheckpointID;
+    bytes32 rollupConfigHash;
+    bytes32 rangeVkeyCommitment;
+    bytes32 daVkeyCommitment;
+    StateAnchor parent;
+    StateAnchor post;
+}
+
 /// @dev Fold tags for the per-Batch IDs and replay commitments of one settlement.
 bytes32 constant BATCHES_TAG = keccak256("METIS_BATCHES_V1");
 bytes32 constant REPLAYS_TAG = keccak256("METIS_REPLAYS_V1");
