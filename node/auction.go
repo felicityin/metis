@@ -1,7 +1,6 @@
 package node
 
 import (
-	"bytes"
 	"context"
 	"errors"
 
@@ -14,13 +13,13 @@ import (
 )
 
 func (n *Node) open(start, attempt uint64) (protocol.Open, error) {
-	return consensus.Open(n.head, n.image, n.CurrentHeader(), n.source.parentRoot, start, attempt)
+	return consensus.Open(n.head, n.native.ValidatorKey, n.image, n.CurrentHeader(), n.source.parentRoot, start, attempt)
 }
 
 func (n *Node) Produce(ctx context.Context, clock consensus.Clock, validator, sequencer *rolesigner.Signer, input protocol.Input) ([]byte, error) {
-	key := sequencer.PublicKey()
+	key := sequencer.Key()
 	for index, member := range n.native.Members {
-		if bytes.Equal(member.Key[:], key) {
+		if member.Key.Equal(key) {
 			return n.ProduceAuction(ctx, clock, validator, []consensus.Offer{{Index: index, Signer: sequencer, Input: input}})
 		}
 	}
@@ -32,7 +31,7 @@ func (n *Node) ProduceAuction(ctx context.Context, clock consensus.Clock, valida
 	}
 	validator.Coordinator().Lock()
 	defer validator.Coordinator().Unlock()
-	if !bytes.Equal(validator.PublicKey(), n.native.ValidatorKey[:]) {
+	if !validator.Key().Equal(n.native.ValidatorKey) {
 		return nil, errors.New("wrong validator")
 	}
 	if err := n.checkSigningHistory(validator); err != nil {
@@ -64,10 +63,12 @@ func (n *Node) resumeProduction(ctx context.Context, validator *rolesigner.Signe
 		if err != nil {
 			return nil, err
 		}
-		if sealed != nil && !bytes.Equal(raw, sealed) {
-			return nil, errors.New("WAL conflicts with signed result")
+		// Import compares any signed retry with the pending canonical record and
+		// installs the exact bytes already reserved by the joint commit.
+		if sealed == nil {
+			sealed = raw
 		}
-		if err = n.Import(ctx, raw); err != nil {
+		if err = n.Import(ctx, sealed); err != nil {
 			return nil, err
 		}
 		return raw, nil
@@ -129,9 +130,14 @@ func (n *Node) auction() *consensus.Auction {
 	}
 }
 
-func (n *Node) BuildPoolBid(ctx context.Context, clock consensus.Clock, s *rolesigner.Signer, p consensus.TransactionSource, o protocol.Open, sig [65]byte, index uint64, prices consensus.PoolBidPrices) (protocol.SignedBid, error) {
-	return n.auction().BuildPoolBid(ctx, clock, s, p, o, sig, index, prices)
+func (n *Node) BuildPoolBid(ctx context.Context, clock consensus.Clock, s *rolesigner.Signer, p consensus.TransactionSource, o protocol.Open, sig protocol.NativeSignature, index uint64, prices consensus.PoolBidPrices) (protocol.SignedBid, error) {
+	a := n.auction()
+	for _, entry := range n.KeyRevealInventory(0, protocol.MaxKeyRevealsPerCandidate) {
+		a.KeyReveals = append(a.KeyReveals, entry.Reveal)
+	}
+	return a.BuildPoolBid(ctx, clock, s, p, o, sig, index, prices)
 }
+
 func (n *Node) SelectedInput(s *rolesigner.Signer, r *protocol.Record, plan []byte, index uint64) ([]byte, error) {
 	return n.auction().SelectedInput(s, r, plan, index)
 }
@@ -147,5 +153,5 @@ func (n *Node) VerifyOpenEnvelope(o *protocol.SignedOpen) error {
 	if err := n.round().ValidateOpenEnvelope(o.Open); err != nil {
 		return err
 	}
-	return protocol.VerifySignature(protocol.OpenSigning, &o.Open, o.Signature, n.native.ValidatorKey[:])
+	return protocol.VerifySignature(n.round().SignaturePolicy(), protocol.OpenSigning, &o.Open, o.Signature, n.native.ValidatorKey)
 }

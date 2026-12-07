@@ -3,6 +3,8 @@ package noderun
 import (
 	"bytes"
 	"context"
+	"crypto/mldsa"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"io"
@@ -14,6 +16,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/metisl2/metis/internal/testsigner"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
@@ -32,19 +36,39 @@ import (
 	"github.com/metisl2/metis/txpool"
 )
 
-func TestPublicHistorySources(t *testing.T) {
-	t.Chdir("../..")
-	peersAtHeightOne := archivedServices(t, "consensus", "consensus", "consensus", "normal")
-	source := peersAtHeightOne[0]
-	dir := unpackHistory(t, "consensus")
-	if err := source.bootstrap(t.Context(), dir, 2); err != nil {
+// The archived Validator uses the 32-byte big-endian seed 1.
+func alternateValidatorSignature(t *testing.T, digest protocol.SignDigest) protocol.NativeSignature {
+	t.Helper()
+	var seed [32]byte
+	seed[31] = 1
+	key, err := mldsa.NewPrivateKey(mldsa.MLDSA65(), seed[:])
+	if err != nil {
 		t.Fatal(err)
 	}
+	signature, err := key.Sign(rand.Reader, digest[:], nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return protocol.NativeSignature(signature)
+}
+
+func TestPublicHistorySources(t *testing.T) {
+	t.Chdir("../..")
+	local := serviceAtGenesis(t, "spec/genesis", HistoryFull)
+	peersAtHeightOne := archivedServices(t, "consensus", "consensus", "normal")
+	source := peersAtHeightOne[0]
 	id := source.host.ID()
 	source.host.Handle(p2p.HeadersByRange, source.headerExchange().ServeRange)
-	local := peersAtHeightOne[1]
-	before := local.node.Head()
 	if err := local.host.Connect(t.Context(), peer.AddrInfo{ID: id, Addrs: source.host.Addrs()}); err != nil {
+		t.Fatal(err)
+	}
+	local.syncSources(t.Context(), []peer.ID{id})
+	before := local.node.Head()
+	if before != source.node.Head() || local.evidence.FirstSource != id.String() || local.evidence.FirstSourceThrough != 1 {
+		t.Fatal("Full did not install H1 from the first source")
+	}
+	dir := unpackHistory(t, "consensus")
+	if err := source.bootstrap(t.Context(), dir, 2); err != nil {
 		t.Fatal(err)
 	}
 	// Each failure uses the normal public range + object service.
@@ -141,17 +165,44 @@ func TestPublicHistorySources(t *testing.T) {
 	if local.progress.Reason != "peer lacks witness at required height" {
 		t.Fatalf("missing witness reason: %s", local.progress.Reason)
 	}
-	good := peersAtHeightOne[2]
+	good := peersAtHeightOne[1]
 	if err := good.bootstrap(t.Context(), dir, 2); err != nil {
 		t.Fatal(err)
 	}
-	good.host.Handle(p2p.HeadersByRange, good.headerExchange().ServeRange)
+	header, err := good.node.Records().SignedHeaderAt(2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest, err := protocol.SigningDigest(protocol.ResultSigning, &header.Header)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signature := alternateValidatorSignature(t, digest)
+	good.host.Handle(p2p.HeadersByRange, func(id peer.ID, raw []byte) ([]byte, error) {
+		data, err := good.headerExchange().ServeRange(id, raw)
+		if err != nil {
+			return nil, err
+		}
+		var page p2p.HeaderPage
+		if err = p2p.Decode(data, &page); err != nil {
+			return nil, err
+		}
+		for i := range page.Headers {
+			if page.Headers[i].Header == header.Header {
+				page.Headers[i].Signature = signature
+			}
+		}
+		return protocol.MarshalSSZ(&page)
+	})
 	if err := local.host.Connect(t.Context(), peer.AddrInfo{ID: good.host.ID(), Addrs: good.host.Addrs()}); err != nil {
 		t.Fatal(err)
 	}
 	local.syncSources(t.Context(), []peer.ID{id, good.host.ID()})
 	checkStatus(syncingHistory, good.node.Head(), good.host.ID())
-	fork := peersAtHeightOne[3]
+	if local.evidence.FirstSource != id.String() || local.evidence.FirstSourceThrough != 1 {
+		t.Fatal("fallback at H2 changed the uninterrupted first-source prefix")
+	}
+	fork := peersAtHeightOne[2]
 	if err := fork.node.PruneWitnesses(1, 1); err != nil {
 		t.Fatal(err)
 	}
@@ -451,6 +502,11 @@ func TestActiveObjectsAtInstalledParent(t *testing.T) {
 		return ref
 	}
 	open := cache()
+	openDigest, err := protocol.SigningDigest(protocol.OpenSigning, &a.Open)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.OpenSignature = alternateValidatorSignature(t, openDigest)
 	a.Selection, a.SelectionSignature = r.Selection, r.SelectionSignature
 	a.Bids = append([]protocol.SignedBid{{Bid: r.Bid, Signature: r.BidSignature, Descriptor: r.Descriptor}}, r.OtherBids...)
 	selected := cache()
@@ -460,6 +516,21 @@ func TestActiveObjectsAtInstalledParent(t *testing.T) {
 	s.evidence = publicEvidence{}
 	a.Recovery = r.Body.Recovery
 	notice := cache()
+	firstRoot := s.active.Inventory(notice.Height).RecoveryRoot
+	noticeDigest, err := protocol.SigningDigest(protocol.NoticeSigning, &a.Recovery.ActualRecoveryNotice.Notice)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherSig := alternateValidatorSignature(t, noticeDigest)
+	a.Recovery.ActualRecoveryNotice.OriginalHeightValidatorSignature = otherSig[:]
+	if cache() != notice || s.active.Inventory(notice.Height).RecoveryRoot != firstRoot {
+		t.Fatal("alternate signature changed the cached notice identity")
+	}
+	otherStore := peersAtHeightOne[1]
+	if err := otherStore.cacheAuction(notice, &a); err != nil || !otherStore.active.Contains(notice, firstRoot) {
+		t.Fatal("independent caches disagree on authenticated notice identity", err)
+	}
+	otherStore.active = p2p.AuctionStore{}
 	original, err := protocol.MarshalSSZ(&a)
 	if err != nil {
 		t.Fatal(err)
@@ -535,7 +606,7 @@ func TestActiveObjectsAtInstalledParent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	n.OriginalHeightValidatorSignature, err = crypto.Sign(digest[:], key)
+	n.OriginalHeightValidatorSignature, err = testsigner.Sign(digest[:], key)
 	if err != nil {
 		t.Fatal(err)
 	}

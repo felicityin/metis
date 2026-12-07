@@ -8,8 +8,10 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
-	"github.com/ethereum/go-ethereum/crypto"
+
+	"github.com/metisl2/metis/protocol"
 
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/jsonfile"
@@ -24,10 +26,12 @@ type OperatorConfig struct {
 	L1AnchorMaturity   string `json:",omitempty"`
 	L1HistoryRetention string `json:",omitempty"`
 	L1References       string `json:",omitempty"`
+	Algorithm          uint16
 	PublicKey          hexutil.Bytes
-	KMSKeyARN          string `json:",omitempty"`
-	KeystoreDirectory  string `json:",omitempty"`
+	Coinbase           common.Address
+	KeyFile            string `json:",omitempty"`
 	PasswordFile       string `json:",omitempty"`
+	KMSKeyARN          string `json:",omitempty"`
 }
 
 func signerFinalizedSource(paths []string, img *genesis.Image) (l1source.ArchivedFacts, error) {
@@ -56,7 +60,7 @@ func (s *service) openSigner(ctx context.Context, dir string, role Role, history
 		return nil, err
 	}
 	resolve := func(path string) string {
-		if filepath.IsAbs(path) {
+		if path == "" || filepath.IsAbs(path) {
 			return path
 		}
 		return filepath.Join(dir, path)
@@ -65,28 +69,14 @@ func (s *service) openSigner(ctx context.Context, dir string, role Role, history
 	if err != nil {
 		return nil, err
 	}
-	pub, err := crypto.DecompressPubkey(cfg.PublicKey)
+	if cfg.Algorithm != protocol.MLDSA65Algorithm || len(cfg.PublicKey) == 0 {
+		return nil, errors.New("operator requires the native ML-DSA-65 algorithm and public key")
+	}
+	s.roleKey, err = signing.OpenNativeKey(ctx, resolve(cfg.KeyFile), resolve(cfg.PasswordFile), cfg.KMSKeyARN)
 	if err != nil {
 		return nil, err
 	}
-	address := crypto.PubkeyToAddress(*pub)
-	var backend signing.Backend
-	if cfg.KMSKeyARN != "" {
-		if cfg.KeystoreDirectory != "" || cfg.PasswordFile != "" {
-			return nil, errors.New("operator configuration selects both KMS and Keystore")
-		}
-		backend, err = signing.OpenKMS(ctx, cfg.KMSKeyARN, address)
-	} else {
-		if cfg.KeystoreDirectory == "" || cfg.PasswordFile == "" {
-			return nil, errors.New("operator Keystore requires directory and password file")
-		}
-		s.localKey, err = signing.OpenKeystore(resolve(cfg.KeystoreDirectory), resolve(cfg.PasswordFile), address)
-		backend = s.localKey
-	}
-	if err != nil {
-		return nil, err
-	}
-	operator, err := rolesigner.Open(filepath.Join(dir, "signer"), backend, pub, source)
+	operator, err := rolesigner.Open(filepath.Join(dir, "signer"), s.roleKey, protocol.KeyRecord{Algorithm: cfg.Algorithm, PublicKey: cfg.PublicKey}, cfg.Coinbase, source)
 	if err != nil {
 		return nil, err
 	}

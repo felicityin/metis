@@ -1,5 +1,8 @@
 //! Native Metis protocol types and height transitions.
 
+mod signature;
+pub use signature::{KeyRecord, MAX_NATIVE_SIGNATURE_BYTES, ML_DSA_65_ALGORITHM, SignaturePolicy};
+
 mod block;
 pub mod bridge;
 pub use block::{
@@ -77,3 +80,16 @@ pub mod l1;
 pub mod native;
 pub mod normal;
 pub mod payload;
+
+pub fn consensus_key_id(network: [u8; 32], algorithm: u16, key: &[u8]) -> [u8; 32] {
+    keccak256(
+        &[
+            payload::domain(b"METIS_KEY_ID").as_slice(),
+            &network,
+            &algorithm.to_le_bytes(),
+            key,
+        ]
+        .concat(),
+    )
+    .0
+}

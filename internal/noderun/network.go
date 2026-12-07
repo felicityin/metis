@@ -13,6 +13,7 @@ import (
 
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/genesis"
+
 	"github.com/metisl2/metis/internal/signing"
 	"github.com/metisl2/metis/internal/telemetry"
 	"github.com/metisl2/metis/l1source"
@@ -68,6 +69,7 @@ type service struct {
 	active          p2p.AuctionStore
 	stopping        bool
 	mesh            *p2p.PublicMesh
+	keyRevealEvents chan uint64
 	workers         sync.WaitGroup
 	events          chan common.Hash
 	headers         chan protocol.SignedHeader
@@ -77,7 +79,7 @@ type service struct {
 	node            *metisnode.Node
 	host            *p2p.Host
 	signer          *rolesigner.Signer
-	localKey        *signing.Keystore
+	roleKey         signing.Key
 	pool            *txpool.Pool
 	gateways        []peer.AddrInfo
 	history         *p2p.HistoryServer

@@ -4,10 +4,10 @@ package signer
 import (
 	"bytes"
 	"context"
-	"crypto/ecdsa"
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sync"
 	"time"
 
@@ -22,6 +22,14 @@ import (
 	"github.com/metisl2/metis/storage"
 )
 
+// NativeKeyRecord maps the backend capability to the active native algorithm ID.
+func NativeKeyRecord(backend signing.Key) (protocol.KeyRecord, error) {
+	if backend == nil || !slices.Contains(backend.SupportedAlgorithms(), signing.MLDSA65) {
+		return protocol.KeyRecord{}, protocol.ErrUnsupportedSignatureAlgorithm
+	}
+	return protocol.KeyRecord{Algorithm: protocol.MLDSA65Algorithm, PublicKey: backend.PublicKey()}, nil
+}
+
 type FinalizedSource interface {
 	Confirm(context.Context, l1source.Anchor) error
 }
@@ -33,25 +41,35 @@ type Signer struct {
 	source         FinalizedSource
 	mu             sync.Mutex
 	db             ethdb.KeyValueStore
-	backend        signing.Backend
-	publicKey      [33]byte
+	backend        signing.Key
+	coinbase       common.Address
+	pendingRemote  bool
+	publicKey      protocol.KeyRecord
 	OnSigningStage func(protocol.SigningPurpose, string)
 	// SigningGuard is installed before the signer begins serving requests.
 	SigningGuard func() error
 }
 
-func Open(dir string, backend signing.Backend, key *ecdsa.PublicKey, source FinalizedSource) (*Signer, error) {
+func Open(dir string, backend signing.Key, key protocol.KeyRecord, coinbase common.Address, source FinalizedSource) (*Signer, error) {
 	if source == nil {
 		return nil, errors.New("independent finalized source required")
 	}
-	if backend == nil || key == nil || backend.Address() != crypto.PubkeyToAddress(*key) {
+	if actual, err := NativeKeyRecord(backend); err != nil || !actual.Equal(key) {
 		return nil, errors.New("signing backend does not match operator public key")
 	}
 	db, err := storage.OpenSignerJournal(dir)
 	if err != nil {
 		return nil, err
 	}
-	return &Signer{db: db, backend: backend, publicKey: [33]byte(crypto.CompressPubkey(key)), source: source}, nil
+	pending, err := storage.PendingRemoteSigning(db)
+	if err != nil || pending {
+		_ = db.Close()
+		if err != nil {
+			return nil, err
+		}
+		return nil, ErrSigningResponseUnknown
+	}
+	return &Signer{db: db, backend: backend, coinbase: coinbase, publicKey: key.Clone(), source: source}, nil
 }
 func (s *Signer) Close() error { return s.db.Close() }
 
@@ -62,24 +80,24 @@ type deadline struct {
 	end   uint64
 }
 
-func (s *Signer) SignOpen(ctx context.Context, o *protocol.Open, plan []byte) ([65]byte, error) {
-	sig, _, err := seal(ctx, s, o.Height, protocol.OpenSigning, o, plan, nil, o.Attempt)
+func (s *Signer) SignOpen(ctx context.Context, o *protocol.Open, plan []byte) (protocol.NativeSignature, error) {
+	sig, _, err := seal(ctx, s, o.Instance, o.ProtocolProfile, o.Height, protocol.OpenSigning, o, plan, nil, o.Attempt)
 	return sig, err
 }
 
-func (s *Signer) SignBid(ctx context.Context, o *protocol.Open, b *protocol.Bid, original []byte, clock Clock) ([65]byte, error) {
-	sig, _, err := seal(ctx, s, o.Height, protocol.BidSigning, b, original, &deadline{clock, o.BidDeadline}, o.Attempt, b.Amount)
+func (s *Signer) SignBid(ctx context.Context, o *protocol.Open, b *protocol.Bid, original []byte, clock Clock) (protocol.NativeSignature, error) {
+	sig, _, err := seal(ctx, s, o.Instance, o.ProtocolProfile, o.Height, protocol.BidSigning, b, original, &deadline{clock, o.BidDeadline}, o.Attempt, b.Amount)
 	return sig, err
 }
 
-func (s *Signer) SignSelection(ctx context.Context, o *protocol.Open, selected *protocol.Selection, materials []byte, clock Clock) ([65]byte, error) {
-	sig, _, err := seal(ctx, s, o.Height, protocol.SelectionSigning, selected, materials, &deadline{clock, o.SelectionDeadline})
+func (s *Signer) SignSelection(ctx context.Context, o *protocol.Open, selected *protocol.Selection, materials []byte, clock Clock) (protocol.NativeSignature, error) {
+	sig, _, err := seal(ctx, s, o.Instance, o.ProtocolProfile, o.Height, protocol.SelectionSigning, selected, materials, &deadline{clock, o.SelectionDeadline})
 	return sig, err
 }
 
-func (s *Signer) SignResult(ctx context.Context, h *protocol.ResultHeader, materials []byte) ([65]byte, error) {
+func (s *Signer) SignResult(ctx context.Context, h *protocol.ResultHeader, materials []byte) (protocol.NativeSignature, error) {
 	ctx, end := telemetry.Start(ctx, "auction", "result_sign")
-	sig, fresh, err := seal(ctx, s, h.Height, protocol.ResultSigning, h, materials, nil)
+	sig, fresh, err := seal(ctx, s, h.Instance, h.ProtocolProfile, h.Height, protocol.ResultSigning, h, materials, nil)
 	if t := telemetry.From(ctx); fresh && t != nil {
 		t.Signed.WithLabelValues(telemetry.Kind(h.Kind)).Inc()
 	}
@@ -87,8 +105,8 @@ func (s *Signer) SignResult(ctx context.Context, h *protocol.ResultHeader, mater
 	return sig, err
 }
 
-func (s *Signer) SignNotice(ctx context.Context, n *protocol.RecoveryNotice) ([65]byte, error) {
-	sig, fresh, err := seal(ctx, s, uint64(n.H), protocol.NoticeSigning, n, nil, nil, n.RecoveryRound)
+func (s *Signer) SignNotice(ctx context.Context, n *protocol.RecoveryNotice) (protocol.NativeSignature, error) {
+	sig, fresh, err := seal(ctx, s, common.Hash(n.NetworkInstanceID), common.Hash(n.SourceProtocolProfileID), uint64(n.H), protocol.NoticeSigning, n, nil, nil, n.RecoveryRound)
 	if t := telemetry.From(ctx); fresh && t != nil {
 		t.Recovery.WithLabelValues("notice_signed").Inc()
 		t.Recovery.WithLabelValues("round_started").Inc()
@@ -98,11 +116,18 @@ func (s *Signer) SignNotice(ctx context.Context, n *protocol.RecoveryNotice) ([6
 
 // Scope distinguishes open attempts, bid revisions and authorized recovery rounds.
 // Selection and all result kinds share their respective height-wide responsibilities.
-func seal[T protocol.Open | protocol.Bid | protocol.Selection | protocol.ResultHeader | protocol.RecoveryNotice](ctx context.Context, s *Signer, h uint64, p protocol.SigningPurpose, value *T, materials []byte, cutoff *deadline, scope ...uint64) (sig [65]byte, newlySigned bool, err error) {
+func seal[T protocol.Open | protocol.Bid | protocol.Selection | protocol.ResultHeader | protocol.RecoveryNotice](ctx context.Context, s *Signer, instance, profile common.Hash, h uint64, p protocol.SigningPurpose, value *T, materials []byte, cutoff *deadline, scope ...uint64) (sig protocol.NativeSignature, newlySigned bool, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.pendingRemote {
+		return nil, false, ErrSigningResponseUnknown
+	}
 	if err := s.checkSigningGuard(); err != nil {
 		return sig, false, err
+	}
+	policy := protocol.SignaturePolicyFor(profile)
+	if err := policy.Validate(s.publicKey); err != nil {
+		return nil, false, err
 	}
 	body, err := protocol.MarshalSSZ(value)
 	if err != nil {
@@ -113,7 +138,10 @@ func seal[T protocol.Open | protocol.Bid | protocol.Selection | protocol.ResultH
 		return sig, false, err
 	}
 	slot := storage.NewSigningSlot(p, h, scope...)
-	fresh, err := slot.Reserve(s.db, body, materials)
+	keyID := s.publicKey.ID(protocol.NetworkInstanceID(instance))
+	requestID := crypto.Keccak256Hash([]byte("METIS_LOCAL_SIGN_REQUEST"), keyID[:], d[:])
+	remote := !s.backend.Deterministic()
+	fresh, err := slot.Reserve(s.db, requestID, body, materials, remote && p == protocol.SelectionSigning)
 	if err != nil {
 		return sig, false, err
 	}
@@ -129,32 +157,58 @@ func seal[T protocol.Open | protocol.Bid | protocol.Selection | protocol.ResultH
 		return sig, false, err
 	}
 	if stored != nil {
-		return *stored, false, protocol.VerifySignature(p, value, *stored, s.PublicKey())
+		return *stored, false, policy.VerifyDigest(d, *stored, s.publicKey)
 	}
-	signed, err := s.signConsensusDigest(ctx, common.Hash(d), cutoff, h, p, fresh)
+	signed, err := s.signConsensusDigest(ctx, policy, d, slot, requestID, cutoff, h, p, fresh)
 	if err != nil {
 		return sig, false, err
 	}
 	if s.OnSigningStage != nil {
 		s.OnSigningStage(p, "signed")
 	}
-	if err = slot.StoreSignature(s.db, signed); err != nil {
-		return sig, false, err
+	if err = s.persistResponse(policy, d, slot, signed); err != nil {
+		return nil, false, err
 	}
 	if s.OnSigningStage != nil {
 		s.OnSigningStage(p, "signature")
 	}
+	if remote && ctx.Err() != nil {
+		// Cancellation does not make a verified and durable response unknown.
+		return nil, true, ctx.Err()
+	}
 	return signed, true, nil
 }
 
-func (s *Signer) signConsensusDigest(ctx context.Context, digest common.Hash, cutoff *deadline, h uint64, p protocol.SigningPurpose, fresh bool) ([65]byte, error) {
-	// The intent sync or source check may have crossed the hard cutoff.
-	// An existing signed response above can still be retransmitted.
+func (s *Signer) persistResponse(policy protocol.SignaturePolicy, digest protocol.SignDigest, slot storage.SigningSlot, signed protocol.NativeSignature) error {
+	if err := policy.VerifyDigest(digest, signed, s.publicKey); err != nil {
+		if s.pendingRemote {
+			return errors.Join(ErrSigningResponseUnknown, err)
+		}
+		return err
+	}
+	if !s.pendingRemote {
+		return slot.StoreSignature(s.db, signed)
+	}
+	return s.clearRemoteSigning(slot, signed, nil)
+}
+
+// ErrSigningResponseUnknown leaves the sealed duty and its pending request intact.
+var ErrSigningResponseUnknown = errors.New("remote signing response unresolved; operator signing stopped")
+
+func (s *Signer) signConsensusDigest(ctx context.Context, policy protocol.SignaturePolicy, digest protocol.SignDigest, slot storage.SigningSlot, requestID common.Hash, cutoff *deadline, h uint64, p protocol.SigningPurpose, fresh bool) (protocol.NativeSignature, error) {
+	knownUnsigned := false
+	if !fresh && p == protocol.SelectionSigning {
+		var err error
+		knownUnsigned, err = slot.ConfirmedUnsigned(s.db)
+		if err != nil {
+			return nil, err
+		}
+	}
+	canClose := fresh || knownUnsigned
 	if cutoff != nil {
 		if cutoff.clock.Now() > cutoff.end {
-			return [65]byte{}, s.expireIntent(ctx, h, p, fresh)
+			return nil, s.expireIntent(ctx, h, p, canClose)
 		}
-		// Bound SDK retries to the same inclusive deadline when using a wall clock.
 		if live, ok := cutoff.clock.(interface{ EndOfSecond(uint64) time.Time }); ok {
 			var cancel context.CancelFunc
 			ctx, cancel = context.WithDeadline(ctx, live.EndOfSecond(cutoff.end))
@@ -162,22 +216,84 @@ func (s *Signer) signConsensusDigest(ctx context.Context, digest common.Hash, cu
 		}
 	}
 	if err := s.checkSigningGuard(); err != nil {
-		return [65]byte{}, err
+		return nil, err
 	}
-	signed, err := s.backend.SignDigest(ctx, digest)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	var signed protocol.NativeSignature
+	var err error
+	if s.backend.Deterministic() {
+		signed, err = s.signLocal(ctx, slot, digest, cutoff, h, p, knownUnsigned)
+	} else {
+		signed, err = s.dispatchRemote(ctx, digest, slot, requestID, cutoff, h, p, canClose)
+	}
 	if err != nil {
-		return [65]byte{}, err
+		return nil, err
 	}
-	// A late remote response cannot prove the signature was made on time.
-	// Keep the reserved intent since the request was already dispatched.
 	if cutoff != nil && cutoff.clock.Now() > cutoff.end {
-		return [65]byte{}, s.expireIntent(ctx, h, p, false)
+		err = s.expireIntent(ctx, h, p, false)
 	}
-	if err := s.checkSigningGuard(); err != nil {
-		// A concurrent halt keeps the intent reserved and suppresses the response.
-		return [65]byte{}, err
+	if err == nil {
+		err = s.checkSigningGuard()
+	}
+	switch {
+	case err == nil:
+		return signed, nil
+	case !s.pendingRemote:
+		return nil, err
+	}
+	// Preserve the original valid response without publishing it as timely.
+	if verifyErr := policy.VerifyDigest(digest, signed, s.publicKey); verifyErr != nil {
+		return nil, errors.Join(ErrSigningResponseUnknown, err, verifyErr)
+	}
+	return nil, errors.Join(ErrSigningResponseUnknown, err, slot.MarkRemoteSigning(s.db, requestID, signed))
+}
+
+// Clear proof of non-dispatch before reusing a KMS intent with a local key.
+func (s *Signer) signLocal(ctx context.Context, slot storage.SigningSlot, digest protocol.SignDigest, cutoff *deadline, h uint64, p protocol.SigningPurpose, knownUnsigned bool) (protocol.NativeSignature, error) {
+	if knownUnsigned {
+		if err := slot.ForgetUnsigned(s.db); err != nil {
+			return nil, err
+		}
+		if cutoff != nil && cutoff.clock.Now() > cutoff.end {
+			return nil, s.expireIntent(ctx, h, p, true)
+		}
+	}
+	return s.backend.SignDigest(ctx, signing.MLDSA65, common.Hash(digest))
+}
+
+func (s *Signer) dispatchRemote(ctx context.Context, digest protocol.SignDigest, slot storage.SigningSlot, requestID common.Hash, cutoff *deadline, h uint64, p protocol.SigningPurpose, canClose bool) (protocol.NativeSignature, error) {
+	s.pendingRemote = true
+	if err := slot.MarkRemoteSigning(s.db, requestID, nil); err != nil {
+		return nil, errors.Join(ErrSigningResponseUnknown, err)
+	}
+	// The fsync can consume the remaining signing window.
+	if err := errors.Join(ctx.Err(), s.checkSigningGuard()); err != nil {
+		return nil, s.clearRemoteSigning(slot, nil, err)
+	}
+	if cutoff != nil && cutoff.clock.Now() > cutoff.end {
+		if err := s.clearRemoteSigning(slot, nil, nil); err != nil {
+			return nil, err
+		}
+		return nil, s.expireIntent(ctx, h, p, canClose)
+	}
+	signed, err := s.backend.SignDigest(ctx, signing.MLDSA65, common.Hash(digest))
+	if errors.Is(err, signing.ErrSigningRefused) {
+		return nil, s.clearRemoteSigning(slot, nil, err)
+	}
+	if err != nil {
+		return nil, errors.Join(ErrSigningResponseUnknown, err)
 	}
 	return signed, nil
+}
+
+func (s *Signer) clearRemoteSigning(slot storage.SigningSlot, signature protocol.NativeSignature, cause error) error {
+	if err := slot.CompleteRemoteSigning(s.db, signature); err != nil {
+		return errors.Join(ErrSigningResponseUnknown, cause, err)
+	}
+	s.pendingRemote = false
+	return cause
 }
 
 func (s *Signer) checkSigningGuard() error {
@@ -187,13 +303,12 @@ func (s *Signer) checkSigningGuard() error {
 	return s.SigningGuard()
 }
 
-func (s *Signer) expireIntent(ctx context.Context, h uint64, p protocol.SigningPurpose, fresh bool) error {
+func (s *Signer) expireIntent(ctx context.Context, h uint64, p protocol.SigningPurpose, canClose bool) error {
 	if t := telemetry.From(ctx); t != nil && p == protocol.BidSigning {
 		t.Deadlines.WithLabelValues("bid").Inc()
 	}
-	if fresh && p == protocol.SelectionSigning {
-		// This call created the intent and has not dispatched a signature request. A
-		// recovered intent could already have crossed that boundary.
+	if canClose && p == protocol.SelectionSigning {
+		// This Selection has no possible signature. Retain other obligations.
 		attempt, err := storage.ActiveAttempt(s.db, h, protocol.FirstAttempt)
 		if err != nil {
 			return err
@@ -208,14 +323,22 @@ func (s *Signer) Intent(h uint64, p protocol.SigningPurpose, scope ...uint64) ([
 	return storage.NewSigningSlot(p, h, scope...).ReadIntent(s.db)
 }
 
-func (s *Signer) Address() common.Address { return s.backend.Address() }
+func (s *Signer) Address() common.Address { return s.coinbase }
 
-func (s *Signer) PublicKey() []byte { return bytes.Clone(s.publicKey[:]) }
+func (s *Signer) PublicKey() []byte { return bytes.Clone(s.publicKey.PublicKey) }
+func (s *Signer) Key() protocol.KeyRecord {
+	return protocol.KeyRecord{Algorithm: s.publicKey.Algorithm, PublicKey: s.PublicKey()}
+}
 func (s *Signer) Confirm(ctx context.Context, a l1source.Anchor) error {
 	return s.source.Confirm(ctx, a)
 }
 func (s *Signer) Coordinator() *sync.Mutex { return &s.coordinator }
 func (s *Signer) CloseAttempt(height, attempt uint64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.pendingRemote {
+		return ErrSigningResponseUnknown
+	}
 	return s.advanceAttempt(height, attempt, false)
 }
 
@@ -411,11 +534,16 @@ func (s *Signer) CheckResultAuthorization(r *protocol.Record, isValidator bool, 
 
 // SignPeerRecord signs the transport binding prepared by the route protocol.
 func (s *Signer) SignPeerRecord(ctx context.Context, r protocol.RolePeerRecord) (protocol.SignedRoute, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.pendingRemote {
+		return protocol.SignedRoute{}, ErrSigningResponseUnknown
+	}
 	d, err := r.SigningDigest()
 	if err != nil {
 		return protocol.SignedRoute{}, err
 	}
-	sig, err := s.backend.SignDigest(ctx, common.Hash(d))
+	sig, err := s.backend.SignDigest(ctx, signing.MLDSA65, common.Hash(d))
 	if err != nil {
 		return protocol.SignedRoute{}, err
 	}

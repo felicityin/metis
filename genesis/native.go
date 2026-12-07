@@ -4,6 +4,7 @@ package genesis
 import (
 	"bytes"
 	"cmp"
+
 	_ "embed"
 	"encoding/binary"
 	"encoding/json"
@@ -15,7 +16,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
-	"github.com/ethereum/go-ethereum/crypto"
+
 	"github.com/holiman/uint256"
 	dynssz "github.com/pk910/dynamic-ssz"
 
@@ -25,8 +26,10 @@ import (
 )
 
 type Role struct {
-	Key         hexutil.Bytes
-	Beneficiary common.Address
+	Algorithm         uint16
+	ProofOfPossession hexutil.Bytes
+	Key               hexutil.Bytes
+	Beneficiary       common.Address
 }
 type Member struct {
 	Role
@@ -35,10 +38,14 @@ type Member struct {
 }
 
 // initialMember supplies both the authenticated rows and the node's working state.
+func (r Role) keyRecord() protocol.KeyRecord {
+	return protocol.KeyRecord{Algorithm: r.Algorithm, PublicKey: bytes.Clone(r.Key)}
+}
+
 func (m Manifest) initialMember(index, pending uint64) state.Member {
 	input := m.Sequencers[index-1]
 	var member state.Member
-	member.Key = [33]byte(input.Key)
+	member.Key = input.keyRecord()
 	member.Owner, member.Beneficiary = state.Address(input.Owner), state.Address(input.Beneficiary)
 	member.Permission = true
 	member.ActiveGwei, member.PendingGwei = input.BondGwei, pending
@@ -94,16 +101,7 @@ type origin struct {
 	BlockNumber, Timestamp                                               uint64
 	BlockHash, StateRoot, EthereumNetworkIdentity, AuthenticationVersion common.Hash
 }
-type validator struct {
-	Key         [33]byte
-	Beneficiary common.Address
-}
-type sequencer struct {
-	Key                [33]byte
-	Owner, Beneficiary common.Address
-	Permission         bool
-	CreationHeight     uint64
-}
+type sequencer = state.SequencerRole
 type bond = state.Bond
 type discipline = state.Discipline
 type economics struct{ SlashGwei, FixedRewardGwei, JailSeconds, WithdrawalDelaySeconds uint64 }
@@ -142,8 +140,15 @@ func init() {
 func projection(a l1source.Anchor, authority l1source.Authority) origin {
 	return origin{a.Number, a.Time, a.Execution, a.State, authority.Genesis, development.AuthenticationVersion}
 }
+func (r Role) verify(instance common.Hash, index uint64, owner common.Address, policy protocol.SignaturePolicy) error {
+	key := r.keyRecord()
+	digest := protocol.GenesisProofDigest(protocol.NetworkInstanceID(instance), index, owner, r.Beneficiary, key)
+	return policy.VerifyDigest(protocol.SignDigest(digest), r.ProofOfPossession, key)
+}
 func (m Manifest) validateMembers() (*big.Int, error) {
-	if _, err := crypto.DecompressPubkey(m.Validator.Key); err != nil {
+	id, _ := profileIDs(m.ExecutionProfileID, m.HubUpgrades, 0)
+	policy := protocol.SignaturePolicyFor(id)
+	if err := m.Validator.verify(m.Instance, 0, common.Address{}, policy); err != nil {
 		return nil, err
 	}
 	if m.Migration != nil {
@@ -154,17 +159,17 @@ func (m Manifest) validateMembers() (*big.Int, error) {
 		}
 	}
 	totalBond := new(big.Int)
-	keys := make(map[string]bool)
+	keys := make(map[protocol.Hash]bool)
 	eligible := false
-	for _, member := range m.Sequencers {
-		if _, err := crypto.DecompressPubkey(member.Key); err != nil {
+	for i, member := range m.Sequencers {
+		if err := member.verify(m.Instance, uint64(i+1), member.Owner, policy); err != nil {
 			return nil, err
 		}
 
-		if keys[string(member.Key)] || member.Beneficiary == (common.Address{}) || member.Owner == (common.Address{}) {
+		if keys[member.keyRecord().ID(protocol.NetworkInstanceID(m.Instance))] || member.Beneficiary == (common.Address{}) || member.Owner == (common.Address{}) {
 			return nil, errors.New("invalid sequencer identity")
 		}
-		keys[string(member.Key)] = true
+		keys[member.keyRecord().ID(protocol.NetworkInstanceID(m.Instance))] = true
 		eligible = eligible || member.BondGwei > m.MinBondGwei
 		totalBond.Add(totalBond, new(big.Int).SetUint64(member.BondGwei))
 	}
@@ -173,6 +178,29 @@ func (m Manifest) validateMembers() (*big.Int, error) {
 	}
 	return totalBond, nil
 }
+
+type nativeEntry struct {
+	ns    uint16
+	key   []byte
+	value any
+}
+
+func (v nativeEntry) put(tree *state.Tree) (Record, error) {
+	encoded, err := codec.MarshalSSZ(v.value)
+	if err != nil {
+		return Record{}, err
+	}
+	root, err := codec.HashTreeRoot(v.value)
+	if err != nil {
+		return Record{}, err
+	}
+	path, err := tree.PutTypedValue(v.ns, v.key, root)
+	if err != nil {
+		return Record{}, err
+	}
+	return Record{v.ns, v.key, encoded, common.Hash(path), root, nil}, nil
+}
+
 func native(m Manifest, a l1source.Anchor, authority l1source.Authority) ([]Record, common.Hash, error) {
 	var zero common.Hash
 	totalBond, err := m.validateNativeGenesis()
@@ -181,17 +209,16 @@ func native(m Manifest, a l1source.Anchor, authority l1source.Authority) ([]Reco
 	}
 	tree := state.New(protocol.NetworkInstanceID(m.Instance))
 
-	type entry struct {
-		ns    uint16
-		key   []byte
-		value any
-	}
 	due, pending, unpaid, byMember, err := m.principalQueues(a.Time)
 	if err != nil {
 		return nil, zero, err
 	}
-	entries := []entry{
-		{state.ValidatorNamespace, nil, &validator{[33]byte(m.Validator.Key), m.Validator.Beneficiary}},
+	network := protocol.NetworkInstanceID(m.Instance)
+	validatorKey := m.Validator.keyRecord()
+	validatorID := validatorKey.ID(network)
+	entries := []nativeEntry{
+		{state.ValidatorNamespace, nil, &state.ValidatorRole{KeyID: validatorID, Beneficiary: state.Address(m.Validator.Beneficiary)}},
+		{state.KeyRecordNamespace, validatorID[:], &validatorKey},
 		{state.AuctionNamespace, nil, &auction{m.MinBondGwei, m.MaxBidGwei}},
 		{state.CustodyNamespace, nil, &custody{BondGwei: totalBond.Uint64(), RewardPoolGwei: m.RewardPoolGwei, UnpaidPrincipalGwei: unpaid}},
 		{state.QueueNamespace, nil, &queues{FIFOTail: uint64(len(due))}},
@@ -203,37 +230,36 @@ func native(m Manifest, a l1source.Anchor, authority l1source.Authority) ([]Reco
 		{state.DANamespace, nil, &m.DA},
 		{initialSupply, nil, &struct{ InitialSupplyGwei uint64 }{m.SupplyGwei}},
 	}
-	for i, member := range m.Sequencers {
+	registered := map[protocol.Hash]bool{validatorID: true}
+	for i := range m.Sequencers {
 		idx := binary.LittleEndian.AppendUint64(nil, uint64(i+1))
 		initial := m.initialMember(uint64(i+1), byMember[uint64(i+1)])
-		entries = append(entries, entry{state.IdentityNamespace, idx, &sequencer{[33]byte(member.Key), member.Owner, member.Beneficiary, true, 0}},
-			entry{state.SequencerBondNamespace, idx, &initial.Bond},
-			entry{state.DisciplineNamespace, idx, &initial.Discipline}, entry{state.NominationNamespace, idx, &struct {
+		id := initial.Key.ID(network)
+		role := initial.Role(id)
+		if !registered[id] {
+			entries = append(entries, nativeEntry{state.KeyRecordNamespace, id[:], &initial.Key})
+			registered[id] = true
+		}
+		entries = append(entries, nativeEntry{state.IdentityNamespace, idx, &role},
+			nativeEntry{state.SequencerBondNamespace, idx, &initial.Bond},
+			nativeEntry{state.DisciplineNamespace, idx, &initial.Discipline}, nativeEntry{state.NominationNamespace, idx, &struct {
 				Nominee         common.Address
 				RequestSequence uint64
 			}{}})
 	}
 	for j, r := range due {
-		entries = append(entries, entry{state.RequestRecordNamespace, binary.LittleEndian.AppendUint64(nil, r.Sequence), &r}, entry{state.PaymentItemNamespace, binary.LittleEndian.AppendUint64(nil, uint64(j)), &r.Sequence})
+		entries = append(entries, nativeEntry{state.RequestRecordNamespace, binary.LittleEndian.AppendUint64(nil, r.Sequence), &r}, nativeEntry{state.PaymentItemNamespace, binary.LittleEndian.AppendUint64(nil, uint64(j)), &r.Sequence})
 	}
 	for j, r := range pending {
-		entries = append(entries, entry{state.RequestRecordNamespace, binary.LittleEndian.AppendUint64(nil, r.Sequence), &r}, entry{state.HeapNodeNamespace, binary.LittleEndian.AppendUint64(nil, uint64(j)), &struct{ At, Sequence uint64 }{r.MatureAt, r.Sequence}})
+		entries = append(entries, nativeEntry{state.RequestRecordNamespace, binary.LittleEndian.AppendUint64(nil, r.Sequence), &r}, nativeEntry{state.HeapNodeNamespace, binary.LittleEndian.AppendUint64(nil, uint64(j)), &struct{ At, Sequence uint64 }{r.MatureAt, r.Sequence}})
 	}
 	var records []Record
 	for _, v := range entries {
-		encoded, err := codec.MarshalSSZ(v.value)
+		r, err := v.put(tree)
 		if err != nil {
 			return nil, zero, err
 		}
-		root, err := codec.HashTreeRoot(v.value)
-		if err != nil {
-			return nil, zero, err
-		}
-		path, err := tree.PutTypedValue(v.ns, v.key, root)
-		if err != nil {
-			return nil, zero, err
-		}
-		records = append(records, Record{v.ns, v.key, encoded, common.Hash(path), root, nil})
+		records = append(records, r)
 	}
 	if m.Migration != nil {
 		for _, c := range m.Migration.Claims {

@@ -73,6 +73,7 @@ func (a *nativeAPI) GetSignedRecord(height hexutil.Uint64) (hexutil.Bytes, error
 
 type Sequencer struct {
 	Head               protocol.Head  `json:"head"`
+	OperatorAlgorithm  uint16         `json:"operatorAlgorithm"`
 	Operator           hexutil.Bytes  `json:"operator"`
 	Owner              common.Address `json:"owner"`
 	Beneficiary        common.Address `json:"beneficiary"`
@@ -100,7 +101,7 @@ func (a *nativeAPI) GetSequencer(index hexutil.Uint64, height *hexutil.Uint64) (
 	if !ok {
 		return nil, nil
 	}
-	return &Sequencer{Head: head, Operator: m.Key[:], Owner: common.Address(m.Owner), Beneficiary: common.Address(m.Beneficiary), Nominee: common.Address(m.Nominee), NominationSequence: hexutil.Uint64(m.RequestSequence), CreatedAt: hexutil.Uint64(m.CreationHeight), ActiveGwei: hexutil.Uint64(m.ActiveGwei), PendingGwei: hexutil.Uint64(m.PendingGwei), JailUntil: hexutil.Uint64(m.JailUntil), EverQualified: m.EverQualified, Permission: m.Permission, SlashRestricted: m.SlashRestricted, Exiting: m.Exiting, Exited: m.Exited}, nil
+	return &Sequencer{Head: head, OperatorAlgorithm: m.Key.Algorithm, Operator: m.Key.PublicKey, Owner: common.Address(m.Owner), Beneficiary: common.Address(m.Beneficiary), Nominee: common.Address(m.Nominee), NominationSequence: hexutil.Uint64(m.RequestSequence), CreatedAt: hexutil.Uint64(m.CreationHeight), ActiveGwei: hexutil.Uint64(m.ActiveGwei), PendingGwei: hexutil.Uint64(m.PendingGwei), JailUntil: hexutil.Uint64(m.JailUntil), EverQualified: m.EverQualified, Permission: m.Permission, SlashRestricted: m.SlashRestricted, Exiting: m.Exiting, Exited: m.Exited}, nil
 }
 
 type Custody struct {
@@ -141,6 +142,7 @@ func heightOrLatest(node InstalledView, height *hexutil.Uint64) uint64 {
 }
 
 type Request struct {
+	PendingKeyID                                     *common.Hash `json:"pendingKeyId,omitempty"`
 	Head                                             protocol.Head
 	ID                                               common.Hash
 	Sequence, Entity, AmountGwei, MatureAt, EnqueueE hexutil.Uint64
@@ -160,7 +162,16 @@ func (a *nativeAPI) GetRequest(ctx context.Context, sequence hexutil.Uint64, hei
 	if !ok {
 		return nil, native.Tree.Err()
 	}
-	return &Request{Head: head, ID: r.ID, Sequence: sequence, Entity: hexutil.Uint64(r.Entity), AmountGwei: hexutil.Uint64(r.Amount), MatureAt: hexutil.Uint64(r.MatureAt), EnqueueE: hexutil.Uint64(r.EnqueueE),
+	var pendingID *common.Hash
+	if r.Status == state.PendingKey {
+		pending, err := native.PendingKeyRequest(uint64(sequence))
+		if err != nil {
+			return nil, err
+		}
+		id := common.Hash(pending.KeyID)
+		pendingID = &id
+	}
+	return &Request{PendingKeyID: pendingID, Head: head, ID: r.ID, Sequence: sequence, Entity: hexutil.Uint64(r.Entity), AmountGwei: hexutil.Uint64(r.Amount), MatureAt: hexutil.Uint64(r.MatureAt), EnqueueE: hexutil.Uint64(r.EnqueueE),
 		AcceptedHeight: hexutil.Uint64(r.AcceptedHeight), AcceptedTime: hexutil.Uint64(r.AcceptedTime), QueuePosition: hexutil.Uint64(r.QueuePosition), Kind: hexutil.Uint64(r.Kind), Status: hexutil.Uint64(r.Status), Applicant: common.Address(r.Applicant), Recipient: common.Address(r.Recipient)}, nil
 }
 
@@ -191,6 +202,7 @@ func (a *nativeAPI) GetBeneficiaryReward(ctx context.Context, index hexutil.Uint
 
 type NativeConfig struct {
 	Head                                                          protocol.Head
+	ValidatorAlgorithm                                            uint16
 	ValidatorOperator                                             hexutil.Bytes
 	ValidatorBeneficiary                                          common.Address
 	MemberCount, MinBondGwei, MaxBidGwei                          hexutil.Uint64
@@ -205,7 +217,7 @@ func (a *nativeAPI) GetNativeConfig(height *hexutil.Uint64) (*NativeConfig, erro
 	if err != nil {
 		return nil, err
 	}
-	return &NativeConfig{Head: head, ValidatorOperator: native.ValidatorKey[:], ValidatorBeneficiary: common.Address(native.Validator),
+	return &NativeConfig{Head: head, ValidatorAlgorithm: native.ValidatorKey.Algorithm, ValidatorOperator: native.ValidatorKey.PublicKey, ValidatorBeneficiary: common.Address(native.Validator),
 		MemberCount: hexutil.Uint64(len(native.Members)), MinBondGwei: hexutil.Uint64(native.MinBond), MaxBidGwei: hexutil.Uint64(native.MaxBid),
 		FixedRewardGwei: hexutil.Uint64(native.FixedReward), SlashGwei: hexutil.Uint64(native.SlashGwei), JailSeconds: hexutil.Uint64(native.JailSeconds), MaturityDelaySeconds: hexutil.Uint64(native.Delay)}, nil
 }

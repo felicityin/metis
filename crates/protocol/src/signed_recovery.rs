@@ -1,22 +1,19 @@
 use crate::RecoveryNotice;
+use crate::signature::Signature;
 use ssz_derive::{Decode, Encode};
-use ssz_types::{
-    VariableList,
-    typenum::{U96, Unsigned},
-};
 use tree_hash_derive::TreeHash;
 
-pub const MAX_RECOVERY_SIGNATURE_BYTES: usize = U96::USIZE;
+pub use crate::MAX_NATIVE_SIGNATURE_BYTES as MAX_RECOVERY_SIGNATURE_BYTES;
 
 /// The §2.9.2 signed envelope. The schema bounds bytes independently of signer authorization.
 #[derive(Debug, Default, PartialEq, Eq, Encode, Decode, TreeHash)]
 pub struct SignedRecoveryNotice {
     notice: RecoveryNotice,
-    signature: VariableList<u8, U96>,
+    signature: Signature,
 }
 
 impl SignedRecoveryNotice {
-    pub fn new(notice: RecoveryNotice, signature: VariableList<u8, U96>) -> Self {
+    pub fn new(notice: RecoveryNotice, signature: Signature) -> Self {
         Self { notice, signature }
     }
 

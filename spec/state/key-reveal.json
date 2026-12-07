@@ -1,0 +1,124 @@
+{
+  "type": "KeyReveal",
+  "encoding": "SSZ",
+  "fields": [
+    [
+      "sequence",
+      "uint64"
+    ],
+    [
+      "algorithm",
+      "uint16"
+    ],
+    [
+      "publicKey",
+      "ByteList[8192]"
+    ],
+    [
+      "proofOfPossession",
+      "ByteList[65536]"
+    ]
+  ],
+  "candidateField": "List[KeyReveal,16]",
+  "maximumCandidateBytes": 1048576,
+  "ordering": "strictly increasing sequence",
+  "p2p": {
+    "prefix": "/metis/<instance>/<consensusGenesis>/<executionGenesis>/dev/1/",
+    "codec": "NONE",
+    "reference": "Container[sequence:uint64,keyID:Bytes32,size:uint32]",
+    "size": "byte length of the standalone canonical SSZ KeyReveal",
+    "announce-key-reveals": {
+      "request": "List[reference,64]",
+      "response": "empty"
+    },
+    "get-key-reveal-inventory": {
+      "request": "after:uint64",
+      "response": "List[reference,64]",
+      "cursor": "exclusive sequence"
+    },
+    "get-key-reveals": {
+      "request": "List[reference,16]",
+      "minimumRequestItems": 1,
+      "response": "Container[reveals:List[KeyReveal,16]]",
+      "maximumResponseBytes": 131072,
+      "responseOrder": "requested order, unavailable entries omitted"
+    },
+    "wireOnlyExample": {
+      "metadataSSZ": "0x0807060504030201aabb0000000000000000000000000000000000000000000000000000000000009f140000",
+      "responseSSZ": "0x0400000004000000010000000000000001001200000014000000aabbcc"
+    }
+  },
+  "validatorAppointment": {
+    "compareKeyIDAt": "Hub consumption after candidate reveals",
+    "matchingWorkingKeyID": "accept beneficiary update without reveal",
+    "differentKeyID": "PendingKey"
+  },
+  "executionRequest": {
+    "type": "0x72",
+    "payload": "SSZ(List[KeyReveal,16])",
+    "omitWhenEmpty": true
+  },
+  "signatureRegistry": "../../protocol/signature-policy.json",
+  "algorithmEligibility": "source Protocol Profile at the height containing the reveal",
+  "unknownAlgorithm": "reject activation",
+  "wireOnlyExample": {
+    "reveals": [
+      [
+        1,
+        2,
+        "0xaabb",
+        "0xcc"
+      ],
+      [
+        2,
+        3,
+        "0xdd",
+        "0xeeff"
+      ]
+    ],
+    "ssz": "0x080000001d000000010000000000000002001200000014000000aabbcc020000000000000003001200000013000000ddeeff"
+  },
+  "keyIDExample": {
+    "network": "0x0000000000000000000000000000000000000000000000000000000000000001",
+    "algorithm": 258,
+    "key": "0xaabb",
+    "id": "0x66e00fcf22fd6072c12e006df9b1342e5063e8c2c5e949c05b8ca566596ecdb8"
+  },
+  "invalidityPredicate": {
+    "id": 3,
+    "name": "InvalidKeyReveal",
+    "result": "INVALID_PAYLOAD",
+    "attribution": [
+      "authenticated historical parent, public auction, Selection and applicable delivery window",
+      "historical winner signature over Bid and payload commitment",
+      "complete candidate matching the signed descriptor",
+      "canonical candidate SSZ"
+    ],
+    "checkOrder": [
+      "signature and complete candidate descriptor verification",
+      "canonical SSZ (predicate 1 on failure)",
+      "parent KeyReveal authentication (predicate 3 requires an established fault)",
+      "candidate quote and NORMAL execution",
+      "execution hash mismatch (predicate 2)"
+    ],
+    "objectiveErrors": [
+      "sequences not strictly increasing",
+      "sequence zero or beyond authenticated parent consumption cursor",
+      "authenticated request status other than PendingKey",
+      "unsupported algorithm or noncanonical algorithm-specific bytes",
+      "KeyID mismatch",
+      "invalid request-bound proof of possession"
+    ],
+    "requiredParentOpenings": [
+      "consumption cursor",
+      "request status for each inspected consumed sequence",
+      "immutable pending request for each inspected PendingKey sequence"
+    ],
+    "requiredExecutionEvidence": "authenticated parent execution header, without EL trie nodes, EL code or candidate execution output",
+    "claimWithoutAnInvalidReveal": "reject after checking the reveal list, before checking the quote or executing the candidate",
+    "missingOrInconsistentEvidence": "reject verification without a penalty, including missing or corrupt parent openings, invalid signatures, unattributable candidate bytes and local verification failures",
+    "emptyRevealList": "valid, retain pending requests",
+    "effects": "advance consensus height and apply the parent-frozen winner slash once, inherit the execution anchor and preserve all pending requests and deposits",
+    "settlement": "the next NORMAL transfers the pending penalty to Treasury"
+  }
+}

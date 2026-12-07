@@ -1,19 +1,11 @@
 // Real public owner request, successor signing key and independently installed source projection.
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, writeFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import {
-  concatHex,
-  encodeFunctionData,
-  keccak256,
-  padHex,
-  parseAbi,
-  stringToHex,
-  toHex,
-  zeroAddress,
-} from "viem";
+import { encodeFunctionData, keccak256, parseAbi, toHex } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import {
   api,
@@ -32,12 +24,7 @@ const hub = json("genesis/profile.json").SystemAddresses.L2RequestHub;
 const owner = privateKeyToAccount(toHex(3, { size: 32 }));
 const newKey = toHex(9, { size: 32 });
 const next = privateKeyToAccount(newKey);
-const operator =
-  (Number(BigInt(next.publicKey) & 1n) ? "0x03" : "0x02") + next.publicKey.slice(4, 68);
-const abi = parseAbi([
-  "function setSequencerKey(uint64,bytes,bytes) returns(uint64)",
-  "function requestSchema() view returns(bytes32)",
-]);
+const abi = parseAbi(["function setSequencerKey(uint64,bytes32) returns(uint64)"]);
 const rpc = async (name, method, ...params) => {
   const r = await api(root, name, "/", { jsonrpc: "2.0", id: 1, method, params });
   if (r.error) throw Error(method + ": " + r.error.message);
@@ -83,44 +70,49 @@ try {
   const before = await role();
   assert.equal(before.owner.toLowerCase(), owner.address.toLowerCase());
   assert.equal(before.operator, manifest.Sequencers[0].Key);
+  assert.equal(before.operatorAlgorithm, manifest.Sequencers[0].Algorithm);
   assert.equal(await rpc("full", "metis_getSequencer", "0x0"), null);
   const custody = await rpc("full", "metis_getCustody");
   assert.deepEqual(custody.head, before.head);
   const other = await rpc("full", "metis_getSequencer", "0x2");
   assert.equal(BigInt(custody.bondGwei), BigInt(before.activeGwei) + BigInt(other.activeGwei));
-  const schema = await rpc(
-    "full",
-    "eth_call",
-    { to: hub, data: encodeFunctionData({ abi, functionName: "requestSchema" }) },
-    "latest",
-  );
-  const digest = keccak256(
-    concatHex([
-      padHex(stringToHex("METIS_OPERATOR_POP"), { size: 32, dir: "right" }),
-      manifest.Instance,
-      hub,
-      schema,
-      "0x0c",
-      "0x0100000000000000",
-      owner.address,
-      zeroAddress,
-      zeroAddress,
-      "0x0000000000000000",
-      operator,
-    ]),
-  );
-  const sig = await next.sign({ hash: digest });
-  const pop = concatHex([
-    sig.slice(0, -2),
-    toHex(Number.parseInt(sig.slice(-2), 16) - 27, { size: 1 }),
+  const member = join(root, "sequencer-a");
+  const configPath = join(member, "operator.json");
+  const config = json(configPath);
+  const keyFile = "successor.json";
+  const keyArgs = [
+    "--key-file",
+    join(member, keyFile),
+    "--password-file",
+    join(member, config.PasswordFile),
+    "--instance",
+    manifest.Instance,
+  ];
+  execFileSync("go", [
+    "run",
+    "./cmd/metis-keystore",
+    "generate",
+    "--algorithm",
+    "ml-dsa-65",
+    "--light",
+    ...keyArgs.slice(0, 4),
   ]);
+  const nativeKey = (action, ...args) =>
+    execFileSync("go", ["run", "./cmd/metis-node", "native-key", action, ...keyArgs, ...args], {
+      encoding: "utf8",
+    }).trim();
+  const {
+    Algorithm: algorithm,
+    PublicKey: operator,
+    KeyID: keyID,
+  } = JSON.parse(nativeKey("public"));
   const nonce = Number(
     BigInt(await rpc("full", "eth_getTransactionCount", owner.address, "latest")),
   );
   const data = encodeFunctionData({
     abi,
     functionName: "setSequencerKey",
-    args: [1n, operator, pop],
+    args: [1n, keyID],
   });
   const tx = await owner.signTransaction({
     chainId: manifest.ChainID,
@@ -141,7 +133,33 @@ try {
   assert.equal(receipt.status, "0x1");
   assert.deepEqual(await rpc("full", "metis_getSequencer", "0x1", "0x1"), before);
   assert.deepEqual(await rpc("full", "metis_getCustody", "0x1"), custody);
-  await waitFor(async () => (await role()).operator === operator, "rotated public operator");
+  const pending = await waitFor(async () => {
+    const r = await rpc("full", "metis_getRequest", "0x1");
+    return r?.pendingKeyId === keyID && r;
+  }, "pending consensus KeyID");
+  assert.equal((await role()).operator, before.operator);
+  const reveal = nativeKey("reveal", "--hub", hub, "--sequence", String(BigInt(pending.Sequence)));
+  assert.equal(await rpc("full", "metis_submitKeyPreimage", reveal), true);
+  const rotated = await waitFor(async () => {
+    const current = await role();
+    return current.operator === operator && current;
+  }, "rotated public operator");
+  let revealHeight = pending.Head.H + 1;
+  while (revealHeight < rotated.head.H) {
+    if ((await rpc("full", "metis_getSequencer", "0x1", toHex(revealHeight))).operator === operator)
+      break;
+    revealHeight++;
+  }
+  const accepted = await rpc("full", "metis_getRequest", pending.Sequence, toHex(revealHeight));
+  assert.equal(accepted.Status, "0x2");
+  const revealBlock = await rpc("full", "eth_getBlockByNumber", toHex(accepted.Head.E), false);
+  const signed = await rpc("full", "metis_getSignedRecord", toHex(revealHeight));
+  assert.ok(signed.includes(reveal.slice(2)), "installed candidate preserves the submitted reveal");
+  const sha256 = (bytes) => createHash("sha256").update(bytes).digest();
+  // EIP-7685 commits to one family here. 0x72 is followed by the SSZ list's
+  // single 4-byte offset and the exact operator-submitted preimage.
+  const family = Buffer.from("7204000000" + reveal.slice(2), "hex");
+  assert.equal(revealBlock.requestsHash, "0x" + sha256(sha256(family)).toString("hex"));
   const projection = await waitFor(
     async () => {
       const s = await api(root, "full", "/status");
@@ -208,31 +226,17 @@ try {
   await enqueueTransfers();
   await stop(root, "relay-a");
   await stop(root, "sequencer-a");
-  const member = join(root, "sequencer-a");
-  const configPath = join(member, "operator.json");
-  const config = json(configPath);
-  execFileSync(
-    "cast",
-    [
-      "wallet",
-      "import",
-      "successor",
-      "--keystore-dir",
-      join(member, config.KeystoreDirectory),
-      "--private-key",
-      newKey,
-    ],
-    {
-      env: {
-        ...process.env,
-        CAST_UNSAFE_PASSWORD: readFileSync(join(member, config.PasswordFile), "utf8").trimEnd(),
-      },
-    },
+  writeFileSync(
+    configPath,
+    JSON.stringify({
+      ...config,
+      KeyFile: keyFile,
+      Algorithm: algorithm,
+      PublicKey: operator,
+      Coinbase: next.address,
+    }),
+    { mode: 0o600 },
   );
-  // geth indexes V3 keyfiles by their address. Cast emits only the encrypted key.
-  const keyfile = join(member, config.KeystoreDirectory, "successor");
-  writeFileSync(keyfile, JSON.stringify({ ...json(keyfile), address: next.address.slice(2) }));
-  writeFileSync(configPath, JSON.stringify({ ...config, PublicKey: operator }), { mode: 0o600 });
   await start(root, "sequencer-a");
   await enqueueTransfers();
   const boundary = await api(root, "full", "/head");
@@ -278,6 +282,12 @@ try {
     assert.deepEqual(replica.Head, primary.Head);
   }
   const finalSource = await rpc("full", "metis_getPublishedAnchor", toHex(h.H), key);
+  assert.equal(await rpc("archive-b", "metis_getSignedRecord", toHex(revealHeight)), signed);
+  assert.ok(
+    (await rpc("archive-b", "metis_getSequencer", "0x1", toHex(revealHeight))).operator ===
+      operator,
+    "late Archive independently installs the successor key",
+  );
   assert.equal(finalSource.AnchorRoot, installed.AnchorRoot);
   assert.equal(
     await rpc("full", "eth_getTransactionCount", owner.address, "latest"),
@@ -287,6 +297,8 @@ try {
   console.log(
     JSON.stringify({
       rotation: hash,
+      revealHeight,
+      revealRequestsHash: revealBlock.requestsHash,
       confirmedTransfers: pendingTransfers.length,
       peakOutstanding,
       finalOutstanding: 0,

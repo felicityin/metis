@@ -1,6 +1,6 @@
 # Joint Installation, Recovery, and RPC
 
-[Native Protocol Specification V1.17.4](README.md) / [Design Audit Index](../README.md)
+[Native Protocol Specification V1.17.11](README.md) / [Design Audit Index](../README.md)
 
 Track commonly visible headers from cross-library submissions to verify the actual coverage of RPC tags against historical data.
 
@@ -42,6 +42,10 @@ If there is a lack of raw materials or an unclear signing fact, it cannot recons
 | Signed or installed | Only verification, resending, and idempotent installation with the same complete result |
 
 Each network instance/H can have at most one irreversible Selection and one production result; this Selection may have multiple monotonic recovery rounds as described in §2.9, but only one Notice can be assigned to each round. No new rounds can be added after any result is intended to be established. The conflict domain must be bound to the network/H/historical Validator and object purpose, but changing the parent BlockID, type, host, key, or version does not clear the responsibility; the three result types are mutually exclusive. The purposes of Open/Selection/RecoveryNotice/Result are verified separately. The NO_REVEAL Jail is only derived by T_cons during the first seal attempt and cannot be recalculated after a later Commit. Historical signatures are not reissued due to changes in the current role.
+
+Validator and Sequencer can use a local ML-DSA-65 key from [Metis Keystore V1](../keystore-v1.md) or an immutable AWS KMS ML-DSA-65 key ARN. Both authenticate the public key against the operator configuration and the applicable role. The execution coinbase is a separate configuration value. KMS receives the same 32-byte digest as a pure ML-DSA message with an empty context. Restrict the key’s signing permission to the active operator and fence the old operator before transferring its signing journal.
+
+The local backend signs deterministically. Before calling the remote backend for a journaled signing duty, sync a pending dispatch record. Send the signing request once and bound it by the earlier of the caller deadline and three seconds. Commit the accepted signature and removal of the dispatch record together before releasing the response. A confirmed pre-dispatch cancellation or explicit refusal clears the dispatch record and retains the original intent. A Selection reserved by the remote backend also records that it is unsigned. The dispatch record overrides this evidence while a request can have signed. After the cutoff, an expired Selection with durable proof that it is unsigned can be discarded atomically with advancing the Attempt. A retry through a local key clears that evidence before dispatch. A verified timely response survives caller cancellation for exact recovery, with no reply to that canceled caller. An ambiguous response retains the dispatch record and stops operator signing across restart and key changes. An authentic response rejected by a cutoff or safety guard stays in the journal as withheld evidence. A withheld response cannot open a new Attempt or serve as an accepted signature.
 
 #### 8.1.3 Attempt, Height Context, and Close Mutuality
 

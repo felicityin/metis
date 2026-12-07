@@ -25,9 +25,9 @@ func collectDirect(ctx context.Context, clock Clock, s *rolesigner.Signer, offer
 	if err != nil {
 		return nil, err
 	}
-	seen := make(map[protocol.SignedBid]bool, len(entries))
+	seen := make(map[bidReceiptKey]bool, len(entries))
 	for _, e := range entries {
-		seen[e] = true
+		seen[receiptKey(e)] = true
 	}
 	intake := bidIntake{metrics: telemetry.From(ctx), clock: clock, s: s, o: o, seen: seen, entries: entries, tail: make(chan struct{})}
 	close(intake.tail)
@@ -59,7 +59,7 @@ type PoolBidPrices struct {
 	EmptyGwei, FundedGwei uint64
 }
 
-func (n *Auction) BuildPoolBid(ctx context.Context, clock Clock, s *rolesigner.Signer, p TransactionSource, o protocol.Open, sig [65]byte, index uint64, prices PoolBidPrices) (protocol.SignedBid, error) {
+func (n *Auction) BuildPoolBid(ctx context.Context, clock Clock, s *rolesigner.Signer, p TransactionSource, o protocol.Open, sig protocol.NativeSignature, index uint64, prices PoolBidPrices) (protocol.SignedBid, error) {
 	var zero protocol.SignedBid
 	if n.Halted {
 		return zero, ErrSafetyHalt
@@ -68,10 +68,10 @@ func (n *Auction) BuildPoolBid(ctx context.Context, clock Clock, s *rolesigner.S
 		return zero, err
 	}
 	m, ok := n.Native.Members[index]
-	if !ok || !bytes.Equal(m.Key[:], s.PublicKey()) {
+	if !ok || !m.Key.Equal(s.Key()) {
 		return zero, errors.New("wrong sequencer key")
 	}
-	if err := protocol.VerifySignature(protocol.OpenSigning, &o, sig, n.Native.ValidatorKey[:]); err != nil {
+	if err := protocol.VerifySignature(n.SignaturePolicy(), protocol.OpenSigning, &o, sig, n.Native.ValidatorKey); err != nil {
 		return zero, err
 	}
 	r := protocol.Record{Open: o, OpenSignature: sig}
@@ -99,7 +99,18 @@ func (n *Auction) poolBid(ctx context.Context, clock Clock, s *rolesigner.Signer
 func (n *Auction) buildFreshPoolBid(ctx context.Context, clock Clock, s *rolesigner.Signer, p TransactionSource, r *protocol.Record, index uint64, prices PoolBidPrices) (protocol.SignedBid, error) {
 	var zero protocol.SignedBid
 	o := r.Open
-	txs, err := n.Transactions(p, o, s.Address())
+	if err := n.ValidateOpen(o); err != nil {
+		return zero, err
+	}
+	h, err := execution.NormalHeader(n.Chain.Config(), n.Chain.CurrentHeader(), protocol.ConsensusHeight(n.Head.H), n.Head.BlockID, o.ExecutionTime, common.Hash{}, s.Address())
+	if err != nil {
+		return zero, err
+	}
+	reveals, revealBytes, err := fitKeyReveals(n.KeyReveals, o.MaxCandidateBytes)
+	if err != nil {
+		return zero, err
+	}
+	txs, err := p.Select(o.Parent, h, o.MaxCandidateBytes-revealBytes)
 	if err != nil {
 		return zero, err
 	}
@@ -108,7 +119,7 @@ func (n *Auction) buildFreshPoolBid(ctx context.Context, clock Clock, s *rolesig
 		if len(txs) > 0 {
 			amount = prices.FundedGwei
 		}
-		bid, err := n.poolBid(ctx, clock, s, r, index, protocol.Input{Coinbase: s.Address(), BidGwei: amount, Transactions: txs})
+		bid, err := n.poolBid(ctx, clock, s, r, index, protocol.Input{Coinbase: s.Address(), BidGwei: amount, Transactions: txs, KeyReveals: reveals})
 		if err == nil {
 			return bid, nil
 		}
@@ -127,6 +138,28 @@ func (n *Auction) buildFreshPoolBid(ctx context.Context, clock Clock, s *rolesig
 		}
 	}
 	return zero, errors.New("bid build deadline passed")
+}
+func fitKeyReveals(reveals []protocol.KeyReveal, maxBytes uint64) ([]protocol.KeyReveal, uint64, error) {
+	fixedBytes, err := protocol.SizeSSZ(&protocol.Input{})
+	if err != nil {
+		return nil, 0, err
+	}
+
+	var revealBytes uint64
+	for i := range reveals {
+		size, err := protocol.SizeSSZ(&reveals[i])
+		if err != nil {
+			return nil, 0, err
+		}
+		const listOffsetBytes = 4
+		next := revealBytes + uint64(size) + listOffsetBytes // #nosec G115 -- SizeSSZ succeeded.
+		if uint64(fixedBytes)+next > maxBytes {              // #nosec G115 -- SizeSSZ succeeded.
+			reveals = reveals[:i]
+			break
+		}
+		revealBytes = next
+	}
+	return reveals, revealBytes, nil
 }
 func envelopeSender(signer types.Signer, raw []byte) (common.Address, error) {
 	var tx types.Transaction
@@ -177,7 +210,7 @@ type bidIntake struct {
 	clock      Clock
 	s          *rolesigner.Signer
 	o          protocol.Open
-	seen       map[protocol.SignedBid]bool
+	seen       map[bidReceiptKey]bool
 	entries    []protocol.SignedBid
 	storageErr error
 }
@@ -201,7 +234,7 @@ func (in *bidIntake) receive(index uint64, read func() (protocol.SignedBid, erro
 	if e.Bid.SequencerIndex != index {
 		return errors.New("unexpected bidder")
 	}
-	if in.seen[e] {
+	if in.seen[receiptKey(e)] {
 		return nil
 	}
 	if at < in.o.OpenTime || at > in.o.BidDeadline {
@@ -222,7 +255,7 @@ func (in *bidIntake) receive(index uint64, read func() (protocol.SignedBid, erro
 		in.storageErr = err
 		return err
 	}
-	in.seen[e] = true
+	in.seen[receiptKey(e)] = true
 	in.entries = append(in.entries, e)
 	return nil
 }

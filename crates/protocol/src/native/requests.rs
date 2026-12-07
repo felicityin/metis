@@ -1,52 +1,92 @@
 //! Native consumption of the Hub prefix in enqueue order.
 use super::{
-    ledger::{RESERVED, Record},
+    ledger::{PENDING_KEY, RESERVED, Record},
     *,
 };
 use crate::hub::{HubRequest, kind};
-use k256::ecdsa::{RecoveryId, Signature, VerifyingKey};
+
 use std::collections::BTreeSet;
 
-fn operator(network: NetworkInstanceID, hub: [u8; 20], r: &HubRequest) -> Option<[u8; 33]> {
-    let key: [u8; 33] = r.operatorKey.as_ref().try_into().ok()?;
-    let raw: &[u8; 65] = r.proofOfPossession.as_ref().try_into().ok()?;
-    if raw[64] > 1 {
-        return None;
+use crate::normal::KeyReveal;
+use alloy_sol_types::SolValue;
+
+impl KeyReveal {
+    fn authenticated_key(
+        &self,
+        network: [u8; 32],
+        r: &HubRequest,
+        hub: [u8; 20],
+        policy: &crate::SignaturePolicy,
+    ) -> Option<crate::KeyRecord> {
+        let key_id = crate::consensus_key_id(network, self.algorithm, &self.public_key);
+        if r.keyID.0 != key_id {
+            return None;
+        }
+        let key = crate::KeyRecord {
+            algorithm: self.algorithm,
+            public_key: self.public_key.clone(),
+        };
+        let digest = crate::keccak256(
+            &[
+                &crate::payload::domain(b"METIS_OPERATOR_POP")[..],
+                &r.instance.0,
+                &hub,
+                &r.sequence.to_le_bytes(),
+                &key_id,
+            ]
+            .concat(),
+        );
+        policy.verify(&key, &digest.0, &self.proof).then_some(key)
     }
-    let sig = Signature::from_slice(&raw[..64]).ok()?;
-    if sig.normalize_s().is_some() {
-        return None;
-    }
-    let digest = crate::keccak256(
-        &[
-            &crate::payload::domain(b"METIS_OPERATOR_POP")[..],
-            &network.0.0,
-            &hub,
-            r.schema.as_slice(),
-            &[r.kind],
-            &r.entity.to_le_bytes(),
-            r.applicant.as_slice(),
-            r.recipient.as_slice(),
-            r.beneficiary.as_slice(),
-            &r.amount.to_le_bytes(),
-            &key,
-        ]
-        .concat(),
-    );
-    let recovered =
-        VerifyingKey::recover_from_prehash(&digest.0, &sig, RecoveryId::try_from(raw[64]).ok()?)
-            .ok()?;
-    (recovered.to_encoded_point(true).as_bytes() == key).then_some(key)
 }
 
 impl NativeParent<'_> {
+    /// None is an objective candidate fault. A failed parent opening propagates as Err.
+    pub(super) fn resolve_key_reveals(
+        &self,
+        reveals: &[KeyReveal],
+        hub: [u8; 20],
+        policy: &crate::SignaturePolicy,
+    ) -> Result<Option<Vec<(HubRequest, crate::KeyRecord)>>> {
+        let mut resolved = Vec::with_capacity(reveals.len());
+        let mut previous = 0;
+        for reveal in reveals {
+            if reveal.sequence <= previous || reveal.sequence > self.config.consumed {
+                return Ok(None);
+            }
+            previous = reveal.sequence;
+            let rec: Record = self.item(ledger::REQUEST, reveal.sequence)?;
+            if rec.status != PENDING_KEY {
+                return Ok(None);
+            }
+            let encoded: [u8; crate::hub::ITEM_BYTES] =
+                self.item(namespace::PENDING_KEY, reveal.sequence)?;
+            let r = HubRequest::abi_decode_validate(&encoded)?;
+            ensure!(
+                r.sequence == reveal.sequence
+                    && r.instance.0 == self.network.0.0
+                    && matches!(
+                        r.kind,
+                        kind::APPOINT_VALIDATOR | kind::SET_SEQUENCER_KEY | kind::CREATE_SEQUENCER
+                    ),
+                "invalid authenticated pending request"
+            );
+            let Some(key) = reveal.authenticated_key(self.network.0.0, &r, hub, policy) else {
+                return Ok(None);
+            };
+            resolved.push((r, key));
+        }
+        Ok(Some(resolved))
+    }
+
     pub(super) fn consume(
         &mut self,
         parents: &[Member],
         record: &ReplayRecord,
         hub: [u8; 20],
         requests: &[HubRequest],
-    ) -> Result<Vec<bool>> {
+        resolved: &[(HubRequest, crate::KeyRecord)],
+    ) -> Result<Vec<(HubRequest, bool)>> {
         let height = record.header.height;
         let time = record.open.execution_time;
         let e = record.header.execution_height;
@@ -54,14 +94,23 @@ impl NativeParent<'_> {
         let delay = self.config.delay;
         let mut transferred = BTreeSet::new();
         let mut outcomes = Vec::new();
-        for r in requests {
-            ensure!(
-                self.config.consumed.checked_add(1) == Some(r.sequence)
-                    && r.instance.0 == self.network.0.0
-                    && r.enqueued > 0
-                    && r.enqueued <= height,
-                "invalid Hub request sequence or domain"
-            );
+        for (r, key) in resolved
+            .iter()
+            .map(|(r, k)| (r, Some(k.clone())))
+            .chain(requests.iter().map(|r| (r, None)))
+        {
+            if key.is_none() {
+                ensure!(
+                    self.config.consumed.checked_add(1) == Some(r.sequence)
+                        && r.instance.0 == self.network.0.0
+                        && r.enqueued > 0
+                        && r.enqueued <= height,
+                    "invalid Hub request sequence or domain"
+                );
+                self.config.consumed = r.sequence;
+            } else {
+                self.delete(namespace::PENDING_KEY, r.sequence)?;
+            }
             let id = crate::keccak256(
                 &[
                     &crate::payload::domain(b"METIS_HUB_REQUEST")[..],
@@ -98,6 +147,31 @@ impl NativeParent<'_> {
                     && m.identity.owner == p.identity.owner
                     && !transferred.contains(&r.entity)
             });
+            let key = key.or_else(|| {
+                (r.kind == kind::APPOINT_VALIDATOR
+                    && r.keyID.0 == self.config.validator.id(self.network.0.0))
+                .then(|| self.config.validator.clone())
+            });
+            if key.is_none()
+                && matches!(
+                    r.kind,
+                    kind::APPOINT_VALIDATOR | kind::CREATE_SEQUENCER | kind::SET_SEQUENCER_KEY
+                )
+            {
+                ensure!(!r.keyID.is_zero(), "empty Hub key commitment");
+                if r.kind != kind::SET_SEQUENCER_KEY
+                    || owner && m.is_some_and(|m| !m.discipline.exiting)
+                {
+                    let encoded: [u8; crate::hub::ITEM_BYTES] = r
+                        .abi_encode()
+                        .try_into()
+                        .map_err(|_| anyhow::anyhow!("invalid Hub item size"))?;
+                    self.store(namespace::PENDING_KEY, r.sequence, &encoded)?;
+                    rec.status = PENDING_KEY;
+                }
+                self.save_request(&rec)?;
+                continue;
+            }
             let accepted = match r.kind {
                 kind::TOP_UP => {
                     if let Some(m) = k.and_then(|k| self.members.get_mut(k)).filter(|m| {
@@ -173,9 +247,9 @@ impl NativeParent<'_> {
                 kind::SET_PARAMETERS => self.parameters(r.entity, r.values),
                 kind::APPOINT_VALIDATOR => {
                     if !r.recipient.is_zero()
-                        && let Some(key) = operator(self.network, hub, r)
+                        && let Some(key) = key.as_ref()
                     {
-                        self.config.validator = key;
+                        self.config.validator = key.clone();
                         self.config.beneficiary = rec.recipient;
                         true
                     } else {
@@ -187,8 +261,8 @@ impl NativeParent<'_> {
                         && r.amount > 0
                         && !r.beneficiary.is_zero()
                         && self.config.custody.bond.checked_add(r.amount).is_some()
-                        && let Some(key) = operator(self.network, hub, r)
-                        && !self.members.iter().any(|m| m.identity.key == key)
+                        && let Some(key) = key.as_ref()
+                        && !self.members.iter().any(|m| &m.identity.key == key)
                     {
                         let mut m = Member {
                             discipline: Discipline::default(),
@@ -198,7 +272,7 @@ impl NativeParent<'_> {
                                 qualified: false,
                             },
                             identity: Identity {
-                                key,
+                                key: key.clone(),
                                 owner: rec.applicant,
                                 beneficiary: r.beneficiary.into_array(),
                                 permission: false,
@@ -218,12 +292,12 @@ impl NativeParent<'_> {
                 _ => {
                     if let Some(k) = k.filter(|k| *k < self.members.len()) {
                         let new_key = if r.kind == kind::SET_SEQUENCER_KEY {
-                            operator(self.network, hub, r).filter(|key| {
+                            key.as_ref().filter(|key| {
                                 !self
                                     .members
                                     .iter()
                                     .enumerate()
-                                    .any(|(i, m)| i != k && m.identity.key == *key)
+                                    .any(|(i, m)| i != k && &m.identity.key == *key)
                             })
                         } else {
                             None
@@ -250,7 +324,7 @@ impl NativeParent<'_> {
                             kind::SET_SEQUENCER_KEY
                                 if owner && !m.discipline.exiting && new_key.is_some() =>
                             {
-                                m.identity.key = new_key.unwrap();
+                                m.identity.key = new_key.unwrap().clone();
                                 true
                             }
                             kind::NOMINATE_OWNER if owner && !m.discipline.exiting => {
@@ -292,9 +366,18 @@ impl NativeParent<'_> {
                 }
             };
             if kind::funded(r.kind) {
-                outcomes.push(accepted);
+                outcomes.push((r.clone(), accepted));
             }
             if accepted {
+                if let Some(key) = key.as_ref() {
+                    self.frontier
+                        .write(
+                            path(self.network, namespace::KEY_RECORD, &r.keyID.0),
+                            namespace::KEY_RECORD,
+                            Some(key_record_root(key)),
+                        )
+                        .map_err(anyhow::Error::msg)?;
+                }
                 rec.status = if matches!(
                     r.kind,
                     kind::WITHDRAW_PRINCIPAL | kind::CLAIM_BID | kind::CLAIM_REWARD
@@ -308,7 +391,6 @@ impl NativeParent<'_> {
                 rec.accepted_height = height;
                 rec.accepted_time = time;
             }
-            self.config.consumed = r.sequence;
             self.save_request(&rec)?;
         }
         Ok(outcomes)

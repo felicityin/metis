@@ -137,6 +137,9 @@ func run(ctx context.Context, dir string, cfg MemberConfig, obs telemetry.Config
 	}
 	s.handlers(ctx, gateway)
 	defer func() { cancel(); s.workers.Wait() }()
+	if cfg.Role != ValidatorRole {
+		s.startKeyReveals(ctx, s.mesh != nil)
+	}
 	closeListeners, err := s.serveNodeListeners(ctx, dir, cfg.Config)
 	if err != nil {
 		return err
@@ -370,9 +373,7 @@ func (s *service) close() {
 	if s.signer != nil {
 		_ = s.signer.Close()
 	}
-	if s.localKey != nil {
-		_ = s.localKey.Lock()
-	}
+	s.roleKey = nil
 }
 
 func openNodeImage(ctx context.Context, dir string, img *genesis.Image) (*metisnode.Node, error) {

@@ -1,6 +1,7 @@
 package devnet
 
 import (
+	"crypto/mldsa"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -10,13 +11,14 @@ import (
 	"path/filepath"
 	"slices"
 
-	"github.com/ethereum/go-ethereum/accounts/keystore"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
 
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/internal/noderun"
 	"github.com/metisl2/metis/internal/signing"
+	"github.com/metisl2/metis/internal/signing/keystore"
+	"github.com/metisl2/metis/protocol"
 )
 
 var (
@@ -81,7 +83,11 @@ func developmentOperator(dir string, index byte) error {
 	if err != nil {
 		return err
 	}
-	cfg := noderun.OperatorConfig{PublicKey: crypto.CompressPubkey(&op.PublicKey), KeystoreDirectory: "keystore", PasswordFile: "operator.password"}
+	native, err := mldsa.NewPrivateKey(mldsa.MLDSA65(), crypto.FromECDSA(op))
+	if err != nil {
+		return err
+	}
+	cfg := noderun.OperatorConfig{Algorithm: protocol.MLDSA65Algorithm, PublicKey: native.PublicKey().Bytes(), Coinbase: crypto.PubkeyToAddress(op.PublicKey), KeyFile: "operator.key", PasswordFile: "operator.password"}
 	passwordPath := filepath.Join(dir, cfg.PasswordFile)
 	password, err := signing.ReadPasswordFile(passwordPath)
 	if errors.Is(err, os.ErrNotExist) {
@@ -89,17 +95,16 @@ func developmentOperator(dir string, index byte) error {
 		if _, err := rand.Read(secret[:]); err != nil {
 			return err
 		}
-		password = hex.EncodeToString(secret[:])
-		err = os.WriteFile(passwordPath, []byte(password), 0600)
+		password = hex.AppendEncode(nil, secret[:])
+		clear(secret[:])
+		err = os.WriteFile(passwordPath, password, 0600)
 	}
 	if err != nil {
 		return err
 	}
-	ks := keystore.NewKeyStore(filepath.Join(dir, cfg.KeystoreDirectory), keystore.LightScryptN, keystore.LightScryptP)
-	if !ks.HasAddress(crypto.PubkeyToAddress(op.PublicKey)) {
-		if _, err := ks.ImportECDSA(op, password); err != nil {
-			return err
-		}
+	defer clear(password)
+	if err = keystore.Save(filepath.Join(dir, cfg.KeyFile), native, password, keystore.LightKDFParams()); err != nil {
+		return err
 	}
 	data, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {

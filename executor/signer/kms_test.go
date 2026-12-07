@@ -2,30 +2,27 @@ package signer
 
 import (
 	"context"
-	"crypto/ecdsa"
 	"errors"
 	"math/big"
 	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/smithy-go"
 
-	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/internal/signing"
-	"github.com/metisl2/metis/l1source"
-	"github.com/metisl2/metis/protocol"
-	rolesigner "github.com/metisl2/metis/signer"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/kms"
 	kmstypes "github.com/aws/aws-sdk-go-v2/service/kms/types"
-	"github.com/ethereum/go-ethereum/accounts/keystore"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/ethclient/simulated"
 	"github.com/ethereum/go-ethereum/params"
+
+	"github.com/metisl2/metis/internal/signing/keystore"
 
 	"github.com/metisl2/metis/executor/txmanager"
 )
@@ -87,21 +84,27 @@ func included(t *testing.T, addr common.Address, worker txmanager.Backend) {
 }
 
 func TestLocalKeystore(t *testing.T) {
-	ks := keystore.NewKeyStore(t.TempDir(), keystore.LightScryptN, keystore.LightScryptP)
 	fixture, err := crypto.GenerateKey()
 	if err != nil {
 		t.Fatal(err)
 	}
-	a, err := ks.ImportECDSA(fixture, "test")
+	dir := t.TempDir()
+	passwordFile, file := filepath.Join(dir, "password"), filepath.Join(dir, "key.json")
+	if err := os.WriteFile(passwordFile, []byte("test"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := keystore.Save(file, fixture, []byte("test"), keystore.LightKDFParams()); err != nil {
+		t.Fatal(err)
+	}
+	address := crypto.PubkeyToAddress(fixture.PublicKey)
+	if _, err := signing.OpenKeystore(file, passwordFile, common.Address{}); err == nil {
+		t.Fatal("accepted wrong sender")
+	}
+	key, err := signing.OpenKeystore(file, passwordFile, address)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = ks.Unlock(a, "test"); err != nil {
-		t.Fatal(err)
-	}
-	key := signing.Keystore{Store: ks, Account: a}
-	included(t, a.Address, Transaction{Key: key})
-	verifyOperator(t, key, &fixture.PublicKey)
+	included(t, address, Transaction{Key: key})
 }
 
 func TestRustackKMS(t *testing.T) {
@@ -145,39 +148,13 @@ func TestRustackKMS(t *testing.T) {
 		t.Fatal(err)
 	}
 	included(t, addr, Transaction{Key: k})
-	verifyOperator(t, k, key)
+
 	if _, err = client.DisableKey(ctx, &kms.DisableKeyInput{KeyId: &arn}); err != nil {
 		t.Fatal(err)
 	}
-	_, err = k.SignDigest(ctx, common.Hash{})
+	_, err = k.SignDigest(ctx, signing.Secp256k1, common.Hash{})
 	var denied smithy.APIError
 	if !errors.As(err, &denied) || (denied.ErrorCode() != "DisabledException" && denied.ErrorCode() != "KMSInvalidStateException") {
 		t.Fatalf("expected disabled KMS key, got %v", err)
-	}
-}
-
-func verifyOperator(t *testing.T, backend signing.Backend, pub *ecdsa.PublicKey) {
-	t.Helper()
-	s, err := rolesigner.Open(t.TempDir(), backend, pub, l1source.ArchivedFacts{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = s.Close() }()
-	o := protocol.Open{Height: 1, Attempt: 1}
-	sig, err := s.SignOpen(t.Context(), &o, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := protocol.VerifySignature(protocol.OpenSigning, &o, sig, crypto.CompressPubkey(pub)); err != nil {
-		t.Fatal(err)
-	}
-	a := consensus.RouteAuthority{Operators: map[uint64][33]byte{0: [33]byte(crypto.CompressPubkey(pub))}}
-	peer := []byte("validator")
-	route, err := a.Sign(t.Context(), s, 0, peer, 1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := a.VerifyRoute(route, peer, 1); err != nil {
-		t.Fatal(err)
 	}
 }

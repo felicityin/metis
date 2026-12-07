@@ -75,10 +75,12 @@ type History struct {
 type installedView = History
 
 type nodeRuntime struct {
-	coordinator sync.Mutex
-	published   atomic.Pointer[History]
-	logIndex    atomic.Pointer[filtermaps.FilterMaps]
-	logDisabled atomic.Bool
+	keyReveals         map[uint64]QueuedKeyReveal // protected by coordinator
+	keyRevealsPrunedAt uint64
+	coordinator        sync.Mutex
+	published          atomic.Pointer[History]
+	logIndex           atomic.Pointer[filtermaps.FilterMaps]
+	logDisabled        atomic.Bool
 }
 
 // Node's working state is driven serially by its in-process coordinator.
@@ -352,13 +354,10 @@ func (n *Node) Import(ctx context.Context, data []byte) error {
 func (n *Node) importRecord(ctx context.Context, data []byte, r *protocol.Record, expected *protocol.Head) (retErr error) {
 	if r.Header.Height <= n.head.H {
 		saved, err := n.cl.Get(storage.RecordKey(r.Header.Height))
-		if err != nil {
+		if err != nil || bytes.Equal(data, saved) {
 			return err
 		}
-		if !bytes.Equal(data, saved) {
-			return n.checkConflict(saved, data, r)
-		}
-		return nil
+		return n.checkConflict(saved, data, r)
 	}
 	if n.observed != nil && r.Header != n.observed.Header {
 		return n.ObserveNextHeader(protocol.SignedHeader{Header: r.Header, Signature: r.Signature})
@@ -371,7 +370,14 @@ func (n *Node) importRecord(ctx context.Context, data []byte, r *protocol.Record
 		return err
 	}
 	if saved != nil && !bytes.Equal(saved, data) {
-		return n.checkConflict(saved, data, r)
+		if err := n.checkConflict(saved, data, r); err != nil {
+			return err
+		}
+		data = saved
+		r, err = protocol.DecodeRecord(saved)
+		if err != nil {
+			return err
+		}
 	}
 	next, err := n.verify(ctx, r)
 	if err != nil {
@@ -505,9 +511,7 @@ func (n *Node) checkInstalled(h protocol.Head) error {
 
 func (n *History) NativeAtHead(h protocol.Head) (state.BidState, error) {
 	if n.base != nil && h == n.base.Head {
-		native := n.base.Native
-		native.Members = maps.Clone(native.Members)
-		return native, nil
+		return copyNativeRoles(n.base.Native), nil
 	}
 	if n.base != nil && h.H < n.base.Head.H {
 		return state.BidState{}, execution.HistoryUnavailable("CL state", "H", n.base.Head.H)
@@ -731,9 +735,17 @@ func (n *History) ReplayLedger(ctx context.Context, target protocol.Head) (proto
 	if replay.head != target {
 		return protocol.Head{}, state.BidState{}, errors.New("historical ledger head differs from installed head")
 	}
-	native := *replay.native
+	return replay.head, copyNativeRoles(*replay.native), nil
+}
+
+func copyNativeRoles(native state.BidState) state.BidState {
+	native.ValidatorKey = native.ValidatorKey.Clone()
 	native.Members = maps.Clone(native.Members)
-	return replay.head, native, nil
+	for index, member := range native.Members {
+		member.Key = member.Key.Clone()
+		native.Members[index] = member
+	}
+	return native
 }
 
 func (n *History) replayedNode(ctx context.Context, height uint64) (*Node, error) {

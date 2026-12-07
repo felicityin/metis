@@ -1,6 +1,7 @@
 package noderun
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/json"
@@ -177,6 +178,23 @@ func TestCrossNetworkHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 	manifest.Instance[0] ^= 1
+	for i := 0; i <= len(manifest.Sequencers); i++ {
+		role := &manifest.Validator
+		var owner common.Address
+		if i > 0 {
+			member := &manifest.Sequencers[i-1]
+			role, owner = &member.Role, member.Owner
+		}
+		key, err := crypto.ToECDSA(common.LeftPadBytes([]byte{byte(i + 1)}, 32))
+		if err != nil {
+			t.Fatal(err)
+		}
+		d := protocol.GenesisProofDigest(protocol.NetworkInstanceID(manifest.Instance), uint64(i), owner, role.Beneficiary, protocol.KeyRecord{Algorithm: role.Algorithm, PublicKey: role.Key})
+		role.ProofOfPossession, err = testsigner.Sign(d[:], key)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
 	raw, err := json.Marshal(manifest)
 	if err != nil {
 		t.Fatal(err)
@@ -258,7 +276,7 @@ func TestOperatorRouteRenewal(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = s.signer.Close() })
-	auth := consensus.RouteAuthority{Operators: map[uint64][33]byte{0: [33]byte(s.signer.PublicKey())}}
+	auth := consensus.RouteAuthority{SignaturePolicy: protocol.SignaturePolicyFor(testsigner.Profile), Operators: map[uint64]protocol.KeyRecord{0: s.signer.Key()}}
 	const issued = 100
 	first, err := s.operatorRoute(t.Context(), auth, protocol.SignedRoute{}, issued)
 	if err != nil {
@@ -267,7 +285,7 @@ func TestOperatorRouteRenewal(t *testing.T) {
 	offline, cancel := context.WithCancel(t.Context())
 	cancel()
 	got, err := s.operatorRoute(offline, auth, first, issued+1)
-	if err != nil || got.Signature != first.Signature {
+	if err != nil || !bytes.Equal(got.Signature, first.Signature) {
 		t.Fatalf("cached route required backend: %v", err)
 	}
 	renewAt := issued + protocol.RouteLifetimeSeconds/2

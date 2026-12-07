@@ -1,15 +1,40 @@
 package protocol
 
 import (
-	"bytes"
+	"crypto/mldsa"
 	"errors"
 	"fmt"
-	"math/big"
-
-	"github.com/ethereum/go-ethereum/crypto"
 )
 
 var ErrInvalidSignatureValues = errors.New("invalid signature values")
+
+const MaxNativeSignatureBytes = 65536
+
+type NativeSignature []byte
+
+// VerifyDigest checks the applicable historical policy before interpreting signature bytes.
+func (p SignaturePolicy) VerifyDigest(digest SignDigest, signature []byte, key KeyRecord) error {
+	if err := p.Validate(key); err != nil {
+		return err
+	}
+	switch key.Algorithm {
+	case MLDSA65Algorithm:
+		if len(signature) != mldsa.MLDSA65SignatureSize {
+			return errors.Join(ErrInvalidSignatureValues, errors.New("incorrect ML-DSA-65 signature length"))
+		}
+		pub, err := mldsa.NewPublicKey(mldsa.MLDSA65(), key.PublicKey)
+		if err != nil {
+			return errors.Join(ErrInvalidSignatureValues, err)
+		}
+		// Pure FIPS 204 over the exact protocol digest with empty context.
+		if err = mldsa.Verify(pub, digest[:], signature, nil); err != nil {
+			return errors.Join(ErrInvalidSignatureValues, err)
+		}
+		return nil
+	default:
+		return ErrUnsupportedSignatureAlgorithm
+	}
+}
 
 type SigningPurpose uint8
 
@@ -41,20 +66,16 @@ func SigningDigest[T any](p SigningPurpose, value *T) (SignDigest, error) {
 	return DeriveSignDigest(HeaderRoot(r), BlockSigningDomain(objectDomain(p.String()))), nil
 }
 
-func VerifySignature[T any](p SigningPurpose, value *T, sig [65]byte, key []byte) error {
+func VerifySignature[T any](policy SignaturePolicy, p SigningPurpose, value *T, sig NativeSignature, key KeyRecord) error {
 	d, err := SigningDigest(p, value)
 	if err != nil {
 		return err
 	}
-	if !crypto.ValidateSignatureValues(sig[64], new(big.Int).SetBytes(sig[:32]), new(big.Int).SetBytes(sig[32:64]), true) {
-		return ErrInvalidSignatureValues
-	}
-	pub, err := crypto.SigToPub(d[:], sig[:])
-	if err != nil {
-		return err
-	}
-	if !bytes.Equal(crypto.CompressPubkey(pub), key) {
-		return fmt.Errorf("wrong signer for %s", p.String())
+	if err := policy.VerifyDigest(d, sig, key); err != nil {
+		if errors.Is(err, ErrInvalidSignatureValues) {
+			err = ErrInvalidSignatureValues
+		}
+		return fmt.Errorf("%s: %w", p, err)
 	}
 	return nil
 }
