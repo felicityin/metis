@@ -92,6 +92,12 @@ const external = {
   owner,
   rangeVerifier: fixture.contracts.RangeVerifier,
   finalityVerifier: fixture.contracts.FinalityVerifier,
+  proofConfig: {
+    aggregationVkey: id("aggregation"),
+    rangeVkeyCommitment: id("range"),
+    daVkeyCommitment: id("da"),
+    rollupConfigHash: id("rollup"),
+  },
 };
 await assert.rejects(
   plan("wrong-verifier", {

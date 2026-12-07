@@ -19,6 +19,12 @@ Prepare the approved fresh Genesis directory as described in [Genesis and Local 
   "settlementProfile": "<bytes32>",
   "rangeVerifier": {"address": "<address>", "codeHash": "<approved runtime keccak256>"},
   "finalityVerifier": {"address": "<address>", "codeHash": "<approved runtime keccak256>"},
+  "proofConfig": {
+    "aggregationVkey": "<bytes32>",
+    "rangeVkeyCommitment": "<bytes32>",
+    "daVkeyCommitment": "<bytes32>",
+    "rollupConfigHash": "<bytes32>"
+  },
   "publishers": ["<DA publisher>"],
   "provers": ["<prover>"]
 }

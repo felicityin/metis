@@ -147,6 +147,17 @@ async function state(client, c, contracts, stage, blockNumber, verifyGrants = tr
     }))
       await check("Settlement", "L1Settlement", fn, expected);
     await check("Settlement", "L1Settlement", "genesisAnchor", c.anchor);
+    // A development deployment gets placeholder program keys from the script.
+    if (!c.development)
+      await check(
+        "Settlement",
+        "L1Settlement",
+        "proofConfigs",
+        ["aggregationVkey", "rangeVkeyCommitment", "daVkeyCommitment", "rollupConfigHash"].map(
+          (key) => c.proofConfig[key],
+        ),
+        [keccak256(stringToHex("metis_genesis_proof_config"))],
+      );
     for (let i = 0; i < c.profiles.length; i++)
       await check(
         "Settlement",
