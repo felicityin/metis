@@ -32,20 +32,20 @@ The GenesisAnchor and SettlementInstanceID are authenticated by the deployed Pro
 ### 11.2 Acceptance Algorithm
 
 ```text
-acceptRange(configName, manifests[], publications[][], publicValues, proof):
+acceptRange(configName, manifests[], publications[][], claim, proof):
     require authorizedProvers[msg.sender]
     require protected settlement route enabled
     require 0 < k = len(manifests), one publications list per manifest
-    require publicValues network/instance/profile == this settlement's
-    require publicValues.parent_anchor == currentAcceptedOrGenesisAnchor() // all fields
     for each manifest j in height order:
         compute BatchID
         require registeredBatchBlobCounts[BatchID] == len(manifest.blob_versioned_hashes) > 0
         verify ordered Publication coverage for complete Manifest from registered IDs
         fold BatchID
-    require publicValues batch == folded BatchID
-    require approved HistoryRegistry authenticates exact historyCheckpointID
+    require approved HistoryRegistry authenticates exact claim.historyCheckpointID
     config = Owner-managed proofConfigs[configName], all values nonzero
+    // claim = replay commitment, historyCheckpointID, post_anchor; the rest is the contract's own
+    publicValues = this settlement's network/instance/profile, folded BatchID, claim,
+                   parent_anchor = currentAcceptedOrGenesisAnchor() // all fields
     proofValues = publicValues + config's rollupConfigHash, rangeVkeyCommitment, daVkeyCommitment
     require Ziren verifier validates proof of config's aggregationVkey over exact proofValues
     store immutable AcceptedRecord(folded BatchID) at publicValues.post_anchor.consensus_height

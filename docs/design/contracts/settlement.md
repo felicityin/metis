@@ -102,23 +102,22 @@ SettlementPublicValues binds network/settlement instance/Profile, BatchID, Repla
 acceptRange:
     require authorizedProvers[msg.sender], approved enabled historical route
     require 0 < k = len(manifests) and one publications list per manifest
-    require PublicValues network/instance/profile == this settlement's
-    require PublicValues.parentAnchor == currentAcceptedOrGenesisAnchor() (all fields)
     for each manifest j in order:
         recompute BatchID
         require registeredBatchBlobCounts[BatchID] == manifest.blob_count > 0
         verify ordered complete coverage of all Blob positions by real registered PublicationIDs
         fold BatchID
-    require PublicValues batch == folded BatchID
-    require fixed HistoryRegistry has exact authenticated historyCheckpointID
+    require fixed HistoryRegistry has exact authenticated claim.historyCheckpointID
     config = proofConfigs[configName]; require all four values nonzero
-    proofValues = PublicValues with config's rollupConfigHash, rangeVkeyCommitment, daVkeyCommitment
+    proofValues = this settlement's network/instance/profile, folded BatchID, claim.replay,
+                  claim.historyCheckpointID, config's rollupConfigHash, rangeVkeyCommitment, daVkeyCommitment,
+                  parentAnchor = currentAcceptedOrGenesisAnchor() (all fields), claim.postAnchor
     verify Ziren proof of config's aggregationVkey over exact canonical proofValues
     store AcceptedRecord(folded batch, ...) at postAnchor.H; advance latestAcceptedHeight atomically
     emit RangeAccepted(parentAnchor.H + 1,postAnchor.H,AcceptedID,folded batch,authenticated anchors)
 ```
 
-L1Settlement keeps proof configurations by name (`proofConfigs`). Each holds `aggregationVkey` (the aggregation program), `rangeVkeyCommitment` and `daVkeyCommitment` (the state and DA programs the aggregation program verifies its sub-proofs against) and `rollupConfigHash`, all nonzero. `initialize` stores the first under `GENESIS_PROOF_CONFIG`; the Owner adds one under a new name (`addProofConfig`, which cannot overwrite) and deletes one (`deleteProofConfig`), for example to roll out a new program version while proofs of the old one are still in flight. Every stored configuration is accepted, so this is Owner authority over which programs settle: a production Owner is a governed, time-locked account, and the Ziren verifier address stays an immutable of the implementation. The Prover passes `configName` to `acceptRange` and supplies none of the values. The aggregation program commits `SettlementProofValues`, which is `SettlementPublicValues` with the last three values after `historyCheckpointID`. `acceptRange` builds those bytes itself (`proofPublicValues`) from the submitted PublicValues and the named configuration and calls `verifyProof(config.aggregationVkey, proofValues, proof)`, so a proof made under another rollup configuration, or by an aggregation program that verified another range or DA program, commits other bytes and is rejected; a name that is not set is rejected. Since the DA program checks every Blob's KZG binding, `daVkeyCommitment` is what fixes that check for a configuration. `rollupConfigHash` is computed by `rollupConfigHash(RollupConfig)` (`SettlementRange.sol`) and must carry this settlement's Outbox schedule, which the Proof, not the contract, checks the Outbox identity against.
+L1Settlement keeps proof configurations by name (`proofConfigs`). Each holds `aggregationVkey` (the aggregation program), `rangeVkeyCommitment` and `daVkeyCommitment` (the state and DA programs the aggregation program verifies its sub-proofs against) and `rollupConfigHash`, all nonzero. `initialize` stores the first under `GENESIS_PROOF_CONFIG`; the Owner adds one under a new name (`addProofConfig`, which cannot overwrite) and deletes one (`deleteProofConfig`), for example to roll out a new program version while proofs of the old one are still in flight. Every stored configuration is accepted, so this is Owner authority over which programs settle: a production Owner is a governed, time-locked account, and the Ziren verifier address stays an immutable of the implementation. The Prover submits only a claim, the PublicValues the contract cannot know: ReplayCommitment, historyCheckpointID and postAnchor. The contract fills in the rest from its own state — network, settlement instance, Profile, the folded BatchID of the submitted Manifests and its current anchor as parentAnchor — so no submitted value is compared with them: a Proof made for another settlement, parent or set of Batches commits other bytes and fails verification. The Prover passes `configName` to `acceptRange` and supplies none of the values. The aggregation program commits `SettlementProofValues`, which is `SettlementPublicValues` with the last three values after `historyCheckpointID`. `acceptRange` builds those bytes itself (`proofPublicValues`) from its own state, the claim and the named configuration and calls `verifyProof(config.aggregationVkey, proofValues, proof)`, so a proof made under another rollup configuration, or by an aggregation program that verified another range or DA program, commits other bytes and is rejected; a name that is not set is rejected. Since the DA program checks every Blob's KZG binding, `daVkeyCommitment` is what fixes that check for a configuration. `rollupConfigHash` is computed by `rollupConfigHash(RollupConfig)` (`SettlementRange.sol`) and must carry this settlement's Outbox schedule, which the Proof, not the contract, checks the Outbox identity against.
 
 The contract checks what only L1 knows. The aggregated Proof, bound to the submitted Manifests through the folded BatchID, certifies the rest; the contract does not repeat it:
 

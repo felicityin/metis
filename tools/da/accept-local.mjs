@@ -80,8 +80,12 @@ const previous =
 assert(previous.length <= 1);
 if (!previous.length) assert.deepEqual(await read("currentAnchor"), values.parent);
 const types = settlement.abi.find((v) => v.name === "acceptRange").inputs;
-const publicValues = encodeAbiParameters([types[3]], [values]);
-const proof = keccak256(publicValues);
+// The prover submits only what the settlement cannot derive from its own state.
+const claim = {
+  replay: values.replay,
+  historyCheckpointID: values.historyCheckpointID,
+  post: values.post,
+};
 async function send(contract, signer, functionName, args) {
   const hash = await wallet.writeContract({
     ...contract,
@@ -97,12 +101,18 @@ async function send(contract, signer, functionName, args) {
   assert.equal(receipt.status, "success");
   return receipt;
 }
-// The proof commits the public values with the rollup configuration and program key commitments of the proof
-// configuration it names: the one the settlement was initialized with.
+// The proof commits the settlement's own identity and current anchor, the Batch, the claim, and the rollup
+// configuration and program key commitments of the proof configuration it names: the one the settlement was
+// initialized with. One Batch per local settlement, so batch and replay are that Batch's own values.
 const configName = keccak256(stringToHex("metis_genesis_proof_config"));
+// The settlement builds these bytes from its current anchor, so they are only read before it accepts the range.
+const publicValues = previous.length
+  ? null
+  : await read("proofPublicValues", [configName, values.batch, claim]);
+const proof = previous.length ? null : keccak256(publicValues);
 if (!previous.length)
   await send({ address: route.rangeVerifier, abi: abi("DevelopmentProofFixtures") }, 0, "pin", [
-    await read("proofPublicValues", [configName, values]),
+    publicValues,
     proof,
   ]);
 const publications = await reader.getContractEvents({
@@ -122,14 +132,17 @@ const receipt = previous.length
       configName,
       [m],
       [cover.map((event) => event.args.versionedHashes.length)],
-      values,
+      claim,
       proof,
     ]);
 if (previous.length) {
   const included = await reader.getTransaction({ hash: receipt.transactionHash });
   const call = decodeFunctionData({ abi: settlement.abi, data: included.input });
   assert.equal(call.functionName, "acceptRange");
-  assert.equal(encodeAbiParameters([types[3]], [call.args[3]]), publicValues);
+  assert.equal(
+    encodeAbiParameters([types[3]], [call.args[3]]),
+    encodeAbiParameters([types[3]], [claim]),
+  );
 }
 const [record, id] = await read("readAcceptedRecord", [m.endHeight]);
 assert.deepEqual(record.postAnchor, values.post);

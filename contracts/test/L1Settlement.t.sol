@@ -10,7 +10,13 @@ import {MockProofVerifier} from "../contracts/dev/l1/MockProofVerifier.sol";
 import {IZKMVerifier} from "@zkm-contracts/IZKMVerifier.sol";
 import {OutboxCheckpoint, SettlementProofValues} from "../contracts/l1/SettlementRange.sol";
 import {RollupConfig, rollupConfigHash, GENESIS_PROOF_CONFIG} from "../contracts/l1/SettlementRange.sol";
-import {SettlementPublicValues, StateAnchor, AcceptedRecord, ProofConfig} from "../contracts/l1/SettlementRange.sol";
+import {
+    SettlementPublicValues,
+    SettlementClaim,
+    StateAnchor,
+    AcceptedRecord,
+    ProofConfig
+} from "../contracts/l1/SettlementRange.sol";
 import {DevelopmentProofFixtures} from "../contracts/dev/l1/DevelopmentProofFixtures.sol";
 import {acceptedID, chainDigest, BATCHES_TAG, REPLAYS_TAG} from "../contracts/l1/SettlementRange.sol";
 import {L1AcceptedFinalityVerifier} from "../contracts/l1/L1AcceptedFinalityVerifier.sol";
@@ -28,7 +34,7 @@ contract L1SettlementTest is Test {
     L1Settlement registry;
     uint64 constant TWO_BLOB_MIN_BYTES = 4096 * 31 + 1;
     /// @dev acceptRange calldata for one maximum (133-blob) Batch, each blob its own publication.
-    uint256 constant CALLDATA_ONE_MAXIMUM_BATCH = 10084;
+    uint256 constant CALLDATA_ONE_MAXIMUM_BATCH = 9636;
     bytes32 constant NETWORK = keccak256("network");
     bytes32 constant INSTANCE = keccak256("instance");
     bytes32 constant PROFILE = keccak256("profile");
@@ -43,6 +49,34 @@ contract L1SettlementTest is Test {
         return ProofConfig(
             keccak256("aggregation vkey"), keccak256("range vkey"), keccak256("da vkey"), keccak256("rollup config")
         );
+    }
+
+    /// @dev The part of the public values a prover submits.
+    function claim(SettlementPublicValues memory v) private pure returns (SettlementClaim memory) {
+        return SettlementClaim(v.replay, v.historyCheckpointID, v.post);
+    }
+
+    /// @dev The bytes a proof of `v` commits under a configuration, as the aggregation program builds them.
+    function committed(SettlementPublicValues memory v, ProofConfig memory config) private pure returns (bytes memory) {
+        return abi.encode(
+            SettlementProofValues(
+                v.network,
+                v.instance,
+                v.profile,
+                v.batch,
+                v.replay,
+                v.historyCheckpointID,
+                config.rollupConfigHash,
+                config.rangeVkeyCommitment,
+                config.daVkeyCommitment,
+                v.parent,
+                v.post
+            )
+        );
+    }
+
+    function committed(SettlementPublicValues memory v) private pure returns (bytes memory) {
+        return committed(v, proofConfig());
     }
 
     function deploySettlement(bytes32 outboxDomain, bytes32 successor, uint64 activationE) private {
@@ -91,7 +125,7 @@ contract L1SettlementTest is Test {
         SettlementPublicValues memory values;
         (BatchManifest[] memory ms, uint32[][] memory ls) = single(manifest, lengths);
         bytes memory callData =
-            abi.encodeCall(L1Settlement.acceptRange, (GENESIS_PROOF_CONFIG, ms, ls, values, new bytes(32)));
+            abi.encodeCall(L1Settlement.acceptRange, (GENESIS_PROOF_CONFIG, ms, ls, claim(values), new bytes(32)));
         assertEq(callData.length, CALLDATA_ONE_MAXIMUM_BATCH);
     }
 
@@ -112,8 +146,7 @@ contract L1SettlementTest is Test {
         r.v.post.outbox.identity = domain;
         r.v.post.outbox.root = keccak256("epoch");
         r.v.post.outbox.count = 1;
-        DevelopmentProofFixtures(registry.rangeVerifier())
-            .pin(registry.proofPublicValues(GENESIS_PROOF_CONFIG, r.v), hex"aa");
+        DevelopmentProofFixtures(registry.rangeVerifier()).pin(committed(r.v), hex"aa");
 
         // The first nonempty Accepted can allocate every field and the previously empty head.
         vm.record();
@@ -150,11 +183,11 @@ contract L1SettlementTest is Test {
         r.v.post.outbox.count = 1;
         DevelopmentProofFixtures fixture = DevelopmentProofFixtures(registry.rangeVerifier());
         // The proof, not the contract, binds the Outbox identity and its count and root across heights.
-        fixture.pin(registry.proofPublicValues(GENESIS_PROOF_CONFIG, r.v), hex"aa");
+        fixture.pin(committed(r.v), hex"aa");
         accept(r, hex"aa");
         (, bytes32 first) = registry.readAcceptedRecord(1);
         r = rangeFixture();
-        fixture.pin(registry.proofPublicValues(GENESIS_PROOF_CONFIG, r.v), hex"aa");
+        fixture.pin(committed(r.v), hex"aa");
         accept(r, hex"aa");
         (AcceptedRecord memory inherited, bytes32 second) = registry.readAcceptedRecord(2);
         assertEq(inherited.postAnchor.outbox.root, keccak256("epoch root"));
@@ -186,13 +219,13 @@ contract L1SettlementTest is Test {
         r.v.post.outbox.identity = oldDomain;
         r.v.post.outbox.count = 3;
         r.v.post.outbox.root = oldRoot;
-        fixture.pin(registry.proofPublicValues(GENESIS_PROOF_CONFIG, r.v), hex"aa");
+        fixture.pin(committed(r.v), hex"aa");
         accept(r, hex"aa");
         (, bytes32 historicalID) = registry.readAcceptedRecord(1);
 
         // H2/E1 inherits the primary despite H reaching the numeric boundary.
         r = rangeFixture();
-        fixture.pin(registry.proofPublicValues(GENESIS_PROOF_CONFIG, r.v), hex"aa");
+        fixture.pin(committed(r.v), hex"aa");
         accept(r, hex"aa");
 
         // H3/E2 resets the count under the new identity.
@@ -203,7 +236,7 @@ contract L1SettlementTest is Test {
         r.v.post.outbox.identity = nextDomain;
         r.v.post.outbox.count = 0;
         r.v.post.outbox.root = newRoot;
-        fixture.pin(registry.proofPublicValues(GENESIS_PROOF_CONFIG, r.v), hex"aa");
+        fixture.pin(committed(r.v), hex"aa");
         accept(r, hex"aa");
 
         (AcceptedRecord memory old, bytes32 oldID) = registry.readAcceptedRecord(1);
@@ -366,7 +399,7 @@ contract L1SettlementTest is Test {
             }
             registry.publishDA(r.v.batch, 0, 1, abi.encode(r.m));
             r.v.parent = i == 0 ? registry.currentAnchor() : ranges[i - 1].v.post;
-            fixture.pin(registry.proofPublicValues(GENESIS_PROOF_CONFIG, r.v), hex"01");
+            fixture.pin(committed(r.v), hex"01");
         }
         Range memory later = ranges[2];
         vm.expectRevert(L1Settlement.InvalidRange.selector);
@@ -432,7 +465,7 @@ contract L1SettlementTest is Test {
     /// @dev Submit a single-batch range.
     function accept(Range memory r, bytes memory proof) private {
         (BatchManifest[] memory ms, uint32[][] memory ls) = single(r.m, r.lengths);
-        registry.acceptRange(GENESIS_PROOF_CONFIG, ms, ls, r.v, proof);
+        registry.acceptRange(GENESIS_PROOF_CONFIG, ms, ls, claim(r.v), proof);
     }
 
     function reject(Range memory r, bytes4 reason) private {
@@ -481,8 +514,7 @@ contract L1SettlementTest is Test {
             abi.encodeWithSignature("registered(bytes32)", PROFILE),
             abi.encode(true)
         );
-        DevelopmentProofFixtures(registry.rangeVerifier())
-            .pin(registry.proofPublicValues(GENESIS_PROOF_CONFIG, r.v), hex"aa");
+        DevelopmentProofFixtures(registry.rangeVerifier()).pin(committed(r.v), hex"aa");
         r.lengths = new uint32[](2);
         r.lengths[0] = 1;
         r.lengths[1] = 1;
@@ -498,7 +530,7 @@ contract L1SettlementTest is Test {
         reject(r, L1Settlement.Unauthorized.selector);
         registry.setProver(address(this), true);
         DevelopmentProofFixtures fixture = DevelopmentProofFixtures(registry.rangeVerifier());
-        fixture.pin(registry.proofPublicValues(GENESIS_PROOF_CONFIG, r.v), hex"aa");
+        fixture.pin(committed(r.v), hex"aa");
         // An approved output still requires the exact on-chain checkpoint.
         reject(r, L1Settlement.InvalidRange.selector);
         vm.mockCall(
@@ -506,14 +538,8 @@ contract L1SettlementTest is Test {
             abi.encodeWithSignature("registered(bytes32)", PROFILE),
             abi.encode(true)
         );
-        r.v.parent.consensusStateRoot = 0;
-        fixture.pin(registry.proofPublicValues(GENESIS_PROOF_CONFIG, r.v), hex"aa");
-        reject(r, L1Settlement.InvalidRange.selector);
-        r.v.parent = registry.currentAnchor();
-        r.v.network = INSTANCE;
-        fixture.pin(registry.proofPublicValues(GENESIS_PROOF_CONFIG, r.v), hex"aa");
-        reject(r, L1Settlement.InvalidRange.selector);
-        r.v.network = NETWORK;
+        // The parent and the settlement identity are the contract's own, not submitted: proofs made for others
+        // are covered by testRangeProofBindsProgramKeysAndRollupConfig.
         r.m.endHeight++;
         reject(r, L1Settlement.InvalidRange.selector);
         r.m.endHeight--;
@@ -532,8 +558,7 @@ contract L1SettlementTest is Test {
         vm.expectRevert(L1Settlement.InvalidRange.selector);
         accept(r, hex"aa");
         r = rangeFixture();
-        DevelopmentProofFixtures(registry.rangeVerifier())
-            .pin(registry.proofPublicValues(GENESIS_PROOF_CONFIG, r.v), hex"aa");
+        DevelopmentProofFixtures(registry.rangeVerifier()).pin(committed(r.v), hex"aa");
         accept(r, hex"aa");
         (, bytes32 again) = registry.readAcceptedRecord(1);
         (, bytes32 second) = registry.readAcceptedRecord(2);
@@ -588,7 +613,7 @@ contract L1SettlementTest is Test {
     {
         (BatchManifest[] memory ms, uint32[][] memory ls) = batches(rs);
         vm.expectRevert(reason);
-        registry.acceptRange(GENESIS_PROOF_CONFIG, ms, ls, v, proof);
+        registry.acceptRange(GENESIS_PROOF_CONFIG, ms, ls, claim(v), proof);
     }
 
     function testMultiBatchRange() public {
@@ -613,7 +638,13 @@ contract L1SettlementTest is Test {
         );
         v.post.consensusHeight = 3;
         v.post.consensusBlockID = rs[2].m.lastBlockId;
-        fixture.pin(registry.proofPublicValues(GENESIS_PROOF_CONFIG, v), hex"aa");
+        // A proof of only the first batch's values does not settle all three: the contract folds the batches it
+        // is given.
+        SettlementPublicValues memory firstOnly = abi.decode(abi.encode(v), (SettlementPublicValues));
+        firstOnly.batch = first;
+        fixture.pin(committed(firstOnly), hex"aa");
+        rejectBatches(rs, v, hex"aa", L1Settlement.InvalidRange.selector);
+        fixture.pin(committed(v), hex"aa");
 
         // Out of order, with a gap, or empty.
         Range[] memory bad = new Range[](3);
@@ -626,9 +657,9 @@ contract L1SettlementTest is Test {
         // Mismatched per-batch inputs.
         (BatchManifest[] memory ms, uint32[][] memory ls) = batches(rs);
         vm.expectRevert(L1Settlement.InvalidRange.selector);
-        registry.acceptRange(GENESIS_PROOF_CONFIG, ms, new uint32[][](2), v, hex"aa");
+        registry.acceptRange(GENESIS_PROOF_CONFIG, ms, new uint32[][](2), claim(v), hex"aa");
         vm.expectRevert(L1Settlement.InvalidRange.selector);
-        registry.acceptRange(GENESIS_PROOF_CONFIG, ms, new uint32[][](4), v, hex"aa");
+        registry.acceptRange(GENESIS_PROOF_CONFIG, ms, new uint32[][](4), claim(v), hex"aa");
         // A registered batch at the right height that does not extend the preceding batch's last block.
         bad = new Range[](3);
         (bad[0], bad[1], bad[2]) = (rs[0], nextBatch(rs[0], keccak256("fork")), rs[2]);
@@ -637,18 +668,13 @@ contract L1SettlementTest is Test {
         rs[1].lengths = new uint32[](1);
         rejectBatches(rs, v, hex"aa", L1Settlement.InvalidPublication.selector);
         rs[1].lengths = rs[0].lengths;
-        // A proof of only the first batch's values.
-        SettlementPublicValues memory firstOnly = abi.decode(abi.encode(v), (SettlementPublicValues));
-        firstOnly.batch = first;
-        fixture.pin(registry.proofPublicValues(GENESIS_PROOF_CONFIG, firstOnly), hex"aa");
-        rejectBatches(rs, firstOnly, hex"aa", L1Settlement.InvalidRange.selector);
         assertEq(registry.latestAcceptedHeight(), 0);
 
         AcceptedRecord memory record = AcceptedRecord(v.batch, PROFILE, v.post);
         vm.expectEmit(address(registry));
         emit L1Settlement.RangeAccepted(1, 3, acceptedID(NETWORK, INSTANCE, record), v.batch, v.parent, v.post);
         (ms, ls) = batches(rs);
-        registry.acceptRange(GENESIS_PROOF_CONFIG, ms, ls, v, hex"aa");
+        registry.acceptRange(GENESIS_PROOF_CONFIG, ms, ls, claim(v), hex"aa");
         assertEq(registry.latestAcceptedHeight(), 3);
         assertEq(abi.encode(registry.currentAnchor()), abi.encode(v.post));
         (AcceptedRecord memory stored, bytes32 id) = registry.readAcceptedRecord(3);
@@ -660,26 +686,24 @@ contract L1SettlementTest is Test {
 
         // A single batch keeps its own ID and replay commitment.
         Range memory next = rangeFixture();
-        fixture.pin(registry.proofPublicValues(GENESIS_PROOF_CONFIG, next.v), hex"aa");
+        fixture.pin(committed(next.v), hex"aa");
         accept(next, hex"aa");
         (stored,) = registry.readAcceptedRecord(4);
         assertEq(stored.batchID, batchId(next.m));
     }
 
-    /// @dev The bytes passed to the Ziren verifier are the aggregation program's public values. The vector is
-    ///      pinned in the program's own tests (OPSuccinct-zkm `settlement_public_values_abi`).
-    function testProofPublicValuesMatchAggregationProgram() public {
-        bytes32 name = keccak256("vector");
-        registry.addProofConfig(
-            name,
-            ProofConfig(keccak256("aggregation vkey"), bytes32(uint256(9)), bytes32(uint256(10)), bytes32(uint256(8)))
-        );
+    /// @dev `SettlementProofValues` encodes as the aggregation program's public values. The vector is pinned in the
+    ///      program's own tests (OPSuccinct-zkm `settlement_public_values_abi`).
+    function testProofValuesMatchAggregationProgram() public pure {
         SettlementPublicValues memory v;
         (v.network, v.instance, v.profile) = (bytes32(uint256(1)), bytes32(uint256(2)), bytes32(uint256(3)));
         (v.batch, v.replay, v.historyCheckpointID) = (bytes32(uint256(4)), bytes32(uint256(5)), bytes32(uint256(7)));
         v.parent = vectorAnchor(100, 17, 7);
         v.post = vectorAnchor(130, 33, 9);
-        bytes memory values = registry.proofPublicValues(name, v);
+        bytes memory values = committed(
+            v,
+            ProofConfig(keccak256("aggregation vkey"), bytes32(uint256(9)), bytes32(uint256(10)), bytes32(uint256(8)))
+        );
         assertEq(values.length, 928);
         assertEq(keccak256(values), 0xb92bf63886c17f04912e5ff4a6c396c653d474786c88952c6b178efb67ae5aa1);
     }
@@ -715,7 +739,7 @@ contract L1SettlementTest is Test {
         // Proofs that commit the bare public values, another DA or range program, or another rollup configuration.
         fixture.pin(abi.encode(r.v), hex"aa");
         reject(r, L1Settlement.InvalidRange.selector);
-        SettlementProofValues memory committed = SettlementProofValues(
+        SettlementProofValues memory c = SettlementProofValues(
             r.v.network,
             r.v.instance,
             r.v.profile,
@@ -728,24 +752,41 @@ contract L1SettlementTest is Test {
             r.v.parent,
             r.v.post
         );
-        fixture.pin(abi.encode(committed), hex"aa");
+        fixture.pin(abi.encode(c), hex"aa");
         reject(r, L1Settlement.InvalidRange.selector);
-        committed.daVkeyCommitment = config.daVkeyCommitment;
-        committed.rangeVkeyCommitment = keccak256("other range vkey");
-        fixture.pin(abi.encode(committed), hex"aa");
+        c.daVkeyCommitment = config.daVkeyCommitment;
+        c.rangeVkeyCommitment = keccak256("other range vkey");
+        fixture.pin(abi.encode(c), hex"aa");
         reject(r, L1Settlement.InvalidRange.selector);
-        committed.rangeVkeyCommitment = config.rangeVkeyCommitment;
-        committed.rollupConfigHash = keccak256("other rollup config");
-        fixture.pin(abi.encode(committed), hex"aa");
+        c.rangeVkeyCommitment = config.rangeVkeyCommitment;
+        c.rollupConfigHash = keccak256("other rollup config");
+        fixture.pin(abi.encode(c), hex"aa");
         reject(r, L1Settlement.InvalidRange.selector);
 
         // The settlement's own values, verified under the aggregation program key.
-        committed.rollupConfigHash = config.rollupConfigHash;
-        assertEq(abi.encode(committed), registry.proofPublicValues(GENESIS_PROOF_CONFIG, r.v));
-        fixture.pin(abi.encode(committed), hex"aa");
+        c.rollupConfigHash = config.rollupConfigHash;
+        assertEq(abi.encode(c), committed(r.v));
+        assertEq(abi.encode(c), registry.proofPublicValues(GENESIS_PROOF_CONFIG, r.v.batch, claim(r.v)));
+
+        // The contract fills in its own network, instance, profile and parent anchor: a proof made for others
+        // commits other bytes, whatever the prover submits.
+        (c.network, c.instance) = (r.v.instance, r.v.network);
+        fixture.pin(abi.encode(c), hex"aa");
+        reject(r, L1Settlement.InvalidRange.selector);
+        (c.network, c.instance) = (r.v.network, r.v.instance);
+        c.profile = keccak256("other profile");
+        fixture.pin(abi.encode(c), hex"aa");
+        reject(r, L1Settlement.InvalidRange.selector);
+        c.profile = r.v.profile;
+        // `c.parent` is the same memory as `r.v.parent`; the claim does not carry it.
+        bytes32 root = c.parent.consensusStateRoot;
+        c.parent.consensusStateRoot = keccak256("other parent");
+        fixture.pin(abi.encode(c), hex"aa");
+        reject(r, L1Settlement.InvalidRange.selector);
+        c.parent.consensusStateRoot = root;
+        fixture.pin(abi.encode(c), hex"aa");
         vm.expectCall(
-            address(fixture),
-            abi.encodeCall(IZKMVerifier.verifyProof, (config.aggregationVkey, abi.encode(committed), hex"aa"))
+            address(fixture), abi.encodeCall(IZKMVerifier.verifyProof, (config.aggregationVkey, abi.encode(c), hex"aa"))
         );
         accept(r, hex"aa");
         assertEq(registry.latestAcceptedHeight(), 1);
@@ -788,39 +829,40 @@ contract L1SettlementTest is Test {
         Range memory r = rangeFixture();
         (BatchManifest[] memory ms, uint32[][] memory ls) = single(r.m, r.lengths);
         vm.expectRevert(L1Settlement.InvalidRange.selector);
-        registry.proofPublicValues(name, r.v);
+        registry.proofPublicValues(name, r.v.batch, claim(r.v));
         vm.expectRevert(L1Settlement.InvalidRange.selector);
-        registry.acceptRange(name, ms, ls, r.v, hex"aa");
+        registry.acceptRange(name, ms, ls, claim(r.v), hex"aa");
 
         vm.expectEmit(address(registry));
         emit L1Settlement.ProofConfigUpdated(name, next);
         registry.addProofConfig(name, next);
 
         // A proof made under one configuration is not one under the other name.
-        fixture.pin(registry.proofPublicValues(GENESIS_PROOF_CONFIG, r.v), hex"aa");
+        fixture.pin(committed(r.v), hex"aa");
         vm.expectRevert(L1Settlement.InvalidRange.selector);
-        registry.acceptRange(name, ms, ls, r.v, hex"aa");
+        registry.acceptRange(name, ms, ls, claim(r.v), hex"aa");
 
         // Deleting takes effect at once; the other configuration still settles.
         vm.prank(address(0xbad));
         vm.expectRevert();
         registry.deleteProofConfig(name);
-        fixture.pin(registry.proofPublicValues(name, r.v), hex"bb");
+        fixture.pin(registry.proofPublicValues(name, r.v.batch, claim(r.v)), hex"bb");
         vm.expectEmit(address(registry));
         emit L1Settlement.ProofConfigDeleted(name);
         registry.deleteProofConfig(name);
         vm.expectRevert(L1Settlement.InvalidRange.selector);
-        registry.acceptRange(name, ms, ls, r.v, hex"bb");
+        registry.acceptRange(name, ms, ls, claim(r.v), hex"bb");
 
         // Re-added, the name is verified under its own aggregation key.
         registry.addProofConfig(name, next);
         vm.expectCall(
             address(fixture),
             abi.encodeCall(
-                IZKMVerifier.verifyProof, (next.aggregationVkey, registry.proofPublicValues(name, r.v), hex"bb")
+                IZKMVerifier.verifyProof,
+                (next.aggregationVkey, registry.proofPublicValues(name, r.v.batch, claim(r.v)), hex"bb")
             )
         );
-        registry.acceptRange(name, ms, ls, r.v, hex"bb");
+        registry.acceptRange(name, ms, ls, claim(r.v), hex"bb");
         assertEq(registry.latestAcceptedHeight(), 1);
     }
 

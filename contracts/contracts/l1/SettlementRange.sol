@@ -28,9 +28,10 @@ struct AcceptedRecord {
     StateAnchor postAnchor;
 }
 
-/// @dev Public inputs passed to the verifier for contiguous registered batches extending the current anchor.
-///      `batch` and `replay` commit to the ordered Batches with `chainDigest`; for a single Batch they are its ID
-///      and replay commitment. The proof checks every blob against the versioned hashes its BatchID commits to.
+/// @dev Settlement public values of contiguous registered batches extending the current anchor. `batch` and
+///      `replay` commit to the ordered Batches with `chainDigest`; for a single Batch they are its ID and replay
+///      commitment. The proof checks every blob against the versioned hashes its BatchID commits to. `acceptRange`
+///      takes only the `SettlementClaim` part and derives the rest from its own state.
 struct SettlementPublicValues {
     bytes32 network;
     bytes32 instance;
@@ -39,6 +40,17 @@ struct SettlementPublicValues {
     bytes32 replay;
     bytes32 historyCheckpointID;
     StateAnchor parent;
+    StateAnchor post;
+}
+
+/// @dev What a prover claims in `acceptRange`: the settlement public values `L1Settlement` cannot derive from its
+///      own state. The network, instance, profile, parent anchor and batch commitment are the contract's own.
+struct SettlementClaim {
+    /// @dev Replay commitment of the ordered Batches.
+    bytes32 replay;
+    /// @dev Registered history checkpoint the proof authenticates L1 under.
+    bytes32 historyCheckpointID;
+    /// @dev Anchor after the last Batch.
     StateAnchor post;
 }
 

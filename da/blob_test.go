@@ -95,7 +95,7 @@ func TestBlobOpening(t *testing.T) {
 // and the full nonzero Accepted storage write set are checked in SettlementGasEnvelope.t.sol. The
 // proof, not the contract, checks blob contents, so there are no point-evaluation calls.
 func TestMaximumDevelopmentSettlementGasComponents(t *testing.T) {
-	const calldataBytes = 144964
+	const calldataBytes = 144516
 	// Treat every ABI byte as nonzero to bound both zero/nonzero charging regimes.
 	data := bytes.Repeat([]byte{0xff}, calldataBytes)
 	from, to := common.Address{1}, common.Address{2}
@@ -104,8 +104,8 @@ func TestMaximumDevelopmentSettlementGasComponents(t *testing.T) {
 		amsterdam        bool
 		intrinsic, floor uint64
 	}{
-		{"Osaka", false, 2340424, 5819560},
-		{"Amsterdam", true, 2334424, 9292696},
+		{"Osaka", false, 2333256, 5801640},
+		{"Amsterdam", true, 2327256, 9264024},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rules := params.Rules{IsIstanbul: true, IsOsaka: true, IsAmsterdam: tc.amsterdam}

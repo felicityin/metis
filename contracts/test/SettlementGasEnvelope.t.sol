@@ -12,6 +12,7 @@ import {
     OutboxCheckpoint,
     ProofConfig,
     SettlementPublicValues,
+    SettlementClaim,
     chainDigest,
     BATCHES_TAG,
     REPLAYS_TAG,
@@ -169,8 +170,9 @@ contract SettlementGasEnvelopeTest is SignedTransaction {
         postH = values.post.consensusHeight;
         (BatchManifest[] memory manifests, uint32[][] memory covers) = _chain(values, parentH, count, blobs);
         bytes memory proof = abi.encode(keccak256(abi.encode(values)));
-        verifier.pin(registry.proofPublicValues(GENESIS_PROOF_CONFIG, values), proof);
-        data = abi.encodeCall(L1Settlement.acceptRange, (GENESIS_PROOF_CONFIG, manifests, covers, values, proof));
+        SettlementClaim memory claim = SettlementClaim(values.replay, values.historyCheckpointID, values.post);
+        verifier.pin(registry.proofPublicValues(GENESIS_PROOF_CONFIG, values.batch, claim), proof);
+        data = abi.encodeCall(L1Settlement.acceptRange, (GENESIS_PROOF_CONFIG, manifests, covers, claim, proof));
         emit log_named_uint("  calldata bytes", data.length);
     }
 
