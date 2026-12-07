@@ -73,8 +73,9 @@ contract SettlementGasEnvelopeTest is SignedTransaction {
     function _deploy(bool scheduled) private {
         HistoryRegistry history = new HistoryRegistry(NETWORK, INSTANCE, PROFILE, type(uint64).max, 32);
         verifier = new DevelopmentProofFixtures();
-        L1Settlement implementation =
-            new L1Settlement(history, verifier, INITIAL, scheduled ? NEXT : bytes32(0), scheduled ? ACTIVATION : 0);
+        L1Settlement implementation = new L1Settlement(
+            history, address(verifier), INITIAL, scheduled ? NEXT : bytes32(0), scheduled ? ACTIVATION : 0
+        );
         L1Settlement.SourceProfileRange[] memory profiles = new L1Settlement.SourceProfileRange[](1);
         profiles[0] = L1Settlement.SourceProfileRange(1, PROFILE);
         registry = L1Settlement(

@@ -2,7 +2,7 @@
 pragma solidity 0.8.39;
 
 import {IProofVerifier} from "../../l1/IProofVerifier.sol";
-import {IZKMVerifier} from "../../l1/IZKMVerifier.sol";
+import {IZKMVerifier} from "@zkm-contracts/IZKMVerifier.sol";
 
 /// Local devnet fixture writer pins the exact public output and proof for each completed native replay.
 contract DevelopmentProofFixtures is IProofVerifier, IZKMVerifier {

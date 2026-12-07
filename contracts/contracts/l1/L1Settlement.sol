@@ -5,7 +5,7 @@ import {Ownable2StepUpgradeable} from "@openzeppelin/contracts-upgradeable/acces
 import {BatchManifest, batchId, publicationId} from "./BatchManifest.sol";
 
 import {HistoryRegistry} from "./HistoryRegistry.sol";
-import {IZKMVerifier} from "./IZKMVerifier.sol";
+import {IZKMVerifier} from "@zkm-contracts/IZKMVerifier.sol";
 import {
     AcceptedRecord,
     ProofConfig,
@@ -95,7 +95,7 @@ contract L1Settlement is Ownable2StepUpgradeable {
     /// @notice Registry of Ethereum finality checkpoints accepted for range proofs.
     HistoryRegistry public immutable historyRegistry;
     /// @notice Ziren verifier of the range proof.
-    IZKMVerifier public immutable rangeVerifier;
+    address public immutable rangeVerifier;
     /// @notice Initial outbox identity used for present checkpoints. Zero disables present checkpoints.
     bytes32 public immutable outboxDomain;
     /// @notice Successor outbox identity, or zero when no transition is scheduled.
@@ -144,12 +144,12 @@ contract L1Settlement is Ownable2StepUpgradeable {
     /// @param activationE_ Successor activation execution height or zero.
     constructor(
         HistoryRegistry history,
-        IZKMVerifier verifier,
+        address verifier,
         bytes32 outboxDomain_,
         bytes32 successor_,
         uint64 activationE_
     ) {
-        if (address(history).code.length == 0 || address(verifier).code.length == 0) {
+        if (address(history).code.length == 0 || verifier.code.length == 0) {
             revert InvalidRange();
         }
         if (
@@ -354,9 +354,8 @@ contract L1Settlement is Ownable2StepUpgradeable {
         ) revert InvalidRange();
         bytes32 batch = verifyBatches(manifests, publicationLengths);
         if (v.batch != batch || !historyRegistry.registered(v.historyCheckpointID)) revert InvalidRange();
-        try rangeVerifier.verifyProof(
-            proofConfigs[configName].aggregationVkey, proofPublicValues(configName, v), proof
-        ) {}
+        try IZKMVerifier(rangeVerifier)
+            .verifyProof(proofConfigs[configName].aggregationVkey, proofPublicValues(configName, v), proof) {}
         catch {
             revert InvalidRange();
         }

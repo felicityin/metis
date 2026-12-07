@@ -7,7 +7,7 @@ import {BatchManifest, batchId} from "../contracts/l1/BatchManifest.sol";
 
 import {HistoryRegistry} from "../contracts/l1/HistoryRegistry.sol";
 import {MockProofVerifier} from "../contracts/dev/l1/MockProofVerifier.sol";
-import {IZKMVerifier} from "../contracts/l1/IZKMVerifier.sol";
+import {IZKMVerifier} from "@zkm-contracts/IZKMVerifier.sol";
 import {OutboxCheckpoint, SettlementProofValues} from "../contracts/l1/SettlementRange.sol";
 import {RollupConfig, rollupConfigHash, GENESIS_PROOF_CONFIG} from "../contracts/l1/SettlementRange.sol";
 import {SettlementPublicValues, StateAnchor, AcceptedRecord, ProofConfig} from "../contracts/l1/SettlementRange.sol";
@@ -54,7 +54,7 @@ contract L1SettlementTest is Test {
                     address(
                         new L1Settlement(
                             new HistoryRegistry(NETWORK, INSTANCE, PROFILE, type(uint64).max, 32),
-                            new DevelopmentProofFixtures(),
+                            address(new DevelopmentProofFixtures()),
                             outboxDomain,
                             successor,
                             activationE
@@ -112,7 +112,7 @@ contract L1SettlementTest is Test {
         r.v.post.outbox.identity = domain;
         r.v.post.outbox.root = keccak256("epoch");
         r.v.post.outbox.count = 1;
-        DevelopmentProofFixtures(address(registry.rangeVerifier()))
+        DevelopmentProofFixtures(registry.rangeVerifier())
             .pin(registry.proofPublicValues(GENESIS_PROOF_CONFIG, r.v), hex"aa");
 
         // The first nonempty Accepted can allocate every field and the previously empty head.
@@ -148,7 +148,7 @@ contract L1SettlementTest is Test {
         r.v.post.outbox.identity = domain;
         r.v.post.outbox.root = keccak256("epoch root");
         r.v.post.outbox.count = 1;
-        DevelopmentProofFixtures fixture = DevelopmentProofFixtures(address(registry.rangeVerifier()));
+        DevelopmentProofFixtures fixture = DevelopmentProofFixtures(registry.rangeVerifier());
         // The proof, not the contract, binds the Outbox identity and its count and root across heights.
         fixture.pin(registry.proofPublicValues(GENESIS_PROOF_CONFIG, r.v), hex"aa");
         accept(r, hex"aa");
@@ -174,7 +174,7 @@ contract L1SettlementTest is Test {
             abi.encodeWithSignature("registered(bytes32)", PROFILE),
             abi.encode(true)
         );
-        DevelopmentProofFixtures fixture = DevelopmentProofFixtures(address(registry.rangeVerifier()));
+        DevelopmentProofFixtures fixture = DevelopmentProofFixtures(registry.rangeVerifier());
 
         // The proof, not the contract, selects the Outbox identity by execution height.
         // H1/E1 opens the old outbox.
@@ -335,11 +335,11 @@ contract L1SettlementTest is Test {
             vm.parseJsonBytes32(json, ".Genesis.ExecutionStateRoot")
         );
         HistoryRegistry history = registry.historyRegistry();
-        DevelopmentProofFixtures fixture = DevelopmentProofFixtures(address(registry.rangeVerifier()));
+        DevelopmentProofFixtures fixture = DevelopmentProofFixtures(registry.rangeVerifier());
         registry = L1Settlement(
             address(
                 new TransparentUpgradeableProxy(
-                    address(new L1Settlement(history, fixture, 0, 0, 0)),
+                    address(new L1Settlement(history, address(fixture), 0, 0, 0)),
                     address(this),
                     abi.encodeCall(
                         L1Settlement.initialize,
@@ -481,7 +481,7 @@ contract L1SettlementTest is Test {
             abi.encodeWithSignature("registered(bytes32)", PROFILE),
             abi.encode(true)
         );
-        DevelopmentProofFixtures(address(registry.rangeVerifier()))
+        DevelopmentProofFixtures(registry.rangeVerifier())
             .pin(registry.proofPublicValues(GENESIS_PROOF_CONFIG, r.v), hex"aa");
         r.lengths = new uint32[](2);
         r.lengths[0] = 1;
@@ -497,7 +497,7 @@ contract L1SettlementTest is Test {
         Range memory r = rangeFixture();
         reject(r, L1Settlement.Unauthorized.selector);
         registry.setProver(address(this), true);
-        DevelopmentProofFixtures fixture = DevelopmentProofFixtures(address(registry.rangeVerifier()));
+        DevelopmentProofFixtures fixture = DevelopmentProofFixtures(registry.rangeVerifier());
         fixture.pin(registry.proofPublicValues(GENESIS_PROOF_CONFIG, r.v), hex"aa");
         // An approved output still requires the exact on-chain checkpoint.
         reject(r, L1Settlement.InvalidRange.selector);
@@ -532,7 +532,7 @@ contract L1SettlementTest is Test {
         vm.expectRevert(L1Settlement.InvalidRange.selector);
         accept(r, hex"aa");
         r = rangeFixture();
-        DevelopmentProofFixtures(address(registry.rangeVerifier()))
+        DevelopmentProofFixtures(registry.rangeVerifier())
             .pin(registry.proofPublicValues(GENESIS_PROOF_CONFIG, r.v), hex"aa");
         accept(r, hex"aa");
         (, bytes32 again) = registry.readAcceptedRecord(1);
@@ -598,7 +598,7 @@ contract L1SettlementTest is Test {
             abi.encodeWithSignature("registered(bytes32)", PROFILE),
             abi.encode(true)
         );
-        DevelopmentProofFixtures fixture = DevelopmentProofFixtures(address(registry.rangeVerifier()));
+        DevelopmentProofFixtures fixture = DevelopmentProofFixtures(registry.rangeVerifier());
         Range[] memory rs = new Range[](3);
         rs[0] = rangeFixture();
         rs[1] = nextBatch(rs[0], rs[0].m.lastBlockId);
@@ -703,7 +703,7 @@ contract L1SettlementTest is Test {
             abi.encodeWithSignature("registered(bytes32)", PROFILE),
             abi.encode(true)
         );
-        DevelopmentProofFixtures fixture = DevelopmentProofFixtures(address(registry.rangeVerifier()));
+        DevelopmentProofFixtures fixture = DevelopmentProofFixtures(registry.rangeVerifier());
         Range memory r = rangeFixture();
         ProofConfig memory config = proofConfig();
         (bytes32 aggregation, bytes32 range, bytes32 da, bytes32 rollup) = registry.proofConfigs(GENESIS_PROOF_CONFIG);
@@ -760,7 +760,7 @@ contract L1SettlementTest is Test {
             abi.encodeWithSignature("registered(bytes32)", PROFILE),
             abi.encode(true)
         );
-        DevelopmentProofFixtures fixture = DevelopmentProofFixtures(address(registry.rangeVerifier()));
+        DevelopmentProofFixtures fixture = DevelopmentProofFixtures(registry.rangeVerifier());
         bytes32 name = keccak256("v2");
         ProofConfig memory next = ProofConfig(
             keccak256("aggregation vkey 2"), keccak256("range vkey 2"), keccak256("da vkey 2"), keccak256("rollup 2")
@@ -825,8 +825,7 @@ contract L1SettlementTest is Test {
     }
 
     function testInitializeRejectsIncompleteProofConfig() public {
-        L1Settlement implementation =
-            new L1Settlement(registry.historyRegistry(), IZKMVerifier(address(registry.rangeVerifier())), 0, 0, 0);
+        L1Settlement implementation = new L1Settlement(registry.historyRegistry(), registry.rangeVerifier(), 0, 0, 0);
         L1Settlement.SourceProfileRange[] memory profiles = new L1Settlement.SourceProfileRange[](1);
         profiles[0] = L1Settlement.SourceProfileRange(1, PROFILE);
         L1Settlement.GenesisAnchor memory g = L1Settlement.GenesisAnchor(NETWORK, PROFILE, INSTANCE, PROFILE);
