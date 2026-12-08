@@ -967,14 +967,14 @@ fn source_resume() -> Result<()> {
             })
             .collect::<Result<Vec<_>>>()?;
         let resume_with = |finality, published: metis_protocol::l1::Anchor| {
-            replay::RangeReplay::resume(
+            replay::RangeReplay::from_parent(
                 identity.clone(),
                 0,
                 None,
                 authority.clone(),
                 finality,
-                replay::Resume {
-                    parent_header: &parent_record.header.as_ssz_bytes(),
+                replay::ParentState {
+                    header: &parent_record.header.as_ssz_bytes(),
                     outbox: genesis.outbox(),
                     published,
                     source_frontier: sections.native_frontier,

@@ -68,10 +68,10 @@ func readReplayWitness(t *testing.T, client *rpc.Client, h uint64, in *metisrpc.
 // The resume openings of a height authenticate under its head alone: the
 // published source leaf under the consensus root, and L1Origin's account and
 // header slot under the execution root.
-func checkReplayResume(t *testing.T, client *rpc.Client, instance common.Hash, head protocol.Head, source common.Hash) {
+func checkReplayParent(t *testing.T, client *rpc.Client, instance common.Hash, head protocol.Head, source common.Hash) {
 	t.Helper()
-	var resume metisrpc.ReplayResume
-	if err := client.CallContext(t.Context(), &resume, "metis_getReplayResume", hexutil.Uint64(head.H)); err != nil {
+	var resume metisrpc.ReplayParent
+	if err := client.CallContext(t.Context(), &resume, "metis_getReplayParent", hexutil.Uint64(head.H)); err != nil {
 		t.Fatalf("height %d resume: %v", head.H, err)
 	}
 	var frontier state.Frontier
@@ -238,7 +238,7 @@ func TestReplayInputRPC(t *testing.T) {
 		}
 		equalJSON(t, "pending history "+itoa(h), in.PendingHistory, wantPending)
 		instance = r.Open.Instance
-		checkReplayResume(t, client, instance, in.Head, p.AnchorRoot)
+		checkReplayParent(t, client, instance, in.Head, p.AnchorRoot)
 		pending = pending || wantPending != nil
 	}
 	if !multipart || !pending || !normal || !history {
@@ -254,7 +254,7 @@ func TestReplayInputRPC(t *testing.T) {
 		if in.Head != want.Head || !bytes.Equal(in.Record, want.Record) || in.WitnessHash != want.WitnessHash || in.Published.AnchorRoot != want.Published.AnchorRoot || !bytes.Equal(in.PendingHistory, want.PendingHistory) {
 			t.Fatalf("height %d replay input changed after later heights", h)
 		}
-		checkReplayResume(t, client, instance, in.Head, in.Published.AnchorRoot)
+		checkReplayParent(t, client, instance, in.Head, in.Published.AnchorRoot)
 	}
 
 	for _, tc := range []struct {
@@ -266,8 +266,8 @@ func TestReplayInputRPC(t *testing.T) {
 		{"metis_getReplayInput", []any{hexutil.Uint64(last + 1)}, -32602},
 		{"metis_getReplayWitness", []any{hexutil.Uint64(last + 1), hexutil.Uint64(0)}, -32602},
 		{"metis_getReplayWitness", []any{hexutil.Uint64(1), served[1].WitnessParts}, -32602},
-		{"metis_getReplayResume", []any{hexutil.Uint64(0)}, -32602},
-		{"metis_getReplayResume", []any{hexutil.Uint64(last + 1)}, -32602},
+		{"metis_getReplayParent", []any{hexutil.Uint64(0)}, -32602},
+		{"metis_getReplayParent", []any{hexutil.Uint64(last + 1)}, -32602},
 	} {
 		if err := client.CallContext(t.Context(), nil, tc.method, tc.args...); rpcCode(err) != tc.code {
 			t.Fatalf("%s %v: %v", tc.method, tc.args, err)

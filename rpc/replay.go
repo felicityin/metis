@@ -99,25 +99,25 @@ func (a *nativeAPI) GetReplayInput(ctx context.Context, height hexutil.Uint64) (
 	return out, nil
 }
 
-// ReplayResume opens the state of an installed height for a replay resumed after it.
-type ReplayResume struct {
+// ReplayParent opens the state of an installed height for a replay resumed after it.
+type ReplayParent struct {
 	// SourceFrontier opens the published L1 source leaf against the height's consensus root.
 	SourceFrontier hexutil.Bytes `json:"sourceFrontier"`
 	// OriginNodes open L1Origin's latest record against the height's execution root.
 	OriginNodes []hexutil.Bytes `json:"originNodes"`
 }
 
-// GetReplayResume returns what a replay resumed after installed height h
+// GetReplayParent returns what a replay resumed after installed height h
 // authenticates in the state of h: the published L1 source, and the latest
 // L1Origin record. The Witness of h+1 opens them only if h+1 touches them.
-func (a *nativeAPI) GetReplayResume(ctx context.Context, height hexutil.Uint64) (*ReplayResume, error) {
+func (a *nativeAPI) GetReplayParent(ctx context.Context, height hexutil.Uint64) (*ReplayParent, error) {
 	view, closeView := a.openState()
 	defer closeView()
-	in, err := view.ReplayResume(ctx, uint64(height))
+	in, err := view.ReplayParent(ctx, uint64(height))
 	if err != nil {
 		return nil, replayError(err)
 	}
-	out := &ReplayResume{SourceFrontier: in.SourceFrontier, OriginNodes: make([]hexutil.Bytes, len(in.OriginNodes))}
+	out := &ReplayParent{SourceFrontier: in.SourceFrontier, OriginNodes: make([]hexutil.Bytes, len(in.OriginNodes))}
 	for i, node := range in.OriginNodes {
 		out.OriginNodes[i] = node
 	}

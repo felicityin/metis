@@ -350,7 +350,7 @@ impl RangeReplay {
             ethereum_genesis,
         })
     }
-    /// Resume from an accepted non-Genesis parent, authenticating the cursor
+    /// Start at an accepted non-Genesis parent, authenticating the cursor
     /// state a replay from Genesis would have carried to it:
     ///
     /// - the common head, from the parent's signed header: its BlockID must be
@@ -365,18 +365,18 @@ impl RangeReplay {
     ///
     /// `finality` is as in [`from_genesis`](Self::from_genesis). The published
     /// source is authenticated by the parent CL state under either.
-    pub fn resume(
+    pub fn from_parent(
         identity: GenesisIdentity,
         execution_genesis: u64,
         outbox_schedule: Option<OutboxSchedule>,
         authority: serde_json::Value,
         finality: metis_protocol::l1::Finality,
-        resume: Resume<'_>,
+        parent: ParentState<'_>,
     ) -> Result<Self> {
         use metis_protocol::{Hash, NetworkInstanceID, normal::Header};
         use ssz::Decode;
         let profile = checked_profile(&identity)?;
-        let header = Header::from_ssz_bytes(resume.parent_header)
+        let header = Header::from_ssz_bytes(parent.header)
             .map_err(|e| anyhow::anyhow!("parent header SSZ: {e:?}"))?;
         ensure!(
             header.instance == identity.instance.0 && header.height > 0,
@@ -389,36 +389,36 @@ impl RangeReplay {
         );
         let version = profile.auth_version.0;
         let ethereum_genesis: B256 = serde_json::from_value(authority["genesis"].clone())?;
-        let source = resume.published.value_root(&authority, version)?;
+        let source = parent.published.value_root(&authority, version)?;
         metis_protocol::native::authenticate_source(
             NetworkInstanceID(Hash(identity.instance.0)),
             Hash(head.consensus_root),
-            resume.source_frontier,
+            parent.source_frontier,
             source,
         )?;
         let projected = latest_origin(
             head.execution_root.into(),
-            resume.origin_nodes,
+            parent.origin_nodes,
             profile.addresses["L1Origin"],
         )? == [
-            U256::from(resume.published.number),
-            U256::from(resume.published.time),
-            U256::from_be_bytes(resume.published.execution),
-            U256::from_be_bytes(resume.published.state),
+            U256::from(parent.published.number),
+            U256::from(parent.published.time),
+            U256::from_be_bytes(parent.published.execution),
+            U256::from_be_bytes(parent.published.state),
             U256::from_be_bytes(ethereum_genesis.0),
             U256::from_be_bytes(version),
         ];
         Ok(Self {
             execution_genesis,
             outbox_schedule,
-            outbox: resume.outbox,
+            outbox: parent.outbox,
             head,
             instance: identity.instance,
             chain_id: identity.chain_id,
             upgrades: identity.upgrades,
             authority,
             finality,
-            published: resume.published,
+            published: parent.published,
             pending: None,
             // A value root is never zero, so an unprojected source is projected
             // by the next NORMAL block, as in a replay from Genesis.
@@ -518,10 +518,11 @@ impl RangeReplay {
     }
 }
 
-/// Authenticated parent state a [`RangeReplay`] resumes from.
-pub struct Resume<'a> {
+/// Parent state a [`RangeReplay`] starts from, authenticated by
+/// [`RangeReplay::from_parent`].
+pub struct ParentState<'a> {
     /// SSZ `normal::Header` of the parent height.
-    pub parent_header: &'a [u8],
+    pub header: &'a [u8],
     /// Outbox checkpoint of the parent anchor.
     pub outbox: Option<metis_protocol::bridge::Checkpoint>,
     /// L1 source the parent CL state publishes.

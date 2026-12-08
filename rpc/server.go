@@ -50,7 +50,7 @@ type InstalledView interface {
 	NativeStateAt(uint64) (protocol.Head, state.BidState, error)
 	ReplayInput(context.Context, uint64) (*chainview.ReplayInput, error)
 	ReplayWitnessPart(ctx context.Context, height, offset, size uint64) ([]byte, error)
-	ReplayResume(context.Context, uint64) (*chainview.ReplayResume, error)
+	ReplayParent(context.Context, uint64) (*chainview.ReplayParent, error)
 }
 type Clock interface{ Now() uint64 }
 

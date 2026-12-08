@@ -15,9 +15,9 @@ import (
 )
 
 // A height whose stored native state does not open the published source leaf,
-// as a node stored it before ReplayResume existed, still serves the opening:
+// as a node stored it before ReplayParent existed, still serves the opening:
 // the ledger replay rebuilds the tree.
-func TestReplayResumeBeforeStoredOpening(t *testing.T) {
+func TestReplayParentBeforeStoredOpening(t *testing.T) {
 	t.Parallel()
 	const last = 5
 	dir := archivedSourceDirectory(t)
@@ -78,7 +78,7 @@ func TestReplayResumeBeforeStoredOpening(t *testing.T) {
 	}
 
 	for h, head := range heads {
-		resume, err := n.InstalledView().ReplayResume(t.Context(), h)
+		resume, err := n.InstalledView().ReplayParent(t.Context(), h)
 		if err != nil {
 			t.Fatalf("height %d: %v", h, err)
 		}

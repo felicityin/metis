@@ -108,10 +108,10 @@ func (n *View) ReplayInput(ctx context.Context, height uint64) (*ReplayInput, er
 	return in, nil
 }
 
-// ReplayResume opens, in the state of an installed height, what a replay
+// ReplayParent opens, in the state of an installed height, what a replay
 // resumed after that height authenticates and the Witness of the next height
 // need not open.
-type ReplayResume struct {
+type ReplayParent struct {
 	// SourceFrontier is the RLP state.Frontier of the published L1 source
 	// leaf against the height's consensus root.
 	SourceFrontier []byte
@@ -120,9 +120,9 @@ type ReplayResume struct {
 	OriginNodes [][]byte
 }
 
-// ReplayResume needs the native and execution state of the height, which a
+// ReplayParent needs the native and execution state of the height, which a
 // node that pruned them reports as unavailable history.
-func (n *View) ReplayResume(ctx context.Context, height uint64) (*ReplayResume, error) {
+func (n *View) ReplayParent(ctx context.Context, height uint64) (*ReplayParent, error) {
 	if err := n.checkReplayHeight(height); err != nil {
 		return nil, err
 	}
@@ -134,7 +134,7 @@ func (n *View) ReplayResume(ctx context.Context, height uint64) (*ReplayResume, 
 	if err != nil {
 		return nil, err
 	}
-	out := new(ReplayResume)
+	out := new(ReplayParent)
 	if out.SourceFrontier, err = rlp.EncodeToBytes(frontier); err != nil {
 		return nil, err
 	}

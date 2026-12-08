@@ -154,7 +154,7 @@ func (n *Node) storeNative(s state.BidState) error {
 	if err != nil {
 		return err
 	}
-	// The published source leaf is opened too, for ReplayResume at this height.
+	// The published source leaf is opened too, for ReplayParent at this height.
 	proof, err := s.SnapshotProof(nil, state.TypedKey{Namespace: genesis.SourceAnchorNamespace})
 	if err != nil {
 		return err
