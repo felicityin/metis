@@ -44,3 +44,38 @@ export async function acceptedBatch({ abi, events, height, id, transaction }) {
     );
   return { event, call, index };
 }
+
+// The public values the proof of a settlement committed, `abi.encode(SettlementProofValues)` of
+// SettlementRange.sol, rebuilt from that settlement alone: its RangeAccepted `event`, the `claim` of its
+// transaction and the proof `config` it named, as approved. `identity` is the settlement's network, instance and
+// profile. The parent is the event's, not the settlement's anchor at an earlier block: a block can hold two
+// settlements, and the second one's parent is the first one's post-anchor.
+export function settlementPublicValues({ abi, identity, config, event, claim }) {
+  const word = { type: "bytes32" };
+  const anchor = acceptRange(abi)
+    .inputs.find((v) => v.name === "claim")
+    .components.find((v) => v.name === "post");
+  return encodeAbiParameters(
+    [
+      {
+        type: "tuple",
+        components: [...Array(9).fill(word), { ...anchor, name: "" }, { ...anchor, name: "" }],
+      },
+    ],
+    [
+      [
+        identity.network,
+        identity.instance,
+        identity.profile,
+        event.args.batch,
+        claim.replay,
+        claim.historyCheckpointID,
+        config.rollupConfigHash,
+        config.rangeVkeyCommitment,
+        config.daVkeyCommitment,
+        event.args.parent,
+        claim.post,
+      ],
+    ],
+  );
+}

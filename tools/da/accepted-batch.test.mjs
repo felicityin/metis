@@ -1,8 +1,13 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { decodeAbiParameters, encodeFunctionData, toHex } from "viem";
-import { acceptedBatch, batchID, coveringSettlement } from "./accepted-batch.mjs";
+import { decodeAbiParameters, encodeAbiParameters, encodeFunctionData, toHex } from "viem";
+import {
+  acceptedBatch,
+  batchID,
+  coveringSettlement,
+  settlementPublicValues,
+} from "./accepted-batch.mjs";
 
 const { abi } = JSON.parse(
   readFileSync(new URL("../../contracts/out/L1Settlement.sol/L1Settlement.json", import.meta.url)),
@@ -117,4 +122,33 @@ test("a settlement through another contract is not read as a direct call", async
     acceptedBatch({ abi, events: l1.events, transaction, height: 2n, id: batchID(abi, a) }),
     /not a direct acceptRange call/,
   );
+});
+
+test("public values are rebuilt from the settlement's own event and claim", () => {
+  const acceptRangeAnchor = [
+    abi
+      .find((v) => v.type === "function" && v.name === "acceptRange")
+      .inputs.find((v) => v.name === "claim")
+      .components.find((v) => v.name === "post"),
+  ];
+  const identity = { network: word(1), instance: word(2), profile: word(3) };
+  const config = {
+    rollupConfigHash: word(4),
+    rangeVkeyCommitment: word(5),
+    daVkeyCommitment: word(6),
+  };
+  const claim = { replay: word(8), historyCheckpointID: word(9), post: anchor(5n) };
+  const event = { args: { batch: word(7), parent: anchor(2n) } };
+  const encoded = settlementPublicValues({ abi, identity, config, event, claim });
+  const words = (hex) => hex.slice(2).match(/.{64}/g).map((w) => "0x" + w);
+  const anchorWords = (a) => words(encodeAbiParameters(acceptRangeAnchor, [a]));
+  assert.deepEqual(words(encoded), [
+    ...[1, 2, 3, 7, 8, 9, 4, 5, 6].map(word),
+    ...anchorWords(event.args.parent),
+    ...anchorWords(claim.post),
+  ]);
+  // Two settlements in one block: the second one's parent is the first one's post-anchor, which the state of
+  // the block before does not hold.
+  const second = { args: { batch: word(7), parent: claim.post } };
+  assert.notEqual(settlementPublicValues({ abi, identity, config, event: second, claim }), encoded);
 });
