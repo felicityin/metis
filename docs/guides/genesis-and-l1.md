@@ -78,7 +78,7 @@ New L1 devnets use Ethereum's `minimal` preset by default. To use the mainnet pr
 
 On first startup, `bash tools/l1/up.sh` installs and caches ethgen v0.0.3 at `.local/bin/ethgen` in the repository by default. It uses `--consensus-param SLOT_DURATION_MS=3000` to generate Fulu/Osaka Genesis data with 3-second slots and keys for 128 development validators. Two geth v1.17.11 execution nodes pair with Prysm Beacon nodes.
 
-The `mainnet` preset uses the official Prysm v7.3.3 Beacon and Validator images. The `minimal` preset uses the ethPandaOps `develop-minimal-5b7e511` images. They report `v7.3.3-rc.0` and embed the same commit as the official v7.3.3 builds. [Prysm v7.3.3 release](https://github.com/OffchainLabs/prysm/releases/tag/v7.3.3)
+The `mainnet` preset uses the official Prysm v7.4.0 Beacon and Validator images. The `minimal` preset uses the ethPandaOps `develop-minimal-6272efe` images. Their version string reports `v7.3.3`, and the embedded commit `6272efe84ef5af291952f648574fc6efa2abe73c` matches the v7.4.0 release. [Prysm v7.4.0 release](https://github.com/OffchainLabs/prysm/releases/tag/v7.4.0)
 
 The Prysm Validator imports the EIP-2335 keys and submits duties to the primary Beacon node over gRPC. The two Beacon nodes peer at fixed addresses and serve the light client API. Node databases and validator slashing protection records are stored in their respective Compose volumes. Wallets and captured evidence are stored in the devnet directory. To upgrade an existing local chain, run the same startup command with the same Compose project and devnet directory. Both Beacon nodes resume from their saved heads with `--sync-from=head` so the Validator can continue signing alongside its existing slashing protection history.
 
