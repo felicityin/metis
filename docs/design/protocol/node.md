@@ -219,6 +219,14 @@ After activation, each genuine standard Receipt (including legal REVERT/OOG) is 
 
 For unknown/untracked/only old archive txs, the result is null. For known transactions with expected fee details but missing data, they are clearly unavailable and not disguised as zero/unknown transactions. For native non-transaction/consensus-specific results, there is no standard Receipt. The fee index is bound to the block, transaction position, and historical Meter/price context. Reorganization/recovery/reconstruction must match the actual fees recorded, not just txHash or current price. The target network implements the same DA Meter and Receipt rules starting from the first NORMAL.
 
+**Replay inputs for provers.** These methods only read installed rows; they never re-index or re-execute.
+
+- `metis_getReplayInput(H)` returns `head` (the common Head at H), `record` (exact SSZ record, = `H.ssz`), `witnessLength`, `witnessHash` (Keccak256 of the complete Witness), `witnessPartBytes` (4 MiB) and `witnessParts`, `header` (execution header RLP of a NORMAL, = `H.header.rlp`, else null), `candidateHeader` (always null: the node does not retain the candidate header of an InvalidPayload), `history` (the `l1source.History` JSON archived with H, = `H.history.json`, else null), `pendingHistory` (the History of the successor planned by record H but not yet published by a NORMAL, else null; a prover resuming after H supplies it again) and `published` (the L1 source publication installed at H: `anchorRoot`, `finalized`, `forkVersion`, `slot`, `execution`, `number`, `state`, `time`, `baseFee`, `blobFee` and its SSZ `input`). Bytes are hex; History is raw JSON.
+- `metis_getReplayWitness(H, part)` returns Witness bytes `[part·witnessPartBytes, (part+1)·witnessPartBytes)`. Concatenating parts `0..witnessParts-1` gives `H.witness.rlp`.
+- `metis_getReplayConfig()` returns the exact `manifest.json`, `authority.json`, `evidence.json` and `commitments.json` bytes of the network directory the node started with.
+
+H = 0, H above the installed head and a part outside the Witness return -32602. H at or before a snapshot history base and a pruned Witness return -32001.
+
 #### 8.5.6 Configuration, Estimation, and Operational Funding Query
 
 | Work Name (ABI/RPC schema to be finalized) | Output |

@@ -135,7 +135,11 @@ func (s *service) serveRPC(ctx context.Context, dir string, c RPCConfig) (func()
 	}
 	var events metisrpc.Subscriptions
 	var endpoints rpcEndpoints
-	apis := metisrpc.APIs(s.node.InstalledView, s.openRPCState, s.pool, wallClock{}, &events)
+	var opts []metisrpc.Option
+	if s.replayConfig != nil {
+		opts = append(opts, metisrpc.WithReplayConfig(*s.replayConfig))
+	}
+	apis := metisrpc.APIs(s.node.InstalledView, s.openRPCState, s.pool, wallClock{}, &events, opts...)
 	start, err := endpoints.prepare(ctx, dir, c, apis, s.metrics.ObserveHTTP)
 	if err != nil {
 		endpoints.stop()

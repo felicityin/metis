@@ -2,6 +2,7 @@ package noderun
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io/fs"
 	"log/slog"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 	ma "github.com/multiformats/go-multiaddr"
@@ -21,6 +23,7 @@ import (
 	metisnode "github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/p2p"
 	"github.com/metisl2/metis/protocol"
+	metisrpc "github.com/metisl2/metis/rpc"
 	rolesigner "github.com/metisl2/metis/signer"
 	"github.com/metisl2/metis/txpool"
 )
@@ -103,7 +106,16 @@ func run(ctx context.Context, dir string, cfg MemberConfig, obs telemetry.Config
 	defer func() { _ = n.Close() }()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	s := &service{metrics: metrics, node: n, mu: n.Coordinator(), index: cfg.OperatorIndex, observer: cfg.Role == ObserverRole, archives: archives, image: img, retention: retention, historyWake: make(chan struct{}, 1)}
+	// A standalone observer runs from an image without a network directory.
+	var replayConfig *metisrpc.ReplayConfig
+	if cfg.Network != "" {
+		replay, err := readReplayConfig(cfg.Network, img)
+		if err != nil {
+			return err
+		}
+		replayConfig = &replay
+	}
+	s := &service{metrics: metrics, node: n, mu: n.Coordinator(), index: cfg.OperatorIndex, observer: cfg.Role == ObserverRole, archives: archives, image: img, retention: retention, replayConfig: replayConfig, historyWake: make(chan struct{}, 1)}
 	if err := s.openHost(cfg, dir); err != nil {
 		return err
 	}
@@ -388,6 +400,31 @@ func openNodeImage(ctx context.Context, dir string, img *genesis.Image) (*metisn
 		}
 	}
 	return metisnode.OpenNodeContext(ctx, dir, img)
+}
+
+// readReplayConfig keeps the exact network files for metis_getReplayConfig.
+// Provers consume authority.json and evidence.json as text, so the bytes are kept
+// verbatim; commitments.json must still match the authenticated image.
+func readReplayConfig(network string, img *genesis.Image) (metisrpc.ReplayConfig, error) {
+	var c metisrpc.ReplayConfig
+	for _, f := range []struct {
+		name string
+		dst  *hexutil.Bytes
+	}{{"manifest.json", &c.Manifest}, {"authority.json", &c.Authority}, {"evidence.json", &c.Evidence}, {"commitments.json", &c.Commitments}} {
+		raw, err := os.ReadFile(filepath.Join(network, f.name)) // #nosec G304 -- operator-selected network directory.
+		if err != nil {
+			return c, err
+		}
+		*f.dst = raw
+	}
+	var commitments genesis.Commitments
+	if err := json.Unmarshal(c.Commitments, &commitments); err != nil {
+		return c, err
+	}
+	if commitments != img.Commitments {
+		return c, errors.New("commitments.json differs from the installed image")
+	}
+	return c, nil
 }
 
 func (s *service) updateGateway(ctx context.Context) error {
