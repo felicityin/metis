@@ -69,7 +69,7 @@ Approving a configuration selects which programs can authorize a settlement, so 
     cast call "$SETTLEMENT" "proofConfigRetiresAt(bytes32)(uint64)" "$OLD_NAME"                      # $RETIRES_AT
     ```
 
-    For an upgrade owner that is not an EOA, execute the `upgradeAndCall` from that account. If the configuration before the replaced one was still accepted, this retires it at once.
+    For an upgrade owner that is not an EOA, execute the `upgradeAndCall` from that account. Behind a timelock it is a scheduled operation with the `ProxyAdmin` as target: compute `RETIRES_AT` from the time it will execute, not from now, and note that a withdrawal with a past time also waits for the delay. If the configuration before the replaced one was still accepted, this retires it at once.
 3. **Start a Prover on the new configuration** (`PROOF_CONFIG_NAME=$NAME`). With a real backend it refuses to start unless its own keys and rollup configuration hash equal the approved ones. Both configurations are accepted until the retirement time, so settlement does not pause.
 4. **Stop the old Prover** once the new one has settled a range (`RangeAccepted`). From the retirement time on, the old configuration reads as all zero and a proof under it is rejected; nothing has to be deleted. Proofs the old Prover had not submitted by then are made again under the new configuration.
 
