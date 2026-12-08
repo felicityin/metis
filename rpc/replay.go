@@ -70,7 +70,8 @@ type ReplayInput struct {
 }
 
 // GetReplayInput returns the retained inputs of installed height h. The
-// candidate header of an InvalidPayload is not retained and is always null.
+// candidate header is that of a candidate rejected for its execution hash;
+// it is null for other heights and for heights installed before it was kept.
 func (a *nativeAPI) GetReplayInput(ctx context.Context, height hexutil.Uint64) (*ReplayInput, error) {
 	in, err := a.read().ReplayInput(ctx, uint64(height))
 	if err != nil {
@@ -91,6 +92,34 @@ func (a *nativeAPI) GetReplayInput(ctx context.Context, height hexutil.Uint64) (
 	}
 	if in.Header != nil {
 		out.Header = (*hexutil.Bytes)(&in.Header)
+	}
+	if in.CandidateHeader != nil {
+		out.CandidateHeader = (*hexutil.Bytes)(&in.CandidateHeader)
+	}
+	return out, nil
+}
+
+// ReplayResume opens the state of an installed height for a replay resumed after it.
+type ReplayResume struct {
+	// SourceFrontier opens the published L1 source leaf against the height's consensus root.
+	SourceFrontier hexutil.Bytes `json:"sourceFrontier"`
+	// OriginNodes open L1Origin's latest record against the height's execution root.
+	OriginNodes []hexutil.Bytes `json:"originNodes"`
+}
+
+// GetReplayResume returns what a replay resumed after installed height h
+// authenticates in the state of h: the published L1 source, and the latest
+// L1Origin record. The Witness of h+1 opens them only if h+1 touches them.
+func (a *nativeAPI) GetReplayResume(ctx context.Context, height hexutil.Uint64) (*ReplayResume, error) {
+	view, closeView := a.openState()
+	defer closeView()
+	in, err := view.ReplayResume(ctx, uint64(height))
+	if err != nil {
+		return nil, replayError(err)
+	}
+	out := &ReplayResume{SourceFrontier: in.SourceFrontier, OriginNodes: make([]hexutil.Bytes, len(in.OriginNodes))}
+	for i, node := range in.OriginNodes {
+		out.OriginNodes[i] = node
 	}
 	return out, nil
 }

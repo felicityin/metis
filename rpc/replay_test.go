@@ -3,18 +3,24 @@ package rpc_test
 import (
 	"bytes"
 	"errors"
+	"math/big"
 	"os"
 	"strconv"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
+	"github.com/ethereum/go-ethereum/core/rawdb"
+	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
+	gethrlp "github.com/ethereum/go-ethereum/rlp"
 	"github.com/ethereum/go-ethereum/rpc"
+	"github.com/ethereum/go-ethereum/trie"
 
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/protocol"
 	metisrpc "github.com/metisl2/metis/rpc"
+	"github.com/metisl2/metis/state"
 	"github.com/metisl2/metis/txpool"
 )
 
@@ -57,6 +63,58 @@ func readReplayWitness(t *testing.T, client *rpc.Client, h uint64, in *metisrpc.
 		t.Fatalf("height %d witness parts differ from length and hash", h)
 	}
 	return witness
+}
+
+// The resume openings of a height authenticate under its head alone: the
+// published source leaf under the consensus root, and L1Origin's account and
+// header slot under the execution root.
+func checkReplayResume(t *testing.T, client *rpc.Client, instance common.Hash, head protocol.Head, source common.Hash) {
+	t.Helper()
+	var resume metisrpc.ReplayResume
+	if err := client.CallContext(t.Context(), &resume, "metis_getReplayResume", hexutil.Uint64(head.H)); err != nil {
+		t.Fatalf("height %d resume: %v", head.H, err)
+	}
+	var frontier state.Frontier
+	if err := gethrlp.DecodeBytes(resume.SourceFrontier, &frontier); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := state.OpenFrontier(protocol.NetworkInstanceID(instance), state.ConsensusStateRoot(head.ConsensusRoot), frontier); err != nil {
+		t.Fatalf("height %d source frontier: %v", head.H, err)
+	}
+	if len(frontier.Leaves) != 1 || frontier.Leaves[0].Hash != state.TypedLeaf(frontier.Leaves[0].Path, genesis.SourceAnchorNamespace, protocol.Hash(source)) {
+		t.Fatalf("height %d source frontier does not open the published source", head.H)
+	}
+	nodes := rawdb.NewMemoryDatabase()
+	for _, node := range resume.OriginNodes {
+		if err := nodes.Put(crypto.Keccak256(node), node); err != nil {
+			t.Fatal(err)
+		}
+	}
+	origin := genesis.OriginAddress()
+	raw, err := trie.VerifyProof(head.ExecutionRoot, crypto.Keccak256(origin[:]), nodes)
+	if err != nil || raw == nil {
+		t.Fatalf("height %d L1Origin account: %v", head.H, err)
+	}
+	var account types.StateAccount
+	if err := gethrlp.DecodeBytes(raw, &account); err != nil {
+		t.Fatal(err)
+	}
+	header, err := trie.VerifyProof(account.Root, crypto.Keccak256(make([]byte, 32)), nodes)
+	if err != nil || header == nil {
+		t.Fatalf("height %d L1Origin header slot: %v", head.H, err)
+	}
+	var packed []byte
+	if err := gethrlp.DecodeBytes(header, &packed); err != nil {
+		t.Fatal(err)
+	}
+	latest := common.BytesToHash(packed).Big().Uint64() % genesis.OriginCapacity()
+	base := crypto.Keccak256Hash(common.BigToHash(new(big.Int).SetUint64(latest)).Bytes(), common.BigToHash(big.NewInt(1)).Bytes()).Big()
+	for i := int64(0); i < 5; i++ {
+		slot := common.BigToHash(new(big.Int).Add(base, big.NewInt(i)))
+		if _, err := trie.VerifyProof(account.Root, crypto.Keccak256(slot[:]), nodes); err != nil {
+			t.Fatalf("height %d L1Origin record slot %d: %v", head.H, i, err)
+		}
+	}
 }
 
 func itoa(h uint64) string { return strconv.FormatUint(h, 10) }
@@ -103,6 +161,7 @@ func TestReplayInputRPC(t *testing.T) {
 	}
 
 	served := map[uint64]*metisrpc.ReplayInput{}
+	var instance common.Hash
 	var multipart, pending, normal, history bool
 	for h := uint64(1); h <= last; h++ {
 		if err := n.ReplayDirectory(t.Context(), archive.Name(), h, nil); err != nil {
@@ -139,7 +198,7 @@ func TestReplayInputRPC(t *testing.T) {
 			t.Fatalf("height %d header differs", h)
 		}
 		if in.CandidateHeader != nil {
-			t.Fatalf("height %d candidate header is not retained", h)
+			t.Fatalf("height %d has no rejected candidate", h)
 		}
 		wantHistory := readArchiveFile(t, archive, name(".history.json"))
 		equalJSON(t, "history "+itoa(h), in.History, wantHistory)
@@ -179,6 +238,8 @@ func TestReplayInputRPC(t *testing.T) {
 			break
 		}
 		equalJSON(t, "pending history "+itoa(h), in.PendingHistory, wantPending)
+		instance = r.Open.Instance
+		checkReplayResume(t, client, instance, in.Head, p.AnchorRoot)
 		pending = pending || wantPending != nil
 	}
 	if !multipart || !pending || !normal || !history {
@@ -194,6 +255,7 @@ func TestReplayInputRPC(t *testing.T) {
 		if in.Head != want.Head || !bytes.Equal(in.Record, want.Record) || in.WitnessHash != want.WitnessHash || in.Published.AnchorRoot != want.Published.AnchorRoot || !bytes.Equal(in.PendingHistory, want.PendingHistory) {
 			t.Fatalf("height %d replay input changed after later heights", h)
 		}
+		checkReplayResume(t, client, instance, in.Head, in.Published.AnchorRoot)
 	}
 
 	for _, tc := range []struct {
@@ -205,6 +267,8 @@ func TestReplayInputRPC(t *testing.T) {
 		{"metis_getReplayInput", []any{hexutil.Uint64(last + 1)}, -32602},
 		{"metis_getReplayWitness", []any{hexutil.Uint64(last + 1), hexutil.Uint64(0)}, -32602},
 		{"metis_getReplayWitness", []any{hexutil.Uint64(1), served[1].WitnessParts}, -32602},
+		{"metis_getReplayResume", []any{hexutil.Uint64(0)}, -32602},
+		{"metis_getReplayResume", []any{hexutil.Uint64(last + 1)}, -32602},
 	} {
 		if err := client.CallContext(t.Context(), nil, tc.method, tc.args...); rpcCode(err) != tc.code {
 			t.Fatalf("%s %v: %v", tc.method, tc.args, err)
@@ -232,5 +296,46 @@ func TestReplayInputRPC(t *testing.T) {
 	t.Cleanup(bareClient.Close)
 	if err := bareClient.CallContext(t.Context(), nil, "metis_getReplayConfig"); err == nil {
 		t.Fatal("replay config served without network files")
+	}
+}
+
+// The header of a candidate rejected for its execution hash is served as the
+// archive exported it, at that height only.
+func TestReplayCandidateHeaderRPC(t *testing.T) {
+	const last = 5
+	n, archive := openIntervalArchive(t, "../spec/testvectors/source-history.tar.gz")
+	pool, err := txpool.New(n.InstalledView, common.Address{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pool.Close() })
+	server, err := metisrpc.NewServer(n.InstalledView, pool, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(server.Stop)
+	client := rpc.DialInProc(server)
+	t.Cleanup(client.Close)
+	if err := n.ReplayDirectory(t.Context(), archive.Name(), last, nil); err != nil {
+		t.Fatal(err)
+	}
+	rejected := false
+	for h := uint64(1); h <= last; h++ {
+		var in metisrpc.ReplayInput
+		if err := client.CallContext(t.Context(), &in, "metis_getReplayInput", hexutil.Uint64(h)); err != nil {
+			t.Fatalf("height %d: %v", h, err)
+		}
+		want := readArchiveFile(t, archive, itoa(h)+".candidate-header.rlp")
+		var got []byte
+		if in.CandidateHeader != nil {
+			got = *in.CandidateHeader
+		}
+		if !bytes.Equal(got, want) || (in.CandidateHeader == nil) != (want == nil) {
+			t.Fatalf("height %d candidate header differs from archive", h)
+		}
+		rejected = rejected || want != nil
+	}
+	if !rejected {
+		t.Fatal("archive has no rejected candidate")
 	}
 }

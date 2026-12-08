@@ -3,13 +3,21 @@ package chainview
 import (
 	"context"
 	"errors"
+	"math/big"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/ethdb"
+	"github.com/ethereum/go-ethereum/rlp"
+	"github.com/ethereum/go-ethereum/trie/trienode"
 
+	"github.com/metisl2/metis/genesis"
+
+	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/execution"
 	"github.com/metisl2/metis/protocol"
+	"github.com/metisl2/metis/state"
 	"github.com/metisl2/metis/storage"
 )
 
@@ -34,6 +42,10 @@ type ReplayInput struct {
 	Witness ReplayWitness
 	// Header is the execution header RLP of a NORMAL, else nil.
 	Header []byte
+	// CandidateHeader is the execution header RLP of the candidate this
+	// height rejected for its execution hash, else nil. Heights installed
+	// before the node kept it have none.
+	CandidateHeader []byte
 	// History is the l1source.History JSON archived with this record, if any.
 	History []byte
 	// Published is the source publication installed at this height and
@@ -73,6 +85,11 @@ func (n *View) ReplayInput(ctx context.Context, height uint64) (*ReplayInput, er
 			return nil, errors.New("missing installed execution header")
 		}
 	}
+	if protocol.CommitResult(r.Header.Kind) == protocol.InvalidPayload && r.Body.Predicate == consensus.InvalidExecutionHash {
+		if in.CandidateHeader, err = storage.ReadCandidateHeader(n.cl, height); err != nil {
+			return nil, err
+		}
+	}
 	if in.History, err = storage.ReadArchiveSource(n.cl, height); err != nil {
 		return nil, err
 	}
@@ -88,6 +105,104 @@ func (n *View) ReplayInput(ctx context.Context, height uint64) (*ReplayInput, er
 		in.PendingHistory = in.History
 	}
 	return in, nil
+}
+
+// ReplayResume opens, in the state of an installed height, what a replay
+// resumed after that height authenticates and the Witness of the next height
+// need not open.
+type ReplayResume struct {
+	// SourceFrontier is the RLP state.Frontier of the published L1 source
+	// leaf against the height's consensus root.
+	SourceFrontier []byte
+	// OriginNodes are the trie nodes of L1Origin's account, and of its header
+	// slot and latest record, against the height's execution root.
+	OriginNodes [][]byte
+}
+
+// ReplayResume needs the native and execution state of the height, which a
+// node that pruned them reports as unavailable history.
+func (n *View) ReplayResume(ctx context.Context, height uint64) (*ReplayResume, error) {
+	if err := n.checkReplayHeight(height); err != nil {
+		return nil, err
+	}
+	head, native, err := n.NativeStateAt(height)
+	if err != nil {
+		return nil, err
+	}
+	// A stored state opens the source leaf only if this node stored it so;
+	// otherwise the ledger replay rebuilds the tree.
+	network := protocol.NetworkInstanceID(n.image.ConsensusProfile().Instance)
+	opens := func(f state.Frontier) bool {
+		_, err := state.OpenFrontier(network, state.ConsensusStateRoot(head.ConsensusRoot), f)
+		return err == nil && len(f.Leaves) == 1
+	}
+	frontier := native.Tree.OpenTyped(genesis.SourceAnchorNamespace, nil)
+	if !opens(frontier) {
+		if _, native, err = n.LedgerStateAt(ctx, height); err != nil {
+			return nil, err
+		}
+		if frontier = native.Tree.OpenTyped(genesis.SourceAnchorNamespace, nil); !opens(frontier) {
+			return nil, errors.New("published source leaf does not open under the consensus root")
+		}
+	}
+	out := new(ReplayResume)
+	if out.SourceFrontier, err = rlp.EncodeToBytes(frontier); err != nil {
+		return nil, err
+	}
+	block := n.GetHeader(head.ExecutionHash, head.E)
+	if block == nil || block.Root != head.ExecutionRoot {
+		return nil, errors.New("missing installed execution header")
+	}
+	db, err := n.StateAt(block.Root, block.Number, block.Time)
+	if err != nil {
+		return nil, err
+	}
+	origin := genesis.OriginAddress()
+	seen := map[string]struct{}{}
+	prove := func(t interface {
+		Prove([]byte, ethdb.KeyValueWriter) error
+	}, key []byte) error {
+		var nodes trienode.ProofList
+		if err := t.Prove(crypto.Keccak256(key), &nodes); err != nil {
+			return err
+		}
+		for _, node := range nodes {
+			if _, ok := seen[string(node)]; !ok {
+				seen[string(node)] = struct{}{}
+				out.OriginNodes = append(out.OriginNodes, node)
+			}
+		}
+		return nil
+	}
+	accounts, err := db.Database().OpenTrie(block.Root)
+	if err != nil {
+		return nil, err
+	}
+	if err = prove(accounts, origin[:]); err != nil {
+		return nil, err
+	}
+	storageTrie, err := db.Database().OpenStorageTrie(block.Root, origin, db.GetStorageRoot(origin), nil)
+	if err != nil {
+		return nil, err
+	}
+	// L1Origin: slot 0 packs latestSequence in its low 8 bytes; records is
+	// the mapping at slot 1 of five-slot records, keyed by sequence % CAPACITY.
+	var header common.Hash
+	latest := db.GetState(origin, header).Big().Uint64() % genesis.OriginCapacity()
+	base := crypto.Keccak256Hash(common.BigToHash(new(big.Int).SetUint64(latest)).Bytes(), common.BigToHash(big.NewInt(1)).Bytes()).Big()
+	slots := []common.Hash{header}
+	for i := int64(0); i < 5; i++ {
+		slots = append(slots, common.BigToHash(new(big.Int).Add(base, big.NewInt(i))))
+	}
+	for _, slot := range slots {
+		if err = context.Cause(ctx); err != nil {
+			return nil, err
+		}
+		if err = prove(storageTrie, slot[:]); err != nil {
+			return nil, err
+		}
+	}
+	return out, db.Error()
 }
 
 // ReplayWitnessPart returns Witness bytes [offset, offset+size) of an installed height.
