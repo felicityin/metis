@@ -1,4 +1,5 @@
 import { verifyRangeHistory } from "../da/range-history.mjs";
+import { coveredAtSlot } from "../da/publication-cover.mjs";
 import { parseProtocolJSON } from "../da/protocol-json.mjs";
 import {
   discoverAcceptedDemands,
@@ -650,6 +651,31 @@ if (audit) {
     );
     assert.ok(Facts.length > 0, "range has no history facts");
     for (const fact of Facts) if (BigInt(fact.Slot) > minSlot) minSlot = BigInt(fact.Slot);
+    // The settlement proof reads the Batch's publications in the L1 state the checkpoint proves: its own
+    // block's before Gloas, the block below it from Gloas on. So the checkpoint is not older than them.
+    const gloas = mode === "settlement-gloas";
+    const publications = await reader.getContractEvents({
+      address: route.address,
+      abi: JSON.parse(readFileSync("contracts/out/L1Settlement.sol/L1Settlement.json", "utf8")).abi,
+      eventName: "DAPublished",
+      args: { batchID: Prepared.ID },
+      fromBlock: BigInt(route.fromBlock),
+      toBlock: "latest",
+      strict: true,
+    });
+    const slots = [];
+    for (const { blockNumber } of publications) {
+      const { timestamp } = await reader.getBlock({ blockNumber });
+      slots.push((timestamp - genesisTime) / slotSeconds);
+    }
+    const published = coveredAtSlot(Prepared.Manifest.blobVersionedHashes, publications, slots);
+    assert.ok(published !== undefined, "range Batch is not fully published");
+    assert.ok(
+      gloas || published < forkSlot,
+      "Batch published from Gloas on needs a Gloas checkpoint",
+    );
+    const covering = gloas ? published + 1n : published;
+    if (covering > minSlot) minSlot = covering;
     demand = { name: rangeName, facts: Facts, batchID: Prepared.ID };
     demandPath = join(directory, `range-${Prepared.ID}.json`);
     record = readTask(demandPath);

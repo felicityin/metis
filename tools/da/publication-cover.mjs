@@ -29,3 +29,22 @@ export function publicationCover(hashes, publications) {
   }
   return path.reverse();
 }
+
+// The first slot by which the publications cover the manifest: a proof reads them in the L1 state of its
+// history checkpoint, so the checkpoint cannot be older. `slots[i]` is the slot of `publications[i]`.
+export function coveredAtSlot(hashes, publications, slots) {
+  const order = publications
+    .map((_, i) => i)
+    .sort((a, b) => (slots[a] < slots[b] ? -1 : slots[a] > slots[b] ? 1 : 0));
+  for (let n = 1; n <= order.length; n++) {
+    const last = slots[order[n - 1]];
+    if (n < order.length && slots[order[n]] === last) continue;
+    if (
+      publicationCover(
+        hashes,
+        order.slice(0, n).map((i) => publications[i]),
+      )
+    )
+      return last;
+  }
+}
