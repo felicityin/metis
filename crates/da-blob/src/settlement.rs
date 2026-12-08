@@ -51,8 +51,8 @@ impl SettlementPublicValues {
 pub const BATCHES_TAG: &[u8] = b"METIS_BATCHES_V1";
 pub const REPLAYS_TAG: &[u8] = b"METIS_REPLAYS_V1";
 
-/// Commitment to the ordered per-Batch values of one settlement, as
-/// `L1Settlement.acceptRange` computes `batch` and `replay`: the
+/// Commitment to the ordered per-Batch values of one settlement, as the
+/// proof `L1Settlement.acceptRange` verifies commits `batch` and `replay`: the
 /// first value itself, then `keccak256(abi.encode(keccak256(tag), previous, next))`
 /// for each further value. `None` for no Batches.
 pub fn chain_digest(tag: &[u8], values: &[B256]) -> Option<B256> {

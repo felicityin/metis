@@ -1,7 +1,7 @@
 import { beaconPreset } from "../l1/preset.mjs";
 // Pin a native replay result on the isolated development verifier, then submit as the separate Prover.
 import { parseProtocolJSON, stringifyProtocolJSON } from "./protocol-json.mjs";
-import { acceptedBatch, settlementPublicValues } from "./accepted-batch.mjs";
+import { acceptedBatch, manifestType, settlementPublicValues } from "./accepted-batch.mjs";
 import { publicationCover } from "./publication-cover.mjs";
 import { verifyRangeHistory } from "./range-history.mjs";
 import { saveTask } from "../genesis/registration-task.mjs";
@@ -11,6 +11,7 @@ import { join } from "node:path";
 import {
   createPublicClient,
   createWalletClient,
+  decodeAbiParameters,
   defineChain,
   encodeAbiParameters,
   http,
@@ -60,6 +61,7 @@ const domain = (s) => keccak256(stringToHex(s));
 const values = {
   network: m.networkInstanceId,
   instance: route.instance,
+  address: route.address,
   profile: m.settlementProfileId,
   batch: Prepared.ID,
   replay: m.replayCommitment,
@@ -68,8 +70,9 @@ const values = {
   post: anchor(Post, PostOutbox),
 };
 // On resume, latestAcceptedHeight reaching this Batch's end only ends the retries: some settlement covers the
-// height. The Batch counts as accepted only if that settlement's transaction names it. A settlement of several
-// Batches emits the fold of their IDs, so the event cannot be found by this Batch's ID.
+// height. The Batch counts as accepted only if that settlement committed to it. A settlement emits the fold of
+// its Batches' IDs and its transaction does not name them, so they are found among the registered Batches: the
+// chain over its range that folds to its commitment.
 const end = BigInt(m.endHeight);
 const previous =
   resume === "--resume" && (await read("latestAcceptedHeight")) >= end
@@ -84,12 +87,24 @@ const previous =
         height: end,
         id: Prepared.ID,
         transaction: (hash) => reader.getTransaction({ hash }),
+        manifests: (
+          await reader.getContractEvents({
+            ...settlement,
+            eventName: "BatchRegistered",
+            fromBlock: BigInt(route.fromBlock),
+            strict: true,
+          })
+        ).map((event) => decodeAbiParameters([manifestType], event.args.manifest)[0]),
       })
     : undefined;
 if (!previous) assert.deepEqual(await read("currentAnchor"), values.parent);
-const types = settlement.abi.find((v) => v.name === "acceptRange").inputs;
+const anchorType = settlement.abi
+  .find((v) => v.name === "acceptRange")
+  .inputs.find((v) => v.name === "claim")
+  .components.find((v) => v.name === "post");
 // The prover submits only what the settlement cannot derive from its own state.
 const claim = {
+  batch: values.batch,
   replay: values.replay,
   historyCheckpointID: values.historyCheckpointID,
   post: values.post,
@@ -109,7 +124,7 @@ async function send(contract, signer, functionName, args) {
   assert.equal(receipt.status, "success");
   return receipt;
 }
-// The proof commits the settlement's own identity and current anchor, the Batch, the claim, and the rollup
+// The proof commits the settlement's own identity, address and current anchor, the claim, and the rollup
 // configuration and program key commitments of the proof configuration it names: the one the settlement was
 // initialized with. One Batch per local settlement, so batch and replay are that Batch's own values.
 const configName = keccak256(stringToHex("metis_genesis_proof_config"));
@@ -128,7 +143,7 @@ const approved = async (name) => {
 // What a settlement found on resume submitted.
 const settled = previous && {
   configName: previous.call.args[0],
-  claim: previous.call.args[types.findIndex((v) => v.name === "claim")],
+  claim: previous.claim,
 };
 // The settlement builds these bytes from its current anchor. For a settlement found on resume they are rebuilt
 // from its own event, transaction and configuration: its block may hold another settlement before it, so the
@@ -143,14 +158,14 @@ const rebuilt = async (configName, event, claim) =>
   });
 const publicValues = previous
   ? await rebuilt(settled.configName, previous.event, settled.claim)
-  : await read("proofPublicValues", [configName, values.batch, claim]);
+  : await read("proofPublicValues", [configName, claim]);
 // The rebuilt bytes are the settlement's own.
 if (!previous)
   assert.equal(
     await rebuilt(configName, { args: { batch: values.batch, parent: values.parent } }, claim),
     publicValues,
   );
-const proof = previous ? previous.call.args[4] : keccak256(publicValues);
+const proof = previous ? previous.call.args[2] : keccak256(publicValues);
 if (!previous)
   await send({ address: route.rangeVerifier, abi: abi("DevelopmentProofFixtures") }, 0, "pin", [
     publicValues,
@@ -164,18 +179,17 @@ const publications = await reader.getContractEvents({
   toBlock: "latest",
   strict: true,
 });
+// The settlement does not check that the Batch is registered and published: a real proof does, in the
+// settlement's storage. The development verifier accepts a pinned pair, so this tool checks it in the proof's place.
+assert.equal(await read("batchBlobCount", [Prepared.ID]), m.blobVersionedHashes.length);
 const cover = publicationCover(m.blobVersionedHashes, publications);
 assert.ok(cover, "incomplete canonical publication coverage");
+for (const event of cover)
+  assert.equal(await read("publications", [event.args.publicationID]), true);
 // One Batch per local settlement, so batch and replay are that Batch's own values.
 const receipt = previous
   ? await reader.getTransactionReceipt({ hash: previous.event.transactionHash })
-  : await send(settlement, 1, "acceptRange", [
-      configName,
-      [m],
-      [cover.map((event) => event.args.versionedHashes.length)],
-      claim,
-      proof,
-    ]);
+  : await send(settlement, 1, "acceptRange", [configName, claim, proof]);
 // The Accepted record is at the end of the settlement and commits to all its Batches. A settlement found on
 // resume may hold other Batches too: then its record is not at this Batch's end and its claim is the range's.
 const accepted = previous
@@ -185,7 +199,7 @@ const accepted = previous
       post: previous.event.args.post,
     }
   : { height: end, batch: Prepared.ID, post: values.post };
-if (previous && previous.call.args[1].length === 1) {
+if (previous && previous.ids.length === 1) {
   assert.equal(accepted.batch, Prepared.ID);
   // Its checkpoint can be another one than this Batch was prepared with.
   assert.equal(settled.claim.replay, claim.replay);
@@ -195,7 +209,7 @@ const [record, id] = await read("readAcceptedRecord", [accepted.height]);
 assert.deepEqual(record.postAnchor, accepted.post);
 const acceptedID = keccak256(
   encodeAbiParameters(
-    [...parseAbiParameters("bytes32,bytes32,bytes32,bytes32,bytes32"), types[3].components.at(-1)],
+    [...parseAbiParameters("bytes32,bytes32,bytes32,bytes32,bytes32"), anchorType],
     [
       domain("METIS_ACCEPTED_V1"),
       values.network,

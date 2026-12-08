@@ -1,6 +1,7 @@
 // Settle several prepared Batches in one acceptRange call on the development verifier. accept-local.mjs settles
-// one Batch per call; this is the multi-Batch settlement its --resume has to recognise.
-import { batchID } from "./accepted-batch.mjs";
+// one Batch per call; this is the multi-Batch settlement its --resume has to recognise. The transaction carries
+// only the claim, whose batch commitment is the fold of the BatchIDs.
+import { batchID, foldBatch } from "./accepted-batch.mjs";
 import { parseProtocolJSON } from "./protocol-json.mjs";
 import { publicationCover } from "./publication-cover.mjs";
 import assert from "node:assert/strict";
@@ -10,10 +11,8 @@ import {
   createPublicClient,
   createWalletClient,
   defineChain,
-  encodeAbiParameters,
   http,
   keccak256,
-  parseAbiParameters,
   stringToHex,
 } from "viem";
 import { mnemonicToAccount } from "viem/accounts";
@@ -39,19 +38,12 @@ const abi = (n) => json("contracts/out/" + n + ".sol/" + n + ".json").abi;
 const settlement = { address: route.address, abi: abi("L1Settlement") };
 const inputs = names.map((name) => load(name + ".inputs.json"));
 const manifests = inputs.map(({ Prepared }) => Prepared.Manifest);
-for (const [i, { Prepared }] of inputs.entries())
-  assert.equal(batchID(settlement.abi, manifests[i]), Prepared.ID);
+for (const [i, { Prepared }] of inputs.entries()) assert.equal(batchID(manifests[i]), Prepared.ID);
 // The settlement commits to its Batches by the chainDigest of their IDs under BATCHES_TAG.
-const tag = keccak256(stringToHex("METIS_BATCHES_V1"));
-const batch = inputs
-  .map(({ Prepared }) => Prepared.ID)
-  .reduce((previous, next) =>
-    keccak256(
-      encodeAbiParameters(parseAbiParameters("bytes32,bytes32,bytes32"), [tag, previous, next]),
-    ),
-  );
+const batch = inputs.map(({ Prepared }) => Prepared.ID).reduce(foldBatch, undefined);
 const { Post, PostOutbox } = inputs.at(-1);
 const claim = {
+  batch,
   // The development verifier accepts pinned pairs, so the range's replay commitment is a placeholder.
   replay: keccak256(stringToHex("Metis.Dev.RangeReplay")),
   historyCheckpointID: load(names.at(-1) + ".checkpoint.json").id,
@@ -84,14 +76,16 @@ const configName = keccak256(stringToHex("metis_genesis_proof_config"));
 const publicValues = await reader.readContract({
   ...settlement,
   functionName: "proofPublicValues",
-  args: [configName, batch, claim],
+  args: [configName, claim],
 });
 const proof = keccak256(publicValues);
 await send({ address: route.rangeVerifier, abi: abi("DevelopmentProofFixtures") }, 0, "pin", [
   publicValues,
   proof,
 ]);
-const lengths = [];
+// The settlement does not check that the Batches are registered and published: a real proof does, in the
+// settlement's storage. The development verifier accepts a pinned pair, so this tool checks it in the proof's place.
+const read = (functionName, args) => reader.readContract({ ...settlement, functionName, args });
 for (const [i, { Prepared }] of inputs.entries()) {
   const publications = await reader.getContractEvents({
     ...settlement,
@@ -101,15 +95,14 @@ for (const [i, { Prepared }] of inputs.entries()) {
     toBlock: "latest",
     strict: true,
   });
+  assert.equal(
+    await read("batchBlobCount", [Prepared.ID]),
+    manifests[i].blobVersionedHashes.length,
+  );
   const cover = publicationCover(manifests[i].blobVersionedHashes, publications);
   assert.ok(cover, "incomplete canonical publication coverage");
-  lengths.push(cover.map((event) => event.args.versionedHashes.length));
+  for (const event of cover)
+    assert.equal(await read("publications", [event.args.publicationID]), true);
 }
-const receipt = await send(settlement, 1, "acceptRange", [
-  configName,
-  manifests,
-  lengths,
-  claim,
-  proof,
-]);
+const receipt = await send(settlement, 1, "acceptRange", [configName, claim, proof]);
 console.log(JSON.stringify({ transactionHash: receipt.transactionHash, batch }));

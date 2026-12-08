@@ -28,7 +28,7 @@ Settlement initialization fixes an ordered array of (first H, source Protocol Pr
 |---|---|
 | L2 Protocol | Single Record, Raw Candidate, Consensus Signature/List, Transaction Gas, System CALL, State Access, SMT/Heap/FIFO, Certainty Limit for Illegal Evidence |
 | DA Codec | Maximum Record/Segment/Batch Decompression Bytes, Number of Segments, Number of Blobs, Compression Window/Work, Parsing Memory |
-| Settlement | Maximum Manifest/PublicValues/Proof bytes, Blob/Publication count, Batches per acceptRange (Prover grouping limit; the contract sets no cap), Range H, L1 gas/transaction size |
+| Settlement | Maximum Manifest/PublicValues/Proof bytes, Blob/Publication count, Batches per acceptRange (Prover grouping limit; the contract sets no cap and the transaction does not grow with them), Range H, L1 gas/transaction size |
 | Local Operations | Segment/Batch soft target size, soft capacity estimation, number of target Blobs/remaining at tail, Codec cost selection, MaxCollectDuration, caching, in-transit Batch/Worker/concurrency, timeout/retry/GPU budget, admission/download/uncompression queues and service identity throttling, in-transit tasks/early proof window, archiving policy and backlog alerts |
 
 **Two-level capacity management (§7.1.1)**: Hard Capacity Budget is a hard limit guaranteed that must be met before acceptance; Soft Capacity Estimate is only used for local targets and when SealSegment is triggered. It cannot be used to relax the hard limit or prove that a certain amount can be accommodated for the next record. The final decision for soft targets uses the exact total length of the fully sealed Segment, and does not replace the estimate provided by the active Encoder. The independent wait/backpressure policy cannot replace the hard limit check.
@@ -108,7 +108,7 @@ T17F/T21, T25, and EX05/EX07/EX16 are required to undergo joint verification for
 | RequestStateProof / VerifyStateProof | Frozen Batch, Witness, History Facts → Complete Valid Proof/PublicValues or Clear Failure |
 | RegisterFinalizedCheckpoint | The checkpoint selected for the actual task, EIP-4788 root, and the full historical branch → idempotent authentication checkpointID; T17F provides authentication as well as query/submission interfaces, while T21 ensures durable operation per §10.4 and handles reconciliation/recovery |
 | VerifyHistoricalL1Source | Independent Ethereum Real History / Registry Checkpoint, Fixed Anchor → Same Fact Verification |
-| AcceptRange | Current authorized Prover, complete contiguous Manifests (one source Profile)/coverage/Proof, exact parent anchor → atomically Accepted |
+| AcceptRange | Current authorized Prover, Proof of complete contiguous Manifests (one source Profile) and their coverage in L1Settlement's storage, exact parent anchor → atomically Accepted |
 | VerifyAcceptedFinality | Real finalized checkpoint, specific Accepted and Storage Proof → immutable authentication facts |
 | ImportReplay / FinalityTracker | Authentication canonical input and L1 fact confirmation → Joint installation/independent external Head; after verifying complete identity and ancestry, derive standard safe/finalized per §13.1, without elevating to strict DA Safe or granting payment rights |
 

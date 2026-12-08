@@ -90,12 +90,13 @@ func TestBlobOpening(t *testing.T) {
 	}
 }
 
-// Maximum measured acceptRange envelope for the development verifier: 16
-// Batches of MaxBatchBlobs blobs, each blob its own publication. The Solidity ABI, the execution gas
-// and the full nonzero Accepted storage write set are checked in SettlementGasEnvelope.t.sol. The
-// proof, not the contract, checks blob contents, so there are no point-evaluation calls.
+// The acceptRange envelope for the development verifier. The transaction carries the configuration
+// name, the claim and a 32-byte proof, whatever it settles: the proof authenticates the Batch
+// registrations and publications. The Solidity ABI, the execution gas and the full nonzero Accepted
+// storage write set are checked in SettlementGasEnvelope.t.sol. The proof, not the contract, checks
+// blob contents, so there are no point-evaluation calls.
 func TestMaximumDevelopmentSettlementGasComponents(t *testing.T) {
-	const calldataBytes = 144516
+	const calldataBytes = 548
 	// Treat every ABI byte as nonzero to bound both zero/nonzero charging regimes.
 	data := bytes.Repeat([]byte{0xff}, calldataBytes)
 	from, to := common.Address{1}, common.Address{2}
@@ -104,8 +105,8 @@ func TestMaximumDevelopmentSettlementGasComponents(t *testing.T) {
 		amsterdam        bool
 		intrinsic, floor uint64
 	}{
-		{"Osaka", false, 2333256, 5801640},
-		{"Amsterdam", true, 2327256, 9264024},
+		{"Osaka", false, 29768, 42920},
+		{"Amsterdam", true, 23768, 50072},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rules := params.Rules{IsIstanbul: true, IsOsaka: true, IsAmsterdam: tc.amsterdam}

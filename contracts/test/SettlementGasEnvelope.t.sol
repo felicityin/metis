@@ -6,20 +6,18 @@ import {TransparentUpgradeableProxy} from "@openzeppelin/contracts/proxy/transpa
 import {L1Settlement} from "../contracts/l1/L1Settlement.sol";
 import {HistoryRegistry} from "../contracts/l1/HistoryRegistry.sol";
 import {DevelopmentProofFixtures} from "../contracts/dev/l1/DevelopmentProofFixtures.sol";
-import {BatchManifest, batchId, publicationId} from "../contracts/l1/BatchManifest.sol";
 import {
     StateAnchor,
     OutboxCheckpoint,
     ProofConfig,
     SettlementPublicValues,
     SettlementClaim,
-    chainDigest,
-    BATCHES_TAG,
-    REPLAYS_TAG,
     GENESIS_PROOF_CONFIG
 } from "../contracts/l1/SettlementRange.sol";
 
-/// @dev Checks settlement gas limits under Osaka and Amsterdam, including Outbox domain cutover. Each settlement
+/// @dev Checks settlement gas limits under Osaka and Amsterdam, including Outbox domain cutover. The transaction
+///      carries the claim and the proof only, so neither its size nor its gas depends on how many Batches or blobs
+///      it settles: the proof authenticates their registrations and publications. Each settlement
 ///      runs as a real transaction whose gas limit leaves room for every calldata byte to be nonzero: both forks
 ///      charge at most 12 extra intrinsic gas per byte that becomes nonzero, so success under
 ///      `TX_GAS_CAP - 12 * calldata.length` proves the worst encoding fits `TX_GAS_CAP`.
@@ -31,8 +29,9 @@ contract SettlementGasEnvelopeTest is SignedTransaction {
     bytes32 private constant NEXT = keccak256("next");
     bytes32 private constant EPOCH = keccak256("epoch");
     uint256 private constant PROVER_KEY = 1;
-    /// @dev Blobs of a 16 MiB Batch at 31 payload bytes per field element.
-    uint32 private constant MAX_BATCH_BLOBS = 133;
+    /// @dev `acceptRange` calldata with a 32-byte development proof: the selector, the configuration name, the
+    ///      13-word claim, and the proof's offset, length and one word.
+    uint256 private constant CALLDATA_BYTES = 4 + 32 * (1 + 13 + 3);
     uint256 private constant TX_GAS_CAP = 1 << 24;
     uint64 private constant ACTIVATION = 20;
 
@@ -47,16 +46,6 @@ contract SettlementGasEnvelopeTest is SignedTransaction {
         bytes32 parentDomain;
         bytes32 postDomain;
         bool increment;
-    }
-
-    /// @dev Most Batches measured in one settlement. The contract sets no cap: the prover groups Batches so that
-    ///      the transaction fits L1.
-    uint32 private constant BATCHES = 16;
-
-    /// @dev Settlement shapes `[Batches, blobs per Batch]`: one full Batch, and `BATCHES` full and one-blob
-    ///      Batches. Cost grows with both counts. Every blob is its own publication.
-    function _shapes() private pure returns (uint32[2][3] memory) {
-        return [[uint32(1), MAX_BATCH_BLOBS], [BATCHES, MAX_BATCH_BLOBS], [BATCHES, uint32(1)]];
     }
 
     function testMaximumSettlementTransactionOsaka() external {
@@ -132,48 +121,40 @@ contract SettlementGasEnvelopeTest is SignedTransaction {
             Path(20, 21, NEXT, NEXT, false),
             Path(20, 21, NEXT, NEXT, true)
         ];
-        uint32[2][3] memory shapes = _shapes();
-        for (uint256 k; k < shapes.length; ++k) {
-            uint64 peak;
-            for (uint256 i; i < cases.length; ++i) {
-                if (!scheduled && cases[i].postDomain == NEXT) continue;
-                uint256 snapshot = vm.snapshotState();
-                uint64 used = this.settle(cases[i], shapes[k][0], shapes[k][1]);
-                if (used > peak) peak = used;
-                assertTrue(vm.revertToState(snapshot));
-            }
-            emit log_named_uint(string.concat("batches ", vm.toString(shapes[k][0])), shapes[k][1]);
-            emit log_named_uint(
-                scheduled ? "  peak frame gas with successor" : "  peak frame gas without successor", peak
-            );
+        uint64 peak;
+        for (uint256 i; i < cases.length; ++i) {
+            if (!scheduled && cases[i].postDomain == NEXT) continue;
+            uint256 snapshot = vm.snapshotState();
+            uint64 used = this.settle(cases[i]);
+            if (used > peak) peak = used;
+            assertTrue(vm.revertToState(snapshot));
         }
+        emit log_named_uint(scheduled ? "peak frame gas with successor" : "peak frame gas without successor", peak);
     }
 
-    /// @dev Settle one shape on one path in its own call frame, so test memory does not accumulate across cases.
-    function settle(Path calldata path, uint32 count, uint32 blobs) external returns (uint64 used) {
-        (bytes memory data, uint64 postH) = _settlement(path, count, blobs);
+    /// @dev Settle on one path in its own call frame, so test memory does not accumulate across cases.
+    function settle(Path calldata path) external returns (uint64 used) {
+        (bytes memory data, uint64 postH) = _settlement(path);
         used = _execute(data);
         assertEq(registry.latestAcceptedHeight(), postH);
     }
 
-    /// @dev Seed `count` registered Batches of `blobs` blobs each, one publication per blob, above the parent of
-    ///      `path`, pin a proof of their settlement and return the acceptRange calldata and the post height.
-    function _settlement(Path memory path, uint32 count, uint32 blobs)
-        private
-        returns (bytes memory data, uint64 postH)
-    {
+    /// @dev Pin a proof of a settlement of 16 heights above the parent of `path` and return the acceptRange
+    ///      calldata and the post height. Its Batches are the proof's matter: the contract takes their commitment.
+    function _settlement(Path memory path) private returns (bytes memory data, uint64 postH) {
         uint64 parentH = _seedParent(path);
         SettlementPublicValues memory values;
         (values.network, values.instance, values.profile) = (NETWORK, INSTANCE, PROFILE);
+        (values.batch, values.replay) = (keccak256("batches"), keccak256("replays"));
         (values.historyCheckpointID, values.parent) = (PROFILE, registry.currentAnchor());
-        values.post = _post(path, parentH + count + path.postE - path.parentE);
+        values.post = _post(path, parentH + 16 + path.postE - path.parentE);
         postH = values.post.consensusHeight;
-        (BatchManifest[] memory manifests, uint32[][] memory covers) = _chain(values, parentH, count, blobs);
         bytes memory proof = abi.encode(keccak256(abi.encode(values)));
-        SettlementClaim memory claim = SettlementClaim(values.replay, values.historyCheckpointID, values.post);
-        verifier.pin(registry.proofPublicValues(GENESIS_PROOF_CONFIG, values.batch, claim), proof);
-        data = abi.encodeCall(L1Settlement.acceptRange, (GENESIS_PROOF_CONFIG, manifests, covers, claim, proof));
-        emit log_named_uint("  calldata bytes", data.length);
+        SettlementClaim memory claim =
+            SettlementClaim(values.batch, values.replay, values.historyCheckpointID, values.post);
+        verifier.pin(registry.proofPublicValues(GENESIS_PROOF_CONFIG, claim), proof);
+        data = abi.encodeCall(L1Settlement.acceptRange, (GENESIS_PROOF_CONFIG, claim, proof));
+        assertEq(data.length, CALLDATA_BYTES);
     }
 
     /// @dev Seed the accepted parent of `path` and return its consensus height. The real proxy must read and
@@ -200,38 +181,6 @@ contract SettlementGasEnvelopeTest is SignedTransaction {
         for (uint256 i; i < 12; ++i) vm.store(address(registry), bytes32(base + i), record[i]);
     }
 
-    /// @dev Register `count` chained Batches from the parent to the post-anchor of `values`, one height each but
-    ///      the last, and fold their IDs and replay commitments into `values`.
-    function _chain(SettlementPublicValues memory values, uint64 parentH, uint32 count, uint32 blobs)
-        private
-        returns (BatchManifest[] memory manifests, uint32[][] memory covers)
-    {
-        (bytes32[] memory hashes, uint32[] memory cover) = _blobs(blobs);
-        manifests = new BatchManifest[](count);
-        covers = new uint32[][](count);
-        bytes32 previous = values.parent.consensusBlockID;
-        for (uint32 j; j < count; ++j) {
-            uint64 start = parentH + 1 + j;
-            bool last = j + 1 == count;
-            manifests[j] = _seedBatch(
-                start,
-                last ? values.post.consensusHeight : start,
-                previous,
-                last ? values.post.consensusBlockID : keccak256(abi.encode(start)),
-                hashes
-            );
-            covers[j] = cover;
-            previous = manifests[j].lastBlockId;
-            bytes32 id = batchId(manifests[j]);
-            if (j == 0) {
-                (values.batch, values.replay) = (id, manifests[j].replayCommitment);
-            } else {
-                values.batch = chainDigest(BATCHES_TAG, values.batch, id);
-                values.replay = chainDigest(REPLAYS_TAG, values.replay, manifests[j].replayCommitment);
-            }
-        }
-    }
-
     /// @dev The post-anchor of `path` at consensus height `postH`.
     function _post(Path memory path, uint64 postH) private view returns (StateAnchor memory post) {
         post = registry.currentAnchor();
@@ -244,50 +193,6 @@ contract SettlementGasEnvelopeTest is SignedTransaction {
             post.executionStateRoot = keccak256("next state");
         }
         if (path.postDomain != 0) post.outbox = OutboxCheckpoint(true, path.postDomain, EPOCH, path.increment ? 4 : 3);
-    }
-
-    /// @dev `blobs` versioned hashes of the zero polynomial, each covered by its own publication.
-    function _blobs(uint32 blobs) private pure returns (bytes32[] memory hashes, uint32[] memory cover) {
-        bytes memory infinity = new bytes(48);
-        infinity[0] = 0xc0;
-        bytes32 versioned = bytes32(uint256(uint248(uint256(sha256(infinity)))) | (uint256(1) << 248));
-        hashes = new bytes32[](blobs);
-        cover = new uint32[](blobs);
-        for (uint32 i; i < blobs; ++i) {
-            (hashes[i], cover[i]) = (versioned, 1);
-        }
-    }
-
-    /// @dev Register a Batch over `start..end` by storage, with every blob its own publication.
-    function _seedBatch(uint64 start, uint64 end, bytes32 parentId, bytes32 last, bytes32[] memory hashes)
-        private
-        returns (BatchManifest memory m)
-    {
-        m = BatchManifest(
-            NETWORK,
-            PROFILE,
-            PROFILE,
-            1,
-            start,
-            end,
-            parentId,
-            last,
-            keccak256(abi.encode("replay", start)),
-            uint64(hashes.length - 1) * 4096 * 31 + 1,
-            hashes
-        );
-        bytes32 id = batchId(m);
-        // Every singleton lookup has a distinct cold key, including equal hashes at different positions.
-        vm.store(address(registry), keccak256(abi.encode(id, uint256(10))), bytes32(hashes.length));
-        bytes32[] memory one = new bytes32[](1);
-        for (uint32 i; i < hashes.length; ++i) {
-            one[0] = hashes[i];
-            vm.store(
-                address(registry),
-                keccak256(abi.encode(publicationId(INSTANCE, id, i, one), uint256(11))),
-                bytes32(uint256(1))
-            );
-        }
     }
 
     function _execute(bytes memory data) private returns (uint64) {

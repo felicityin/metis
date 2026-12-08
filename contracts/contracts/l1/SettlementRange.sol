@@ -30,8 +30,9 @@ struct AcceptedRecord {
 
 /// @dev Settlement public values of contiguous registered batches extending the current anchor. `batch` and
 ///      `replay` commit to the ordered Batches with `chainDigest`; for a single Batch they are its ID and replay
-///      commitment. The proof checks every blob against the versioned hashes its BatchID commits to. `acceptRange`
-///      takes only the `SettlementClaim` part and derives the rest from its own state.
+///      commitment. The proof checks every blob against the versioned hashes its BatchID commits to, and that every
+///      Batch is registered and published in the settlement's storage. `acceptRange` takes only the
+///      `SettlementClaim` part and derives the rest from its own state.
 struct SettlementPublicValues {
     bytes32 network;
     bytes32 instance;
@@ -44,8 +45,10 @@ struct SettlementPublicValues {
 }
 
 /// @dev What a prover claims in `acceptRange`: the settlement public values `L1Settlement` cannot derive from its
-///      own state. The network, instance, profile, parent anchor and batch commitment are the contract's own.
+///      own state. The network, instance, profile, address and parent anchor are the contract's own.
 struct SettlementClaim {
+    /// @dev Batch commitment of the ordered Batches: the single BatchID, or their `chainDigest` under `BATCHES_TAG`.
+    bytes32 batch;
     /// @dev Replay commitment of the ordered Batches.
     bytes32 replay;
     /// @dev Registered history checkpoint the proof authenticates L1 under.
@@ -150,11 +153,13 @@ function rollupConfigHash(RollupConfig memory c) pure returns (bytes32) {
     );
 }
 
-/// @dev Public values the aggregation program commits: `SettlementPublicValues` with the profile's rollup
-///      configuration and the keys of the programs it verified, which the settlement contract fills in.
+/// @dev Public values the aggregation program commits: `SettlementPublicValues` with the address of the settlement
+///      whose storage it read the Batch registrations and publications from, the profile's rollup configuration and
+///      the keys of the programs it verified. The settlement contract fills these in.
 struct SettlementProofValues {
     bytes32 network;
     bytes32 instance;
+    address settlement;
     bytes32 profile;
     bytes32 batch;
     bytes32 replay;

@@ -14,9 +14,7 @@ import {
     SettlementProofValues,
     SettlementClaim,
     acceptedID,
-    chainDigest,
     isValidProofConfig,
-    BATCHES_TAG,
     GENESIS_PROOF_CONFIG
 } from "./SettlementRange.sol";
 
@@ -53,9 +51,18 @@ contract L1Settlement is Ownable2StepUpgradeable {
     SourceProfileRange[] public sourceProfiles;
     /// @notice Whether an address may register and publish DA blobs.
     mapping(address => bool) public authorizedDAPublishers;
+    /// @notice Storage slot of `batchBlobCount`. The settlement proof reads `batchBlobCount[id]` at
+    ///         `keccak256(abi.encode(id, BATCH_BLOB_COUNT_SLOT))`. An upgrade can move the mapping, but the
+    ///         aggregation program holds the slot: it then needs the new one, and with it a new proof
+    ///         configuration, before a proof of the moved storage can settle.
+    uint256 public constant BATCH_BLOB_COUNT_SLOT = 10;
+    /// @notice Storage slot of `publications`, which the settlement proof reads the same way.
+    uint256 public constant PUBLICATIONS_SLOT = 11;
     /// @notice Number of manifest blobs for a registered batch. Zero denotes an unregistered batch.
+    /// @dev At `BATCH_BLOB_COUNT_SLOT`. Written once per batch and never cleared.
     mapping(bytes32 => uint32) public batchBlobCount;
     /// @notice Whether the publication identifier was registered from an actual blob transaction.
+    /// @dev At `PUBLICATIONS_SLOT`. Set once and never cleared.
     mapping(bytes32 => bool) public publications;
 
     /// @notice Emitted when the owner sets an address's DA publication permission.
@@ -421,34 +428,28 @@ contract L1Settlement is Ownable2StepUpgradeable {
 
     /// @notice As an authorized prover, extend the accepted chain by one or more verified contiguous batches.
     /// @dev The prover supplies only what this contract cannot know: the claim. The contract builds the rest of
-    ///      the proof's public values from its own state (`proofPublicValues`): its network, instance and profile,
-    ///      its current anchor as the parent, and the commitment to the submitted batches. A proof made for another
-    ///      settlement, parent or set of batches commits other bytes and is rejected, so none of these is compared
-    ///      to a submitted value. The contract checks what only L1 knows: the prover's permission, that every
-    ///      batch is registered and exactly covered by publications, and that the history checkpoint is
-    ///      registered. The proof checks that the batches are contiguous from the parent anchor to the post-anchor
-    ///      under one source profile, that the execution height and Outbox move forward consistently, and the blob
-    ///      contents against the versioned hashes each BatchID commits to.
+    ///      the proof's public values from its own state (`proofPublicValues`): its network, instance, profile and
+    ///      address, and its current anchor as the parent. A proof made for another settlement or parent commits
+    ///      other bytes and is rejected, so none of these is compared to a submitted value. The contract checks
+    ///      what the proof cannot: the prover's permission, the proof configuration, and that the history
+    ///      checkpoint is registered. The proof checks that the batches are contiguous from the parent anchor to
+    ///      the post-anchor under one source profile, that the execution height and Outbox move forward
+    ///      consistently, the blob contents against the versioned hashes each BatchID commits to, and that every
+    ///      batch is registered and its blobs covered exactly once by recorded publications. It reads
+    ///      `batchBlobCount` and `publications` in this contract's storage, at `BATCH_BLOB_COUNT_SLOT` and
+    ///      `PUBLICATIONS_SLOT`, under the state root of the checkpoint's L1 block. Neither is ever cleared, so
+    ///      what the proof read still holds. The transaction does not grow with the batches or their blobs.
     /// @param configName Name of the proof configuration the proof was made under.
-    /// @param manifests Descriptors of the registered batches in height order.
-    /// @param publicationLengths Per batch, ordered lengths of the registered publications covering its blobs.
-    /// @param claim Replay commitment, history checkpoint and proposed post-anchor.
+    /// @param claim Batch and replay commitments, history checkpoint and proposed post-anchor.
     /// @param proof Ziren proof of the configuration's aggregation program over `proofPublicValues`.
-    function acceptRange(
-        bytes32 configName,
-        BatchManifest[] calldata manifests,
-        uint32[][] calldata publicationLengths,
-        SettlementClaim calldata claim,
-        bytes calldata proof
-    ) external {
+    function acceptRange(bytes32 configName, SettlementClaim calldata claim, bytes calldata proof) external {
         if (!authorizedProvers[msg.sender]) revert Unauthorized();
-        if (manifests.length == 0 || publicationLengths.length != manifests.length) revert InvalidRange();
-        bytes32 batch = verifyBatches(manifests, publicationLengths);
         if (!historyRegistry.registered(claim.historyCheckpointID)) revert InvalidRange();
         StateAnchor memory parent = currentAnchor();
+        bytes32 batch = claim.batch;
         try IZKMVerifier(rangeVerifier)
             .verifyProof(
-                _proofConfig(configName).aggregationVkey, _proofPublicValues(configName, batch, parent, claim), proof
+                _proofConfig(configName).aggregationVkey, _proofPublicValues(configName, parent, claim), proof
             ) {}
         catch {
             revert InvalidRange();
@@ -462,38 +463,36 @@ contract L1Settlement is Ownable2StepUpgradeable {
     }
 
     /// @notice The exact bytes the proof of the next settlement must commit, under a configuration: this
-    ///         settlement's network, instance and profile, the commitment to the batches, the claim, the
-    ///         configuration's rollup configuration hash and program key commitments, and the current anchor as the
-    ///         parent.
+    ///         settlement's network, instance, address and profile, the claim, the configuration's rollup
+    ///         configuration hash and program key commitments, and the current anchor as the parent.
     /// @dev The prover names a configuration but does not supply its values. A proof made under another rollup
     ///      configuration, or by an aggregation program that verified other range or DA programs, commits other
     ///      bytes and is rejected. Reverts for a name that is not set. The result changes with every settlement.
     /// @param configName Name of the proof configuration.
-    /// @param batch Ordered commitment to the BatchIDs (`chainDigest(BATCHES_TAG, ...)`).
-    /// @param claim Replay commitment, history checkpoint and post-anchor, as passed to `acceptRange`.
+    /// @param claim Batch and replay commitments, history checkpoint and post-anchor, as passed to `acceptRange`.
     /// @return ABI encoding of the `SettlementProofValues`.
-    function proofPublicValues(bytes32 configName, bytes32 batch, SettlementClaim calldata claim)
+    function proofPublicValues(bytes32 configName, SettlementClaim calldata claim)
         external
         view
         returns (bytes memory)
     {
-        return _proofPublicValues(configName, batch, currentAnchor(), claim);
+        return _proofPublicValues(configName, currentAnchor(), claim);
     }
 
-    function _proofPublicValues(
-        bytes32 configName,
-        bytes32 batch,
-        StateAnchor memory parent,
-        SettlementClaim calldata claim
-    ) private view returns (bytes memory) {
+    function _proofPublicValues(bytes32 configName, StateAnchor memory parent, SettlementClaim calldata claim)
+        private
+        view
+        returns (bytes memory)
+    {
         ProofConfig memory config = _proofConfig(configName);
         if (!isValidProofConfig(config)) revert InvalidRange();
         return abi.encode(
             SettlementProofValues({
                 network: network,
                 instance: settlementInstance,
+                settlement: address(this),
                 profile: settlementProfile,
-                batch: batch,
+                batch: claim.batch,
                 replay: claim.replay,
                 historyCheckpointID: claim.historyCheckpointID,
                 rollupConfigHash: config.rollupConfigHash,
@@ -503,38 +502,5 @@ contract L1Settlement is Ownable2StepUpgradeable {
                 post: claim.post
             })
         );
-    }
-
-    /// @dev Require each batch to be registered and exactly covered by publications. Return the ordered commitment
-    ///      to the BatchIDs, which the proof must have been made for.
-    function verifyBatches(BatchManifest[] calldata manifests, uint32[][] calldata publicationLengths)
-        private
-        view
-        returns (bytes32 batch)
-    {
-        for (uint256 j; j < manifests.length; ++j) {
-            BatchManifest calldata m = manifests[j];
-            bytes32 id = batchId(m);
-            if (batchBlobCount[id] == 0 || batchBlobCount[id] != m.blobVersionedHashes.length) revert InvalidRange();
-            verifyCoverage(id, m.blobVersionedHashes, publicationLengths[j]);
-            batch = j == 0 ? id : chainDigest(BATCHES_TAG, batch, id);
-        }
-    }
-
-    /// @dev Require adjacent registered publication slices to cover every manifest blob exactly once.
-    // A malformed entry invalidates the entire profile, manifest or publication range.
-    // forge-lint: disable-next-item(require-revert-in-loop)
-    function verifyCoverage(bytes32 id, bytes32[] calldata hashes, uint32[] calldata publicationLengths) private view {
-        uint32 offset = 0;
-        for (uint256 i; i < publicationLengths.length; ++i) {
-            uint32 count = publicationLengths[i];
-            uint32 end = offset + count;
-            if (
-                count == 0 || end > hashes.length
-                    || !publications[publicationId(settlementInstance, id, offset, hashes[offset:end])]
-            ) revert InvalidPublication();
-            offset = end;
-        }
-        if (offset != hashes.length) revert InvalidPublication();
     }
 }
