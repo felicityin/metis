@@ -80,6 +80,19 @@ func RunMember(ctx context.Context, dir string, cfg MemberConfig, obs telemetry.
 	return run(ctx, dir, cfg, obs, img)
 }
 
+// optionalReplayConfig reads the replay configuration of a network directory.
+// A standalone observer runs from an image without one.
+func optionalReplayConfig(network string, img *genesis.Image) (*metisrpc.ReplayConfig, error) {
+	if network == "" {
+		return nil, nil
+	}
+	replay, err := readReplayConfig(network, img)
+	if err != nil {
+		return nil, err
+	}
+	return &replay, nil
+}
+
 func run(ctx context.Context, dir string, cfg MemberConfig, obs telemetry.Config, img *genesis.Image) error {
 	metrics, err := telemetry.New(ctx, obs, string(cfg.Role), os.Stderr)
 	if err != nil {
@@ -106,14 +119,9 @@ func run(ctx context.Context, dir string, cfg MemberConfig, obs telemetry.Config
 	defer func() { _ = n.Close() }()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	// A standalone observer runs from an image without a network directory.
-	var replayConfig *metisrpc.ReplayConfig
-	if cfg.Network != "" {
-		replay, err := readReplayConfig(cfg.Network, img)
-		if err != nil {
-			return err
-		}
-		replayConfig = &replay
+	replayConfig, err := optionalReplayConfig(cfg.Network, img)
+	if err != nil {
+		return err
 	}
 	s := &service{metrics: metrics, node: n, mu: n.Coordinator(), index: cfg.OperatorIndex, observer: cfg.Role == ObserverRole, archives: archives, image: img, retention: retention, replayConfig: replayConfig, historyWake: make(chan struct{}, 1)}
 	if err := s.openHost(cfg, dir); err != nil {

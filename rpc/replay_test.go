@@ -109,7 +109,7 @@ func checkReplayResume(t *testing.T, client *rpc.Client, instance common.Hash, h
 	}
 	latest := common.BytesToHash(packed).Big().Uint64() % genesis.OriginCapacity()
 	base := crypto.Keccak256Hash(common.BigToHash(new(big.Int).SetUint64(latest)).Bytes(), common.BigToHash(big.NewInt(1)).Bytes()).Big()
-	for i := int64(0); i < 5; i++ {
+	for i := range int64(5) {
 		slot := common.BigToHash(new(big.Int).Add(base, big.NewInt(i)))
 		if _, err := trie.VerifyProof(account.Root, crypto.Keccak256(slot[:]), nodes); err != nil {
 			t.Fatalf("height %d L1Origin record slot %d: %v", head.H, i, err)
@@ -120,8 +120,7 @@ func checkReplayResume(t *testing.T, client *rpc.Client, instance common.Hash, h
 func itoa(h uint64) string { return strconv.FormatUint(h, 10) }
 
 func rpcCode(err error) int {
-	var code rpc.Error
-	if errors.As(err, &code) {
+	if code, ok := errors.AsType[rpc.Error](err); ok {
 		return code.ErrorCode()
 	}
 	return 0

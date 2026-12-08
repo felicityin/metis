@@ -7,6 +7,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/rawdb"
+	elstate "github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/ethereum/go-ethereum/rlp"
@@ -129,21 +130,9 @@ func (n *View) ReplayResume(ctx context.Context, height uint64) (*ReplayResume, 
 	if err != nil {
 		return nil, err
 	}
-	// A stored state opens the source leaf only if this node stored it so;
-	// otherwise the ledger replay rebuilds the tree.
-	network := protocol.NetworkInstanceID(n.image.ConsensusProfile().Instance)
-	opens := func(f state.Frontier) bool {
-		_, err := state.OpenFrontier(network, state.ConsensusStateRoot(head.ConsensusRoot), f)
-		return err == nil && len(f.Leaves) == 1
-	}
-	frontier := native.Tree.OpenTyped(genesis.SourceAnchorNamespace, nil)
-	if !opens(frontier) {
-		if _, native, err = n.LedgerStateAt(ctx, height); err != nil {
-			return nil, err
-		}
-		if frontier = native.Tree.OpenTyped(genesis.SourceAnchorNamespace, nil); !opens(frontier) {
-			return nil, errors.New("published source leaf does not open under the consensus root")
-		}
+	frontier, err := n.sourceFrontier(ctx, head, native)
+	if err != nil {
+		return nil, err
 	}
 	out := new(ReplayResume)
 	if out.SourceFrontier, err = rlp.EncodeToBytes(frontier); err != nil {
@@ -157,6 +146,40 @@ func (n *View) ReplayResume(ctx context.Context, height uint64) (*ReplayResume, 
 	if err != nil {
 		return nil, err
 	}
+	if out.OriginNodes, err = originNodes(ctx, db, block.Root); err != nil {
+		return nil, err
+	}
+	return out, db.Error()
+}
+
+// sourceFrontier opens the published L1 source leaf under the height's
+// consensus root. A stored state opens it only if this node stored it so;
+// otherwise the ledger replay rebuilds the tree.
+func (n *View) sourceFrontier(ctx context.Context, head protocol.Head, native state.BidState) (state.Frontier, error) {
+	network := protocol.NetworkInstanceID(n.image.ConsensusProfile().Instance)
+	opens := func(f state.Frontier) bool {
+		_, err := state.OpenFrontier(network, state.ConsensusStateRoot(head.ConsensusRoot), f)
+		return err == nil && len(f.Leaves) == 1
+	}
+	frontier := native.Tree.OpenTyped(genesis.SourceAnchorNamespace, nil)
+	if opens(frontier) {
+		return frontier, nil
+	}
+	_, native, err := n.LedgerStateAt(ctx, head.H)
+	if err != nil {
+		return state.Frontier{}, err
+	}
+	if frontier = native.Tree.OpenTyped(genesis.SourceAnchorNamespace, nil); !opens(frontier) {
+		return state.Frontier{}, errors.New("published source leaf does not open under the consensus root")
+	}
+	return frontier, nil
+}
+
+// originNodes proves the L1Origin account, its header slot and its latest
+// record under an execution state root, without repeating a trie node.
+func originNodes(ctx context.Context, db *elstate.StateDB, root common.Hash) ([][]byte, error) {
+	var out [][]byte
+	var err error
 	origin := genesis.OriginAddress()
 	seen := map[string]struct{}{}
 	prove := func(t interface {
@@ -169,19 +192,19 @@ func (n *View) ReplayResume(ctx context.Context, height uint64) (*ReplayResume, 
 		for _, node := range nodes {
 			if _, ok := seen[string(node)]; !ok {
 				seen[string(node)] = struct{}{}
-				out.OriginNodes = append(out.OriginNodes, node)
+				out = append(out, node)
 			}
 		}
 		return nil
 	}
-	accounts, err := db.Database().OpenTrie(block.Root)
+	accounts, err := db.Database().OpenTrie(root)
 	if err != nil {
 		return nil, err
 	}
 	if err = prove(accounts, origin[:]); err != nil {
 		return nil, err
 	}
-	storageTrie, err := db.Database().OpenStorageTrie(block.Root, origin, db.GetStorageRoot(origin), nil)
+	storageTrie, err := db.Database().OpenStorageTrie(root, origin, db.GetStorageRoot(origin), nil)
 	if err != nil {
 		return nil, err
 	}
@@ -191,7 +214,7 @@ func (n *View) ReplayResume(ctx context.Context, height uint64) (*ReplayResume, 
 	latest := db.GetState(origin, header).Big().Uint64() % genesis.OriginCapacity()
 	base := crypto.Keccak256Hash(common.BigToHash(new(big.Int).SetUint64(latest)).Bytes(), common.BigToHash(big.NewInt(1)).Bytes()).Big()
 	slots := []common.Hash{header}
-	for i := int64(0); i < 5; i++ {
+	for i := range int64(5) {
 		slots = append(slots, common.BigToHash(new(big.Int).Add(base, big.NewInt(i))))
 	}
 	for _, slot := range slots {
@@ -202,7 +225,7 @@ func (n *View) ReplayResume(ctx context.Context, height uint64) (*ReplayResume, 
 			return nil, err
 		}
 	}
-	return out, db.Error()
+	return out, nil
 }
 
 // ReplayWitnessPart returns Witness bytes [offset, offset+size) of an installed height.
