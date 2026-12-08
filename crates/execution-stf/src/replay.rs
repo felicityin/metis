@@ -281,6 +281,7 @@ pub struct RangeReplay {
     execution_genesis: u64,
     upgrades: [u64; 2],
     authority: serde_json::Value,
+    finality: metis_protocol::l1::Finality,
     published: metis_protocol::l1::Anchor,
     pending: Option<metis_protocol::l1::Anchor>,
     applied: [u8; 32],
@@ -290,14 +291,22 @@ pub struct RangeReplay {
 }
 
 impl RangeReplay {
+    /// `finality` says who shows that the L1 sources are finalized history:
+    /// the authority's light client, or the caller. With
+    /// [`Finality::External`](metis_protocol::l1::Finality::External) the
+    /// caller must authenticate the execution block of the source this
+    /// returns as [`published`](Self::published), and of every
+    /// [`pending`](Self::pending) source after an [`advance`](Self::advance)
+    /// that was given a History.
     pub fn from_genesis(
         head: metis_protocol::normal::Head,
         identity: GenesisIdentity,
         outbox_schedule: Option<OutboxSchedule>,
         authority: serde_json::Value,
+        finality: metis_protocol::l1::Finality,
         evidence: &serde_json::Value,
     ) -> Result<Self> {
-        let published = metis_protocol::l1::authenticate(&authority, evidence)?;
+        let published = finality.anchor(&authority, evidence)?;
         ensure!(
             head.h == 0 && head.time == published.time,
             "invalid Genesis cursor"
@@ -332,6 +341,7 @@ impl RangeReplay {
             chain_id: identity.chain_id,
             upgrades: identity.upgrades,
             authority,
+            finality,
             published,
             pending: None,
             applied,
@@ -352,11 +362,15 @@ impl RangeReplay {
     /// A pending successor is not carried: the caller supplies its History
     /// again at the first height that needs it, which authenticates it the same
     /// way. The Outbox checkpoint is the parent anchor's, bound by the caller.
+    ///
+    /// `finality` is as in [`from_genesis`](Self::from_genesis). The published
+    /// source is authenticated by the parent CL state under either.
     pub fn resume(
         identity: GenesisIdentity,
         execution_genesis: u64,
         outbox_schedule: Option<OutboxSchedule>,
         authority: serde_json::Value,
+        finality: metis_protocol::l1::Finality,
         resume: Resume<'_>,
     ) -> Result<Self> {
         use metis_protocol::{Hash, NetworkInstanceID, normal::Header};
@@ -403,6 +417,7 @@ impl RangeReplay {
             chain_id: identity.chain_id,
             upgrades: identity.upgrades,
             authority,
+            finality,
             published: resume.published,
             pending: None,
             // A value root is never zero, so an unprojected source is projected
@@ -443,7 +458,7 @@ impl RangeReplay {
         let da_price = signed.native.price(&self.published).try_into()?;
         let parent = self.published.value_root(&self.authority, self.version)?;
         let new = history
-            .map(|h| metis_protocol::l1::successor(&self.authority, &self.published, h))
+            .map(|h| self.finality.successor(&self.authority, &self.published, h))
             .transpose()?;
         let plan = signed.record.open.publication_plan;
         if new.is_some() || plan != parent {

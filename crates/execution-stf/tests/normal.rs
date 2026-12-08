@@ -258,8 +258,14 @@ fn request_histories() -> Result<()> {
         let mut head = genesis_head(&history["Genesis"], start.time)?;
         let execution_genesis = history["ExecutionGenesis"].as_u64().unwrap_or(0);
         head.e = execution_genesis;
-        let mut range =
-            replay::RangeReplay::from_genesis(head, identity, None, authority, &evidence)?;
+        let mut range = replay::RangeReplay::from_genesis(
+            head,
+            identity,
+            None,
+            authority,
+            metis_protocol::l1::Finality::LightClient,
+            &evidence,
+        )?;
         for step in history["Steps"].as_array().context("missing steps")? {
             let raw =
                 |key: &str| -> Result<Bytes> { Ok(serde_json::from_value(step[key].clone())?) };
@@ -410,6 +416,7 @@ fn maximum_recovery_settlement() -> Result<()> {
         serde_json::from_value(manifest)?,
         None,
         authority,
+        metis_protocol::l1::Finality::LightClient,
         &evidence,
     )?;
     for name in ["parent", "maximum"] {
@@ -473,6 +480,7 @@ fn capacity_batch() -> Result<()> {
         serde_json::from_value(manifest)?,
         None,
         json("source/authority.json")?,
+        metis_protocol::l1::Finality::LightClient,
         &json("source/evidence.json")?,
     )?;
     assert_eq!(
@@ -585,6 +593,7 @@ fn source_normals() -> Result<()> {
             serde_json::from_value(manifest.clone())?,
             None,
             authority.clone(),
+            metis_protocol::l1::Finality::LightClient,
             &evidence,
         );
         assert_eq!(
@@ -599,6 +608,7 @@ fn source_normals() -> Result<()> {
             serde_json::from_value(manifest)?,
             None,
             authority,
+            metis_protocol::l1::Finality::LightClient,
             &evidence,
         )?;
         for h in 1..=5 {
@@ -639,6 +649,7 @@ fn isolated_networks() -> Result<()> {
             serde_json::from_value(json("manifest.json")?)?,
             None,
             authority,
+            metis_protocol::l1::Finality::LightClient,
             &evidence,
         )?;
         let other = work.join(foreign).join("export");
@@ -750,6 +761,7 @@ fn bridge_ranges() -> Result<()> {
         serde_json::from_value(m)?,
         Some(schedule),
         auth,
+        metis_protocol::l1::Finality::LightClient,
         &proof,
     )?;
     let mut generic = vec![("fulu", None), ("enabled", Some(1)), ("gloas", Some(1))];
@@ -882,6 +894,7 @@ fn source_resume() -> Result<()> {
             serde_json::from_value(manifest.clone())?,
             None,
             authority.clone(),
+            metis_protocol::l1::Finality::LightClient,
             &evidence,
         )?;
         let inputs = |h: u64| -> Result<Inputs> {
@@ -899,10 +912,44 @@ fn source_resume() -> Result<()> {
                 .transpose()?;
             Ok((raw, witness, header, history))
         };
+        // The same replay with finality left to the caller: the evidence
+        // holds no bootstrap, committee update or signature.
+        let bare = |e: &serde_json::Value| {
+            serde_json::json!({ "light": { "version": e["light"]["version"], "data": {
+                "finalized_header": e["light"]["data"]["finalized_header"],
+            } }, "header": e["header"] })
+        };
+        let bare_history = |h: &Option<serde_json::Value>| {
+            h.as_ref()
+                .map(|h| serde_json::json!({ "Evidence": bare(&h["Evidence"]) }))
+        };
+        let mut external = replay::RangeReplay::from_genesis(
+            genesis_head(&commitments, initial.time)?,
+            serde_json::from_value(manifest.clone())?,
+            None,
+            authority.clone(),
+            metis_protocol::l1::Finality::External,
+            &bare(&evidence),
+        )?;
+        assert_eq!(external.published(), &initial, "{sample}");
         let mut supplied = None;
         for h in 1..=parent {
             let (raw, witness, header, history) = inputs(h)?;
             genesis.advance(&raw, &witness, &header, &[], &[], history.as_ref())?;
+            external.advance(
+                &raw,
+                &witness,
+                &header,
+                &[],
+                &[],
+                bare_history(&history).as_ref(),
+            )?;
+            assert_eq!(external.head(), genesis.head(), "{sample}: height {h}");
+            assert_eq!(
+                external.pending(),
+                genesis.pending(),
+                "{sample}: height {h}"
+            );
             if history.is_some() {
                 supplied = history;
             }
@@ -919,12 +966,13 @@ fn source_resume() -> Result<()> {
                 ))
             })
             .collect::<Result<Vec<_>>>()?;
-        let resume = |published: metis_protocol::l1::Anchor| {
+        let resume_with = |finality, published: metis_protocol::l1::Anchor| {
             replay::RangeReplay::resume(
                 identity.clone(),
                 0,
                 None,
                 authority.clone(),
+                finality,
                 replay::Resume {
                     parent_header: &parent_record.header.as_ssz_bytes(),
                     outbox: genesis.outbox(),
@@ -934,6 +982,7 @@ fn source_resume() -> Result<()> {
                 },
             )
         };
+        let resume = |published| resume_with(metis_protocol::l1::Finality::LightClient, published);
         // The parent has switched source but not yet projected it: its latest
         // L1Origin record is still the Genesis source.
         let origin = replay::latest_origin(
@@ -963,6 +1012,10 @@ fn source_resume() -> Result<()> {
         assert!(resume(wrong).is_err(), "{sample}: wrong source accepted");
         let mut resumed = resume(genesis.published().clone())?;
         assert_eq!(resumed.head(), genesis.head());
+        let mut resumed_external = resume_with(
+            metis_protocol::l1::Finality::External,
+            genesis.published().clone(),
+        )?;
         for h in parent + 1..=last {
             let (raw, witness, header, mut history) = inputs(h)?;
             genesis.advance(&raw, &witness, &header, &[], &[], history.as_ref())?;
@@ -971,10 +1024,28 @@ fn source_resume() -> Result<()> {
                 history = supplied.take();
             }
             resumed.advance(&raw, &witness, &header, &[], &[], history.as_ref())?;
+            for replay in [&mut external, &mut resumed_external] {
+                replay.advance(
+                    &raw,
+                    &witness,
+                    &header,
+                    &[],
+                    &[],
+                    bare_history(&history).as_ref(),
+                )?;
+                assert_eq!(replay.head(), genesis.head(), "{sample}: height {h}");
+                assert_eq!(replay.outbox(), genesis.outbox(), "{sample}: height {h}");
+            }
             assert_eq!(resumed.head(), genesis.head(), "{sample}: height {h}");
             assert_eq!(resumed.outbox(), genesis.outbox(), "{sample}: height {h}");
         }
         assert_eq!(resumed.published(), genesis.published(), "{sample}");
+        assert_eq!(external.published(), genesis.published(), "{sample}");
+        assert_eq!(
+            resumed_external.published(),
+            genesis.published(),
+            "{sample}"
+        );
     }
     Ok(())
 }
