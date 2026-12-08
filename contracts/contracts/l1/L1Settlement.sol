@@ -2,6 +2,7 @@
 pragma solidity 0.8.39;
 
 import {Ownable2StepUpgradeable} from "@openzeppelin/contracts-upgradeable/access/Ownable2StepUpgradeable.sol";
+import {ERC1967Utils} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Utils.sol";
 import {BatchManifest, batchId, publicationId} from "./BatchManifest.sol";
 
 import {HistoryRegistry} from "./HistoryRegistry.sol";
@@ -84,14 +85,28 @@ contract L1Settlement is Ownable2StepUpgradeable {
     /// @notice Whether an address may submit a range for acceptance.
     mapping(address => bool) public authorizedProvers;
     mapping(uint64 => AcceptedRecord) private acceptedRecords;
-    /// @notice Proof configurations by name. A name that is not set reads as all zero.
-    /// @dev Named and Owner-managed, not fixed by `settlementProfile`: Ziren is upgraded more often than the
-    ///      settlement profile changes, and every upgrade gives the programs new keys. Under one profile an old and
-    ///      a new configuration are both accepted until the Owner deletes the old one.
+
+    /// @dev An approved proof configuration and, once it is being replaced, when it stops.
+    struct ApprovedProofConfig {
+        ProofConfig config;
+        /// @dev L1 timestamp from which submissions under it are rejected. Zero while it has no retirement time.
+        uint64 retiresAt;
+    }
+
+    /// @dev Proof configurations by name. Approving one selects which aggregation, range and DA programs can
+    ///      authorize a settlement, so only the protected upgrade path writes here (`onlyUpgradeAuthority`): the
+    ///      Owner cannot add, change or retire one. They are kept in storage, not in the implementation, because
+    ///      Ziren is upgraded more often than the settlement changes and every upgrade gives the programs new
+    ///      keys: approving one must not change the implementation's address or code. At most two are accepted at
+    ///      a time: the current one, and the one it replaced until its retirement time.
     /// @dev The rollup configuration hash of each must carry this contract's Outbox schedule (`outboxDomain`,
     ///      `successorOutboxDomain`, `outboxActivationE`): the proof, not `acceptRange`, checks the Outbox identity
     ///      against it. See `ProofConfig.rollupConfigHash` for the preimage.
-    mapping(bytes32 => ProofConfig) public proofConfigs;
+    mapping(bytes32 => ApprovedProofConfig) private _proofConfigs;
+    /// @notice Name of the proof configuration approved last. It has no retirement time unless it is withdrawn.
+    bytes32 public currentProofConfig;
+    /// @notice Name of the proof configuration the current one replaced, or zero.
+    bytes32 public previousProofConfig;
     /// @notice Registry of Ethereum finality checkpoints accepted for range proofs.
     HistoryRegistry public immutable historyRegistry;
     /// @notice Ziren verifier of the range proof.
@@ -126,14 +141,16 @@ contract L1Settlement is Ownable2StepUpgradeable {
     );
     /// @notice The range, anchor, proof inputs or verifier configuration fail settlement validation.
     error InvalidRange();
-    /// @notice Emitted when a proof configuration is added.
+    /// @notice Emitted when a proof configuration is approved.
     /// @param configName Name of the configuration.
-    /// @param config Program keys and rollup configuration hash stored under the name.
-    event ProofConfigUpdated(bytes32 indexed configName, ProofConfig config);
-    /// @notice Emitted when a proof configuration is deleted.
-    /// @param configName Name of the deleted configuration.
-    event ProofConfigDeleted(bytes32 indexed configName);
-    /// @notice The configuration name is zero or taken, or a configuration value is zero.
+    /// @param config Program keys and rollup configuration hash approved under the name.
+    event ProofConfigApproved(bytes32 indexed configName, ProofConfig config);
+    /// @notice Emitted when a proof configuration gets a retirement time.
+    /// @param configName Name of the configuration.
+    /// @param retiresAt L1 timestamp from which submissions under it are rejected.
+    event ProofConfigRetired(bytes32 indexed configName, uint64 retiresAt);
+    /// @notice The configuration name is zero or taken, a configuration value is zero, the retirement time is
+    ///         zero, or the configuration to retire is neither the current nor the previous one.
     error InvalidProofConfig();
 
     /// @notice Set the implementation's proof dependencies and execution Outbox identity schedule.
@@ -171,7 +188,7 @@ contract L1Settlement is Ownable2StepUpgradeable {
     /// @param settlementProfile_ Settlement proof profile ID.
     /// @param profiles Ordered source profile activation heights, starting at H1.
     /// @param anchor Genesis consensus and execution commitments.
-    /// @param genesisProofConfig Proof configuration stored under `GENESIS_PROOF_CONFIG`.
+    /// @param genesisProofConfig Proof configuration approved under `GENESIS_PROOF_CONFIG`.
     // A malformed entry invalidates the entire profile, manifest or publication range.
     // forge-lint: disable-next-item(require-revert-in-loop)
     function initialize(
@@ -192,7 +209,7 @@ contract L1Settlement is Ownable2StepUpgradeable {
         ) revert InvalidManifest();
         genesisAnchor = anchor;
         __Ownable_init(owner_);
-        _addProofConfig(GENESIS_PROOF_CONFIG, genesisProofConfig);
+        _approveProofConfig(GENESIS_PROOF_CONFIG, genesisProofConfig, 0);
         network = network_;
         settlementInstance = instance_;
         settlementProfile = settlementProfile_;
@@ -271,28 +288,103 @@ contract L1Settlement is Ownable2StepUpgradeable {
         emit DAPublished(id, publication, offset, hashes);
     }
 
-    /// @notice As owner, add a proof configuration under a new name, for example for a new program version.
-    /// @dev An existing name cannot be overwritten: delete it first. Proofs under every stored configuration are
-    ///      accepted, so an old and a new one can overlap during a rollout.
-    /// @param configName Nonzero name that is not set.
+    /// @dev The protected upgrade path: the proxy admin, which reaches the implementation only through
+    ///      `upgradeToAndCall`. The upgrade owner calls `ProxyAdmin.upgradeAndCall` with the current implementation
+    ///      and the call as data.
+    modifier onlyUpgradeAuthority() {
+        _onlyUpgradeAuthority();
+        _;
+    }
+
+    function _onlyUpgradeAuthority() private view {
+        if (msg.sender != ERC1967Utils.getAdmin()) revert Unauthorized();
+    }
+
+    /// @notice On the upgrade path, approve a proof configuration under a new name, for example for a new program
+    ///         version. It becomes the current one.
+    /// @dev The configuration it replaces stays accepted until `previousRetiresAt`, for proofs in flight. The one
+    ///      before that, if it is still accepted, is retired at once, so at most two are accepted at a time. A
+    ///      name cannot be approved twice, also not after its retirement.
+    /// @param configName Nonzero name that was never approved.
     /// @param config Program keys and rollup configuration hash, all nonzero.
-    function addProofConfig(bytes32 configName, ProofConfig calldata config) external onlyOwner {
-        _addProofConfig(configName, config);
+    /// @param previousRetiresAt Nonzero L1 timestamp from which submissions under the replaced configuration are
+    ///        rejected. A time that has passed retires it at once.
+    function approveProofConfig(bytes32 configName, ProofConfig calldata config, uint64 previousRetiresAt)
+        external
+        onlyUpgradeAuthority
+    {
+        if (previousRetiresAt == 0) revert InvalidProofConfig();
+        _approveProofConfig(configName, config, previousRetiresAt);
     }
 
-    /// @notice As owner, delete a proof configuration, so that no further proof under it is accepted.
-    /// @param configName Name of the configuration.
-    function deleteProofConfig(bytes32 configName) external onlyOwner {
-        delete proofConfigs[configName];
-        emit ProofConfigDeleted(configName);
-    }
-
-    function _addProofConfig(bytes32 configName, ProofConfig calldata config) private {
-        if (configName == 0 || isValidProofConfig(proofConfigs[configName]) || !isValidProofConfig(config)) {
+    /// @notice On the upgrade path, set the time from which proofs under the current or the previous configuration
+    ///         are rejected.
+    /// @dev A time that has passed withdraws it at once, for example for a faulty program. The time can be set
+    ///      again, earlier or later. An older configuration stays retired.
+    /// @param configName Name of the current or the previous configuration.
+    /// @param retiresAt Nonzero L1 timestamp from which submissions under it are rejected.
+    function retireProofConfig(bytes32 configName, uint64 retiresAt) external onlyUpgradeAuthority {
+        if (configName == 0 || (configName != currentProofConfig && configName != previousProofConfig)) {
             revert InvalidProofConfig();
         }
-        proofConfigs[configName] = config;
-        emit ProofConfigUpdated(configName, config);
+        _retireProofConfig(configName, retiresAt);
+    }
+
+    function _retireProofConfig(bytes32 configName, uint64 retiresAt) private {
+        if (retiresAt == 0) revert InvalidProofConfig();
+        _proofConfigs[configName].retiresAt = retiresAt;
+        emit ProofConfigRetired(configName, retiresAt);
+    }
+
+    function _approveProofConfig(bytes32 configName, ProofConfig calldata config, uint64 previousRetiresAt) private {
+        if (configName == 0 || isValidProofConfig(_proofConfigs[configName].config) || !isValidProofConfig(config)) {
+            revert InvalidProofConfig();
+        }
+        bytes32 replaced = currentProofConfig;
+        if (replaced != 0) {
+            bytes32 older = previousProofConfig;
+            uint64 olderRetiresAt = _proofConfigs[older].retiresAt;
+            // Still accepted: the replaced one would be the third.
+            if (older != 0 && block.timestamp < olderRetiresAt) _retireProofConfig(older, uint64(block.timestamp));
+            _retireProofConfig(replaced, previousRetiresAt);
+            previousProofConfig = replaced;
+        }
+        _proofConfigs[configName].config = config;
+        currentProofConfig = configName;
+        emit ProofConfigApproved(configName, config);
+    }
+
+    /// @notice The proof configuration accepted under a name now.
+    /// @dev All zero for a name that was never approved, and for a configuration from its retirement time on.
+    /// @param configName Name of the configuration.
+    /// @return aggregationVkey Ziren key of the aggregation program.
+    /// @return rangeVkeyCommitment Commitment to the range program key.
+    /// @return daVkeyCommitment Commitment to the DA program key.
+    /// @return rollupConfigHash Hash of the network configuration the range program replays under.
+    function proofConfigs(bytes32 configName)
+        external
+        view
+        returns (
+            bytes32 aggregationVkey,
+            bytes32 rangeVkeyCommitment,
+            bytes32 daVkeyCommitment,
+            bytes32 rollupConfigHash
+        )
+    {
+        ProofConfig memory c = _proofConfig(configName);
+        return (c.aggregationVkey, c.rangeVkeyCommitment, c.daVkeyCommitment, c.rollupConfigHash);
+    }
+
+    /// @notice L1 timestamp from which submissions under a configuration are rejected.
+    /// @param configName Name of the configuration.
+    /// @return Zero if it has no retirement time or was never approved.
+    function proofConfigRetiresAt(bytes32 configName) external view returns (uint64) {
+        return _proofConfigs[configName].retiresAt;
+    }
+
+    function _proofConfig(bytes32 configName) private view returns (ProofConfig memory c) {
+        ApprovedProofConfig storage approved = _proofConfigs[configName];
+        if (approved.retiresAt == 0 || block.timestamp < approved.retiresAt) c = approved.config;
     }
 
     /// @notice As owner, grant or revoke range submission authority.
@@ -356,7 +448,7 @@ contract L1Settlement is Ownable2StepUpgradeable {
         StateAnchor memory parent = currentAnchor();
         try IZKMVerifier(rangeVerifier)
             .verifyProof(
-                proofConfigs[configName].aggregationVkey, _proofPublicValues(configName, batch, parent, claim), proof
+                _proofConfig(configName).aggregationVkey, _proofPublicValues(configName, batch, parent, claim), proof
             ) {}
         catch {
             revert InvalidRange();
@@ -394,7 +486,7 @@ contract L1Settlement is Ownable2StepUpgradeable {
         StateAnchor memory parent,
         SettlementClaim calldata claim
     ) private view returns (bytes memory) {
-        ProofConfig memory config = proofConfigs[configName];
+        ProofConfig memory config = _proofConfig(configName);
         if (!isValidProofConfig(config)) revert InvalidRange();
         return abi.encode(
             SettlementProofValues({

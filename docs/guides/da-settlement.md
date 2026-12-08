@@ -46,28 +46,33 @@ The controlled Fulu runs cover real Blob publication, recovery against a separat
 
 ## Rolling Out a Proof Configuration
 
-`L1Settlement` accepts a range proof under any proof configuration it stores (`proofConfigs`); the Prover names one in `acceptRange`. A configuration holds the aggregation program key, the range and DA program key commitments and the rollup configuration hash. Any of them changing — a rebuilt program, a new Ziren version, a Hub upgrade height, a scheduled Outbox successor, a new L1 authority — needs a new configuration. Stored configurations do not expire: an old one keeps settling until the Owner deletes it, so the rollout ends with a deletion. [Settlement Design](../design/contracts/settlement.md#53-stateanchor-and-atomic-acceptrange)
+`L1Settlement` accepts a range proof under an approved proof configuration (`proofConfigs`); the Prover names one in `acceptRange`. A configuration holds the aggregation program key, the range and DA program key commitments and the rollup configuration hash. Any of them changing — a rebuilt program, a new Ziren version, a Hub upgrade height, a scheduled Outbox successor, a new L1 authority — needs a new configuration.
 
-1. **Compute the values.** Start the Prover built with the new programs against the new network configuration; it logs `da_vkey`, `range_vkey`, `aggregation_vkey` and `rollup_config_hash` as `programs set up` before it checks the settlement, then stops because the name is not set. The rollup configuration hash is `rollupConfigHash(RollupConfig)` of `SettlementRange.sol` and must carry this settlement's `outboxDomain`, `successorOutboxDomain` and `outboxActivationE`; the contract does not check that.
-2. **Add the configuration** under a new name, as Owner. A name cannot be overwritten.
+Approving a configuration selects which programs can authorize a settlement, so it is not an Owner function. Only the protected upgrade path approves or retires one: the upgrade owner has the proxy's `ProxyAdmin` call `upgradeAndCall` with the implementation already in place and the call as data. The implementation, its address and its code do not change. At most two configurations are accepted at a time: the current one (`currentProofConfig`), and the one it replaced (`previousProofConfig`) until its retirement time. [Settlement Design](../design/contracts/settlement.md#53-stateanchor-and-atomic-acceptrange)
+
+1. **Compute the values.** Start the Prover built with the new programs against the new network configuration; it logs `da_vkey`, `range_vkey`, `aggregation_vkey` and `rollup_config_hash` as `programs set up` before it checks the settlement, then stops because the name is not approved. The rollup configuration hash is `rollupConfigHash(RollupConfig)` of `SettlementRange.sol` and must carry this settlement's `outboxDomain`, `successorOutboxDomain` and `outboxActivationE`; the contract does not check that.
+2. **Approve the configuration** under a new name, as upgrade owner. Give the L1 timestamp from which the configuration it replaces is rejected; choose it to cover the proofs the old Prover still has to submit. A name cannot be approved twice.
 
     ```sh
     NAME=$(cast keccak "metis_2026_12_ziren_2_2")
-    cast send "$SETTLEMENT" "addProofConfig(bytes32,(bytes32,bytes32,bytes32,bytes32))" \
-      "$NAME" "($AGGREGATION_VKEY,$RANGE_VKEY_COMMITMENT,$DA_VKEY_COMMITMENT,$ROLLUP_CONFIG_HASH)"
+    RETIRES_AT=$(($(date +%s) + 7 * 86400))
+    # ERC-1967 implementation and admin slots of the settlement proxy.
+    IMPLEMENTATION=$(cast parse-bytes32-address "$(cast storage "$SETTLEMENT" \
+      0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc)")
+    PROXY_ADMIN=$(cast parse-bytes32-address "$(cast storage "$SETTLEMENT" \
+      0xb53127684a568b3173ae13b9f8a6016e243e63b6e8ee1178d6a717850b5d6103)")
+    CALL=$(cast calldata "approveProofConfig(bytes32,(bytes32,bytes32,bytes32,bytes32),uint64)" \
+      "$NAME" "($AGGREGATION_VKEY,$RANGE_VKEY_COMMITMENT,$DA_VKEY_COMMITMENT,$ROLLUP_CONFIG_HASH)" "$RETIRES_AT")
+    cast send "$PROXY_ADMIN" "upgradeAndCall(address,address,bytes)" "$SETTLEMENT" "$IMPLEMENTATION" "$CALL"
+    cast call "$SETTLEMENT" "currentProofConfig()(bytes32)"                                          # $NAME
     cast call "$SETTLEMENT" "proofConfigs(bytes32)(bytes32,bytes32,bytes32,bytes32)" "$NAME"
+    cast call "$SETTLEMENT" "proofConfigRetiresAt(bytes32)(uint64)" "$OLD_NAME"                      # $RETIRES_AT
     ```
 
-    For an Owner that is not an EOA, produce the call with `cast calldata` and execute it from the Owner account.
-3. **Start a Prover on the new configuration** (`PROOF_CONFIG_NAME=$NAME`). With a real backend it refuses to start unless its own keys and rollup configuration hash equal the stored ones. Both configurations are accepted during the overlap, so settlement does not pause.
-4. **Stop the old Prover** once the new one has settled a range (`RangeAccepted`). Proofs the old Prover had not submitted are made again under the new configuration.
-5. **Delete the old configuration**, as Owner. Until this step a proof of the old programs still settles.
+    For an upgrade owner that is not an EOA, execute the `upgradeAndCall` from that account. If the configuration before the replaced one was still accepted, this retires it at once.
+3. **Start a Prover on the new configuration** (`PROOF_CONFIG_NAME=$NAME`). With a real backend it refuses to start unless its own keys and rollup configuration hash equal the approved ones. Both configurations are accepted until the retirement time, so settlement does not pause.
+4. **Stop the old Prover** once the new one has settled a range (`RangeAccepted`). From the retirement time on, the old configuration reads as all zero and a proof under it is rejected; nothing has to be deleted. Proofs the old Prover had not submitted by then are made again under the new configuration.
 
-    ```sh
-    cast send "$SETTLEMENT" "deleteProofConfig(bytes32)" "$OLD_NAME"
-    cast call "$SETTLEMENT" "proofConfigs(bytes32)(bytes32,bytes32,bytes32,bytes32)" "$OLD_NAME"   # all zero
-    ```
+    The configuration approved at initialization is named `keccak256("metis_genesis_proof_config")`.
 
-    The configuration set at initialization is named `keccak256("metis_genesis_proof_config")`.
-
-To withdraw a configuration at once, for example for a faulty program, do step 5 first: deletion takes effect in the same block, and settlement stops until a Prover runs on another stored configuration. To see which configurations are stored, read the `ProofConfigUpdated` and `ProofConfigDeleted` events of the settlement. Only approved Provers (`setProver`) can submit under any configuration.
+To withdraw the current or the previous configuration at once, for example for a faulty program, call `retireProofConfig(bytes32,uint64)` the same way with a time that has passed. Settlement stops until a Prover runs on an accepted configuration. The same call moves a retirement time that is still ahead. `ProofConfigApproved` and `ProofConfigRetired` events record the history. Only approved Provers (`setProver`) can submit under any configuration; the Owner manages them and the DA publishers, but no configuration.

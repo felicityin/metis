@@ -42,7 +42,7 @@ acceptRange(configName, manifests[], publications[][], claim, proof):
         verify ordered Publication coverage for complete Manifest from registered IDs
         fold BatchID
     require approved HistoryRegistry authenticates exact claim.historyCheckpointID
-    config = Owner-managed proofConfigs[configName], all values nonzero
+    config = proofConfigs[configName], approved on the protected upgrade path and not retired
     // claim = replay commitment, historyCheckpointID, post_anchor; the rest is the contract's own
     publicValues = this settlement's network/instance/profile, folded BatchID, claim,
                    parent_anchor = currentAcceptedOrGenesisAnchor() // all fields

@@ -27,6 +27,7 @@ import {
   slice,
   toHex,
   zeroAddress,
+  zeroHash,
 } from "viem";
 import { implementationSlot } from "../da/accepted-layout.mjs";
 import { parseProtocolJSON, stringifyProtocolJSON } from "../da/protocol-json.mjs";
@@ -98,6 +99,8 @@ async function state(client, c, contracts, stage, blockNumber, verifyGrants = tr
       );
     const implementation = await slot(implementationSlot);
     const admin = await slot(adminSlot);
+    // Without an admin nothing can upgrade the proxy, nor approve a proof configuration of the settlement.
+    assert.notEqual(admin, zeroAddress, name + " proxy admin");
     const owner = await client.readContract({
       blockNumber,
       address: admin,
@@ -144,6 +147,9 @@ async function state(client, c, contracts, stage, blockNumber, verifyGrants = tr
       outboxDomain: c.outboxDomain,
       successorOutboxDomain: c.successorOutboxDomain,
       outboxActivationE: c.outboxActivationE,
+      // One proof configuration is approved at initialization.
+      currentProofConfig: keccak256(stringToHex("metis_genesis_proof_config")),
+      previousProofConfig: zeroHash,
     }))
       await check("Settlement", "L1Settlement", fn, expected);
     await check("Settlement", "L1Settlement", "genesisAnchor", c.anchor);

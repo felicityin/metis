@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.39;
 import {Test} from "forge-std/Test.sol";
-import {TransparentUpgradeableProxy} from "@openzeppelin/contracts/proxy/transparent/TransparentUpgradeableProxy.sol";
+import {
+    TransparentUpgradeableProxy,
+    ITransparentUpgradeableProxy
+} from "@openzeppelin/contracts/proxy/transparent/TransparentUpgradeableProxy.sol";
+import {ProxyAdmin} from "@openzeppelin/contracts/proxy/transparent/ProxyAdmin.sol";
+import {ERC1967Utils} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Utils.sol";
 import {L1Settlement} from "../contracts/l1/L1Settlement.sol";
 import {BatchManifest, batchId} from "../contracts/l1/BatchManifest.sol";
 
@@ -792,9 +797,23 @@ contract L1SettlementTest is Test {
         assertEq(registry.latestAcceptedHeight(), 1);
     }
 
-    /// @dev The Owner adds and deletes named configurations. A proof is accepted only under a stored one, and
-    ///      verified against the values and aggregation key of the one the prover names.
-    function testOwnerManagesNamedProofConfigs() public {
+    address private proxyAdmin;
+    address private settlementCode;
+
+    function slotAddress(bytes32 slot) private view returns (address) {
+        return address(uint160(uint256(vm.load(address(registry), slot))));
+    }
+
+    /// @dev Call the settlement on the protected upgrade path: the upgrade owner has the proxy admin upgrade to
+    ///      the implementation already in place, with the call as data.
+    function onUpgradePath(bytes memory data) private {
+        ProxyAdmin(proxyAdmin).upgradeAndCall(ITransparentUpgradeableProxy(address(registry)), settlementCode, data);
+    }
+
+    /// @dev Only the protected upgrade path approves and retires named configurations; the Owner cannot. A proof
+    ///      is accepted only under an approved one that is not retired, and verified against the values and
+    ///      aggregation key of the one the prover names.
+    function testUpgradePathManagesNamedProofConfigs() public {
         registry.setProver(address(this), true);
         vm.mockCall(
             address(registry.historyRegistry()),
@@ -806,15 +825,34 @@ contract L1SettlementTest is Test {
         ProofConfig memory next = ProofConfig(
             keccak256("aggregation vkey 2"), keccak256("range vkey 2"), keccak256("da vkey 2"), keccak256("rollup 2")
         );
+        uint64 retiresAt = uint64(block.timestamp + 7 days);
+        // ERC-1967 admin and implementation slots of the proxy.
+        proxyAdmin = slotAddress(ERC1967Utils.ADMIN_SLOT);
+        settlementCode = slotAddress(ERC1967Utils.IMPLEMENTATION_SLOT);
+        bytes32 settlementCodeHash = settlementCode.codehash;
 
-        // Only the Owner; the name nonzero and unset; every value nonzero.
+        // Not the Owner, which this test is, nor anyone else: only the proxy admin, and it only by an upgrade call.
+        assertEq(registry.owner(), address(this));
+        vm.expectRevert(L1Settlement.Unauthorized.selector);
+        registry.approveProofConfig(name, next, retiresAt);
+        vm.expectRevert(L1Settlement.Unauthorized.selector);
+        registry.retireProofConfig(GENESIS_PROOF_CONFIG, retiresAt);
+        vm.prank(address(0xbad));
+        vm.expectRevert(L1Settlement.Unauthorized.selector);
+        registry.approveProofConfig(name, next, retiresAt);
+        // The upgrade owner is the owner of the proxy admin, not of the settlement.
+        bytes memory approve = abi.encodeCall(L1Settlement.approveProofConfig, (name, next, retiresAt));
         vm.prank(address(0xbad));
         vm.expectRevert();
-        registry.addProofConfig(name, next);
+        ProxyAdmin(proxyAdmin).upgradeAndCall(ITransparentUpgradeableProxy(address(registry)), settlementCode, approve);
+
+        // The name nonzero and never approved; every value nonzero; a retirement time for the replaced one.
         vm.expectRevert(L1Settlement.InvalidProofConfig.selector);
-        registry.addProofConfig(0, next);
+        onUpgradePath(abi.encodeCall(L1Settlement.approveProofConfig, (0, next, retiresAt)));
         vm.expectRevert(L1Settlement.InvalidProofConfig.selector);
-        registry.addProofConfig(GENESIS_PROOF_CONFIG, next);
+        onUpgradePath(abi.encodeCall(L1Settlement.approveProofConfig, (GENESIS_PROOF_CONFIG, next, retiresAt)));
+        vm.expectRevert(L1Settlement.InvalidProofConfig.selector);
+        onUpgradePath(abi.encodeCall(L1Settlement.approveProofConfig, (name, next, 0)));
         for (uint256 i; i < 4; ++i) {
             ProofConfig memory config = proofConfig();
             if (i == 0) config.aggregationVkey = 0;
@@ -822,10 +860,19 @@ contract L1SettlementTest is Test {
             if (i == 2) config.daVkeyCommitment = 0;
             if (i == 3) config.rollupConfigHash = 0;
             vm.expectRevert(L1Settlement.InvalidProofConfig.selector);
-            registry.addProofConfig(name, config);
+            onUpgradePath(abi.encodeCall(L1Settlement.approveProofConfig, (name, config, retiresAt)));
         }
+        // Only the current or the previous configuration is retired, at a nonzero time.
+        vm.expectRevert(L1Settlement.InvalidProofConfig.selector);
+        onUpgradePath(abi.encodeCall(L1Settlement.retireProofConfig, (name, retiresAt)));
+        vm.expectRevert(L1Settlement.InvalidProofConfig.selector);
+        onUpgradePath(abi.encodeCall(L1Settlement.retireProofConfig, (0, retiresAt)));
+        vm.expectRevert(L1Settlement.InvalidProofConfig.selector);
+        onUpgradePath(abi.encodeCall(L1Settlement.retireProofConfig, (GENESIS_PROOF_CONFIG, 0)));
 
-        // An unset name has no public values and settles nothing.
+        // A name never approved has no public values and settles nothing.
+        assertEq(registry.currentProofConfig(), GENESIS_PROOF_CONFIG);
+        assertEq(registry.previousProofConfig(), 0);
         Range memory r = rangeFixture();
         (BatchManifest[] memory ms, uint32[][] memory ls) = single(r.m, r.lengths);
         vm.expectRevert(L1Settlement.InvalidRange.selector);
@@ -833,28 +880,79 @@ contract L1SettlementTest is Test {
         vm.expectRevert(L1Settlement.InvalidRange.selector);
         registry.acceptRange(name, ms, ls, claim(r.v), hex"aa");
 
+        // Approving the new one gives the one it replaces its retirement time, with the implementation unchanged.
         vm.expectEmit(address(registry));
-        emit L1Settlement.ProofConfigUpdated(name, next);
-        registry.addProofConfig(name, next);
+        emit L1Settlement.ProofConfigRetired(GENESIS_PROOF_CONFIG, retiresAt);
+        vm.expectEmit(address(registry));
+        emit L1Settlement.ProofConfigApproved(name, next);
+        onUpgradePath(approve);
+        assertEq(registry.currentProofConfig(), name);
+        assertEq(registry.previousProofConfig(), GENESIS_PROOF_CONFIG);
+        assertEq(registry.proofConfigRetiresAt(GENESIS_PROOF_CONFIG), retiresAt);
+        assertEq(registry.proofConfigRetiresAt(name), 0);
+        (bytes32 aggregation, bytes32 range, bytes32 da, bytes32 rollup) = registry.proofConfigs(name);
+        assertEq(aggregation, next.aggregationVkey);
+        assertEq(range, next.rangeVkeyCommitment);
+        assertEq(da, next.daVkeyCommitment);
+        assertEq(rollup, next.rollupConfigHash);
 
         // A proof made under one configuration is not one under the other name.
         fixture.pin(committed(r.v), hex"aa");
         vm.expectRevert(L1Settlement.InvalidRange.selector);
         registry.acceptRange(name, ms, ls, claim(r.v), hex"aa");
 
-        // Deleting takes effect at once; the other configuration still settles.
-        vm.prank(address(0xbad));
-        vm.expectRevert();
-        registry.deleteProofConfig(name);
-        fixture.pin(registry.proofPublicValues(name, r.v.batch, claim(r.v)), hex"bb");
+        // Until its retirement time the old configuration still settles, under its own aggregation key.
+        uint256 snapshot = vm.snapshotState();
+        vm.warp(retiresAt - 1);
+        vm.expectCall(
+            address(fixture),
+            abi.encodeCall(IZKMVerifier.verifyProof, (proofConfig().aggregationVkey, committed(r.v), hex"aa"))
+        );
+        registry.acceptRange(GENESIS_PROOF_CONFIG, ms, ls, claim(r.v), hex"aa");
+        assertEq(registry.latestAcceptedHeight(), 1);
+        vm.revertToState(snapshot);
+
+        // At most two are accepted: a third approval retires the oldest at once, whatever its time was.
+        snapshot = vm.snapshotState();
+        bytes32 third = keccak256("v3");
+        uint64 later = retiresAt + 30 days;
         vm.expectEmit(address(registry));
-        emit L1Settlement.ProofConfigDeleted(name);
-        registry.deleteProofConfig(name);
+        emit L1Settlement.ProofConfigRetired(GENESIS_PROOF_CONFIG, uint64(block.timestamp));
+        onUpgradePath(abi.encodeCall(L1Settlement.approveProofConfig, (third, next, later)));
+        assertEq(registry.currentProofConfig(), third);
+        assertEq(registry.previousProofConfig(), name);
+        assertEq(registry.proofConfigRetiresAt(name), later);
+        (aggregation,,,) = registry.proofConfigs(GENESIS_PROOF_CONFIG);
+        assertEq(aggregation, 0);
+        vm.expectRevert(L1Settlement.InvalidRange.selector);
+        registry.acceptRange(GENESIS_PROOF_CONFIG, ms, ls, claim(r.v), hex"aa");
+        // It cannot be brought back.
+        vm.expectRevert(L1Settlement.InvalidProofConfig.selector);
+        onUpgradePath(abi.encodeCall(L1Settlement.retireProofConfig, (GENESIS_PROOF_CONFIG, later)));
+        vm.revertToState(snapshot);
+
+        // From its retirement time on it reads as all zero and settles nothing, and its name cannot be approved
+        // again.
+        vm.warp(retiresAt);
+        (aggregation,,,) = registry.proofConfigs(GENESIS_PROOF_CONFIG);
+        assertEq(aggregation, 0);
+        vm.expectRevert(L1Settlement.InvalidRange.selector);
+        registry.proofPublicValues(GENESIS_PROOF_CONFIG, r.v.batch, claim(r.v));
+        vm.expectRevert(L1Settlement.InvalidRange.selector);
+        registry.acceptRange(GENESIS_PROOF_CONFIG, ms, ls, claim(r.v), hex"aa");
+        vm.expectRevert(L1Settlement.InvalidProofConfig.selector);
+        onUpgradePath(abi.encodeCall(L1Settlement.approveProofConfig, (GENESIS_PROOF_CONFIG, next, retiresAt)));
+
+        // The current one has no retirement time. A time that has passed withdraws it at once.
+        vm.warp(block.timestamp + 3650 days);
+        fixture.pin(registry.proofPublicValues(name, r.v.batch, claim(r.v)), hex"bb");
+        snapshot = vm.snapshotState();
+        onUpgradePath(abi.encodeCall(L1Settlement.retireProofConfig, (name, 1)));
         vm.expectRevert(L1Settlement.InvalidRange.selector);
         registry.acceptRange(name, ms, ls, claim(r.v), hex"bb");
+        vm.revertToState(snapshot);
 
-        // Re-added, the name is verified under its own aggregation key.
-        registry.addProofConfig(name, next);
+        // It is verified under its own aggregation key.
         vm.expectCall(
             address(fixture),
             abi.encodeCall(
@@ -864,6 +962,9 @@ contract L1SettlementTest is Test {
         );
         registry.acceptRange(name, ms, ls, claim(r.v), hex"bb");
         assertEq(registry.latestAcceptedHeight(), 1);
+        // None of this changed the implementation.
+        assertEq(slotAddress(ERC1967Utils.IMPLEMENTATION_SLOT), settlementCode);
+        assertEq(settlementCode.codehash, settlementCodeHash);
     }
 
     function testInitializeRejectsIncompleteProofConfig() public {

@@ -54,8 +54,8 @@ struct SettlementClaim {
     StateAnchor post;
 }
 
-/// @dev Approved programs and configuration of a range proof. `L1Settlement` keeps them under names its Owner
-///      manages; the prover names the one its proof was made under. They are kept apart from the settlement profile
+/// @dev Approved programs and configuration of a range proof. `L1Settlement` keeps them under names that only its
+///      protected upgrade path approves; the prover names the one its proof was made under. They are kept apart from the settlement profile
 ///      ID because Ziren upgrades, which change the program keys, are more frequent than profile changes.
 struct ProofConfig {
     /// @dev Ziren key of the aggregation program, whose proof `acceptRange` verifies.
