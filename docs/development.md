@@ -66,6 +66,12 @@ Devnet runs `node-recovery.mjs` as part of `make integration-check`. It verifies
 
 The [Recovery Regression workflow](../.github/workflows/recovery.yml) runs daily at 20:17 UTC on the default branch and supports manual runs. It checks on-chain Sequencer key rotation and backup relay recovery, independent network instances sharing a ChainID, and Go signing, installation, history source, and RPC tests with the race detector. Reproduce it by running the Solidity dependency installation above, then `make bootstrap-rust bootstrap-js && make -k recovery-check`. The individual targets are `check-operator-rotation`, `check-network-isolation`, and `test-go-recovery-race`.
 
+## Dependency Updates
+
+[Dependabot](../.github/dependabot.yml) checks Go modules, the Cargo and pnpm workspaces, GitHub Actions, the root Dockerfile, and both Layer 1 Compose files for version updates weekly. Related packages share a pull request according to the package-name rules in the configuration. For example, OpenTelemetry modules update together, and AWS SDK modules and Smithy form their own group. Dependencies outside the configured groups receive individual pull requests.
+
+Review these pull requests with the corresponding [Check jobs](#github-actions). When changing a Layer 1 client image, also review the tags in the [Prysm preset](../tools/l1/prysm-preset.sh) and [reorg helper](../tools/da/reorg-range.sh) where applicable. Update Soldeer dependencies through `contracts/foundry.toml` and commit the resulting `contracts/soldeer.lock`.
+
 ## Docker Images
 
 Build and load a single target on the local Docker platform from a Git checkout with its own `.git` directory. The available targets are `metis-node`, `metis-submitter`, `metis-replay`, and `metis-executor`.

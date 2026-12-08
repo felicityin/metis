@@ -1,0 +1,76 @@
+version: 2
+
+updates:
+  - package-ecosystem: gomod
+    directory: "/"
+    schedule:
+      interval: weekly
+    groups:
+      aws-sdk:
+        patterns:
+          - "github.com/aws/aws-sdk-go-v2"
+          - "github.com/aws/aws-sdk-go-v2/*"
+          - "github.com/aws/smithy-go"
+      cobra-cli:
+        patterns: ["github.com/spf13/cobra", "github.com/spf13/pflag"]
+      libp2p:
+        patterns: ["github.com/libp2p/*", "github.com/multiformats/*"]
+      opentelemetry:
+        patterns: ["go.opentelemetry.io/*", "github.com/prometheus/*"]
+
+  - package-ecosystem: cargo
+    directory: "/"
+    schedule:
+      interval: weekly
+    groups:
+      alloy:
+        patterns: ["alloy-*"]
+      arkworks:
+        patterns: ["ark-*"]
+      ethereum-ssz:
+        patterns:
+          [
+            "ethereum_ssz",
+            "ethereum_ssz_*",
+            "ssz_types",
+            "tree_hash",
+            "tree_hash_*",
+          ]
+      serde:
+        patterns: ["serde", "serde_*"]
+
+  - package-ecosystem: npm
+    directory: "/"
+    schedule:
+      interval: weekly
+    groups:
+      radix-ui:
+        patterns: ["@radix-ui/*"]
+      react:
+        patterns: ["react", "react-dom", "@types/react", "@types/react-dom"]
+      tailwind:
+        patterns: ["tailwindcss", "@tailwindcss/*"]
+
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
+
+  - package-ecosystem: docker
+    directory: "/"
+    schedule:
+      interval: weekly
+
+  - package-ecosystem: docker-compose
+    directories:
+      - "/tools/l1"
+      - "/tools/l1/window"
+    schedule:
+      interval: weekly
+    groups:
+      prysm:
+        patterns:
+          ["offchainlabs/prysm/beacon-chain", "offchainlabs/prysm/validator"]
