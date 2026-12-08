@@ -644,7 +644,7 @@ contract L1SettlementTest is Test {
     }
 
     /// @dev `SettlementProofValues` encodes as the aggregation program's public values. The vector is pinned in the
-    ///      program's own tests (OPSuccinct-zkm `settlement_public_values_abi`).
+    ///      program's own tests (`settlement_public_values_abi`).
     function testProofValuesMatchAggregationProgram() public pure {
         SettlementPublicValues memory v;
         (v.network, v.instance, v.profile) = (bytes32(uint256(1)), bytes32(uint256(2)), bytes32(uint256(3)));
@@ -934,7 +934,7 @@ contract L1SettlementTest is Test {
         );
     }
 
-    /// @dev Also pinned in OPSuccinct-zkm `rollup_config_hash_vectors`; the hashes are of `cast abi-encode` of the
+    /// @dev Also pinned in the range program's `rollup_config_hash_vectors`; the hashes are of `cast abi-encode` of the
     ///      same words.
     function testRollupConfigHashVectors() public pure {
         RollupConfig memory c = RollupConfig({
@@ -950,12 +950,12 @@ contract L1SettlementTest is Test {
             successorDomain: bytes32(uint256(0x4444444444444444444444444444444444444444444444444444444444444444)),
             authority: '{"genesis":"0x01"}'
         });
-        bytes32 full = 0x82cbb024060de548f0379ddb1aca91812f7aa0e4ff367dd8228fe8c37511a850;
+        bytes32 full = 0x3fc35b684ef2656d66ba33a6287923184e32adf356c4f9d8657ca97228739a1c;
         assertEq(rollupConfigHash(c), full);
 
         // No successor: its flag, height and domain hash as zero, whatever the fields hold.
         c.hasSuccessor = false;
-        bytes32 noSuccessor = 0x3e818dcc7c536ac0c68ecf30b625cc49c3ca2863b459e06694fee8f4aa0d3364;
+        bytes32 noSuccessor = 0x98fa81c6cb3a077fc02bdd84e4c55156f0af46100adef6fe0d9752808f4a3f12;
         assertEq(rollupConfigHash(c), noSuccessor);
         (c.successorActivationE, c.successorDomain) = (0, 0);
         assertEq(rollupConfigHash(c), noSuccessor);
@@ -963,7 +963,7 @@ contract L1SettlementTest is Test {
         // No Outbox and no Hub upgrade.
         c.hubUpgrades = [uint64(0), 0];
         c.hasOutbox = false;
-        bytes32 bare = 0xc59f54fcad0df2fe1e86f38f20fc80ae731f93dd7db76238fab1fc53cc07eb52;
+        bytes32 bare = 0x3123eb4e0148565ea839d3eb11bef3dbff24132c5dacac8c8ec5de900c5339c2;
         assertEq(rollupConfigHash(c), bare);
         c.hasSuccessor = true;
         assertEq(rollupConfigHash(c), bare);

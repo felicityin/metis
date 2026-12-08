@@ -69,7 +69,7 @@ struct ProofConfig {
     bytes32 daVkeyCommitment;
     /// @dev Hash of the network configuration the range program replays under. The program takes the configuration
     ///      as input and commits this hash, so pinning it fixes every field:
-    ///      `keccak256(abi.encode(keccak256("OPSUCCINCT_METIS_ROLLUP_CONFIG_DRAFT"), instance, chainId,
+    ///      `keccak256(abi.encode(keccak256("METIS_ROLLUP_CONFIG_DRAFT"), instance, chainId,
     ///      executionProfile, hubUpgrade0, hubUpgrade1, executionGenesis, hasOutbox, outboxInitial, hasSuccessor,
     ///      successorActivationE, successorDomain, keccak256(authority)))`, absent values zero.
     ///      - `instance` (bytes32): Metis network instance ID.
@@ -125,10 +125,10 @@ struct RollupConfig {
 }
 
 /// @dev Domain tag of `rollupConfigHash`. Draft: the protocol defines no rollup configuration hash yet.
-bytes32 constant ROLLUP_CONFIG_TAG = keccak256("OPSUCCINCT_METIS_ROLLUP_CONFIG_DRAFT");
+bytes32 constant ROLLUP_CONFIG_TAG = keccak256("METIS_ROLLUP_CONFIG_DRAFT");
 
 /// @dev Hash the range program commits for its configuration, and `ProofConfig.rollupConfigHash` pins. Thirteen
-///      words; an absent Outbox or successor hashes as zero words. Same as OPSuccinct-zkm `RollupConfig::hash`,
+///      words; an absent Outbox or successor hashes as zero words. Same as the range program's `RollupConfig::hash`,
 ///      with shared vectors.
 /// @param c Network configuration.
 /// @return Rollup configuration hash.
