@@ -217,14 +217,14 @@ func openNode(ctx context.Context, dir string, image *genesis.Image, readOnlyExe
 	if err != nil {
 		return nil, errors.Join(err, el.Close(), cl.Close())
 	}
-	n, err := loadNodeState(ctx, image, cl, el, dir, stateDB, trieDB, stateDir)
+	n, err := loadNodeState(ctx, image, cl, el, stateDB, trieDB, stateDir)
 	if err == nil {
 		n.discardInactiveStateDirectories()
 	}
 	return n, err
 }
 
-func loadNodeState(ctx context.Context, image *genesis.Image, cl *pebble.Database, el ethdb.Database, dir string, stateDB ethdb.Database, trieDB *triedb.Database, stateDir string) (*Node, error) {
+func loadNodeState(ctx context.Context, image *genesis.Image, cl *pebble.Database, el ethdb.Database, stateDB ethdb.Database, trieDB *triedb.Database, stateDir string) (*Node, error) {
 	frozen := image.FrozenExecution()
 	backend := &installedBackend{
 		cl: cl, el: el, stateDB: stateDB, trie: trieDB, stateDir: stateDir, image: image, profile: image.ConsensusProfile(), config: image.Execution.Config, outbox: frozen.OutboxSchedule,
@@ -233,7 +233,7 @@ func loadNodeState(ctx context.Context, image *genesis.Image, cl *pebble.Databas
 		installedBackend: backend,
 		runtime:          new(nodeRuntime), frozen: frozen, verified: make(map[common.Hash]l1source.Anchor),
 	}
-	n.settlement = settlementBackend{dir, n.persistSettlementConflict}
+	n.settlement = settlementBackend{new(atomic.Pointer[protocol.SettlementView]), n.persistSettlementConflict}
 	n.source = sourceState{image.Anchor(), n.profile.AnchorRoot, n.profile.AnchorRoot}
 	native, err := image.BidState()
 	if err != nil {
@@ -348,10 +348,27 @@ func (n *Node) Import(ctx context.Context, data []byte) error {
 	if err != nil {
 		return err
 	}
-	return n.importRecord(ctx, data, r, nil)
+	return n.importRecord(ctx, data, r, nil, nil)
 }
 
-func (n *Node) importRecord(ctx context.Context, data []byte, r *protocol.Record, expected *protocol.Head) (retErr error) {
+// ImportAccepted binds a DA Replay endpoint to the authenticated settlement
+// identity before the endpoint can be published to either local chain.
+func (n *Node) ImportAccepted(ctx context.Context, data []byte, expected protocol.Head, outbox protocol.OutboxCheckpoint) error {
+	if n.halted {
+		return consensus.ErrSafetyHalt
+	}
+	record, err := protocol.DecodeRecord(data)
+	if err != nil {
+		return err
+	}
+	if record.Header.Height != expected.H || expected.H != n.head.H+1 {
+		return errors.New("the Accepted endpoint must be the next record")
+	}
+	expected.Time = record.Header.Time
+	return n.importRecord(ctx, data, record, &expected, &outbox)
+}
+
+func (n *Node) importRecord(ctx context.Context, data []byte, r *protocol.Record, expected *protocol.Head, outbox *protocol.OutboxCheckpoint) (retErr error) {
 	if r.Header.Height <= n.head.H {
 		saved, err := n.cl.Get(storage.RecordKey(r.Header.Height))
 		if err != nil || bytes.Equal(data, saved) {
@@ -383,8 +400,8 @@ func (n *Node) importRecord(ctx context.Context, data []byte, r *protocol.Record
 	if err != nil {
 		return err
 	}
-	if expected != nil && next.head != *expected {
-		return errors.New("independent replay differs")
+	if err := n.verifyReplayEndpoint(next, expected, outbox); err != nil {
+		return err
 	}
 	plan := r.Open.PublicationPlan
 	if err := n.prepareRecord(data, plan); err != nil {
@@ -796,4 +813,26 @@ func (v *History) Records() chainview.Records {
 		base = &v.historyBase.Head
 	}
 	return chainview.NewRecords(v.head, v.image, base, v.cl, v.profile.AnchorRoot)
+}
+
+func (n *Node) verifyReplayEndpoint(next transition, expected *protocol.Head, outbox *protocol.OutboxCheckpoint) error {
+	var err error
+	if expected != nil && next.head != *expected {
+		return errors.New("independent replay differs")
+	}
+	if outbox != nil {
+		var got protocol.OutboxCheckpoint
+		if next.candidate != nil {
+			got = next.candidate.Outbox
+		} else {
+			got, err = n.History().InstalledOutbox(n.head)
+			if err != nil {
+				return err
+			}
+		}
+		if got != *outbox {
+			return errors.New("replayed Outbox differs from Accepted endpoint")
+		}
+	}
+	return nil
 }

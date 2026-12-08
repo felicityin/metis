@@ -2,7 +2,6 @@ package node
 
 import (
 	"bytes"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -164,29 +163,24 @@ func TestFinalizedStateRotation(t *testing.T) {
 		record := protocol.FinalizedRange{ID: trust.AcceptedID, RegisteredID: trust.RegisteredID, Head: anchor, Outbox: &outbox}
 		observer := protocol.SettlementView{
 			Network: trust.Route.Network, Instance: trust.Route.Instance, Genesis: img.Commitments.GenesisBlockID,
-			CanonicalView: common.Hash{1}, SafeView: common.Hash{2}, StrictDASafe: &anchor,
+			CanonicalView: common.Hash{1}, SafeView: common.Hash{2},
 			Finalized: &anchor, FinalizedID: trust.AcceptedID, FinalizedRecords: []protocol.FinalizedRange{record},
 		}
 		writeObserver := func() {
 			t.Helper()
-			data, err := json.Marshal(observer)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(filepath.Join(dir, "settlement-heads.json"), data, 0600); err != nil {
-				t.Fatal(err)
-			}
+			candidate := observer
+			n.settlement.current.Store(&candidate)
 		}
 		if stage == "state-prepared" {
-			observer.StrictDASafe = nil
+			observer.FinalizedRecords = nil
 			writeObserver()
 			n.Coordinator().Lock()
 			cleanup, err := n.PublishStateRotation(t.Context(), job)
 			n.Coordinator().Unlock()
-			if cleanup != nil || err == nil || !strings.Contains(err.Error(), "waiting for verified DA coverage") || n.StateAnchor() != job.parent {
-				t.Fatal("state rotation used withdrawn DA coverage", err)
+			if cleanup != nil || err == nil || !strings.Contains(err.Error(), "waiting for the verified finalized checkpoint") || n.StateAnchor() != job.parent {
+				t.Fatal("state rotation used a withdrawn finalized checkpoint", err)
 			}
-			observer.StrictDASafe = &anchor
+			observer.FinalizedRecords = []protocol.FinalizedRange{record}
 		}
 		if stage == "finality-replaced" {
 			observer.FinalizedID[0] ^= 1
@@ -243,9 +237,6 @@ func TestFinalizedStateRotation(t *testing.T) {
 			}
 			if cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != wantExit {
 				t.Fatalf("rotation did not reach %s: %s: %v", stage, out, err)
-			}
-			if err := os.Remove(filepath.Join(dir, "settlement-heads.json")); err != nil {
-				t.Fatal(err)
 			}
 			n, err = OpenNode(dir, img)
 			if err != nil {

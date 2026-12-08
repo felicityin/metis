@@ -6,8 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"math/big"
-	"os"
-	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -542,18 +540,13 @@ func TestConcurrentCommonHeadRPC(t *testing.T) {
 	wrong.ExecutionRoot[0] ^= 1
 	settlement := protocol.SettlementView{
 		Network: n.profile.Instance, Genesis: genesis.BlockID, Instance: common.Hash{1},
-		CanonicalView: common.Hash{2}, SafeView: common.Hash{3}, StrictDASafe: &first,
+		CanonicalView: common.Hash{2}, SafeView: common.Hash{3}, Safe: &first, SafeID: common.Hash{5},
 		Finalized: &first, FinalizedID: common.Hash{4},
 	}
 	writeSettlement := func() {
 		t.Helper()
-		data, err := json.Marshal(settlement)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(dir, "settlement-heads.json"), data, 0600); err != nil {
-			t.Fatal(err)
-		}
+		candidate := settlement
+		n.settlement.current.Store(&candidate)
 	}
 	writeSettlement()
 	reached, release, installed = pauseImport(raw, "consensus")
@@ -565,7 +558,7 @@ func TestConcurrentCommonHeadRPC(t *testing.T) {
 		t.Fatalf("safe block while install paused: %+v (%v)", safe, err)
 	}
 	for _, safeAnchor := range []*protocol.Head{&first, &second} {
-		settlement.StrictDASafe = safeAnchor
+		settlement.Safe = safeAnchor
 		writeSettlement()
 		for _, query := range []struct {
 			tag  string
@@ -590,7 +583,7 @@ func TestConcurrentCommonHeadRPC(t *testing.T) {
 			}
 		}
 	}
-	settlement.StrictDASafe = &wrong
+	settlement.Finalized = &wrong
 	writeSettlement()
 	halt := async("eth_getBlockByNumber", "safe", false)
 	receiveRPCResult(t, ctx, conflict)

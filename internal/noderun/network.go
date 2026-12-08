@@ -14,6 +14,7 @@ import (
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/genesis"
 
+	"github.com/metisl2/metis/internal/l1sync"
 	"github.com/metisl2/metis/internal/signing"
 	"github.com/metisl2/metis/internal/telemetry"
 	"github.com/metisl2/metis/l1source"
@@ -45,8 +46,12 @@ func (wallClock) WaitUntil(ctx context.Context, at uint64) error {
 }
 
 type service struct {
+	dataDir         string
 	l1Archive       *l1source.Archive
 	collector       *l1source.Collector
+	settlement      *l1sync.Sync
+	l1Primary       l1source.Reference
+	l1Independent   l1source.Reference
 	l1Retention     time.Duration
 	l1Wake          chan struct{}
 	l1Offer         atomic.Pointer[offeredL1Witness]
@@ -112,14 +117,21 @@ func (s *service) install(ctx context.Context, b storage.ReplayBundle) error {
 func (s *service) verifyValidator(id peer.ID, route protocol.SignedRoute) error {
 	return s.node.RouteAuthority().VerifyValidator(route, []byte(id), wallClock{}.Now())
 }
+func (s *service) serveArchiveHistory() {
+	if s.retention.Mode == HistoryArchive && s.dataDir != "" {
+		s.host.ServeRecoverySnapshots(s.readRecoverySnapshot)
+	}
+	s.history = s.host.ServeHistoryParts(func(height, part uint64) (storage.ReplayBundle, storage.WitnessIndex, error) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return s.node.ExportReplayPart(height, part)
+	})
+}
+
 func (s *service) handlers(ctx context.Context, gateway bool) {
 	s.host.ServeStatus(s.commonHead)
 	if gateway || s.observer {
-		s.history = s.host.ServeHistoryParts(func(height, part uint64) (storage.ReplayBundle, storage.WitnessIndex, error) {
-			s.mu.Lock()
-			defer s.mu.Unlock()
-			return s.node.ExportReplayPart(height, part)
-		})
+		s.serveArchiveHistory()
 	}
 	if gateway {
 		s.host.ServeRecovery(s.recoverDecision)

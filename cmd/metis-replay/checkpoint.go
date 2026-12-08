@@ -1,4 +1,3 @@
-// metis-checkpoint-recovery builds and verifies a historical execution header opening.
 package main
 
 import (
@@ -20,10 +19,15 @@ import (
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/l1source/checkpoint"
+	"github.com/metisl2/metis/protocol"
 )
 
-func main() {
-	cmd := &cobra.Command{Use: "metis-checkpoint-recovery"}
+func checkpointCommand() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "checkpoint",
+		Short: "Build and verify proofs against a registered Ethereum checkpoint",
+		RunE:  cli.RequireSubcommand,
+	}
 	var id common.Hash
 	var regPath, preset string
 	cmd.PersistentFlags().StringVar(&preset, "preset", "mainnet", "immutable registry Beacon preset")
@@ -41,7 +45,7 @@ func main() {
 		}
 		return r.Anchor(id, epoch, l1source.Preset(preset))
 	}
-	verify := &cobra.Command{Use: "verify PROOF.json", Args: cobra.ExactArgs(1), RunE: func(c *cobra.Command, args []string) error {
+	verify := &cobra.Command{Use: "verify PROOF.json", Short: "Verify a historical execution header opening", Args: cobra.ExactArgs(1), RunE: func(c *cobra.Command, args []string) error {
 		a, e := anchor()
 		if e != nil {
 			return e
@@ -57,7 +61,7 @@ func main() {
 		_, e = fmt.Fprintln(c.OutOrStdout(), h.Number, h.Hash())
 		return e
 	}}
-	block := &cobra.Command{Use: "verify-block BLOCK.ssz EXECUTION_HASH", Args: cobra.ExactArgs(2), RunE: func(_ *cobra.Command, args []string) error {
+	block := &cobra.Command{Use: "verify-block BLOCK.ssz EXECUTION_HASH", Short: "Verify the registered checkpoint block and its execution hash", Args: cobra.ExactArgs(2), RunE: func(_ *cobra.Command, args []string) error {
 		r, err := jsonfile.Read[checkpoint.Registration](regPath)
 		if err != nil {
 			return err
@@ -72,13 +76,18 @@ func main() {
 		}
 		return r.VerifyBlock(id, epoch, l1source.Preset(preset), raw, hash)
 	}}
-	cmd.AddCommand(buildCommand(anchor), verify, verifyAcceptedCommand(anchor), block)
-	cli.Execute(cmd)
+	cmd.AddCommand(buildCheckpointCommand(anchor), verify, verifyAcceptedCommand(anchor), block)
+	return cmd
+}
+
+type checkpointAcceptedOutput struct {
+	protocol.Head
+	Outbox protocol.OutboxCheckpoint
 }
 
 func verifyAcceptedCommand(anchor func() (checkpoint.Anchor, error)) *cobra.Command {
 	var openings string
-	cmd := &cobra.Command{Use: "verify-accepted ROUTE ID EVIDENCE", Args: cobra.ExactArgs(3), RunE: func(c *cobra.Command, args []string) error {
+	cmd := &cobra.Command{Use: "verify-accepted ROUTE ID EVIDENCE", Short: "Verify a specific Accepted record and optional account openings", Args: cobra.ExactArgs(3), RunE: func(c *cobra.Command, args []string) error {
 		a, err := anchor()
 		if err != nil {
 			return err
@@ -95,10 +104,11 @@ func verifyAcceptedCommand(anchor func() (checkpoint.Anchor, error)) *cobra.Comm
 		if err != nil {
 			return err
 		}
-		head, err := a.VerifyAccepted(route, acceptedID, p)
+		accepted, err := a.VerifyAccepted(route, acceptedID, p)
 		if err != nil {
 			return err
 		}
+		head := checkpointAcceptedOutput{Head: accepted.Head, Outbox: accepted.Outbox}
 		if openings == "" {
 			return json.NewEncoder(c.OutOrStdout()).Encode(head)
 		}
@@ -108,7 +118,7 @@ func verifyAcceptedCommand(anchor func() (checkpoint.Anchor, error)) *cobra.Comm
 	return cmd
 }
 
-func writeAccountCut(out io.Writer, openings string, executionHeader []byte, head checkpoint.VerifiedAccepted) error {
+func writeAccountCut(out io.Writer, openings string, executionHeader []byte, head checkpointAcceptedOutput) error {
 	var header types.Header
 	if err := rlp.DecodeBytes(executionHeader, &header); err != nil {
 		return err
@@ -150,18 +160,18 @@ func writeAccountCut(out io.Writer, openings string, executionHeader []byte, hea
 		}
 	}
 	return json.NewEncoder(out).Encode(struct {
-		checkpoint.VerifiedAccepted
+		checkpointAcceptedOutput
 		L1Hash common.Hash
 		Escrow common.Address
 		L1, L2 map[common.Address]checkpoint.OpenedAccount
 	}{head, header.Hash(), escrow, l1, l2})
 }
 
-func buildCommand(anchor func() (checkpoint.Anchor, error)) *cobra.Command {
+func buildCheckpointCommand(anchor func() (checkpoint.Anchor, error)) *cobra.Command {
 	var statePath, periodPath, blockPath, elPath string
 	var slot uint64
 	var expected common.Hash
-	build := &cobra.Command{Use: "build", Args: cobra.NoArgs, RunE: func(c *cobra.Command, _ []string) error {
+	build := &cobra.Command{Use: "build", Short: "Build a historical execution header opening from archived inputs", Args: cobra.NoArgs, RunE: func(c *cobra.Command, _ []string) error {
 		a, e := anchor()
 		if e != nil {
 			return e

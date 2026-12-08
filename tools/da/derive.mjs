@@ -1,11 +1,11 @@
-// Rebuild the complete strict DA Safe prefix against an independently validated
+// Rebuild the complete fixture replay prefix against an independently validated
 // Fulu CL/EL pair. The only shared inputs with a publisher are the deployment
 // configuration and the approved Metis Genesis.
 import { parseProtocolJSON } from "./protocol-json.mjs";
 import { publicationCover } from "./publication-cover.mjs";
 import { checkpointRecoveryCommand } from "../go-command.mjs";
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import {
   existsSync,
   mkdtempSync,
@@ -31,7 +31,6 @@ import {
 } from "viem";
 
 import { parseArgs } from "node:util";
-import { setTimeout as delay } from "node:timers/promises";
 const {
   positionals: [routeFile, genesisDir, datadir, history],
   values: options,
@@ -39,14 +38,25 @@ const {
   allowPositionals: true,
   options: {
     at: { type: "string" },
-    watch: { type: "boolean" },
     anchor: { type: "boolean" },
     evidence: { type: "string" },
-    "index-dir": { type: "string" },
   },
 });
 if (!datadir && !options.anchor)
   throw Error("usage: derive.mjs ROUTE GENESIS_SOURCE DATADIR [VERIFIABLE_HISTORY]");
+
+let replayBinary = process.env.METIS_REPLAY_BIN;
+function runReplay(args, options) {
+  // Execute the binary directly to preserve its validation exit statuses.
+  if (!replayBinary) {
+    const dir = mkdtempSync(join(tmpdir(), "metis-replay-"));
+    process.once("exit", () => rmSync(dir, { recursive: true, force: true }));
+    replayBinary = join(dir, "metis-replay");
+    execFileSync("go", ["build", "-o", replayBinary, "./cmd/metis-replay"]);
+  }
+  return spawnSync(replayBinary, args, options);
+}
+
 // EX_TEMPFAIL is consumed by the Go collector only for transport outages.
 if (options.anchor)
   process.on("uncaughtException", (error) => {
@@ -172,7 +182,7 @@ async function derive(view) {
   if (!options.anchor && view.number < BigInt(fromBlock)) {
     return stringify({
       safeView: view.hash,
-      strictDASafe: null,
+      verifiedReplay: null,
       heights: [],
       unavailable: [],
       next: { height: 1 },
@@ -344,11 +354,7 @@ async function derive(view) {
             (base) =>
               new URL("batches/" + id + "/blobs/" + i, base.endsWith("/") ? base : base + "/").href,
           );
-          const mirror = spawnSync(process.env.METIS_DA_BIN ?? "build/metis-da", [
-            "fetch-blob",
-            m.blobVersionedHashes[i],
-            ...urls,
-          ]);
+          const mirror = runReplay(["fetch-blob", m.blobVersionedHashes[i], ...urls]);
           if (mirror.error) throw mirror.error;
           if (mirror.status === 0) yield mirror.stdout;
           else {
@@ -381,10 +387,7 @@ async function derive(view) {
       if (history) args.push("--history", history);
       let result;
       while (complete) {
-        const imported = spawnSync(process.env.METIS_DA_BIN ?? "build/metis-da", args, {
-          encoding: "utf8",
-          maxBuffer: 32 << 20,
-        });
+        const imported = runReplay(args, { encoding: "utf8", maxBuffer: 32 << 20 });
         if (imported.error) throw imported.error;
         if (imported.status === 0) {
           result = imported.stdout;
@@ -399,7 +402,7 @@ async function derive(view) {
           console.error(imported.stderr);
           break;
         } else {
-          throw new ReplayFailure(imported.stderr || "replay process failed");
+          throw new Error(imported.stderr || "replay process failed");
         }
       }
       if (result === undefined) {
@@ -426,7 +429,7 @@ async function derive(view) {
 
   return stringify({
     safeView: view.hash,
-    strictDASafe: head,
+    verifiedReplay: head,
     heights: [...heights.values()],
     next: {
       height: height + 1n,
@@ -458,9 +461,8 @@ async function publishHeads(view, derived) {
   }
   let finalized = null,
     finalizedID = "0x" + "00".repeat(32);
-  const dest = options["index-dir"] ?? datadir;
-  mkdirSync(dest, { recursive: true });
-  const index = join(dest, "settlement-heads.json");
+  mkdirSync(datadir, { recursive: true });
+  const index = join(datadir, "settlement-heads.json");
   const previous = existsSync(index)
     ? JSON.parse(readFileSync(index), (_, v, c) => (typeof v === "number" ? BigInt(c.source) : v))
     : null;
@@ -536,10 +538,10 @@ async function publishHeads(view, derived) {
     Genesis: approvedGenesis.GenesisBlockID,
     CanonicalView: canonical.hash,
     SafeView: view.hash,
-    StrictDASafe: derived.strictDASafe,
-    officialDARecovery: {
+    VerifiedReplay: derived.verifiedReplay,
+    replayProgress: {
       safeView: derived.safeView,
-      height: derived.strictDASafe?.H ?? 0,
+      height: derived.verifiedReplay?.H ?? 0,
       next: derived.next,
     },
     DAPrefix: derived.heights,
@@ -553,24 +555,12 @@ async function publishHeads(view, derived) {
   writeFileSync(temp, stringify(output));
   renameSync(temp, index);
 }
-class ReplayFailure extends Error {}
-let previous, derived;
-do {
-  try {
-    const view = options.anchor
-      ? await executionView(await cl("/eth/v2/beacon/blocks/head"))
-      : await safeView();
-    if (view.hash !== previous) {
-      const result = await derive(view);
-      console.log(result);
-      derived = JSON.parse(result, (_, v, c) => (typeof v === "number" ? BigInt(c.source) : v));
-      previous = derived.unavailable.length === 0 ? view.hash : undefined;
-    }
-    if (!options.at) await publishHeads(view, derived);
-  } catch (error) {
-    if (!options.watch || error instanceof ReplayFailure) throw error;
-    previous = undefined;
-    console.error(error.message);
-  }
-  if (options.watch) await delay(1000);
-} while (options.watch);
+const view = options.anchor
+  ? await executionView(await cl("/eth/v2/beacon/blocks/head"))
+  : await safeView();
+const result = await derive(view);
+console.log(result);
+if (!options.at) {
+  const data = JSON.parse(result, (_, v, c) => (typeof v === "number" ? BigInt(c.source) : v));
+  await publishHeads(view, data);
+}

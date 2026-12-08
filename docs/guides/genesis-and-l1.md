@@ -95,24 +95,35 @@ docker compose -f tools/l1/compose.yaml down
 `docker compose -f tools/l1/compose.yaml down` stops this project's containers and preserves chain data. Run `bash tools/l1/up.sh` later to resume the same chain. To reverify exported records after stopping L1, use the history directory printed by the live test and a new database directory.
 
 ```sh
-go run ./cmd/metis-replay --network build/l1/source --history "$HISTORY_DIR" --datadir build/live-replay --expected-head "$HISTORY_DIR/head.json"
+go run ./cmd/metis-replay files --network build/l1/source --history "$HISTORY_DIR" --datadir build/live-replay --expected-head "$HISTORY_DIR/head.json"
 ```
 
 ## L1 Source Synchronization and the Public Publication Plan
 
 The Fulu-to-Gloas acceptance evidence covers devnet construction, cross-checking both sources before signing, and offline replay. [M4 Cross-Fork Source Acceptance](../plans/m4.md#gloas-cross-fork-source-publication)
 
-Each signing `metis-node` runs its own L1 collector. Configure `L1References` in its `operator.json` with the two-pair sources file produced by `bash tools/l1/up.sh`. The Validator independently confirms through pair zero and the Sequencers through pair one. On an empty database each collector starts at the latest finalized endpoint it can authenticate and cross-confirm. Evidence connecting the installed Metis parent to that endpoint is assembled separately. On restart it resumes from the last committed collection checkpoint. Signers with the archived fixture use that evidence in the offline devnet.
+Configure `L1References` in each node's `network.json` with the two-pair sources file produced by `bash tools/l1/up.sh`. Standalone nodes can set it with `--l1-references`. Each configured node runs its own L1 collector. The Validator independently confirms through pair zero and the Sequencers through pair one. On an empty database each collector starts at the latest finalized endpoint it can authenticate and cross-confirm. Evidence connecting the installed Metis parent to that endpoint is assembled separately. On restart it resumes from the last committed collection checkpoint. Signers with the archived fixture use that evidence in the offline devnet.
 
 Set `L1AnchorMaturity` in the Validator's `operator.json` to a positive duration such as `"60s"`. It defaults to `"60s"` and is read at startup. The Validator considers an UPDATE after that duration has elapsed since the first verified write, and skips the newest endpoint when multiple candidates are available. Sequencers recover the exact evidence for the Open over Core relay when their local cache misses. A successful NORMAL publishes the Anchor and a later NORMAL applies it as `L1Origin`. To check the applied origin, query `metis_getAppliedOrigin` on the Sequencers. The CI operator rotation scenario sets `L1AnchorMaturity` to `"10s"` in its Validator fixture.
 
-`L1HistoryRetention` in `operator.json` defaults to `"336h"`. Use `"0"` to disable automatic deletion. A positive retention duration must exceed the configured maturity on the Validator and 60 seconds on a Sequencer. Use `metis-l1-history` to verify and export a stopped node's rolling L1 store without Ethereum RPC access.
+`L1HistoryRetention` in `operator.json` defaults to `"336h"`. Use `"0"` to disable automatic deletion. A positive retention duration must exceed the configured maturity on the Validator and 60 seconds on a Sequencer. Use `metis-replay l1-history` to verify and export a stopped node's rolling L1 store without Ethereum RPC access.
 
 ```sh
-go run ./cmd/metis-l1-history --verify --source build/bridge-devnet/source \
+go run ./cmd/metis-replay l1-history --verify --source build/bridge-devnet/source \
   --archive build/bridge-devnet/validator/genesis/cl --export build/l1-history-export
 ```
 
 An export contains its Authority, starting evidence and numbered intervals. If collection pauses on an authenticated sample inside a pruned interval, stop the affected signing process and supply an export spanning both that sample and its retained floor with `--repair-from`. The command verifies the overlap before clearing the pause or recording a conflict. If the direct interval to the current finalized point exceeds the wire budget, the offline `--offer` command accepts a bounded, verified interval from the parent in `--source/evidence.json`; the Validator applies its usual eligibility and independent confirmation rules.
 
-Test capture with `metis-l1-history` requires a positive `--count` and stops when the archive reaches that many intervals. `bash tools/l1/source-history.sh` seeds the capture tool with the supplied Genesis Anchor to produce two reproducible proof intervals. It publishes the capture directory once Go and Rust replay pass. Pass a nonexistent output path as the second argument to specify the destination. Run `make contracts-build && bash tools/replay/source.sh` offline to reverify the bundled signed history, source replacement and installation recovery. [M4 acceptance evidence](../plans/m4.md#embedded-l1-synchronization)
+Test capture with `metis-replay l1-history` requires a positive `--count` and stops when the archive reaches that many intervals. `bash tools/l1/source-history.sh` seeds the capture tool with the supplied Genesis Anchor to produce two reproducible proof intervals. It publishes the capture directory once Go and Rust replay pass. Pass a nonexistent output path as the second argument to specify the destination. Run `make contracts-build && bash tools/replay/source.sh` offline to reverify the bundled signed history, source replacement and installation recovery. [M4 acceptance evidence](../plans/m4.md#embedded-l1-synchronization)
+
+### Recover history from a registered checkpoint
+
+Use `metis-replay l1-history checkpoint` with a checkpoint ID independently confirmed in the approved HistoryRegistry, its registration JSON, and the network's Beacon preset and Gloas epoch. Verify a historical execution header opening offline with:
+
+```sh
+metis-replay l1-history checkpoint verify --id "$CHECKPOINT_ID" \
+  --registration registration.json --preset "$PRESET" --gloas-epoch "$GLOAS_EPOCH" opening.json
+```
+
+Use `build` to generate the opening from archived Beacon state, block and execution header data. Use `verify-block` to authenticate the registered checkpoint block and its execution hash. For `verify-accepted ROUTE ACCEPTED_ID EVIDENCE`, supply the locally approved L1Settlement route and the independently selected AcceptedID. Pass `--accounts` when additional L1 and L2 account openings are required. [Checkpoint fixtures and expected outputs](../plans/m0.md#registered-checkpoints-historical-execution-header-recovery)

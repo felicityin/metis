@@ -6,9 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
-	"net/http/httptest"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -22,12 +20,10 @@ import (
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/testarchive"
-	"github.com/metisl2/metis/internal/testsigner"
+	"github.com/metisl2/metis/internal/testkeys"
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/p2p"
 	"github.com/metisl2/metis/protocol"
-	metisrpc "github.com/metisl2/metis/rpc"
-	"github.com/metisl2/metis/txpool"
 )
 
 // The two archives contain different signed results for H1 on the same Genesis.
@@ -123,7 +119,7 @@ func serviceAtDataDir(t *testing.T, dir, sourceDir, mode string) *service {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = h.Close() })
-	return &service{observer: mode != "", retention: historySettings{Mode: mode}, node: n, mu: n.Coordinator(), host: h, image: img}
+	return &service{dataDir: dir, observer: mode != "", retention: historySettings{Mode: mode}, node: n, mu: n.Coordinator(), host: h, image: img}
 }
 
 func TestOpenCatchesUpThroughSecondGateway(t *testing.T) {
@@ -190,7 +186,7 @@ func TestCrossNetworkHistory(t *testing.T) {
 			t.Fatal(err)
 		}
 		d := protocol.GenesisProofDigest(protocol.NetworkInstanceID(manifest.Instance), uint64(i), owner, role.Beneficiary, protocol.KeyRecord{Algorithm: role.Algorithm, PublicKey: role.Key})
-		role.ProofOfPossession, err = testsigner.Sign(d[:], key)
+		role.ProofOfPossession, err = testkeys.Sign(d[:], key)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -226,44 +222,6 @@ func TestCrossNetworkHistory(t *testing.T) {
 	}
 }
 
-func TestFinalizedWithOfficialDAGap(t *testing.T) {
-	work := os.Getenv("METIS_SETTLEMENT_GAP")
-	if work == "" {
-		t.Skip("requires live cross-fork settlement")
-	}
-	t.Chdir("../..")
-	source := filepath.Join(work, "source")
-	archive := serviceAtDataDir(t, filepath.Join(work, "producer"), source, HistoryArchive)
-	archive.handlers(t.Context(), false)
-	dir := t.TempDir()
-	full := serviceAtDataDir(t, dir, source, HistoryFull)
-	remote := peer.AddrInfo{ID: archive.host.ID(), Addrs: archive.host.Addrs()}
-	if err := full.host.Connect(t.Context(), remote); err != nil {
-		t.Fatal(err)
-	}
-	if err := full.synchronize(t.Context(), remote, false); err != nil {
-		t.Fatal(err)
-	}
-	if full.node.Head() != archive.node.Head() || full.node.Head().H != 5 {
-		t.Fatal("Full did not install the five signed records")
-	}
-	pool, err := txpool.New(full.node.InstalledView, common.Address{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = pool.Close() }()
-	server, err := metisrpc.NewServer(full.node.InstalledView, pool, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer server.Stop()
-	http := httptest.NewServer(server)
-	defer http.Close()
-	if out, err := exec.CommandContext(t.Context(), "node", "tools/da/verify-finality-gap.mjs", work, dir, http.URL).CombinedOutput(); err != nil {
-		t.Fatalf("settlement observer: %v\n%s", err, out)
-	}
-}
-
 func TestOperatorRouteRenewal(t *testing.T) {
 	t.Chdir("../..")
 	s := serviceAtGenesis(t, "spec/genesis", "")
@@ -271,12 +229,12 @@ func TestOperatorRouteRenewal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.signer, err = testsigner.Open(t.TempDir(), key, l1source.ArchivedFacts{})
+	s.signer, err = testkeys.Open(t.TempDir(), key, l1source.ArchivedFacts{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = s.signer.Close() })
-	auth := consensus.RouteAuthority{SignaturePolicy: protocol.SignaturePolicyFor(testsigner.Profile), Operators: map[uint64]protocol.KeyRecord{0: s.signer.Key()}}
+	auth := consensus.RouteAuthority{SignaturePolicy: protocol.SignaturePolicyFor(testkeys.Profile), Operators: map[uint64]protocol.KeyRecord{0: s.signer.Key()}}
 	const issued = 100
 	first, err := s.operatorRoute(t.Context(), auth, protocol.SignedRoute{}, issued)
 	if err != nil {

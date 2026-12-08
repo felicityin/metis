@@ -5,7 +5,7 @@ run=$(mktemp -d "$work/bridge-snapshot.XXXXXX")
 go build -o "$run/metis-node" ./cmd/metis-node
 source tools/devnet/standalone.sh
 prepare_standalone_node "$run/metis-node" "$run/archive" "$work/source" archive >/dev/null
-replay=(go run ./cmd/metis-replay --network "$work/source" --history "$work/history")
+replay=(go run ./cmd/metis-replay files --network "$work/source" --history "$work/history")
 final=$(jq -er .H "$work/head.json")
 "${replay[@]}" --datadir "$run/archive" --resume --count "$final" --expected-head "$work/head.json" >/dev/null
 anchor=${2:-enabled}
@@ -27,7 +27,6 @@ if "$run/metis-node" snapshot --dir "$run/full" import "${trust[@]}" "${full[@]}
 fi
 rg -q 'snapshot execution requests mismatch' "$run/rejection.txt"
 "$run/metis-node" snapshot --dir "$run/full" import "${trust[@]}" "${full[@]}" "$run/bridge.json"
-cp "$work/da-recovered/settlement-heads.json" "$run/full/"
 if [[ $anchor == enabled ]]; then
   METIS_BRIDGE_RUN="$PWD/$work" METIS_INDEX_ARCHIVE="$PWD/$run/archive" METIS_INDEX_SNAPSHOT="$PWD/$run/full" \
     go test -count=1 -v ./executor/indexer -run '^TestInstalledBridgeArchive$'

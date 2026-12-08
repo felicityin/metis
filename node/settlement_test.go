@@ -91,19 +91,16 @@ func TestSettlementViewMatchesInstalledLineage(t *testing.T) {
 	future := protocol.Head{H: 5}
 	id := common.Hash{1}
 	localFinalized := protocol.FinalizedRange{ID: common.Hash{5}, Head: heads[1]}
-	view := protocol.SettlementView{Network: n.profile.Instance, Genesis: n.image.Commitments.GenesisBlockID, Instance: common.Hash{2}, SafeView: common.Hash{3}, CanonicalView: common.Hash{4}, StrictDASafe: &future, DAPrefix: heads, Accepted: &future, AcceptedID: id, Finalized: &future, FinalizedID: id, FinalizedRecords: []protocol.FinalizedRange{{ID: id, Head: future}, localFinalized}}
+	view := protocol.SettlementView{Network: n.profile.Instance, Genesis: n.image.Commitments.GenesisBlockID, Instance: common.Hash{2}, SafeView: common.Hash{3}, CanonicalView: common.Hash{4}, Safe: &heads[2], SafeID: common.Hash{6}, Accepted: &future, AcceptedID: id, Finalized: &future, FinalizedID: id, FinalizedRecords: []protocol.FinalizedRange{{ID: id, Head: future}, localFinalized}}
 	write := func() {
-		b, err := json.Marshal(view)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err = os.WriteFile(filepath.Join(dir, "settlement-heads.json"), b, 0600); err != nil {
+		t.Helper()
+		if err := n.PublishSettlement(view); err != nil {
 			t.Fatal(err)
 		}
 	}
 	write()
 	got, err := n.SettlementView()
-	if err != nil || got.StrictDASafe == nil || got.StrictDASafe.H != 3 || got.Finalized == nil || *got.Finalized != localFinalized.Head || got.FinalizedID != localFinalized.ID || got.Accepted.H != 5 {
+	if err != nil || got.Safe == nil || got.Safe.H != 3 || got.Finalized == nil || *got.Finalized != localFinalized.Head || got.FinalizedID != localFinalized.ID || got.Accepted.H != 5 {
 		t.Fatalf("incorrect installed prefix %+v: %v", got, err)
 	}
 	for _, finalized := range []bool{false, true} {
@@ -112,7 +109,7 @@ func TestSettlementViewMatchesInstalledLineage(t *testing.T) {
 			t.Fatalf("bad inherited anchor %+v", h)
 		}
 	}
-	view.DAPrefix = nil
+	view.Safe, view.SafeID = &future, id
 	view.FinalizedRecords = nil
 	write()
 	if got, err := n.SettlementView(); err != nil || got.ExecutionAnchor(false) != nil {
@@ -120,9 +117,19 @@ func TestSettlementViewMatchesInstalledLineage(t *testing.T) {
 	}
 	wrong := heads[1]
 	wrong.ExecutionRoot[0] ^= 1
-	view.StrictDASafe = &wrong
+	view.Safe = &wrong
 	write()
-	if _, err = n.SettlementView(); !errors.Is(err, consensus.ErrSafetyHalt) || !n.Halted() {
+	if projected, err := n.SettlementView(); err != nil || projected.Safe != nil || n.Halted() {
+		t.Fatalf("unmatched Safe must be withheld: %+v, %v", projected, err)
+	}
+	mismatching := protocol.OutboxCheckpoint{Present: true, Count: 1}
+	view.Safe, view.SafeOutbox = &heads[1], &mismatching
+	write()
+	if projected, err := n.SettlementView(); err != nil || projected.Safe != nil || n.Halted() {
+		t.Fatalf("unmatched Safe Outbox must be withheld: %+v, %v", projected, err)
+	}
+	view.Finalized = &wrong
+	if err = n.PublishSettlement(view); !errors.Is(err, consensus.ErrSafetyHalt) || !n.Halted() {
 		t.Fatal("authenticated conflict did not halt", err)
 	}
 }
@@ -144,16 +151,17 @@ func TestSnapshotHistoricalAcceptedIDConflict(t *testing.T) {
 		t.Fatal(err)
 	}
 	tip := n.Head()
+	fromSnapshot, err := n.SettlementView()
+	if err != nil || fromSnapshot.Safe != nil || fromSnapshot.Finalized == nil || *fromSnapshot.Finalized != base.Head {
+		t.Fatalf("snapshot must only establish its own finalized anchor: %+v, %v", fromSnapshot, err)
+	}
 	other := common.Hash{4}
 	view := protocol.SettlementView{Network: n.profile.Instance, Genesis: n.image.Commitments.GenesisBlockID, Instance: base.Trust.Route.Instance, CanonicalView: common.Hash{1}, SafeView: common.Hash{2}, Finalized: &tip, FinalizedID: common.Hash{5}, FinalizedRecords: []protocol.FinalizedRange{{ID: other, Head: base.Head}}}
 	raw, err := json.Marshal(view)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "settlement-heads.json"), raw, 0600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := n.SettlementView(); !errors.Is(err, consensus.ErrSafetyHalt) || !n.Halted() {
+	if err := n.PublishSettlement(view); !errors.Is(err, consensus.ErrSafetyHalt) || !n.Halted() {
 		t.Fatalf("conflicting finalized identity at base: %v", err)
 	}
 	evidence, err := storage.ReadConflictEvidence(n.cl)
@@ -193,10 +201,11 @@ func TestFinalizedOutboxMatchesInstalledRequests(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := os.WriteFile(filepath.Join(dir, "settlement-heads.json"), raw, 0600); err != nil {
-				t.Fatal(err)
+			err = n.PublishSettlement(v)
+			var view protocol.SettlementView
+			if err == nil {
+				view, err = n.SettlementView()
 			}
-			view, err := n.SettlementView()
 			switch {
 			case tc.halt:
 				if !errors.Is(err, consensus.ErrSafetyHalt) || !n.Halted() {
@@ -214,5 +223,28 @@ func TestFinalizedOutboxMatchesInstalledRequests(t *testing.T) {
 				t.Fatalf("valid record: %v, ID %s", err, view.FinalizedID)
 			}
 		})
+	}
+}
+
+func TestSettlementIgnoresExternalView(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	n := installed(t, dir, testgenesis.Approved(t))
+	defer func() { _ = n.Close() }()
+	h := n.Head()
+	forged := protocol.SettlementView{
+		Network: n.profile.Instance, Genesis: h.BlockID, Instance: common.Hash{2},
+		Finalized: &h, FinalizedID: common.Hash{3}, SafeView: common.Hash{4}, CanonicalView: common.Hash{5},
+	}
+	raw, err := json.Marshal(forged)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "settlement-heads.json"), raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	view, err := n.SettlementView()
+	if err != nil || view.Finalized != nil || n.Halted() {
+		t.Fatalf("external index reached the verification seam: %+v, %v", view, err)
 	}
 }

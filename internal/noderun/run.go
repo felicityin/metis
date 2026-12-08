@@ -42,7 +42,7 @@ type MemberConfig struct {
 	Gateways      []string
 	OperatorIndex uint64
 
-	// FinalizedHistory supplies archived L1 history in order when operator.json
+	// FinalizedHistory supplies archived L1 history in order when network.json
 	// supplies no live L1 references.
 	FinalizedHistory []string
 	Replay           *ArchiveReplay
@@ -103,15 +103,16 @@ func run(ctx context.Context, dir string, cfg MemberConfig, obs telemetry.Config
 	defer func() { _ = n.Close() }()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	s := &service{metrics: metrics, node: n, mu: n.Coordinator(), index: cfg.OperatorIndex, observer: cfg.Role == ObserverRole, archives: archives, image: img, retention: retention, historyWake: make(chan struct{}, 1)}
+	s := &service{dataDir: dir, metrics: metrics, node: n, mu: n.Coordinator(), index: cfg.OperatorIndex, observer: cfg.Role == ObserverRole, archives: archives, image: img, retention: retention, historyWake: make(chan struct{}, 1)}
 	if err := s.openHost(cfg, dir); err != nil {
 		return err
 	}
 	defer s.close()
-	if cfg.Role == ObserverRole {
-		if err := s.configureArchives(); err != nil {
-			return err
-		}
+	if err := s.configureL1References(cfg, dir); err != nil {
+		return err
+	}
+	if err := s.configureArchives(); err != nil {
+		return err
 	}
 	if err := s.openRole(ctx, cfg, dir, img); err != nil {
 		return err
@@ -120,23 +121,24 @@ func run(ctx context.Context, dir string, cfg MemberConfig, obs telemetry.Config
 		s.pool.Telemetry = metrics
 	}
 	gateway := cfg.Role == GatewayRole
+	defer func() {
+		if s.mesh != nil {
+			_ = s.mesh.Routing.Close()
+		}
+	}()
+	defer func() { cancel(); s.workers.Wait() }()
 	if cfg.Public {
 		if err = s.startPublic(ctx, cfg.Config); err != nil {
 			return err
 		}
-		defer func() {
-			cancel()
-			s.workers.Wait()
-			if s.mesh != nil {
-				_ = s.mesh.Routing.Close()
-			}
-		}()
 	}
 	if err := s.startL1Collection(ctx); err != nil {
 		return err
 	}
+	if err := s.startL1Settlement(ctx, dir); err != nil {
+		return err
+	}
 	s.handlers(ctx, gateway)
-	defer func() { cancel(); s.workers.Wait() }()
 	if cfg.Role != ValidatorRole {
 		s.startKeyReveals(ctx, s.mesh != nil)
 	}
@@ -363,6 +365,9 @@ func (s *service) offerAuction(a protocol.PublicAuction, route protocol.SignedRo
 }
 
 func (s *service) close() {
+	if s.settlement != nil {
+		_ = s.settlement.Close()
+	}
 	s.mu.Lock()
 	s.stopping = true
 	s.mu.Unlock()

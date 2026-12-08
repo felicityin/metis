@@ -7,7 +7,9 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"os/signal"
 	"path/filepath"
+	"syscall"
 
 	"github.com/spf13/cobra"
 
@@ -55,8 +57,8 @@ func run(ctx context.Context, history, dir, expectedHead, sourceDir string, coun
 	}
 	return json.NewEncoder(os.Stdout).Encode(n.Head())
 }
-func main() {
-	cmd := &cobra.Command{Use: "metis-replay", Short: "Replay signed history against approved Genesis commitments", Args: cobra.NoArgs}
+func filesCommand() *cobra.Command {
+	cmd := &cobra.Command{Use: "files", Short: "Replay signed history against approved Genesis commitments", Args: cobra.NoArgs}
 	flags := cmd.Flags()
 	resume := flags.Bool("resume", false, "continue installed verified history")
 	history := flags.String("history", "", "directory of numbered .ssz records and .witness.rlp files")
@@ -64,8 +66,31 @@ func main() {
 	count := flags.Uint64("count", 100, "number of consecutive heights to verify")
 	expected := flags.String("expected-head", "", "independently selected final head")
 	source := flags.String("network", "", "approved Genesis network directory")
-	cmd.RunE = func(cmd *cobra.Command, _ []string) error {
+	cmd.RunE = withReplaySignals(func(cmd *cobra.Command, _ []string) error {
 		return run(cmd.Context(), *history, *dir, *expected, *source, *count, *resume)
+	})
+	return cmd
+}
+
+func replayCommand() *cobra.Command {
+	root := &cobra.Command{Use: "metis-replay", Short: "Verify and replay Metis history", RunE: cli.RequireSubcommand}
+	root.AddCommand(filesCommand(), historyCommand(), daCommand())
+	addImportCommands(root)
+	return root
+}
+
+// Only commands that use the context should intercept termination signals.
+func withReplaySignals(run func(*cobra.Command, []string) error) func(*cobra.Command, []string) error {
+	return func(cmd *cobra.Command, args []string) error {
+		parent := cmd.Context()
+		ctx, stop := signal.NotifyContext(parent, os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		defer cmd.SetContext(parent)
+		cmd.SetContext(ctx)
+		return run(cmd, args)
 	}
-	cli.Execute(cmd)
+}
+
+func main() {
+	cli.Execute(replayCommand())
 }

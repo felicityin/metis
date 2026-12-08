@@ -5,15 +5,14 @@
 Build the tools, then run the Builder against the administrative API of a running node to read joint commits. A Publisher in a separate process can claim a particular Batch and index. The variables identify the node admin endpoint, deployment route, approved Genesis directory, Prepared service, EL, Settlement address, and publication key file.
 
 ```sh
-go build -o build/metis-da ./cmd/metis-da
-build/metis-da follow --node "$NODE_ADMIN" --route "$ROUTE" --network "$SOURCE" --archive build/prepared
-build/metis-da publish "$BATCH_ID" --index 0 --prepared "$PREPARED" --el "$EL" --contract "$SETTLEMENT" --key "$KEY_FILE" --journal build/publications
-node tools/da/derive.mjs "$ROUTE" "$SOURCE" build/recovered
+go build -o build/metis-submitter ./cmd/metis-submitter
+build/metis-submitter follow --node "$NODE_ADMIN" --route "$ROUTE" --network "$SOURCE" --archive build/prepared
+build/metis-submitter publish "$BATCH_ID" --index 0 --prepared "$PREPARED" --el "$EL" --contract "$SETTLEMENT" --key "$KEY_FILE" --journal build/publications --archive-config "$ARCHIVES"
 ```
 
-After the publication process exits, run `build/metis-da publication-status "$BATCH_ID" --journal build/publications --network "$ETH_GENESIS_HASH" --contract "$SETTLEMENT"` to read the broadcast and receipt history offline by publisher and index. `LastCheckedAt` records the most recent check.
+After the publication process exits, run `build/metis-submitter publication-status "$BATCH_ID" --journal build/publications --network "$ETH_GENESIS_HASH" --contract "$SETTLEMENT"` to read the broadcast and receipt history offline by publisher and index. `LastCheckedAt` records the most recent check.
 
-`GET /batches?after=0` lists frozen jobs. `GET /batches/{id}` and `GET /batches/{id}/blobs/{index}` return the Manifest and ordered Blob data. For offline builds, use `prepare --datadir ... --through ...`, then expose reads through a separate `serve --archive ...` process. The recovery route contains `execution`, `beacon`, `address`, `genesisHash`, `settlementProfile`, and `fromBlock`. Configure `archives` to retrieve missing Blobs. The recovery command also accepts an optional authenticated history directory and `--watch`.
+`GET /batches?after=0` lists frozen jobs. `GET /batches/{id}` and `GET /batches/{id}/blobs/{index}` return the Manifest and ordered Blob data. For offline builds, use `prepare --datadir ... --through ...`, then expose reads through a separate `serve --archive ...` process. The recovery route contains `execution`, `beacon`, `address`, `genesisHash`, `settlementProfile`, and `fromBlock`. Keep the S3 target configuration separate from the deployment route.
 
 The deployment obtains its source height table with `go run ./cmd/metis-node genesis source-profiles --network "$SOURCE"`. A network with one Profile has one row beginning at H1. A scheduled activation starts a new batch. The Publisher journal retains every signed transaction for a BatchID and offset. Rerun the same publication command after an uncertain response. The Publisher checks the canonical receipts and matching registry events before deciding whether to replay, replace or allocate another nonce.
 
@@ -24,22 +23,32 @@ On restart, `follow` checks the configured network and settlement instance again
 Set `METIS_IMAGE_TAG` to the published tag, and set `SOURCE` and `ROUTE` to the absolute paths of the approved network directory and Settlement route file. To follow a [node container](full-and-archive.md#run-a-node-in-docker), share its network namespace so the Builder can reach the loopback admin API. Set `NODE_ADMIN` to the node's loopback admin URL as seen inside that namespace.
 
 ```sh
-image="ghcr.io/metisl2/metis/metis-da:$METIS_IMAGE_TAG"
+image="ghcr.io/metisl2/metis/metis-submitter:$METIS_IMAGE_TAG"
 docker pull "$image"
-docker volume create metis-da-data
-docker run -d --name metis-da --network container:metis-node --stop-timeout 20 \
-  --mount type=volume,src=metis-da-data,dst=/data \
+docker volume create metis-submitter-data
+docker run -d --name metis-submitter --network container:metis-node --stop-timeout 20 \
+  --mount type=volume,src=metis-submitter-data,dst=/data \
   --mount "type=bind,src=$SOURCE,dst=/network,readonly" \
   --mount "type=bind,src=$ROUTE,dst=/route.json,readonly" "$image" \
   follow --node "$NODE_ADMIN" --route /route.json --network /network --archive /data/prepared
 ```
 
-Run a Publisher with `publish` as its container command. With the Builder configuration above, use `--network container:metis-node` and pass `--prepared http://127.0.0.1:8080` to `publish`. Mount the publication key read-only and put the journal on a persistent volume. For settlement observation or Accepted evidence requests, use `--entrypoint node` and pass `tools/da/derive.mjs` or `tools/da/accepted.mjs` and its arguments after the image name. Use container paths for all mounted inputs and output directories. [Local image builds](../development.md#docker-images)
+Run a Publisher with `publish` as its container command. With the Builder configuration above, use `--network container:metis-node` and pass `--prepared http://127.0.0.1:8080` to `publish`. Mount the publication key read-only and put the journal on a persistent volume. Use the `metis-replay` image for offline recovery. The Accepted evidence utility remains available through `--entrypoint node` and `tools/da/accepted.mjs`. Mount the S3 configuration and pass `--archive-config` to the Submitter and Replay. Use container paths for all mounted inputs and output directories. [Local image builds](../development.md#docker-images)
 
-## Settlement Observation and Strict DA Safe
+## Settlement observation
 
-Read, request, and reuse historical evidence by AcceptedID. Run `node tools/da/accepted.mjs` for the argument order. To derive tags continuously for a running node, run `node tools/da/derive.mjs ROUTE GENESIS_DIR REPLAY_DB HISTORY --watch --evidence EVIDENCE_DIR --index-dir NODE_DIR`. Use a separate replay directory for the derivation process as `REPLAY_DB`. [Settlement Design](../design/da-settlement/finality.md#13-node-synchronization-safe-head-and-finalitytracker) / [Acceptance Evidence](../plans/m5.md#continuous-settlement-and-record-specific-finality)
+Configure the node with its two L1 reference pairs, the approved settlement route, and the finality evidence directory. `metis_getSettlementHeads` exposes the common Ethereum Safe L1 block hash, the locally matched `SafeID` and `FinalizedID`, and their EVM tag mappings. A Safe reorganization can withdraw the tag before the next confirmed observation. The node reads its own L1 references and uses the same installed CL/EL history for both tags.
 
-Call `metis_getSettlementHeads` on the Full node's RPC. Applications read the `number` and `hash` in `executionTags.safe` and `executionTags.finalized` and can compare them with the corresponding `eth_getBlockByNumber` tags. Operators read `officialDARecovery.height`, the highest contiguous recovered consensus height H, and `next`. If `next` identifies H1–H2 with `reason=dataUnavailable` and `blobIndex=0`, retrieve the first Blob from the archive using the returned BatchID. For `publicationIncomplete`, check the official publications within that Safe view. For `validationFailed`, check the original copies and Replay inputs. A response with only the next height means the observer has yet to identify the blocking Batch. After recovery, query the same API to see the advanced cursor and new next height.
+## Replay from the S3 archive
 
-The controlled Fulu runs cover real Blob publication, recovery against a separate CL/EL pair, continuous settlement from Fulu to Gloas, and rollback on reorg. [M5 Acceptance Evidence](../plans/m5.md#acceptance-evidence)
+Supply `--archive-config` as a JSON array of S3 targets. Each entry takes `Bucket`, `Region`, and optional `Endpoint` and `Prefix`. Use the normal AWS credential provider chain. The Submitter needs conditional write and read access. Replay needs read access. [Archive configuration schema](../../spec/da-archive.schema.json)
+
+```sh
+metis-replay l1-history collect-publications --network "$SOURCE" --route "$ROUTE" \
+  --references "$REFERENCES" --accepted-id "$ACCEPTED_ID" --checkpoint-id "$CHECKPOINT_ID" \
+  --registration "$REGISTRATION" --accepted-evidence "$ACCEPTED_EVIDENCE" --l1-evidence "$PUBLICATIONS"
+metis-replay da --network "$SOURCE" --route "$ROUTE" --accepted-id "$ACCEPTED_ID" --through "$H" \
+  --l1-evidence "$PUBLICATIONS" --history "$HISTORY" --datadir "$DESTINATION" --archive-config "$ARCHIVES"
+```
+
+Keep the finalized publication evidence and History Witnesses with the published data. The second command reads the evidence from disk and fetches Blobs from the configured S3 archives. On a restart, pass `--resume` with the same destination and target. Use the reported gap to locate a missing or invalid artifact. Numbered Record and Witness files can be rechecked with `metis-replay files`. A local Manifest and its indexed Blob files can be imported with `metis-replay import`.
