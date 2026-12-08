@@ -69,7 +69,7 @@ struct ProofConfig {
     bytes32 daVkeyCommitment;
     /// @dev Hash of the network configuration the range program replays under. The program takes the configuration
     ///      as input and commits this hash, so pinning it fixes every field:
-    ///      `keccak256(abi.encode(keccak256("METIS_ROLLUP_CONFIG_DRAFT"), instance, chainId,
+    ///      `keccak256(abi.encode(keccak256("METIS_ROLLUP_CONFIG_V1"), instance, chainId,
     ///      executionProfile, hubUpgrade0, hubUpgrade1, executionGenesis, hasOutbox, outboxInitial, hasSuccessor,
     ///      successorActivationE, successorDomain, keccak256(authority)))`, absent values zero.
     ///      - `instance` (bytes32): Metis network instance ID.
@@ -83,8 +83,7 @@ struct ProofConfig {
     ///        successor Outbox domain (`outboxActivationE`, `successorOutboxDomain`).
     ///      - `authority` (string): exact JSON text of the L1 light-client authority that authenticates the L1
     ///        source and History.
-    ///      The tag is a draft: the protocol defines no rollup configuration hash yet. Computed by
-    ///      `rollupConfigHash(RollupConfig)`.
+    ///      Computed by `rollupConfigHash(RollupConfig)`, which defines it.
     bytes32 rollupConfigHash;
 }
 
@@ -124,8 +123,8 @@ struct RollupConfig {
     string authority;
 }
 
-/// @dev Domain tag of `rollupConfigHash`. Draft: the protocol defines no rollup configuration hash yet.
-bytes32 constant ROLLUP_CONFIG_TAG = keccak256("METIS_ROLLUP_CONFIG_DRAFT");
+/// @dev Domain tag of `rollupConfigHash`.
+bytes32 constant ROLLUP_CONFIG_TAG = keccak256("METIS_ROLLUP_CONFIG_V1");
 
 /// @dev Hash the range program commits for its configuration, and `ProofConfig.rollupConfigHash` pins. Thirteen
 ///      words; an absent Outbox or successor hashes as zero words. Same as the range program's `RollupConfig::hash`,

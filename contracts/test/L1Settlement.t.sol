@@ -950,12 +950,12 @@ contract L1SettlementTest is Test {
             successorDomain: bytes32(uint256(0x4444444444444444444444444444444444444444444444444444444444444444)),
             authority: '{"genesis":"0x01"}'
         });
-        bytes32 full = 0x3fc35b684ef2656d66ba33a6287923184e32adf356c4f9d8657ca97228739a1c;
+        bytes32 full = 0x1852e2bb220d243d2d3c025d55858ee3be8a46f975c5b90ea449cea938b1da4a;
         assertEq(rollupConfigHash(c), full);
 
         // No successor: its flag, height and domain hash as zero, whatever the fields hold.
         c.hasSuccessor = false;
-        bytes32 noSuccessor = 0x98fa81c6cb3a077fc02bdd84e4c55156f0af46100adef6fe0d9752808f4a3f12;
+        bytes32 noSuccessor = 0x2762d2979590812f80d5d0cf8adfa1cb157a66293f187696d14b5cd8091ba74f;
         assertEq(rollupConfigHash(c), noSuccessor);
         (c.successorActivationE, c.successorDomain) = (0, 0);
         assertEq(rollupConfigHash(c), noSuccessor);
@@ -963,7 +963,7 @@ contract L1SettlementTest is Test {
         // No Outbox and no Hub upgrade.
         c.hubUpgrades = [uint64(0), 0];
         c.hasOutbox = false;
-        bytes32 bare = 0x3123eb4e0148565ea839d3eb11bef3dbff24132c5dacac8c8ec5de900c5339c2;
+        bytes32 bare = 0x180548cee4e198c406c88f725b201c0265d11082bd61d3d1390b74225f74f3c1;
         assertEq(rollupConfigHash(c), bare);
         c.hasSuccessor = true;
         assertEq(rollupConfigHash(c), bare);
