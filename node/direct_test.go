@@ -3,6 +3,7 @@ package node
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
@@ -14,6 +15,7 @@ import (
 	"github.com/ethereum/go-ethereum/ethdb/pebble"
 
 	"github.com/metisl2/metis/consensus"
+	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/testgenesis"
 	"github.com/metisl2/metis/protocol"
 	rolesigner "github.com/metisl2/metis/signer"
@@ -31,7 +33,7 @@ type interruptDirect struct {
 func (d *interruptDirect) PrepareRecovery(context.Context) error { return nil }
 
 func (d *interruptDirect) Bid(ctx context.Context, o protocol.Open, sig protocol.NativeSignature, receive func(func() (protocol.SignedBid, error)) error) error {
-	r := protocol.Record{Open: o, OpenSignature: sig}
+	r := protocol.AuctionRecord{Open: o, OpenSignature: sig}
 	if err := d.n.auction().SignBid(ctx, d.clock, d.s, &r, 1, protocol.Input{BidGwei: 1}); err != nil {
 		return err
 	}
@@ -139,8 +141,8 @@ func TestResultAndRecoveryShareSigner(t *testing.T) {
 	defer func() { _ = n.Close(); _ = v.Close(); _ = s.Close() }()
 	clock := testClock(n.Head().Time)
 	entered, resume := make(chan struct{}), make(chan struct{})
-	offer := consensus.Offer{Index: 1, Signer: s, Input: protocol.Input{BidGwei: 2}, Deliver: func(ctx context.Context, sel protocol.Selection, _ protocol.DecisionRecovery) (consensus.Delivery, error) {
-		clock = testClock(sel.RevealDeadline)
+	offer := consensus.Offer{Index: 1, Signer: s, Input: protocol.Input{BidGwei: 2}, Deliver: func(ctx context.Context, sel protocol.SignedSelection, _ protocol.DecisionRecovery) (consensus.Delivery, error) {
+		clock = testClock(sel.Selection.RevealDeadline)
 		close(entered)
 		<-resume
 		return consensus.Delivery{WindowClosed: true}, nil
@@ -199,7 +201,7 @@ func TestArchivedCircuitJudgment(t *testing.T) {
 		}
 		round := r.Body.Recovery.DecisionRecoveryRound
 		at, input, err := storage.ReceivedDelivery(db, h, round)
-		if err != nil || input == nil || !bytes.Equal(input, r.OriginalInput) {
+		if err != nil || input == nil || !deliveryMatchesRecord(input, r) {
 			t.Fatal("local judgment differs from exported result", h, err)
 		}
 		if h != 5 {
@@ -238,6 +240,23 @@ func TestLoadedAuctionReceipts(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = db.Close() }()
+	img := testgenesis.Approved(t)
+	initial, err := img.BidState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var manifest genesis.Manifest
+	if data, err := os.ReadFile("../spec/genesis/manifest.json"); err != nil {
+		t.Fatal(err)
+	} else if err := json.Unmarshal(data, &manifest); err != nil {
+		t.Fatal(err)
+	}
+	key, err := initial.ValidatorKey.Resolve(protocol.NetworkInstanceID(img.ConsensusProfile().Instance), func(protocol.KeyRecord) ([]byte, error) {
+		return manifest.Validator.Key, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	for h := 3; h <= 5; h++ {
 		t.Run(strconv.Itoa(h), func(t *testing.T) {
 			raw, err := os.ReadFile(filepath.Join(dir, "export", strconv.Itoa(h)+".ssz"))
@@ -252,7 +271,7 @@ func TestLoadedAuctionReceipts(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if r.Header.Kind != uint8(protocol.Normal) || r.Body.Recovery.DecisionRecoveryRound != 0 || !bytes.Equal(first, r.OpenSignature[:]) {
+			if r.Header.Kind != uint8(protocol.Normal) || r.Body.Recovery.DecisionRecoveryRound != 0 || protocol.VerifySignature(protocol.SignaturePolicyFor(r.Open.ProtocolProfile), protocol.OpenSigning, &r.Open, first, key) != nil {
 				t.Fatal("expected NORMAL for the first eligible signed Open under load")
 			}
 			receipts, err := storage.BidReceipts(db, r.Open.Height, r.Open.Attempt)
@@ -270,7 +289,7 @@ func TestLoadedAuctionReceipts(t *testing.T) {
 					continue
 				}
 				at, input, err := storage.ReceivedDelivery(db, r.Open.Height, 0)
-				if err != nil || len(input) == 0 || !bytes.Equal(input, r.OriginalInput) || at < r.Selection.SignedTime || at > r.Selection.RevealDeadline {
+				if err != nil || len(input) == 0 || !deliveryMatchesRecord(input, r) || at < r.Selection.SignedTime || at > r.Selection.RevealDeadline {
 					t.Fatal("missing timely winning reveal", err)
 				}
 				t.Logf("H=%d bid=%d cutoff=%d reveal=%d cutoff=%d", r.Open.Height, bidAt, r.Open.BidDeadline, at, r.Selection.RevealDeadline)
@@ -279,4 +298,12 @@ func TestLoadedAuctionReceipts(t *testing.T) {
 			t.Fatal("missing durable winning bid")
 		})
 	}
+}
+
+func deliveryMatchesRecord(input []byte, r *protocol.Record) bool {
+	if len(input) == 0 {
+		return len(r.OriginalInput) == 0
+	}
+	delivery, err := protocol.DecodeCandidateDelivery(input, r.Winner.Descriptor)
+	return err == nil && bytes.Equal(delivery.OriginalInput, r.OriginalInput)
 }

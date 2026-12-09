@@ -67,7 +67,7 @@ func (n *Node) ReplayBundle(ctx context.Context, b storage.ReplayBundle, signer 
 	}
 	signed := protocol.SignedHeader{Header: r.Header, Signature: r.Signature}
 	if r.Header.Height <= n.head.H {
-		return signed, n.importRecord(ctx, b.Record, r, nil, nil)
+		return signed, n.importRecord(ctx, b.Record, r, nil)
 	}
 	if r.Header.Height != n.head.H+1 {
 		return signed, errors.New("nonconsecutive history")
@@ -86,7 +86,7 @@ func (n *Node) replayNext(ctx context.Context, b storage.ReplayBundle, r *protoc
 	if err != nil {
 		return err
 	}
-	return n.importRecord(ctx, b.Record, r, &expected, nil)
+	return n.importRecord(ctx, b.Record, r, &expected)
 }
 
 // ReplayDirectory resumes at the installed head and binds each file to its height.
@@ -198,9 +198,10 @@ func (n *Node) ExportReplayPart(h, part uint64) (storage.ReplayBundle, storage.W
 // Archive includes the execution material used by independent clients.
 type Archive struct {
 	storage.ReplayBundle
-	Header, BAL    []byte
-	Head           protocol.Head
-	GenesisBlockID common.Hash
+	Header, BAL        []byte
+	Head               protocol.Head
+	GenesisBlockID     common.Hash
+	KeyRevealWitnesses []byte `json:",omitempty"`
 }
 
 func (n *Node) ExportArchive(h uint64) (Archive, error) {
@@ -217,6 +218,12 @@ func (n *Node) ExportArchive(h uint64) (Archive, error) {
 		return Archive{}, err
 	}
 	a := Archive{ReplayBundle: b, Head: head, GenesisBlockID: n.image.Commitments.GenesisBlockID}
+	if len(r.KeyRevealWitnesses) != 0 {
+		a.KeyRevealWitnesses, err = protocol.MarshalSSZ(&r.KeyRevealWitnesses)
+		if err != nil {
+			return Archive{}, err
+		}
+	}
 	if protocol.CommitResult(r.Header.Kind) == protocol.Normal {
 		a.Header, a.BAL, err = storage.NewExecution(n.el, n.cl).ReplayMaterial(head.ExecutionHash, head.E, n.head.E)
 	}

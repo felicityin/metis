@@ -1,4 +1,4 @@
-//! Joint replay of a signed native height with its authenticated execution Witness.
+//! Joint replay of a native height with its authenticated state Witnesses.
 use crate::{
     Profile,
     normal::{Context, ExecutedBlock, ParentExecution, execute_block},
@@ -8,7 +8,7 @@ use alloy_eips::eip7685::Requests;
 use alloy_primitives::{B256, Bytes, keccak256};
 use alloy_rlp::{decode_exact, encode};
 use anyhow::{Context as _, Result, ensure};
-use metis_protocol::normal::{ReplayRecord, WitnessSections};
+use metis_protocol::normal::{Bid, ReplayIdentity, ReplayInputs, ReplayRecord, WitnessSections};
 
 /// Network inputs come from the authenticated genesis. Source inputs must come
 /// from the parent's authenticated History Facts and L1Origin cursor.
@@ -36,25 +36,30 @@ pub fn verify(
     raw_header: &[u8],
     requests: &[Bytes],
 ) -> Result<(metis_protocol::normal::Head, Option<super::normal::Public>)> {
-    let signed = SignedWitness::open(parent, context.instance, raw_record, witness)?;
-    let (head, block) = signed.verify(parent, context, raw_header, requests)?;
+    let signed = ReplayRecord::decode_canonical(raw_record)?;
+    let replay = ReplayWitness::open(parent, context.instance, witness)?;
+    let (head, block, _) = replay.verify(
+        parent,
+        context,
+        signed.replay_inputs(),
+        Some(&signed),
+        raw_header,
+        requests,
+    )?;
     Ok((head, block.map(|b| b.public)))
 }
 
-struct SignedWitness<'a> {
+struct ReplayWitness<'a> {
     sections: WitnessSections<'a>,
-    record: ReplayRecord,
     native: metis_protocol::native::NativeParent<'a>,
 }
 
-impl<'a> SignedWitness<'a> {
+impl<'a> ReplayWitness<'a> {
     fn open(
         parent: &metis_protocol::normal::Head,
         instance: B256,
-        record: &[u8],
         witness: &'a [u8],
     ) -> Result<Self> {
-        let record = ReplayRecord::decode_canonical(record)?;
         let sections = WitnessSections::decode(witness)?;
         ensure!(
             sections.head == encode(parent),
@@ -65,37 +70,52 @@ impl<'a> SignedWitness<'a> {
             metis_protocol::Hash(parent.consensus_root),
             sections,
         )?;
-        Ok(Self {
-            sections,
-            record,
-            native,
-        })
+        Ok(Self { sections, native })
     }
     fn verify(
         self,
         parent: &metis_protocol::normal::Head,
         context: ReplayContext<'_>,
+        mut record: ReplayInputs,
+        signed: Option<&ReplayRecord>,
         raw_header: &[u8],
         requests: &[Bytes],
-    ) -> Result<(metis_protocol::normal::Head, Option<ExecutedBlock>)> {
+    ) -> Result<(
+        metis_protocol::normal::Head,
+        Option<ExecutedBlock>,
+        Vec<[u8; 32]>,
+    )> {
         use metis_protocol::{Hash, NetworkInstanceID, native::NativeParent, normal::Input};
         use ssz::Decode;
         let Self {
             sections,
-            mut record,
             mut native,
         } = self;
         let profile: Profile = serde_json::from_str(include_str!("../../../genesis/profile.json"))?;
         let (protocol_profile, execution_profile) =
             profile.profiles_at(context.upgrades, record.header.height);
-        record.authenticate_result(
-            parent,
-            context.instance.0,
-            protocol_profile.0,
-            execution_profile.0,
-            native.validator(),
-            |bid| native.bidder(bid, record.open.open_time),
-        )?;
+        let identity = ReplayIdentity {
+            instance: context.instance.0,
+            protocol_profile: protocol_profile.0,
+            execution_profile: execution_profile.0,
+        };
+        let bidder = |bid: &Bid| native.bidder(bid, record.open.open_time);
+        let auth = if let Some(signed) = signed {
+            record.authenticate_signed(
+                parent,
+                identity,
+                native.validator(),
+                bidder,
+                &signed.signatures(),
+                &signed.signer_keys,
+            )?;
+            Vec::new()
+        } else {
+            record.authenticate_roles(parent, identity, native.validator(), bidder)?;
+            record.auth_roots(metis_protocol::BlockIDDomain(Hash(
+                profile.block_id_domain.0,
+            )))?
+        };
         ensure!(
             record.open.publication_plan == context.publication_plan.0
                 && record.body.da_gas_price == context.da_price,
@@ -115,12 +135,23 @@ impl<'a> SignedWitness<'a> {
                     .map(|time| time.max(record.open.open_time)),
             "invalid frozen execution time"
         );
-        let signed_head = record.head();
+        let mut head = record.header.head(parent.e, parent.execution_root);
         let hub = profile.addresses["L2RequestHub"].0.0;
         let kind = record.header.kind;
+        let reveal_witnesses = signed.map(|record| &record.key_reveal_witnesses[..]);
+        let witness_count_matches = match reveal_witnesses {
+            Some(witnesses) => record
+                .key_reveal_witness_count()
+                .map(|count| count == witnesses.len()),
+            None => Ok(true),
+        };
         if kind != 1 {
             ensure!(
-                native.apply(&record, &[], hub, None, None)?.root.0 == signed_head.consensus_root,
+                native
+                    .apply(&record, reveal_witnesses, &[], hub, None, None)?
+                    .root
+                    .0
+                    == head.consensus_root,
                 "CL-only post root mismatch"
             );
             if record.body.predicate != metis_protocol::normal::INVALID_EXECUTION_HASH {
@@ -128,7 +159,8 @@ impl<'a> SignedWitness<'a> {
                     raw_header.is_empty() && requests.is_empty(),
                     "unexpected candidate opening"
                 );
-                return Ok((signed_head, None));
+                ensure!(witness_count_matches?, "incorrect key reveal witness count");
+                return Ok((head, None, auth));
             }
             native = NativeParent::open_sections(
                 NetworkInstanceID(Hash(context.instance.0)),
@@ -137,10 +169,6 @@ impl<'a> SignedWitness<'a> {
             )?;
             // Execute the attributed proposal as NORMAL; only discipline was committed on chain.
             record.header.kind = 1;
-            record.header.execution_height = parent
-                .e
-                .checked_add(1)
-                .context("execution height overflow")?;
         }
         let input = Input::from_ssz_bytes(&record.original_input)
             .map_err(|e| anyhow::anyhow!("input SSZ: {e:?}"))?;
@@ -148,7 +176,7 @@ impl<'a> SignedWitness<'a> {
         ensure!(
             h.timestamp == record.open.execution_time
                 && (kind != 1 || record.header.time >= h.timestamp)
-                && h.number == record.header.execution_height
+                && Some(h.number) == parent.e.checked_add(1)
                 && h.slot_number == Some(record.header.height)
                 && h.beneficiary.0.0 == input.coinbase
                 && h.mix_hash.0 == input.random
@@ -172,6 +200,8 @@ impl<'a> SignedWitness<'a> {
         let mut items = vec![];
         let mut checkpoint = None;
         let mut prev = None;
+        let key_reveal_bytes = input.key_reveal_request_bytes();
+        let mut reveal_family = false;
         for raw in requests {
             let (&ty, data) = raw.split_first().context("empty request family")?;
             ensure!(
@@ -191,18 +221,20 @@ impl<'a> SignedWitness<'a> {
                     ensure!(checkpoint.is_some(), "absent Outbox request");
                 }
                 metis_protocol::hub::KEY_REVEAL_TYPE => {
-                    use ssz::Encode;
-                    ensure!(
-                        data == input.key_reveals.as_ssz_bytes(),
-                        "key reveal request mismatch"
-                    );
+                    ensure!(data == key_reveal_bytes, "key reveal request mismatch");
+                    reveal_family = true;
                 }
                 _ => anyhow::bail!("unknown request family"),
             }
         }
+        ensure!(
+            reveal_family == !key_reveal_bytes.is_empty(),
+            "missing key reveal request"
+        );
         let penalty_gwei = native.penalty_gwei();
         let effects = native.apply(
             &record,
+            reveal_witnesses,
             &items,
             profile.addresses["L2RequestHub"].0.0,
             context.updated_source,
@@ -212,6 +244,7 @@ impl<'a> SignedWitness<'a> {
             kind != 1 || effects.root.0 == record.header.consensus_root,
             "native post root mismatch"
         );
+        ensure!(witness_count_matches?, "incorrect key reveal witness count");
         let txs = input
             .transactions
             .iter()
@@ -222,6 +255,7 @@ impl<'a> SignedWitness<'a> {
             (candidate_hash.0 == record.winner.bid.execution_hash) == (kind == 1),
             "candidate contradicts signed execution judgment"
         );
+        let number = h.number;
         let result = execute_block(
             Context {
                 outbox_domain: context.outbox_domain,
@@ -237,17 +271,17 @@ impl<'a> SignedWitness<'a> {
                 origin_storage_root: context.origin_storage_root,
                 withdrawals: &effects.withdrawals,
                 deposit_outcomes: &effects.deposit_outcomes,
-                key_reveal_bytes: &ssz::Encode::as_ssz_bytes(&input.key_reveals),
+                key_reveal_bytes: &key_reveal_bytes,
             },
             h,
             &txs,
             el,
         )?;
-        ensure!(
-            kind != 1 || result.public.post_root.0 == record.header.execution_root,
-            "signed execution root mismatch"
-        );
-        Ok((signed_head, (kind == 1).then_some(result)))
+        if kind == 1 {
+            head.e = number;
+            head.execution_root = result.public.post_root.0;
+        }
+        Ok((head, (kind == 1).then_some(result), auth))
     }
 }
 
@@ -378,13 +412,60 @@ impl RangeReplay {
         release_code: &[Bytes],
         history: Option<&serde_json::Value>,
     ) -> Result<Option<super::normal::Public>> {
-        let signed = SignedWitness::open(&self.head, self.instance, raw, witness)?;
-        let da_price = signed.native.price(&self.published).try_into()?;
+        let signed = ReplayRecord::decode_canonical(raw)?;
+        let (public, _) = self.advance_inputs(
+            signed.replay_inputs(),
+            Some(&signed),
+            witness,
+            header,
+            requests,
+            release_code,
+            history,
+        )?;
+        Ok(public)
+    }
+
+    /// Replay the unsigned State relation and return its historical role
+    /// obligation roots in canonical order. Aggregation must bind their fold
+    /// to the DA and independently verified Signature journals.
+    pub fn advance_unsigned(
+        &mut self,
+        input: ReplayInputs,
+        witness: &[u8],
+        header: &[u8],
+        requests: &[Bytes],
+        release_code: &[Bytes],
+        history: Option<&serde_json::Value>,
+    ) -> Result<(Option<super::normal::Public>, Vec<[u8; 32]>)> {
+        self.advance_inputs(
+            input,
+            None,
+            witness,
+            header,
+            requests,
+            release_code,
+            history,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn advance_inputs(
+        &mut self,
+        input: ReplayInputs,
+        signed: Option<&ReplayRecord>,
+        witness: &[u8],
+        header: &[u8],
+        requests: &[Bytes],
+        release_code: &[Bytes],
+        history: Option<&serde_json::Value>,
+    ) -> Result<(Option<super::normal::Public>, Vec<[u8; 32]>)> {
+        let replay = ReplayWitness::open(&self.head, self.instance, witness)?;
+        let da_price = replay.native.price(&self.published).try_into()?;
         let parent = self.published.value_root(&self.authority, self.version)?;
         let new = history
             .map(|h| metis_protocol::l1::successor(&self.authority, &self.published, h))
             .transpose()?;
-        let plan = signed.record.open.publication_plan;
+        let plan = input.open.publication_plan;
         if new.is_some() || plan != parent {
             let successor = new
                 .as_ref()
@@ -406,7 +487,7 @@ impl RangeReplay {
         ]) {
             word.copy_from_slice(&value);
         }
-        let (head, output) = signed.verify(
+        let (head, output, auth) = replay.verify(
             &self.head,
             ReplayContext {
                 outbox_domain: self
@@ -423,6 +504,8 @@ impl RangeReplay {
                 origin_storage_root: self.origin_storage_root,
                 da_price,
             },
+            input,
+            signed,
             header,
             requests,
         )?;
@@ -438,6 +521,6 @@ impl RangeReplay {
             }
         }
         self.head = head;
-        Ok(output.map(|b| b.public))
+        Ok((output.map(|b| b.public), auth))
     }
 }

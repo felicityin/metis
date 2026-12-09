@@ -67,6 +67,7 @@ func ReadReplayBundle(root *os.Root, height uint64) (ReplayBundle, error) {
 }
 
 const CommonHeadKey = "common-head"
+const PendingExecutionRootKey = "pending-execution-root"
 const PendingRecordKey = "pending"
 
 const observedHeaderKey = "observed-next-header"
@@ -96,7 +97,39 @@ func ReadObservedHeader(db ethdb.KeyValueReader) (*protocol.SignedHeader, error)
 	return &h, nil
 }
 
-func RecordKey(h uint64) []byte  { return binary.BigEndian.AppendUint64([]byte("record/"), h) }
+const recordPrefix = "record/"
+
+func RecordKey(h uint64) []byte { return binary.BigEndian.AppendUint64([]byte(recordPrefix), h) }
+
+// FirstSignedRecord returns the first original signed record between the
+// replay base and the installed head. Rows prepared ahead of head are hidden.
+func FirstSignedRecord(db ethdb.Iteratee, from, through uint64) (uint64, error) {
+	rows := db.NewIterator([]byte(recordPrefix), binary.BigEndian.AppendUint64(nil, from))
+	defer rows.Release()
+	if rows.Next() {
+		key := rows.Key()
+		if len(key) != len(recordPrefix)+8 {
+			return 0, errors.New("invalid signed record key")
+		}
+		if h := binary.BigEndian.Uint64(key[len(recordPrefix):]); h <= through {
+			return h, nil
+		}
+	}
+	return 0, rows.Error()
+}
+
+const authenticatedReplayPrefix = "authenticated-replay/"
+
+func AuthenticatedReplayKey(h uint64) []byte {
+	return binary.BigEndian.AppendUint64([]byte(authenticatedReplayPrefix), h)
+}
+
+func HasAuthenticatedReplay(db ethdb.Iteratee) (bool, error) {
+	rows := db.NewIterator([]byte(authenticatedReplayPrefix), nil)
+	defer rows.Release()
+	return rows.Next(), rows.Error()
+}
+
 func WitnessKey(h uint64) []byte { return binary.BigEndian.AppendUint64([]byte("witness/"), h) }
 func CommitKey(h uint64) []byte  { return binary.BigEndian.AppendUint64([]byte("commit/"), h) }
 
@@ -104,7 +137,10 @@ func PendingRecord(db ethdb.KeyValueReader) ([]byte, error) {
 	return readOptional(db, []byte(PendingRecordKey))
 }
 
-func PrepareRecord(db ethdb.KeyValueStore, rows ethdb.Batch, record []byte) error {
+func PrepareRecord(db ethdb.KeyValueStore, rows ethdb.Batch, record []byte, executionRoot common.Hash) error {
+	if err := rows.Put([]byte(PendingExecutionRootKey), executionRoot[:]); err != nil {
+		return err
+	}
 	if err := rows.Put([]byte(PendingRecordKey), record); err != nil {
 		return err
 	}
@@ -126,6 +162,9 @@ func PublishHead(db ethdb.KeyValueStore, rows ethdb.Batch, head []byte, h uint64
 		return err
 	}
 	if err := rows.Put(CommitKey(h), id[:]); err != nil {
+		return err
+	}
+	if err := rows.Delete([]byte(PendingExecutionRootKey)); err != nil {
 		return err
 	}
 	if err := rows.Delete([]byte(PendingRecordKey)); err != nil {

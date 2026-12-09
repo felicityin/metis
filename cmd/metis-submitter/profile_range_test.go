@@ -10,7 +10,9 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/common/hexutil"
+	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/rlp"
 
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/genesis"
@@ -25,7 +27,7 @@ func TestDeferredProfileSettlementVector(t *testing.T) {
 	var history struct {
 		Genesis     genesis.Commitments
 		HubUpgrades genesis.HubSchedule
-		Steps       []struct{ Record hexutil.Bytes }
+		Steps       []struct{ Record, Header hexutil.Bytes }
 	}
 	f, err := os.Open("spec/testvectors/requests/TestDeferredHubUpgrades.json.gz")
 	if err != nil {
@@ -82,7 +84,7 @@ func TestDeferredProfileSettlementVector(t *testing.T) {
 	}
 	parent := first.Open.Parent
 	for _, end := range []uint64{1, 2, 5} {
-		p, err := store.Collect(t.Context(), parent, crypto.Keccak256Hash([]byte("profile")), domain, da.CollectionPolicy{Through: 5, MaxWait: time.Minute, Compress: false}, func(_ context.Context, h uint64) ([]byte, error) { return history.Steps[h-1].Record, nil })
+		p, err := store.Collect(t.Context(), parent, da.SettlementTarget{Profile: crypto.Keccak256Hash([]byte("profile"))}, domain, da.CollectionPolicy{Through: 5, MaxWait: time.Minute, Compress: false}, func(_ context.Context, h uint64) ([]byte, error) { return history.Steps[h-1].Record, nil }, image.ProfilesAt)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -97,8 +99,12 @@ func TestDeferredProfileSettlementVector(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		var el types.Header
+		if err := rlp.DecodeBytes(history.Steps[end-1].Header, &el); err != nil || el.Hash() != rec.Header.ExecutionHash {
+			t.Fatal("execution header mismatch", err)
+		}
 		h := rec.Header
-		parent = protocol.Head{H: end, E: h.ExecutionHeight, Time: h.Time, BlockID: p.Manifest.LastBlockID, ConsensusRoot: h.ConsensusRoot, ExecutionRoot: h.ExecutionRoot, ExecutionHash: h.ExecutionHash}
+		parent = protocol.Head{H: end, E: el.Number.Uint64(), Time: h.Time, BlockID: p.Manifest.LastBlockID, ConsensusRoot: h.ConsensusRoot, ExecutionRoot: el.Root, ExecutionHash: h.ExecutionHash}
 		raw, err := p.Manifest.ABIEncode()
 		if err != nil {
 			t.Fatal(err)

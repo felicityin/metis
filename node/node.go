@@ -75,12 +75,14 @@ type History struct {
 type installedView = History
 
 type nodeRuntime struct {
-	keyReveals         map[uint64]QueuedKeyReveal // protected by coordinator
-	keyRevealsPrunedAt uint64
-	coordinator        sync.Mutex
-	published          atomic.Pointer[History]
-	logIndex           atomic.Pointer[filtermaps.FilterMaps]
-	logDisabled        atomic.Bool
+	keyReveals          map[protocol.KeyRevealCommitment]QueuedKeyReveal // protected by coordinator
+	keyRevealCounts     map[uint64]int
+	preferredKeyReveals map[uint64]protocol.KeyRevealCommitment
+	keyRevealsPrunedAt  uint64
+	coordinator         sync.Mutex
+	published           atomic.Pointer[History]
+	logIndex            atomic.Pointer[filtermaps.FilterMaps]
+	logDisabled         atomic.Bool
 }
 
 // Node's working state is driven serially by its in-process coordinator.
@@ -313,7 +315,11 @@ func (n *Node) rewindPendingPathState(ctx context.Context, data []byte) error {
 	if durableRoot == n.head.ExecutionRoot {
 		return nil
 	}
-	if record.Open.Parent != n.head || record.Header.ExecutionRoot != durableRoot {
+	expected, err := n.cl.Get([]byte(storage.PendingExecutionRootKey))
+	if err != nil {
+		return err
+	}
+	if record.Open.Parent != n.head || !bytes.Equal(expected, durableRoot[:]) {
 		return errors.New("path state ahead of recoverable common head")
 	}
 	if err := storage.WaitPathHistory(ctx, n.trie); err != nil {
@@ -348,33 +354,12 @@ func (n *Node) Import(ctx context.Context, data []byte) error {
 	if err != nil {
 		return err
 	}
-	return n.importRecord(ctx, data, r, nil, nil)
+	return n.importRecord(ctx, data, r, nil)
 }
 
-// ImportAccepted binds a DA Replay endpoint to the authenticated settlement
-// identity before the endpoint can be published to either local chain.
-func (n *Node) ImportAccepted(ctx context.Context, data []byte, expected protocol.Head, outbox protocol.OutboxCheckpoint) error {
-	if n.halted {
-		return consensus.ErrSafetyHalt
-	}
-	record, err := protocol.DecodeRecord(data)
-	if err != nil {
-		return err
-	}
-	if record.Header.Height != expected.H || expected.H != n.head.H+1 {
-		return errors.New("the Accepted endpoint must be the next record")
-	}
-	expected.Time = record.Header.Time
-	return n.importRecord(ctx, data, record, &expected, &outbox)
-}
-
-func (n *Node) importRecord(ctx context.Context, data []byte, r *protocol.Record, expected *protocol.Head, outbox *protocol.OutboxCheckpoint) (retErr error) {
+func (n *Node) importRecord(ctx context.Context, data []byte, r *protocol.Record, expected *protocol.Head) (retErr error) {
 	if r.Header.Height <= n.head.H {
-		saved, err := n.cl.Get(storage.RecordKey(r.Header.Height))
-		if err != nil || bytes.Equal(data, saved) {
-			return err
-		}
-		return n.checkConflict(saved, data, r)
+		return n.checkInstalledRecord(data, r)
 	}
 	if n.observed != nil && r.Header != n.observed.Header {
 		return n.ObserveNextHeader(protocol.SignedHeader{Header: r.Header, Signature: r.Signature})
@@ -400,11 +385,21 @@ func (n *Node) importRecord(ctx context.Context, data []byte, r *protocol.Record
 	if err != nil {
 		return err
 	}
-	if err := n.verifyReplayEndpoint(next, expected, outbox); err != nil {
-		return err
+	if expected != nil && next.head != *expected {
+		return errors.New("independent replay differs")
+	}
+	network := protocol.NetworkInstanceID(n.profile.Instance)
+	for _, signer := range r.SignerKeys {
+		ref := signer.Record(network)
+		if _, err := n.PublicKey(ref); err == nil {
+			continue
+		}
+		if err := n.RetainPublicKey(ref, signer.PublicKey); err != nil {
+			return err
+		}
 	}
 	plan := r.Open.PublicationPlan
-	if err := n.prepareRecord(data, plan); err != nil {
+	if err := n.prepareRecord(data, plan, next.head.ExecutionRoot); err != nil {
 		return err
 	}
 	if n.afterSync != nil {
@@ -415,38 +410,41 @@ func (n *Node) importRecord(ctx context.Context, data []byte, r *protocol.Record
 	}
 	telemetry.Height(ctx, next.head.H)
 	previousPublication := n.source.parentRoot
-	if err = n.publish(next, plan, data); err != nil {
+	if err = n.publish(next, plan, storage.RecordKey(next.head.H), data); err != nil {
 		return err
 	}
-	telemetry.From(ctx).InstalledHead(ctx, &r.Header, n.source.parentRoot != previousPublication)
+	telemetry.From(ctx).InstalledHead(ctx, &r.Header, next.head.E, n.source.parentRoot != previousPublication)
 	return nil
 }
 
-func (n *Node) prepareRecord(data []byte, plan common.Hash) error {
+func (n *Node) prepareRecord(data []byte, plan, executionRoot common.Hash) error {
 	rows := n.cl.NewBatch()
 	defer rows.Close()
-	if plan != n.source.parentRoot {
-		key := storage.ReplaySourceKey(n.source.parentRoot, plan)
-		has, err := n.cl.Has(key)
-		if err != nil {
-			return err
-		}
-		if !has {
-			h, err := n.sourceHistory(plan)
-			if err != nil {
-				return err
-			}
-			raw, err := json.Marshal(h)
-			if err != nil {
-				return err
-			}
-			if err := rows.Put(key, raw); err != nil {
-				return err
-			}
-		}
+	if err := n.retainReplaySource(rows, plan); err != nil {
+		return err
 	}
 	// The exact proof must survive the WAL before either chain is installed.
-	return storage.PrepareRecord(n.cl, rows, data)
+	return storage.PrepareRecord(n.cl, rows, data, executionRoot)
+}
+
+func (n *Node) retainReplaySource(rows ethdb.Batch, plan common.Hash) error {
+	if plan == n.source.parentRoot {
+		return nil
+	}
+	key := storage.ReplaySourceKey(n.source.parentRoot, plan)
+	has, err := n.cl.Has(key)
+	if err != nil || has {
+		return err
+	}
+	h, err := n.sourceHistory(plan)
+	if err != nil {
+		return err
+	}
+	raw, err := json.Marshal(h)
+	if err != nil {
+		return err
+	}
+	return rows.Put(key, raw)
 }
 
 func (n *Node) installExecution(next transition) error {
@@ -567,7 +565,7 @@ func (n *Node) archiveVaultFlows(rows ethdb.KeyValueWriter, c *execution.Candida
 	return rows.Put(storage.VaultFlowKey(c.Block.Hash()), raw)
 }
 
-func (n *Node) archiveTransition(next transition, plan common.Hash, data []byte) error {
+func (n *Node) archiveTransition(next transition, plan common.Hash, key, data []byte) error {
 	var elWitness *stateless.Witness
 	if next.candidate != nil {
 		elWitness = next.candidate.Witness
@@ -582,6 +580,9 @@ func (n *Node) archiveTransition(next transition, plan common.Hash, data []byte)
 	defer rows.Close()
 	if next.head.E != n.head.E {
 		c := next.candidate
+		if err := n.archiveKeyReveals(rows, c, next.head.H); err != nil {
+			return err
+		}
 		if err := n.archiveVaultFlows(rows, c); err != nil {
 			return err
 		}
@@ -589,7 +590,7 @@ func (n *Node) archiveTransition(next transition, plan common.Hash, data []byte)
 			return err
 		}
 	}
-	if err = rows.Put(storage.RecordKey(next.head.H), data); err != nil {
+	if err = rows.Put(key, data); err != nil {
 		return err
 	}
 	if err = n.archiveRecordSource(rows, next, plan); err != nil {
@@ -612,6 +613,9 @@ func (n *Node) archiveTransition(next transition, plan common.Hash, data []byte)
 
 func (n *Node) archiveRecordSource(rows ethdb.Batch, next transition, plan common.Hash) error {
 	if plan != n.source.parentRoot {
+		if err := n.retainReplaySource(rows, plan); err != nil {
+			return err
+		}
 		if err := rows.Put(storage.ArchiveSourceKey(next.head.H), storage.ReplaySourceKey(n.source.parentRoot, plan)); err != nil {
 			return err
 		}
@@ -628,12 +632,12 @@ func (n *Node) archiveRecordSource(rows ethdb.Batch, next transition, plan commo
 	return nil
 }
 
-func (n *Node) publish(next transition, plan common.Hash, data []byte) error {
+func (n *Node) publish(next transition, plan common.Hash, key, data []byte) error {
 	encoded, err := protocol.MarshalSSZ(&next.head)
 	if err != nil {
 		return err
 	}
-	if err := n.archiveTransition(next, plan, data); err != nil {
+	if err := n.archiveTransition(next, plan, key, data); err != nil {
 		return err
 	}
 	if n.afterSync != nil {
@@ -679,8 +683,8 @@ func (n *Node) Export(h uint64) (record, witness []byte, err error) {
 	return storage.ReadArchive(n.cl, h)
 }
 
-func (n *Node) PreExecuteNormal(ctx context.Context, o *protocol.Open, index uint64, input *protocol.Input) (*consensus.CandidateTransition, error) {
-	return n.round().PreExecuteNormal(ctx, o, index, input)
+func (n *Node) PreExecuteNormal(ctx context.Context, o *protocol.Open, index uint64, input *protocol.Input, witnesses ...protocol.KeyRevealSidecar) (*consensus.CandidateTransition, error) {
+	return n.round().PreExecuteNormal(ctx, o, index, input, witnesses...)
 }
 
 func (n *Node) openCandidateState(root common.Hash) (*elstate.StateDB, error) {
@@ -726,20 +730,12 @@ func (n *Node) replayTo(ctx context.Context, height uint64) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		data, err := n.cl.Get(storage.RecordKey(n.head.H + 1))
+		next, err := n.verifyStoredTransition(ctx, n.head.H+1)
 		if err != nil {
-			return err
+			return fmt.Errorf("restore height %d: %w", n.head.H+1, err)
 		}
-		r, err := protocol.DecodeRecord(data)
-		if err != nil {
-			return err
-		}
-		transition, err := n.verify(ctx, r)
-		if err != nil {
-			return fmt.Errorf("restore height %d: %w", r.Header.Height, err)
-		}
-		transition.native.Tree.EndTrace()
-		n.advance(transition)
+		next.native.Tree.EndTrace()
+		n.advance(next)
 	}
 	return nil
 }
@@ -756,12 +752,7 @@ func (n *History) ReplayLedger(ctx context.Context, target protocol.Head) (proto
 }
 
 func copyNativeRoles(native state.BidState) state.BidState {
-	native.ValidatorKey = native.ValidatorKey.Clone()
 	native.Members = maps.Clone(native.Members)
-	for index, member := range native.Members {
-		member.Key = member.Key.Clone()
-		native.Members[index] = member
-	}
 	return native
 }
 
@@ -812,27 +803,5 @@ func (v *History) Records() chainview.Records {
 	if v.historyBase != nil {
 		base = &v.historyBase.Head
 	}
-	return chainview.NewRecords(v.head, v.image, base, v.cl, v.profile.AnchorRoot)
-}
-
-func (n *Node) verifyReplayEndpoint(next transition, expected *protocol.Head, outbox *protocol.OutboxCheckpoint) error {
-	var err error
-	if expected != nil && next.head != *expected {
-		return errors.New("independent replay differs")
-	}
-	if outbox != nil {
-		var got protocol.OutboxCheckpoint
-		if next.candidate != nil {
-			got = next.candidate.Outbox
-		} else {
-			got, err = n.History().InstalledOutbox(n.head)
-			if err != nil {
-				return err
-			}
-		}
-		if got != *outbox {
-			return errors.New("replayed Outbox differs from Accepted endpoint")
-		}
-	}
-	return nil
+	return chainview.NewRecords(v.head, v.image, base, v.cl, v.profile.AnchorRoot, v.GetHeaderByHash)
 }

@@ -28,9 +28,36 @@ type Input struct {
 	Random   common.Hash
 	BidGwei  uint64
 	// Each element is an EIP-2718 signed transaction in canonical binary form.
-	Transactions [][]byte    `ssz-max:"1024,1048576"`
-	KeyReveals   []KeyReveal `ssz-max:"16"`
+	Transactions [][]byte              `ssz-max:"1024,1048576"`
+	KeyReveals   []KeyRevealCommitment `ssz-max:"16"`
 }
+
+// CandidateDelivery carries canonical candidate bytes and detached PoP material.
+// Only OriginalInput is described by the winning Bid.
+type CandidateDelivery struct {
+	OriginalInput      []byte             `ssz-max:"1048576"`
+	KeyRevealWitnesses []KeyRevealSidecar `ssz-max:"16"`
+}
+
+const MaxCandidateBytes = 1 << 20
+const MaxCandidateDeliveryBytes = MaxCandidateBytes + 2*4 + MaxKeyRevealsPerCandidate*(4+MaxKeyRevealSidecarBytes)
+
+// DecodeCandidateDelivery authenticates the original bytes before opening the
+// independently framed witnesses. Malformed candidate bytes remain attributable.
+func DecodeCandidateDelivery(raw []byte, descriptor ObjectDescriptor) (CandidateDelivery, error) {
+	var delivery CandidateDelivery
+	if len(raw) > MaxCandidateDeliveryBytes {
+		return delivery, errors.New("candidate delivery exceeds envelope")
+	}
+	if err := UnmarshalSSZ(&delivery, raw); err != nil {
+		return delivery, err
+	}
+	if DescribeObject(CandidateObject, NativeSSZ, delivery.OriginalInput) != descriptor {
+		return delivery, errors.New("unattributable delivery")
+	}
+	return delivery, nil
+}
+
 type Bid struct {
 	SequencerKeyID         Hash
 	AuctionID              common.Hash
@@ -49,10 +76,10 @@ type ResultBody struct {
 	Recovery                                        DecisionRecovery
 }
 type ResultHeader struct {
-	Instance, ProtocolProfile, ExecutionProfile                                 common.Hash
-	Kind                                                                        uint8
-	Height, Slot, ExecutionHeight, Time                                         uint64
-	ParentID, ParentRoot, ConsensusRoot, ExecutionRoot, ExecutionHash, BodyRoot common.Hash
+	NetworkID                                        common.Hash
+	Kind                                             uint8
+	Height, Time                                     uint64
+	ParentID, ConsensusRoot, ExecutionHash, BodyRoot common.Hash
 }
 
 // SignedHeader is the installed result announcement shared by range and gossip.
@@ -62,14 +89,14 @@ type SignedHeader struct {
 }
 type Record struct {
 	Open               Open
-	OpenSignature      NativeSignature `ssz-max:"65536"`
 	Winner             SignedBid
 	Selection          Selection
-	SelectionSignature NativeSignature `ssz-max:"65536"`
-	OriginalInput      []byte          `ssz-max:"1048576"`
+	OriginalInput      []byte `ssz-max:"1048576"`
 	Body               ResultBody
 	Header             ResultHeader
-	Signature          NativeSignature `ssz-max:"65536"`
+	Signature          NativeSignature    `ssz-max:"65536"`
+	KeyRevealWitnesses []KeyRevealSidecar `ssz-max:"16"`
+	SignerKeys         []SigningKey       `ssz-max:"2"`
 }
 
 type SignedBid struct {
@@ -86,8 +113,9 @@ type SignedSelection struct {
 	Signature NativeSignature `ssz-max:"65536"`
 }
 
-// DeliveryAuthorization is the winner's original signed selection and recovery notice.
+// DeliveryAuthorization is the winner's original signed Open, Selection and applicable RecoveryNotice.
 type DeliveryAuthorization struct {
+	Open     SignedOpen
 	Selected SignedSelection
 	Recovery DecisionRecovery
 }
@@ -109,7 +137,14 @@ func auctionObjectID[T Bid | Selection](domain string, object *T) (common.Hash, 
 	return domainID(domain, root[:]), nil
 }
 
-func (r *Record) SignedSelection() SignedSelection {
+// AuctionRecord carries the original validator signatures during an active auction.
+type AuctionRecord struct {
+	Record
+	OpenSignature      NativeSignature `ssz-max:"65536"`
+	SelectionSignature NativeSignature `ssz-max:"65536"`
+}
+
+func (r *AuctionRecord) SignedSelection() SignedSelection {
 	return SignedSelection{Selection: r.Selection, Signature: r.SelectionSignature}
 }
 
@@ -126,10 +161,11 @@ type PublicAuction struct {
 }
 
 // PublicAuction projects the signed record to its public snapshot.
-func (r *Record) PublicAuction(plan []byte) PublicAuction {
+func (r *AuctionRecord) PublicAuction(plan []byte) PublicAuction {
 	a := PublicAuction{Open: r.Open, OpenSignature: r.OpenSignature, Plan: plan}
 	if r.Selection != (Selection{}) {
 		a.Selection, a.SelectionSignature, a.Recovery = r.Selection, r.SelectionSignature, r.Body.Recovery
+		a.Recovery.KeyRevealFault = nil
 		winner := r.Winner
 		a.Winner = &winner
 	}

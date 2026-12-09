@@ -7,6 +7,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
+	"github.com/ethereum/go-ethereum/core/types"
 	gethrpc "github.com/ethereum/go-ethereum/rpc"
 
 	"github.com/metisl2/metis/genesis"
@@ -31,13 +32,13 @@ func (s Snapshot) MatchAccepted(a checkpoint.VerifiedAccepted) error {
 func acceptedHeaders(ctx context.Context, archive *gethrpc.Client, image *genesis.Image, base protocol.Head, target checkpoint.VerifiedAccepted) ([]protocol.Head, error) {
 	var reverse []protocol.Head
 	blockDomain := protocol.BlockIDDomain(image.ConsensusProfile().BlockDomain)
-	id, root := target.BlockID, target.ConsensusRoot
+	id := target.BlockID
 	for n := target.H; n > base.H; n-- {
 		var hdr *protocol.ResultHeader
 		if err := archive.CallContext(ctx, &hdr, "metis_getOutboxHistoryHeader", hexutil.Uint64(n)); err != nil {
 			return nil, err
 		}
-		if hdr == nil || hdr.Height != n || hdr.ConsensusRoot != root {
+		if hdr == nil || hdr.Height != n || (n == target.H && hdr.ConsensusRoot != target.ConsensusRoot) {
 			return nil, errors.New("incomplete Accepted consensus ancestry")
 		}
 		r, err := protocol.HashTreeRoot(hdr)
@@ -47,15 +48,18 @@ func acceptedHeaders(ctx context.Context, archive *gethrpc.Client, image *genesi
 		if common.Hash(protocol.DeriveBlockID(protocol.HeaderRoot(r), blockDomain)) != id {
 			return nil, errors.New("wrong header in Accepted consensus ancestry")
 		}
-		h := protocol.Head{H: n, E: hdr.ExecutionHeight, BlockID: id, ConsensusRoot: root, ExecutionHash: hdr.ExecutionHash, ExecutionRoot: hdr.ExecutionRoot}
+		h := protocol.Head{H: n, BlockID: id, ConsensusRoot: hdr.ConsensusRoot, ExecutionHash: hdr.ExecutionHash}
+		if n == target.H {
+			h.E, h.ExecutionRoot = target.E, target.ExecutionRoot
+		}
 		if n == target.H && h != target.Head {
 			return nil, errors.New("archive header differs from Accepted postAnchor")
 		}
 		h.Time = hdr.Time
 		reverse = append(reverse, h)
-		id, root = hdr.ParentID, hdr.ParentRoot
+		id = hdr.ParentID
 	}
-	if id != base.BlockID || root != base.ConsensusRoot {
+	if id != base.BlockID {
 		return nil, errors.New("verified Accepted ancestry conflicts with installed history")
 	}
 	return reverse, nil
@@ -105,6 +109,12 @@ func (x *Index) applyAcceptedRange(ctx context.Context, image *genesis.Image, ar
 		if err != nil {
 			return p.Snapshot, err
 		}
+		if i != 0 {
+			h, err = resolveHistoricalExecution(h, p.Head, b.Header)
+			if err != nil {
+				return p.Snapshot, err
+			}
+		}
 		if b.Head != h {
 			return p.Snapshot, errors.New("archive block differs from authenticated ancestry")
 		}
@@ -123,6 +133,20 @@ func (x *Index) applyAcceptedRange(ctx context.Context, image *genesis.Image, ar
 		}
 	}
 	return p.Snapshot, p.MatchAccepted(target)
+}
+
+// Intermediate ResultHeaders commit to the execution hash. Recover the rest
+// of the execution anchor from the matching header or inherit it from the parent.
+func resolveHistoricalExecution(head, parent protocol.Head, header *types.Header) (protocol.Head, error) {
+	if header == nil {
+		head.E, head.ExecutionRoot = parent.E, parent.ExecutionRoot
+		return head, nil
+	}
+	if header.Number == nil || !header.Number.IsUint64() || header.Hash() != head.ExecutionHash {
+		return protocol.Head{}, errors.New("invalid historical execution header")
+	}
+	head.E, head.ExecutionRoot = header.Number.Uint64(), header.Root
+	return head, nil
 }
 
 func checkAcceptedOutbox(domain common.Hash, parent protocol.OutboxCheckpoint, b *metisrpc.OutboxBlock, expected protocol.OutboxCheckpoint) error {

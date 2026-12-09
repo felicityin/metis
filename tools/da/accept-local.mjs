@@ -1,7 +1,7 @@
 import { beaconPreset } from "../l1/preset.mjs";
 // Pin a native replay result on the isolated development verifier, then submit as the separate Prover.
 import { parseProtocolJSON, stringifyProtocolJSON } from "./protocol-json.mjs";
-import { publicationCover } from "./publication-cover.mjs";
+import { blobHashRoot } from "./blob-coverage.mjs";
 import { verifyRangeHistory } from "./range-history.mjs";
 import { saveTask } from "../genesis/registration-task.mjs";
 import assert from "node:assert/strict";
@@ -11,12 +11,15 @@ import {
   createPublicClient,
   createWalletClient,
   defineChain,
-  decodeFunctionData,
+  encodeFunctionData,
   encodeAbiParameters,
   http,
   keccak256,
   parseAbiParameters,
+  parseEventLogs,
   stringToHex,
+  size,
+  concatHex,
 } from "viem";
 import { mnemonicToAccount } from "viem/accounts";
 const [work, name, fork = name, resume] = process.argv.slice(2);
@@ -38,8 +41,17 @@ const account = (i) =>
   });
 const abi = (n) => json("contracts/out/" + n + ".sol/" + n + ".json").abi;
 const settlement = { address: route.address, abi: abi("L1Settlement") };
-const { Prepared, Parent, Post, ParentOutbox, PostOutbox, Openings } = load(name + ".inputs.json");
+const { Target, Prepared, Parent, Post, ParentOutbox, PostOutbox, Openings, PackedOpenings } = load(
+  name + ".inputs.json",
+);
 const m = Prepared.Manifest;
+const hashes = Prepared.BlobVersionedHashes;
+assert.equal(blobHashRoot(hashes), m.blobHashesRoot);
+assert.equal(Target.Instance, route.instance);
+assert.equal(Target.Profile, route.settlementProfile);
+assert.equal(Target.Address.toLowerCase(), route.address.toLowerCase());
+assert.equal(Target.GenesisHash, route.genesisHash);
+assert.equal(Number(Target.ChainID), chain.id);
 const anchor = (h, outbox) => ({
   consensusHeight: BigInt(h.H),
   consensusBlockID: h.BlockID,
@@ -56,12 +68,12 @@ const registration = load(
 );
 await verifyRangeHistory(work, name, load(name + ".inputs.json").Facts, registration);
 const checkpoint = registration.id;
-const positions = Openings.map(({ Z, Y }, i) => [i, m.blobVersionedHashes[i], Z, Y]);
+const positions = Openings.map(({ Z, Y }, i) => [i, hashes[i], Z, Y]);
 const domain = (s) => keccak256(stringToHex(s));
 const values = {
   network: m.networkInstanceId,
   instance: route.instance,
-  profile: m.settlementProfileId,
+  profile: Target.Profile,
   batch: Prepared.ID,
   replay: m.replayCommitment,
   openings: keccak256(
@@ -87,7 +99,17 @@ const previous =
 assert(previous.length <= 1);
 if (!previous.length) assert.deepEqual(await read("currentAnchor"), values.parent);
 const types = settlement.abi.find((v) => v.name === "acceptRange").inputs;
-const publicValues = encodeAbiParameters([types[3]], [values]);
+const valuesType = {
+  type: "tuple",
+  components: [
+    ...["network", "instance", "profile", "batch", "replay", "openings", "historyCheckpointID"].map(
+      (name) => ({ type: "bytes32", name }),
+    ),
+    { ...types[3], name: "parent" },
+    types[3],
+  ],
+};
+const publicValues = encodeAbiParameters([valuesType], [values]);
 const proof = keccak256(publicValues);
 async function send(contract, signer, functionName, args) {
   const hash = await wallet.writeContract({
@@ -109,42 +131,39 @@ if (!previous.length)
     publicValues,
     proof,
   ]);
-const openings = Openings.map(({ Z, Y, Commitment, Proof }) => ({
-  z: Z,
-  y: Y,
-  commitment: Commitment,
-  proof: Proof,
-}));
-const publications = await reader.getContractEvents({
-  ...settlement,
-  eventName: "DAPublished",
-  args: { batchID: Prepared.ID },
-  fromBlock: BigInt(route.fromBlock),
-  toBlock: "latest",
-  strict: true,
-});
-const cover = publicationCover(m.blobVersionedHashes, publications);
-assert.ok(cover, "incomplete canonical publication coverage");
+const packedOpenings = concatHex(
+  Openings.flatMap(({ Z, Y, Commitment, Proof }) => {
+    assert.equal(size(Commitment), 48);
+    assert.equal(size(Proof), 48);
+    return [Z, Y, Commitment, Proof];
+  }),
+);
+assert.equal(packedOpenings, PackedOpenings);
+assert.equal(await read("publishedBitmap", [Prepared.ID]), (1n << BigInt(hashes.length)) - 1n);
+const args = [m, packedOpenings, checkpoint, values.post, proof];
 const receipt = previous.length
   ? await reader.getTransactionReceipt({ hash: previous[0].transactionHash })
-  : await send(settlement, 1, "acceptRange", [
-      m,
-      cover.map((event) => event.args.versionedHashes.length),
-      openings,
-      values,
-      proof,
-    ]);
+  : await send(settlement, 1, "acceptRange", args);
+const [acceptance] = parseEventLogs({
+  abi: settlement.abi,
+  eventName: "RangeAccepted",
+  logs: receipt.logs.filter((log) => log.address.toLowerCase() === route.address.toLowerCase()),
+  strict: true,
+});
+assert.deepEqual(acceptance.args.parent, values.parent);
+assert.deepEqual(acceptance.args.post, values.post);
+const included = await reader.getTransaction({ hash: receipt.transactionHash });
 if (previous.length) {
-  const included = await reader.getTransaction({ hash: receipt.transactionHash });
-  const call = decodeFunctionData({ abi: settlement.abi, data: included.input });
-  assert.equal(call.functionName, "acceptRange");
-  assert.equal(encodeAbiParameters([types[3]], [call.args[3]]), publicValues);
+  assert.equal(
+    included.input,
+    encodeFunctionData({ abi: settlement.abi, functionName: "acceptRange", args }),
+  );
 }
 const [record, id] = await read("readAcceptedRecord", [m.endHeight]);
 assert.deepEqual(record.postAnchor, values.post);
 const acceptedID = keccak256(
   encodeAbiParameters(
-    [...parseAbiParameters("bytes32,bytes32,bytes32,bytes32,bytes32"), types[3].components.at(-1)],
+    [...parseAbiParameters("bytes32,bytes32,bytes32,bytes32,bytes32"), types[3]],
     [
       domain("METIS_ACCEPTED_V1"),
       values.network,
@@ -169,20 +188,16 @@ saveTask(
   {
     acceptedID,
     publicValues,
-    publications: cover.map(({ args, blockHash, transactionHash }) => ({
-      ...args,
-      blockHash,
-      transactionHash,
-    })),
     proof,
     checkpoint,
     blockHash: block.hash,
     transactionHash: receipt.transactionHash,
-    nonce: (await reader.getTransaction({ hash: receipt.transactionHash })).nonce,
+    nonce: included.nonce,
+    calldataBytes: size(included.input),
+    proofBytes: size(proof),
     gasUsed: receipt.gasUsed,
     blockGasLimit: block.gasLimit,
-    openingCount: openings.length,
-    publicationCount: cover.length,
+    openingCount: Openings.length,
     slot: String(slot),
     height: m.endHeight,
   },

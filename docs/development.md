@@ -25,9 +25,9 @@ Run `pnpm install --frozen-lockfile` from the repository root to restore depende
 | `pnpm --filter @metisl2/sdk test` | Run SDK wallet and bridge proof vector tests |
 | `make contracts-build && pnpm --filter @metisl2/tools test` | Build the contracts and run the tools' Outbox proof and checkpoint registration tests |
 | `pnpm --filter @metisl2/integration test` | Run the devnet integration tests used by `make integration-check` |
-| `make test` | Build the contracts and run pnpm workspace, Go, Rust, and Solidity tests |
+| `make test` | Build the contracts and run pnpm workspace tests, the Chromium bridge tests, seven devnet scenarios, and Go, Rust, and Solidity tests |
 | `make check` | Run the source, integration, and devnet checks used in PR validation |
-| `make check-docker` | Build and test the three container images locally with Docker and jq |
+| `make check-docker` | Check release tag naming and build and test the four container images locally with Docker and jq |
 | `make check-blob` | Build contracts and run the Go, Rust, and Solidity Blob checks |
 | `make check-replay` | Build contracts and run the Go and Rust Blob checks, cross-language claim proofs, six archive replays, interval Witness checks, and queue checks |
 | `make -k recovery-check` | Run the scheduled operator rotation, network isolation, and targeted Go race checks |
@@ -38,7 +38,7 @@ The [Check workflow](../.github/workflows/check.yml) runs on pushes to `main`, t
 
 Solidity compiles and tests the contracts and uploads `contracts/out` as `contracts-out`. The Go, JavaScript, Replay, and Devnet jobs download the artifact from that run. They use `make --assume-old=contracts-build` to reuse it. Rust starts independently.
 
-Go checks `go.mod` and `go.sum` with `go mod tidy -diff` before building. The `make test-go` target requires Docker and starts Rustack for the KMS, STS, and S3 tests. The Genesis tests check the fixed system addresses across Go, Solidity, and the public profile. Rust and JavaScript use Cargo `--locked` and pnpm `--frozen-lockfile` in their Make targets. Solidity and Recovery require a committed `contracts/soldeer.lock` and check that Soldeer leaves it unchanged during installation.
+Go checks `go.mod` and `go.sum` with `go mod tidy -diff` before building. The `make test-go` target requires Docker and starts Rustack for the KMS, STS, and S3 tests. It gives each Go test package 20 minutes because the full node suite reopens PathDB and waits for historical state indexing across multiple crash-recovery cases. The Genesis tests check the fixed system addresses across Go, Solidity, and the public profile. Rust and JavaScript use Cargo `--locked` and pnpm `--frozen-lockfile` in their Make targets. Solidity and Recovery require a committed `contracts/soldeer.lock` and check that Soldeer leaves it unchanged during installation.
 
 Reproduce the Solidity dependency installation from the checkout with:
 

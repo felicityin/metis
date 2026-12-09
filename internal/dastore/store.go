@@ -172,14 +172,14 @@ func DecodeBlob(data []byte, hash common.Hash) (kzg4844.Blob, error) {
 	return blob, nil
 }
 
-func (a Archives) ReadBlob(ctx context.Context, m da.BatchManifest, id common.Hash, index int) (kzg4844.Blob, error) {
+func (a Archives) ReadBlob(ctx context.Context, m da.BatchManifest, id common.Hash, index int, expected common.Hash) (kzg4844.Blob, error) {
 	var blob kzg4844.Blob
 	key := BlobKey(m.NetworkInstanceID, id, index)
 	var failures []error
 	for _, store := range a {
 		data, err := store.read(ctx, key, len(blob))
 		if err == nil {
-			blob, err = DecodeBlob(data, m.BlobVersionedHashes[index])
+			blob, err = DecodeBlob(data, expected)
 		}
 		if err == nil {
 			return blob, nil
@@ -187,24 +187,4 @@ func (a Archives) ReadBlob(ctx context.Context, m da.BatchManifest, id common.Ha
 		failures = append(failures, fmt.Errorf("archive %s: %w", store.target.Bucket, err))
 	}
 	return blob, fmt.Errorf("batch %s Blob %d unavailable: %w", id, index, errors.Join(failures...))
-}
-
-func (a Archives) VerifyManifest(ctx context.Context, m da.BatchManifest, id common.Hash) error {
-	raw, err := m.ABIEncode()
-	if err != nil {
-		return err
-	}
-	key := ManifestKey(m.NetworkInstanceID, id)
-	var failures []error
-	for _, store := range a {
-		got, err := store.read(ctx, key, len(raw))
-		if err == nil && bytes.Equal(got, raw) {
-			return nil
-		}
-		if err == nil {
-			err = errors.New("stored Manifest differs from L1")
-		}
-		failures = append(failures, fmt.Errorf("archive %s: %w", store.target.Bucket, err))
-	}
-	return fmt.Errorf("batch %s Manifest unavailable: %w", id, errors.Join(failures...))
 }

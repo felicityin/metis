@@ -84,6 +84,7 @@ func replayInterval[T any](ctx context.Context, n *Node, b storage.ReplayBundle,
 	}
 	parent := n.CurrentHeader()
 	frozen := n.frozenExecution()
+	frozen.KeyRevealWitnesses = r.KeyRevealWitnesses
 	h, err := execution.NormalHeader(n.config, parent, protocol.ConsensusHeight(n.head.H), n.head.BlockID, r.Open.ExecutionTime, input.Random, input.Coinbase)
 	if err != nil {
 		return nil, err
@@ -97,11 +98,11 @@ func replayInterval[T any](ctx context.Context, n *Node, b storage.ReplayBundle,
 		return nil, err
 	}
 	_, profile := n.image.ProfilesAt(r.Header.Height)
-	interval, err := export(normalInterval{db: db, parent: parent, header: h, frozen: frozen, profile: profile, executionRoot: r.Header.ExecutionRoot, winner: r.Winner.Bid.SequencerIndex, input: &input})
+	interval, err := export(normalInterval{db: db, parent: parent, header: h, frozen: frozen, profile: profile, executionRoot: expected.ExecutionRoot, winner: r.Winner.Bid.SequencerIndex, input: &input})
 	if err != nil {
 		return nil, err
 	}
-	if err := n.importRecord(ctx, b.Record, r, &expected, nil); err != nil {
+	if err := n.importRecord(ctx, b.Record, r, &expected); err != nil {
 		return nil, err
 	}
 	return interval, nil

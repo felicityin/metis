@@ -40,14 +40,6 @@ struct SettlementPublicValues {
     StateAnchor post;
 }
 
-/// @dev KZG point opening for a single Ethereum blob.
-struct Opening {
-    bytes32 z;
-    bytes32 y;
-    bytes commitment;
-    bytes proof;
-}
-
 /// @dev Ordered public commitment to a blob's versioned hash and opening coordinates.
 struct OpeningPosition {
     uint32 index;
@@ -70,26 +62,37 @@ function acceptedID(bytes32 network, bytes32 instance, AcceptedRecord memory r) 
 /// @notice The ordered openings do not match the expected blobs or fail KZG verification.
 error InvalidOpening();
 
+uint256 constant PACKED_OPENING_BYTES = 160;
+
+/// @dev Derive the EIP-4844 versioned hashes in opening order.
+function openingHashes(bytes calldata openings, uint256 count) pure returns (bytes32[] memory hashes) {
+    if (openings.length != count * PACKED_OPENING_BYTES) revert InvalidOpening();
+    hashes = new bytes32[](count);
+    for (uint256 i; i < count; ++i) {
+        uint256 start = i * PACKED_OPENING_BYTES + 64;
+        bytes32 digest = sha256(openings[start:start + 48]);
+        hashes[i] = bytes32(uint256(digest) & (type(uint256).max >> 8)) | bytes32(bytes1(0x01));
+    }
+}
+
 /// @dev Verify one point opening per blob through the Ethereum KZG point-evaluation precompile.
 /// @param hashes Expected versioned hashes in batch order.
 /// @param openings Commitments, coordinates and proofs in the same order.
 /// @return Domain-separated commitment to the verified positions and coordinates.
-// Each blob needs one successful precompile call. Both variable-length fields are checked to be 48 bytes.
-// forge-lint: disable-next-item(calls-loop, encode-packed-collision, require-revert-in-loop)
-function verifyOpenings(bytes32[] calldata hashes, Opening[] calldata openings) view returns (bytes32) {
-    if (openings.length != hashes.length) revert InvalidOpening();
+// Each blob needs one successful precompile call over the 192-byte EIP-4844 input.
+// forge-lint: disable-next-item(calls-loop, require-revert-in-loop)
+function verifyOpenings(bytes32[] memory hashes, bytes calldata openings) view returns (bytes32) {
     OpeningPosition[] memory positions = new OpeningPosition[](hashes.length);
     for (uint32 i; i < hashes.length; ++i) {
-        Opening calldata o = openings[i];
-        if (o.commitment.length != 48 || o.proof.length != 48) revert InvalidOpening();
-        (bool ok, bytes memory output) =
-            address(0x0a).staticcall(abi.encodePacked(hashes[i], o.z, o.y, o.commitment, o.proof));
+        uint256 start = uint256(i) * PACKED_OPENING_BYTES;
+        bytes calldata o = openings[start:start + PACKED_OPENING_BYTES];
+        (bool ok, bytes memory output) = address(0x0a).staticcall(abi.encodePacked(hashes[i], o));
         if (!ok || output.length != 64) revert InvalidOpening();
         (uint256 elements, uint256 modulus) = abi.decode(output, (uint256, uint256));
         if (elements != 4096 || modulus != 0x73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000001) {
             revert InvalidOpening();
         }
-        positions[i] = OpeningPosition(i, hashes[i], o.z, o.y);
+        positions[i] = OpeningPosition(i, hashes[i], bytes32(o[:32]), bytes32(o[32:64]));
     }
     return keccak256(abi.encode(keccak256("METIS_OPENINGS_V1"), positions));
 }

@@ -10,7 +10,7 @@ leftanchor(){ node tools/da/derive.mjs "$work/minority.json" "$work/source" --an
 source tools/da/archive-fixture.sh "$work"
 export METIS_SUBMITTER_BIN="$PWD/$work/metis-submitter"
 observe() {
-  node tools/da/derive.mjs "$work/minority.json" "$work/source" "$work/observer" "$work/history" > "$work/$1.da.json" || return
+  node tools/da/derive.mjs "$work/minority.json" "$work/source" "$work/observer" "$work/history" --records "$work/history" > "$work/$1.da.json" || return
   cp "$work/observer/settlement-heads.json" "$work/$1.labels.json"
 }
 start_online() {
@@ -128,13 +128,13 @@ curl -fsS "$bn0/eth/v1/beacon/headers/head" > "$work/winning-beacon.json"
 "$work/metis-submitter" prepare --route "$route" --archive "$work/archive" --network "$work/source" --datadir "$work/producer" --through 2 > "$work/reorg-prepared.json"
 test ! -s "$work/reorg-prepared.json"
 id=$(jq -er .ID "$work/fulu.batch.json")
-"$METIS_SUBMITTER_BIN" range-input "$id" "$(jq -r .instance "$route")" --archive "$work/archive" --network "$work/source" --datadir "$work/producer" > "$work/reorg-inputs.json"
+"$METIS_SUBMITTER_BIN" range-input "$id" --route "$route" --archive "$work/archive" --network "$work/source" --datadir "$work/producer" > "$work/reorg-inputs.json"
 cmp "$work/fulu.inputs.json" "$work/reorg-inputs.json"
 # Resume submission on the winning EL, which already includes both replacement nonces.
 export METIS_L1_SOURCES="$PWD/$work/winning-sources.json"
 jq '.bn0=.bn1 | .el0=.el1' "$work/sources.json" > "$METIS_L1_SOURCES"
-for ((i=0;i<$(jq '.Manifest.blobVersionedHashes|length' "$work/fulu.batch.json");i++)); do
-  "$METIS_SUBMITTER_BIN" publish "$id" --archive-config "$METIS_DA_ARCHIVE_CONFIG" --index "$i" --prepared http://127.0.0.1:0 --key "$work/publisher.key" --el "$el1" --contract "$(jq -r .address "$route")" --journal "$work/journal"
+for ((i=0;i<$(jq '.BlobVersionedHashes|length' "$work/fulu.batch.json");i++)); do
+  "$METIS_SUBMITTER_BIN" publish "$id" --archive-config "$METIS_DA_ARCHIVE_CONFIG" --index "$i" --prepared http://127.0.0.1:0 --key "$work/publisher.key" --el "$el1" --route "$route" --network "$work/source" --journal "$work/journal"
 done
 node tools/da/accept-local.mjs "$work" fulu
 jq -e --slurpfile old "$work/orphan.accepted.json" '.acceptedID==$old[0].acceptedID and .blockHash!=$old[0].blockHash' "$work/fulu.accepted.json" >/dev/null
@@ -149,7 +149,7 @@ wait_online restarted '.Finalized.H==2 and .Safe.H==2 and .AcceptedID==.Finalize
 stop_online
 mv "$work/accepted-finality.offline" "$work/accepted-finality"
 trap - EXIT
-node tools/da/derive.mjs "$route" "$work/source" "$work/observer" "$work/history" --evidence "$work/accepted-finality" > "$work/final.da.json"
+node tools/da/derive.mjs "$route" "$work/source" "$work/observer" "$work/history" --records "$work/history" --evidence "$work/accepted-finality" > "$work/final.da.json"
 jq -e '.Accepted.H==2 and .Finalized.H==2 and .AcceptedID==.FinalizedID and .VerifiedReplay.H==2' "$work/observer/settlement-heads.json" >/dev/null
 METIS_GENESIS_SOURCE_DIR="$PWD/$work/source" METIS_SETTLEMENT_REORG="$PWD/$work" go test -count=1 ./node -run '^TestSettlementReorgSigner$'
 METIS_ACCEPTED_ARCHIVE="$PWD/$work" go test -count=1 ./l1source/checkpoint -run '^TestAcceptedEvidenceIdentity$'
@@ -159,7 +159,7 @@ METIS_ACCEPTED_ARCHIVE="$PWD/$work" go test -count=1 ./l1source/checkpoint -run 
 mkdir -p "$work/incomplete"
 jq '{acceptedID,checkpoint}' "$work/accepted-finality/"*.result.json > "$work/incomplete/pending.result.json"
 for index in "$work/missing-index" "$work/observer"; do
-  node tools/da/derive.mjs "$route" "$work/source" "$index" "$work/history" --evidence "$work/incomplete" > "$work/missing.da.json"
+  node tools/da/derive.mjs "$route" "$work/source" "$index" "$work/history" --records "$work/history" --evidence "$work/incomplete" > "$work/missing.da.json"
   jq -e '.VerifiedReplay.H==2 and .Accepted.H==2' "$index/settlement-heads.json" >/dev/null
 done
 jq -e '.Finalized==null' "$work/missing-index/settlement-heads.json" >/dev/null

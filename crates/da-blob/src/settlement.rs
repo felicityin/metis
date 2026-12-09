@@ -56,3 +56,13 @@ impl SettlementPublicValues {
 pub fn opening_digest(positions: &[OpeningPosition]) -> B256 {
     keccak256((keccak256(b"METIS_OPENINGS_V1"), positions).abi_encode_params())
 }
+
+/// Canonical L1 calldata record for an EIP-4844 point opening.
+pub fn pack_opening(z: B256, y: B256, commitment: &[u8; 48], proof: &[u8; 48]) -> [u8; 160] {
+    let mut opening = [0; 160];
+    opening[..32].copy_from_slice(z.as_slice());
+    opening[32..64].copy_from_slice(y.as_slice());
+    opening[64..112].copy_from_slice(commitment);
+    opening[112..].copy_from_slice(proof);
+    opening
+}

@@ -2,20 +2,22 @@
 pragma solidity 0.8.39;
 
 import {Ownable2StepUpgradeable} from "@openzeppelin/contracts-upgradeable/access/Ownable2StepUpgradeable.sol";
-import {BatchManifest, batchId, publicationId} from "./BatchManifest.sol";
+import {BatchManifest, batchId} from "./BatchManifest.sol";
 
+import {blobRoot, authenticateBlobRange} from "./BlobCoverage.sol";
 import {HistoryRegistry} from "./HistoryRegistry.sol";
-import {IProofVerifier} from "./IProofVerifier.sol";
+import {IProofVerifier, IProfiledProofVerifier, verifyProof} from "./IProofVerifier.sol";
+import {productionSettlementProfile, settlementInstanceID} from "./SettlementProfile.sol";
 import {
     AcceptedRecord,
     StateAnchor,
     SettlementPublicValues,
-    Opening,
     verifyOpenings,
+    openingHashes,
     acceptedID
 } from "./SettlementRange.sol";
 
-/// @notice Official publication and settlement registry for the development settlement profile.
+/// @notice Official publication and settlement registry for one configured settlement profile.
 contract L1Settlement is Ownable2StepUpgradeable {
     uint256 internal constant BLOB_CAPACITY = 4096 * 31;
     uint256 internal constant MAX_BATCH_BYTES = 16 << 20;
@@ -35,7 +37,7 @@ contract L1Settlement is Ownable2StepUpgradeable {
     uint64 public latestAcceptedHeight;
     /// @notice Metis network instance committed to by accepted batches.
     bytes32 public network;
-    /// @notice Instance identifier used to scope publications and Accepted records.
+    /// @notice Instance identifier bound into opening challenges and Accepted records.
     bytes32 public settlementInstance;
     /// @notice Profile governing the settlement statement.
     bytes32 public settlementProfile;
@@ -48,10 +50,8 @@ contract L1Settlement is Ownable2StepUpgradeable {
     SourceProfileRange[] public sourceProfiles;
     /// @notice Whether an address may register and publish DA blobs.
     mapping(address => bool) public authorizedDAPublishers;
-    /// @notice Number of manifest blobs for a registered batch. Zero denotes an unregistered batch.
-    mapping(bytes32 => uint32) public batchBlobCount;
-    /// @notice Whether the publication identifier was registered from an actual blob transaction.
-    mapping(bytes32 => bool) public publications;
+    /// @notice Positions authenticated by successful Blob transactions for the batch.
+    mapping(bytes32 => uint256) public publishedBitmap;
 
     /// @notice Emitted when the owner sets an address's DA publication permission.
     /// @param publisher Address whose DA permission was set.
@@ -61,16 +61,10 @@ contract L1Settlement is Ownable2StepUpgradeable {
     /// @param batchID Identifier of the registered manifest.
     /// @param manifest Canonical ABI-encoded batch descriptor.
     event BatchRegistered(bytes32 indexed batchID, bytes manifest);
-    /// @notice Records the blob versioned hashes from an authorized transaction at a declared batch offset.
-    /// @param batchID Batch carrying the declared slice.
-    /// @param publicationID Identifier committing to the instance, batch, offset and hashes.
-    /// @param blobOffset First position of this slice in the batch.
-    /// @param versionedHashes Blob hashes in transaction order.
-    event DAPublished(
-        bytes32 indexed batchID, bytes32 indexed publicationID, uint32 blobOffset, bytes32[] versionedHashes
-    );
+    /// @notice Records the authenticated positions covered by the current Blob transaction.
+    event DAPublished(bytes32 indexed batchID, uint32 offset, uint32 count);
 
-    /// @notice The manifest is noncanonical or fails the configured batch constraints.
+    /// @notice The manifest fails the configured batch constraints.
     error InvalidManifest();
     /// @notice Invalid publisher configuration, blob slice or publication coverage.
     error InvalidPublication();
@@ -84,6 +78,8 @@ contract L1Settlement is Ownable2StepUpgradeable {
     HistoryRegistry public immutable historyRegistry;
     /// @notice Verifier for the range proof and its public values.
     IProofVerifier public immutable rangeVerifier;
+    /// @notice Commitment to the fixed external program configuration. Zero selects the development profile.
+    bytes32 public immutable settlementProgram;
     /// @notice Initial outbox identity used for present checkpoints. Zero disables present checkpoints.
     bytes32 public immutable outboxDomain;
     /// @notice Successor outbox identity, or zero when no transition is scheduled.
@@ -121,12 +117,14 @@ contract L1Settlement is Ownable2StepUpgradeable {
     /// @param outboxDomain_ Initial Outbox identity or zero.
     /// @param successor_ Scheduled successor identity or zero.
     /// @param activationE_ Successor activation execution height or zero.
+    /// @param program_ Production program commitment, or zero for development.
     constructor(
         HistoryRegistry history,
         IProofVerifier verifier,
         bytes32 outboxDomain_,
         bytes32 successor_,
-        uint64 activationE_
+        uint64 activationE_,
+        bytes32 program_
     ) {
         if (address(history).code.length == 0 || address(verifier).code.length == 0) {
             revert InvalidRange();
@@ -140,6 +138,7 @@ contract L1Settlement is Ownable2StepUpgradeable {
         outboxActivationE = activationE_;
         historyRegistry = history;
         rangeVerifier = verifier;
+        settlementProgram = program_;
         _disableInitializers();
     }
 
@@ -167,6 +166,16 @@ contract L1Settlement is Ownable2StepUpgradeable {
             anchor.consensusBlockID == 0 || anchor.consensusStateRoot == 0 || anchor.executionBlockHash == 0
                 || anchor.executionStateRoot == 0
         ) revert InvalidManifest();
+        if (settlementProgram != 0) {
+            bytes32 schedule = keccak256(abi.encode(keccak256("METIS_SOURCE_PROFILE_SCHEDULE_V1"), profiles));
+            if (
+                instance_ != settlementInstanceID(block.chainid, historyRegistry.network(), address(this))
+                    || settlementProfile_
+                        != productionSettlementProfile(
+                            network_, schedule, CODEC_VERSION, historyRegistry, settlementProgram
+                        ) || IProfiledProofVerifier(address(rangeVerifier)).profileID() != settlementProfile_
+            ) revert InvalidRange();
+        }
         genesisAnchor = anchor;
         __Ownable_init(owner_);
         network = network_;
@@ -180,10 +189,10 @@ contract L1Settlement is Ownable2StepUpgradeable {
         }
     }
 
-    function matchesSourceRange(BatchManifest memory m) private view returns (bool) {
+    function matchesSourceRange(BatchManifest calldata m) private view returns (bool) {
         for (uint256 i = sourceProfiles.length; i > 0; --i) {
             SourceProfileRange storage r = sourceProfiles[i - 1];
-            if (m.endHeight >= r.start) return m.startHeight >= r.start && m.sourceProtocolProfileId == r.profile;
+            if (m.endHeight >= r.start) return m.startHeight >= r.start;
         }
         return false;
     }
@@ -204,48 +213,35 @@ contract L1Settlement is Ownable2StepUpgradeable {
         emit DAPublisherUpdated(publisher, authorized);
     }
 
-    /// @notice As an authorized publisher, record this blob slice and register the batch on first publication.
-    /// @dev The transaction must carry exactly count blobs. Their hashes are matched to the manifest during range
-    ///      acceptance.
-    /// @param id Batch identifier.
-    /// @param offset Starting blob position within the batch.
-    /// @param count Number of blobs in this transaction.
-    /// @param manifest Canonical ABI encoding required at first publication and optional thereafter.
-    // A malformed entry invalidates the entire profile, manifest or publication range.
-    // The encoded-length bound limits the manifest to 133 blobs.
-    // forge-lint: disable-next-item(require-revert-in-loop, unsafe-typecast)
-    function publishDA(bytes32 id, uint32 offset, uint32 count, bytes calldata manifest) external {
+    function manifestBlobCount(BatchManifest calldata manifest) private view returns (uint256) {
+        if (
+            manifest.networkInstanceId != network || manifest.daCodecVersion != CODEC_VERSION
+                || manifest.authListCommitment == 0 || manifest.blobHashesRoot == 0 || manifest.startHeight == 0
+                || manifest.endHeight < manifest.startHeight || manifest.encodedLength == 0
+                || manifest.encodedLength > MAX_BATCH_BYTES || !matchesSourceRange(manifest)
+        ) revert InvalidManifest();
+        return 1 + (uint256(manifest.encodedLength) - 1) / BLOB_CAPACITY;
+    }
+
+    /// @notice Authenticate all Blobs in the current transaction and record their Batch positions.
+    function publishDA(BatchManifest calldata manifest, uint32 offset, bytes32[] calldata rangeProof)
+        external
+        returns (bytes32 id)
+    {
         if (!authorizedDAPublishers[msg.sender]) revert Unauthorized();
-        uint32 total = batchBlobCount[id];
-        if (total == 0 || manifest.length != 0) {
-            if (manifest.length == 0) revert InvalidManifest();
-            BatchManifest memory m = abi.decode(manifest, (BatchManifest));
-            if (batchId(m) != id || keccak256(manifest) != keccak256(abi.encode(m))) revert InvalidManifest();
-            if (total == 0) {
-                if (
-                    m.networkInstanceId != network || m.settlementProfileId != settlementProfile
-                        || !matchesSourceRange(m) || m.daCodecVersion != CODEC_VERSION || m.replayMode != 1
-                        || m.authListCommitment == bytes32(0) || m.startHeight == 0 || m.endHeight < m.startHeight
-                        || m.encodedLength == 0 || m.encodedLength > MAX_BATCH_BYTES
-                        || m.blobVersionedHashes.length != 1 + (uint256(m.encodedLength) - 1) / BLOB_CAPACITY
-                ) revert InvalidManifest();
-                for (uint256 i; i < m.blobVersionedHashes.length; ++i) {
-                    if (m.blobVersionedHashes[i][0] != 0x01) revert InvalidManifest();
-                }
-                total = uint32(m.blobVersionedHashes.length);
-                batchBlobCount[id] = total;
-                emit BatchRegistered(id, manifest);
-            }
-        }
-        if (count == 0 || uint256(offset) + count > total || blobhash(count) != 0) revert InvalidPublication();
-        bytes32[] memory hashes = new bytes32[](count);
-        for (uint256 i; i < count; ++i) {
-            hashes[i] = blobhash(i);
-            if (hashes[i] == 0) revert InvalidPublication();
-        }
-        bytes32 publication = publicationId(settlementInstance, id, offset, hashes);
-        publications[publication] = true;
-        emit DAPublished(id, publication, offset, hashes);
+        uint256 total = manifestBlobCount(manifest);
+        if (offset >= total) revert InvalidPublication();
+        uint32 count = 0;
+        uint256 remaining = total - offset;
+        while (count < remaining && blobhash(count) != 0) ++count;
+        if (count == 0 || blobhash(count) != 0) revert InvalidPublication();
+        authenticateBlobRange(manifest.blobHashesRoot, total, offset, count, rangeProof);
+        id = batchId(manifest);
+        uint256 old = publishedBitmap[id];
+        uint256 updated = old | (((uint256(1) << count) - 1) << offset);
+        if (old == 0) emit BatchRegistered(id, abi.encode(manifest));
+        if (updated != old) publishedBitmap[id] = updated;
+        emit DAPublished(id, offset, count);
     }
 
     /// @notice As owner, grant or revoke range submission authority.
@@ -281,82 +277,68 @@ contract L1Settlement is Ownable2StepUpgradeable {
     }
 
     /// @notice As an authorized prover, extend the accepted chain by one verified contiguous batch.
-    /// @dev Checks exact registered publication coverage, KZG openings, a registered history checkpoint and the
+    /// @dev Checks complete authenticated Blob coverage, KZG openings, a registered history checkpoint and the
     ///      configured range proof before advancing the anchor.
     /// @param manifest Descriptor of the registered batch.
-    /// @param publicationLengths Ordered lengths of the registered publications covering all manifest blobs.
-    /// @param openings KZG openings in manifest order.
-    /// @param v Public values including the current parent and proposed post-anchor.
-    /// @param proof Proof over the ABI-encoded public values.
+    /// @param packedOpenings Concatenated 160-byte KZG openings in manifest order.
+    /// @param historyCheckpointID Registered history checkpoint committed to by the proof.
+    /// @param post Proposed post-state anchor.
+    /// @param proof Proof over the canonical public values reconstructed by the settlement contract.
     function acceptRange(
         BatchManifest calldata manifest,
-        uint32[] calldata publicationLengths,
-        Opening[] calldata openings,
-        SettlementPublicValues calldata v,
+        bytes calldata packedOpenings,
+        bytes32 historyCheckpointID,
+        StateAnchor calldata post,
         bytes calldata proof
     ) external {
         if (!authorizedProvers[msg.sender]) revert Unauthorized();
         bytes32 id = batchId(manifest);
+        uint256 total = manifestBlobCount(manifest);
+        if (publishedBitmap[id] != (uint256(1) << total) - 1) revert InvalidRange();
+        StateAnchor memory parent = currentAnchor();
         if (
-            batchBlobCount[id] == 0 || batchBlobCount[id] != manifest.blobVersionedHashes.length || v.network != network
-                || v.instance != settlementInstance || v.profile != settlementProfile || v.batch != id
-                || v.replay != manifest.replayCommitment
-                || keccak256(abi.encode(v.parent)) != keccak256(abi.encode(currentAnchor()))
-                || manifest.startHeight != latestAcceptedHeight + 1
-                || manifest.parentBlockId != v.parent.consensusBlockID || manifest.endHeight != v.post.consensusHeight
-                || manifest.lastBlockId != v.post.consensusBlockID || v.post.executionHeight < v.parent.executionHeight
-                || v.post.executionHeight - v.parent.executionHeight > manifest.endHeight - v.parent.consensusHeight
-                || (v.post.outbox.present
-                        ? outboxDomain == 0 || v.post.outbox.identity != outboxDomainAt(v.post.executionHeight)
-                        : v.post.outbox.identity != 0 || v.post.outbox.root != 0 || v.post.outbox.count != 0)
-                || (v.parent.outbox.present
-                    && (!v.post.outbox.present
-                        || (v.post.outbox.identity == v.parent.outbox.identity
-                            && v.post.outbox.count < v.parent.outbox.count)
-                        || (v.post.outbox.identity == v.parent.outbox.identity
-                            && v.post.outbox.count == v.parent.outbox.count
-                            && v.post.outbox.root != v.parent.outbox.root)))
+            manifest.startHeight != latestAcceptedHeight + 1 || manifest.parentBlockId != parent.consensusBlockID
+                || manifest.endHeight != post.consensusHeight || manifest.lastBlockId != post.consensusBlockID
+                || post.executionHeight < parent.executionHeight
+                || post.executionHeight - parent.executionHeight > manifest.endHeight - parent.consensusHeight
+                || (post.outbox.present
+                        ? outboxDomain == 0 || post.outbox.identity != outboxDomainAt(post.executionHeight)
+                        : post.outbox.identity != 0 || post.outbox.root != 0 || post.outbox.count != 0)
+                || (parent.outbox.present
+                    && (!post.outbox.present
+                        || (post.outbox.identity == parent.outbox.identity && post.outbox.count < parent.outbox.count)
+                        || (post.outbox.identity == parent.outbox.identity
+                            && post.outbox.count == parent.outbox.count
+                            && post.outbox.root != parent.outbox.root)))
         ) {
             revert InvalidRange();
         }
         if (
-            v.parent.executionHeight == v.post.executionHeight
-                && (v.parent.executionBlockHash != v.post.executionBlockHash
-                    || v.parent.executionStateRoot != v.post.executionStateRoot
-                    || keccak256(abi.encode(v.parent.outbox)) != keccak256(abi.encode(v.post.outbox)))
+            parent.executionHeight == post.executionHeight
+                && (parent.executionBlockHash != post.executionBlockHash
+                    || parent.executionStateRoot != post.executionStateRoot
+                    || keccak256(abi.encode(parent.outbox)) != keccak256(abi.encode(post.outbox)))
         ) revert InvalidRange();
-        verifyCoverage(id, manifest.blobVersionedHashes, publicationLengths);
-        if (
-            v.openings != verifyOpenings(manifest.blobVersionedHashes, openings)
-                || !historyRegistry.registered(v.historyCheckpointID) || !rangeVerifier.verify(abi.encode(v), proof)
-        ) revert InvalidRange();
-        AcceptedRecord memory record = AcceptedRecord(id, settlementProfile, v.post);
+        if (!historyRegistry.registered(historyCheckpointID)) revert InvalidRange();
+        bytes32[] memory hashes = openingHashes(packedOpenings, total);
+        if (blobRoot(hashes) != manifest.blobHashesRoot) revert InvalidRange();
+        SettlementPublicValues memory values = SettlementPublicValues(
+            network,
+            settlementInstance,
+            settlementProfile,
+            id,
+            manifest.replayCommitment,
+            verifyOpenings(hashes, packedOpenings),
+            historyCheckpointID,
+            parent,
+            post
+        );
+        if (!verifyProof(rangeVerifier, abi.encode(values), proof)) revert InvalidRange();
+        AcceptedRecord memory record = AcceptedRecord(id, settlementProfile, post);
         acceptedRecords[manifest.endHeight] = record;
         latestAcceptedHeight = manifest.endHeight;
         emit RangeAccepted(
-            manifest.startHeight,
-            manifest.endHeight,
-            acceptedID(network, settlementInstance, record),
-            id,
-            v.parent,
-            v.post
+            manifest.startHeight, manifest.endHeight, acceptedID(network, settlementInstance, record), id, parent, post
         );
-    }
-
-    /// @dev Require adjacent registered publication slices to cover every manifest blob exactly once.
-    // A malformed entry invalidates the entire profile, manifest or publication range.
-    // forge-lint: disable-next-item(require-revert-in-loop)
-    function verifyCoverage(bytes32 id, bytes32[] calldata hashes, uint32[] calldata publicationLengths) private view {
-        uint32 offset = 0;
-        for (uint256 i; i < publicationLengths.length; ++i) {
-            uint32 count = publicationLengths[i];
-            uint32 end = offset + count;
-            if (
-                count == 0 || end > hashes.length
-                    || !publications[publicationId(settlementInstance, id, offset, hashes[offset:end])]
-            ) revert InvalidPublication();
-            offset = end;
-        }
-        if (offset != hashes.length) revert InvalidPublication();
     }
 }

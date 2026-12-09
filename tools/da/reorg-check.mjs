@@ -9,28 +9,20 @@ const [work, batch, url] = process.argv.slice(2);
 const { address, execution } = JSON.parse(readFileSync(join(work, "route.json")));
 const reader = createPublicClient({ transport: http(execution), cacheTime: 0 });
 const abi = JSON.parse(readFileSync("contracts/out/L1Settlement.sol/L1Settlement.json")).abi;
-const args = [
-  "publish",
-  batch,
-  "--archive-config",
-  process.env.METIS_DA_ARCHIVE_CONFIG,
-  "--el",
-  execution,
-  "--contract",
-  address,
-  "--journal",
-  join(work, "journal"),
-  "--key",
-  join(work, "publisher.key"),
-];
-const publish = (source, key = args.at(-1)) =>
-  execFileSync(
-    process.env.METIS_SUBMITTER_BIN ?? "build/metis-submitter",
-    [...args.slice(0, -1), key, "--prepared", source],
-    {
-      encoding: "utf8",
+const publish = (source, key = join(work, "publisher.key")) =>
+  execFileSync(join(work, "publish.test"), ["-test.run", "^TestPublishDevelopmentEL$"], {
+    env: {
+      ...process.env,
+      METIS_DA_ANVIL_ROUTE: join(work, "route.json"),
+      METIS_DA_ANVIL_BATCH: batch,
+      METIS_DA_ANVIL_PREPARED: source,
+      METIS_DA_ANVIL_KEY: key,
+      METIS_DA_ANVIL_JOURNAL: join(work, "journal"),
     },
-  ).trim();
+    encoding: "utf8",
+  })
+    .split("\n")
+    .find((line) => /^0x[0-9a-f]{64}$/.test(line));
 const snapshot = await reader.request({ method: "evm_snapshot" });
 const hash = publish(url);
 // A fresh authorized sender observes the same frozen shard without spending a nonce.
@@ -38,21 +30,24 @@ const relayKey = join(work, "relay.key");
 assert.equal(publish(url, relayKey), hash);
 assert.equal(publish("http://127.0.0.1:0", relayKey), hash);
 const old = await reader.getTransactionReceipt({ hash });
-const publication = old.logs.at(-1).topics[2];
+assert.equal(old.logs.at(-1).topics[1], batch);
 const registered = () =>
-  reader.readContract({ address, abi, functionName: "publications", args: [publication] });
-assert.equal(await registered(), true);
+  reader.readContract({ address, abi, functionName: "publishedBitmap", args: [batch] });
+assert.equal(await registered(), 1n);
 assert.equal(await reader.request({ method: "evm_revert", params: [snapshot] }), true);
-assert.equal(await registered(), false);
+assert.equal(await registered(), 0n);
 assert.equal(await reader.request({ method: "eth_getTransactionReceipt", params: [hash] }), null);
 // Reconcile the peer's orphan even though it has no signed sidecar to replay.
-assert.throws(() => publish("", relayKey), /requires a Prepared URL/);
+assert.throws(
+  () => publish("", relayKey),
+  (err) => err.stdout.includes("requires a Prepared URL"),
+);
 const retryBranch = await reader.request({ method: "evm_snapshot" });
 await reader.request({ method: "evm_mine" });
 assert.equal(publish("http://127.0.0.1:0"), hash);
 const replacement = await reader.getTransactionReceipt({ hash });
 assert.notEqual(replacement.blockHash, old.blockHash);
-assert.equal(await registered(), true);
+assert.equal(await registered(), 1n);
 const originalTx = await reader.getTransaction({ hash });
 assert.equal(await reader.request({ method: "evm_revert", params: [retryBranch] }), true);
 await reader.request({
@@ -66,11 +61,8 @@ const newTx = await reader.getTransaction({ hash: repriced });
 assert.equal(newTx.nonce, originalTx.nonce);
 assert.deepEqual(newTx.blobVersionedHashes, originalTx.blobVersionedHashes);
 assert.equal(newTx.input, originalTx.input);
-assert.equal(
-  (await reader.getTransactionReceipt({ hash: repriced })).logs.at(-1).topics[2],
-  publication,
-);
-assert.equal(await registered(), true);
+assert.equal((await reader.getTransactionReceipt({ hash: repriced })).logs.at(-1).topics[1], batch);
+assert.equal(await registered(), 1n);
 const firstBlock = await reader.getBlock({ blockNumber: 0n });
 const status = execFileSync(
   process.env.METIS_SUBMITTER_BIN ?? "build/metis-submitter",
@@ -127,6 +119,6 @@ console.log(
     repriced,
     original: old.blockHash,
     replacement: replacement.blockHash,
-    publication,
+    batch,
   }),
 );

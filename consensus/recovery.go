@@ -10,9 +10,10 @@ import (
 	"github.com/metisl2/metis/internal/telemetry"
 	"github.com/metisl2/metis/protocol"
 	rolesigner "github.com/metisl2/metis/signer"
+	"github.com/metisl2/metis/state"
 )
 
-func (n *Auction) deliver(ctx context.Context, clock Clock, s *rolesigner.Signer, offers []Offer, r *protocol.Record) (judgment uint64, retErr error) {
+func (n *Auction) deliver(ctx context.Context, clock Clock, s *rolesigner.Signer, offers []Offer, r *protocol.AuctionRecord) (judgment uint64, retErr error) {
 	ctx, finish := telemetry.Start(ctx, "auction", "reveal")
 	defer func() { finish(telemetry.Result(retErr)) }()
 	round, err := resumeNotices(ctx, s, r)
@@ -25,7 +26,7 @@ func (n *Auction) deliver(ctx context.Context, clock Clock, s *rolesigner.Signer
 		}
 		n.Publish(r)
 	}
-	start, end, err := n.RevealWindow(r)
+	start, end, err := n.RevealWindow(&r.Record)
 	if err != nil {
 		return 0, err
 	}
@@ -38,7 +39,9 @@ func (n *Auction) deliver(ctx context.Context, clock Clock, s *rolesigner.Signer
 		if now < at || at < start || len(saved) > 0 && at > end || len(saved) == 0 && at < end {
 			return 0, errors.New("invalid delivery judgment time")
 		}
-		r.OriginalInput = saved
+		if err := setDeliveredCandidate(r, saved); err != nil {
+			return 0, err
+		}
 		return at, nil
 	}
 	if now > end {
@@ -49,7 +52,7 @@ func (n *Auction) deliver(ctx context.Context, clock Clock, s *rolesigner.Signer
 		if t := telemetry.From(ctx); t != nil {
 			t.RecoveryRound.WithLabelValues().Set(float64(round))
 		}
-		start, end, err = n.RevealWindow(r)
+		start, end, err = n.RevealWindow(&r.Record)
 		if err != nil {
 			return 0, err
 		}
@@ -58,7 +61,7 @@ func (n *Auction) deliver(ctx context.Context, clock Clock, s *rolesigner.Signer
 	return n.receiveDelivery(ctx, clock, s, offers, r, start, end, round)
 }
 
-func openRecovery(s *rolesigner.Signer, ctx context.Context, clock Clock, offers []Offer, r *protocol.Record, round, end uint64) error {
+func openRecovery(s *rolesigner.Signer, ctx context.Context, clock Clock, offers []Offer, r *protocol.AuctionRecord, round, end uint64) error {
 	if err := prepareRecovery(s, ctx, offers, r); err != nil {
 		return err
 	}
@@ -70,7 +73,7 @@ func openRecovery(s *rolesigner.Signer, ctx context.Context, clock Clock, offers
 		return errors.New("recovery round exhausted")
 	}
 
-	notice, err := RecoveryNotice(r, round, now)
+	notice, err := RecoveryNotice(&r.Record, round, now)
 	if err != nil {
 		return err
 	}
@@ -81,7 +84,7 @@ func openRecovery(s *rolesigner.Signer, ctx context.Context, clock Clock, offers
 	r.Body.Recovery = protocol.DecisionRecovery{DecisionRecoveryRound: round, ActualRecoveryNotice: &protocol.SignedRecoveryNotice{Notice: notice, OriginalHeightValidatorSignature: sig[:]}}
 	return nil
 }
-func prepareRecovery(s *rolesigner.Signer, ctx context.Context, offers []Offer, r *protocol.Record) error {
+func prepareRecovery(s *rolesigner.Signer, ctx context.Context, offers []Offer, r *protocol.AuctionRecord) error {
 	cached, err := s.HasPreparedDelivery(r.Open.Height)
 	if err != nil || cached {
 		return err
@@ -102,7 +105,7 @@ type deliveryReceipt struct {
 	prepared, fullService, durable bool
 }
 
-func (n *Auction) observeDelivery(ctx context.Context, clock Clock, s *rolesigner.Signer, offers []Offer, r *protocol.Record) (deliveryReceipt, error) {
+func (n *Auction) observeDelivery(ctx context.Context, clock Clock, s *rolesigner.Signer, offers []Offer, r *protocol.AuctionRecord) (deliveryReceipt, error) {
 	at, raw, err := s.PreparedDelivery(r.Open.Height)
 	if err != nil {
 		return deliveryReceipt{}, err
@@ -137,10 +140,17 @@ func (n *Auction) observeDelivery(ctx context.Context, clock Clock, s *rolesigne
 	if received < serviceStart {
 		return deliveryReceipt{}, errors.New("delivery clock moved backwards")
 	}
-	return deliveryReceipt{raw: observation.OriginalInput, at: received, fullService: observation.WindowClosed && serviceStart == authorizationTime}, nil
+	raw = nil
+	if len(observation.OriginalInput) > 0 {
+		raw, err = protocol.MarshalSSZ(&protocol.CandidateDelivery{OriginalInput: observation.OriginalInput, KeyRevealWitnesses: observation.KeyRevealWitnesses})
+		if err != nil {
+			return deliveryReceipt{}, err
+		}
+	}
+	return deliveryReceipt{raw: raw, at: received, fullService: observation.WindowClosed && serviceStart == authorizationTime}, nil
 }
 
-func (o *Offer) selectedDelivery(ctx context.Context, r *protocol.Record) (Delivery, error) {
+func (o *Offer) selectedDelivery(ctx context.Context, r *protocol.AuctionRecord) (Delivery, error) {
 	if o.Deliver != nil {
 		recovery := r.Body.Recovery
 		if signed := recovery.ActualRecoveryNotice; signed != nil {
@@ -148,7 +158,7 @@ func (o *Offer) selectedDelivery(ctx context.Context, r *protocol.Record) (Deliv
 			copy.OriginalHeightValidatorSignature = bytes.Clone(signed.OriginalHeightValidatorSignature)
 			recovery.ActualRecoveryNotice = &copy
 		}
-		return o.Deliver(ctx, r.Selection, recovery)
+		return o.Deliver(ctx, protocol.SignedSelection{Selection: r.Selection, Signature: bytes.Clone(r.SelectionSignature)}, recovery)
 	}
 	if o.Signer == nil {
 		return Delivery{}, errors.New("missing winner delivery service")
@@ -157,10 +167,14 @@ func (o *Offer) selectedDelivery(ctx context.Context, r *protocol.Record) (Deliv
 	if err == nil && raw == nil {
 		return Delivery{}, errors.New("winner missing original candidate")
 	}
-	return Delivery{OriginalInput: raw}, err
+	if err != nil {
+		return Delivery{}, err
+	}
+	delivery, err := protocol.DecodeCandidateDelivery(raw, r.Winner.Descriptor)
+	return Delivery{OriginalInput: delivery.OriginalInput, KeyRevealWitnesses: delivery.KeyRevealWitnesses}, err
 }
 
-func (n *Auction) receiveDelivery(ctx context.Context, clock Clock, s *rolesigner.Signer, offers []Offer, r *protocol.Record, start, end, round uint64) (uint64, error) {
+func (n *Auction) receiveDelivery(ctx context.Context, clock Clock, s *rolesigner.Signer, offers []Offer, r *protocol.AuctionRecord, start, end, round uint64) (uint64, error) {
 	receipt, err := n.observeDelivery(ctx, clock, s, offers, r)
 	if err != nil {
 		return 0, err
@@ -170,7 +184,18 @@ func (n *Auction) receiveDelivery(ctx context.Context, clock Clock, s *rolesigne
 	if receipt.fullService && at >= end && (len(raw) == 0 || at > end) {
 		raw = nil
 	} else {
-		at, err = receipt.confirmAvailable(ctx, clock, s, r.Open.Height, r.Winner.Descriptor, start, end)
+		if len(raw) != 0 {
+			delivery, err := protocol.DecodeCandidateDelivery(raw, r.Winner.Descriptor)
+			if err != nil {
+				return 0, err
+			}
+			if !receipt.durable {
+				if err := n.verifyDeliveryWitnesses(delivery); err != nil {
+					return 0, err
+				}
+			}
+		}
+		at, err = receipt.confirmAvailable(ctx, clock, s, r.Open.Height, start, end)
 		if err != nil {
 			return 0, err
 		}
@@ -180,17 +205,26 @@ func (n *Auction) receiveDelivery(ctx context.Context, clock Clock, s *rolesigne
 			return 0, err
 		}
 	}
-	r.OriginalInput = raw
-	return at, nil
+	return at, setDeliveredCandidate(r, raw)
 }
 
-func (receipt deliveryReceipt) confirmAvailable(ctx context.Context, clock Clock, s *rolesigner.Signer, height uint64, descriptor protocol.ObjectDescriptor, start, end uint64) (uint64, error) {
+func setDeliveredCandidate(r *protocol.AuctionRecord, raw []byte) error {
+	if len(raw) == 0 {
+		r.OriginalInput, r.KeyRevealWitnesses = nil, nil
+		return nil
+	}
+	delivery, err := protocol.DecodeCandidateDelivery(raw, r.Winner.Descriptor)
+	if err != nil {
+		return err
+	}
+	r.OriginalInput, r.KeyRevealWitnesses = delivery.OriginalInput, delivery.KeyRevealWitnesses
+	return nil
+}
+
+func (receipt deliveryReceipt) confirmAvailable(ctx context.Context, clock Clock, s *rolesigner.Signer, height, start, end uint64) (uint64, error) {
 	at, raw := receipt.at, receipt.raw
 	if len(raw) == 0 {
 		return 0, errors.New("incomplete delivery opportunity")
-	}
-	if uint64(len(raw)) != descriptor.OriginalByteLength || protocol.DescribeObject(protocol.CandidateObject, protocol.NativeSSZ, raw) != descriptor {
-		return 0, errors.New("unattributable delivery")
 	}
 	// The original receipt time and the later in-window availability
 	// judgment are separate durable facts.
@@ -242,17 +276,17 @@ func selectedOffer(offers []Offer, bid *protocol.Bid) (*Offer, error) {
 	return winner, nil
 }
 
-func (n *Auction) deliveryService(offers []Offer, r *protocol.Record) (*Offer, error) {
+func (n *Auction) deliveryService(offers []Offer, r *protocol.AuctionRecord) (*Offer, error) {
 	winner, err := selectedOffer(offers, &r.Winner.Bid)
 	if err != nil {
 		return nil, err
 	}
 	if winner.Signer != nil {
 		member := n.Native.Members[r.Winner.Bid.SequencerIndex]
-		if !winner.Signer.Key().Equal(member.Key) {
+		if winner.Signer.Key().Record(protocol.NetworkInstanceID(r.Open.Instance)) != member.Key {
 			return nil, errors.New("wrong delivery signer")
 		}
-		if _, err := n.DecisionBody(r); err != nil {
+		if err := n.authenticateDelivery(r); err != nil {
 			return nil, err
 		}
 		if err := n.AcceptWindow(winner.Signer, r); err != nil {
@@ -262,8 +296,8 @@ func (n *Auction) deliveryService(offers []Offer, r *protocol.Record) (*Offer, e
 	return winner, nil
 }
 
-func (n *Auction) receiveDirect(ctx context.Context, clock Clock, s *rolesigner.Signer, winner *Offer, r *protocol.Record, plan []byte, serviceStart uint64) (deliveryReceipt, error) {
-	start, end, err := n.RevealWindow(r)
+func (n *Auction) receiveDirect(ctx context.Context, clock Clock, s *rolesigner.Signer, winner *Offer, r *protocol.AuctionRecord, plan []byte, serviceStart uint64) (deliveryReceipt, error) {
+	start, end, err := n.RevealWindow(&r.Record)
 	if err != nil {
 		return deliveryReceipt{}, err
 	}
@@ -281,7 +315,7 @@ func (n *Auction) receiveDirect(ctx context.Context, clock Clock, s *rolesigner.
 	window, exchangeErr := winner.Direct.Reveal(ctx, DirectDelivery{
 		Record: r, Plan: plan, Deadline: end,
 		Receive: func(read func() ([]byte, error)) error {
-			return received.recordDirect(ctx, clock, s, r, serviceStart, start, end, read)
+			return n.recordDirect(ctx, &received, clock, s, r, serviceStart, start, end, read)
 		},
 		RecordExchange: func(window *protocol.CircuitWindow, failed bool) error {
 			interrupted = interrupted || failed
@@ -306,7 +340,7 @@ func (n *Auction) receiveDirect(ctx context.Context, clock Clock, s *rolesigner.
 	return deliveryReceipt{at: at, fullService: true, durable: true}, nil
 }
 
-func (received *deliveryReceipt) recordDirect(ctx context.Context, clock Clock, s *rolesigner.Signer, r *protocol.Record, serviceStart, start, end uint64, read func() ([]byte, error)) error {
+func (n *Auction) recordDirect(ctx context.Context, received *deliveryReceipt, clock Clock, s *rolesigner.Signer, r *protocol.AuctionRecord, serviceStart, start, end uint64, read func() ([]byte, error)) error {
 	at := clock.Now()
 	raw, err := read()
 	if err != nil {
@@ -315,8 +349,12 @@ func (received *deliveryReceipt) recordDirect(ctx context.Context, clock Clock, 
 	if at < serviceStart || at < received.at {
 		return errors.New("delivery clock moved backwards")
 	}
-	if uint64(len(raw)) != r.Winner.Descriptor.OriginalByteLength || protocol.DescribeObject(protocol.CandidateObject, protocol.NativeSSZ, raw) != r.Winner.Descriptor {
-		return errors.New("unattributable delivery")
+	delivery, err := protocol.DecodeCandidateDelivery(raw, r.Winner.Descriptor)
+	if err != nil {
+		return err
+	}
+	if err := n.verifyDeliveryWitnesses(delivery); err != nil {
+		return err
 	}
 	t := telemetry.From(ctx)
 	if t != nil && at > end {
@@ -342,13 +380,13 @@ func (received *deliveryReceipt) recordDirect(ctx context.Context, clock Clock, 
 	return nil
 }
 
-func deliveryAuthorizedAt(r *protocol.Record) uint64 {
+func deliveryAuthorizedAt(r *protocol.AuctionRecord) uint64 {
 	if notice := r.Body.Recovery.ActualRecoveryNotice; notice != nil {
 		return notice.Notice.NoticeTime
 	}
 	return r.Selection.SignedTime
 }
-func resumeNotices(ctx context.Context, s *rolesigner.Signer, r *protocol.Record) (uint64, error) {
+func resumeNotices(ctx context.Context, s *rolesigner.Signer, r *protocol.AuctionRecord) (uint64, error) {
 	// An intent may survive without a response. Resume each exact notice before
 	// using the highest authorized round, including after an application rollback.
 	round := uint64(0)
@@ -365,10 +403,10 @@ func resumeNotices(ctx context.Context, s *rolesigner.Signer, r *protocol.Record
 			return 0, err
 		}
 		round++
-		if err := s.CheckDeliveryHistory(r, round, false); err != nil {
+		if err := s.CheckDeliveryHistory(&r.Record, round, false); err != nil {
 			return 0, err
 		}
-		want, err := RecoveryNotice(r, round, notice.NoticeTime)
+		want, err := RecoveryNotice(&r.Record, round, notice.NoticeTime)
 		if err != nil || want != notice || notice.NoticeTime < r.Selection.SignedTime {
 			return 0, errors.New("stored notice differs from selected responsibility")
 		}
@@ -379,4 +417,25 @@ func resumeNotices(ctx context.Context, s *rolesigner.Signer, r *protocol.Record
 		r.Body.Recovery = protocol.DecisionRecovery{DecisionRecoveryRound: round, ActualRecoveryNotice: &protocol.SignedRecoveryNotice{Notice: notice, OriginalHeightValidatorSignature: sig[:]}}
 	}
 	return round, nil
+}
+
+// Data availability is decided before persisting the receipt. A deterministic
+// fault is attributable, while a missing or substituted preimage stalls it.
+func (n *Auction) verifyDeliveryWitnesses(delivery protocol.CandidateDelivery) error {
+	var input protocol.Input
+	if err := protocol.UnmarshalSSZ(&input, delivery.OriginalInput); err != nil {
+		return nil //nolint:nilerr // Malformed but attributable Candidate bytes prove predicate 1.
+	}
+	raw, err := protocol.MarshalSSZ(&input)
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(raw, delivery.OriginalInput) {
+		return nil
+	}
+	_, err = n.keyRequestContext(input.KeyReveals, delivery.KeyRevealWitnesses)
+	if _, ok := errors.AsType[*state.KeyRevealFault](err); ok {
+		return nil
+	}
+	return err
 }

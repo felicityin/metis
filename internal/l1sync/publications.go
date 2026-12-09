@@ -20,11 +20,9 @@ import (
 
 var (
 	batchRegistered    = crypto.Keccak256Hash([]byte("BatchRegistered(bytes32,bytes)"))
-	daPublished        = crypto.Keccak256Hash([]byte("DAPublished(bytes32,bytes32,uint32,bytes32[])"))
-	publicationDomain  = crypto.Keccak256Hash([]byte("METIS_PUBLICATION_V1"))
+	daPublished        = crypto.Keccak256Hash([]byte("DAPublished(bytes32,uint32,uint32)"))
 	manifestLogArgs    = abiArgs("bytes")
-	publicationLogArgs = abiArgs("uint32", "bytes32[]")
-	publicationIDArgs  = abiArgs("bytes32", "bytes32", "bytes32", "uint32", "bytes32[]")
+	publicationLogArgs = abiArgs("uint32", "uint32")
 )
 
 func abiArgs(names ...string) abi.Arguments {
@@ -59,17 +57,11 @@ func parseRegistered(log types.Log, r route) (*batch, error) {
 		return nil, err
 	}
 	id, err := m.ID()
-	if err != nil || id != log.Topics[1] || m.NetworkInstanceID != r.Network || m.SettlementProfileID != r.SettlementProfile ||
-		m.StartHeight == 0 || m.StartHeight > m.EndHeight || len(m.BlobVersionedHashes) == 0 || len(m.BlobVersionedHashes) > da.MaxBatchBlobs {
+	if err != nil || id != log.Topics[1] || m.NetworkInstanceID != r.Network ||
+		m.StartHeight == 0 || m.StartHeight > m.EndHeight || m.BlobCount() == 0 || m.DACodecVersion != da.DevelopmentCodecVersion || m.BlobHashesRoot == (common.Hash{}) || m.AuthListCommitment == (common.Hash{}) {
 		return nil, errors.New("registered batch differs from settlement manifest")
 	}
 	return &batch{id: id, manifest: m}, nil
-}
-
-type publication struct {
-	log   types.Log
-	start uint32
-	count int
 }
 
 type executionBlock struct {
@@ -127,9 +119,20 @@ func (r l1LogReader) blockAt(ctx context.Context, log types.Log) (executionBlock
 	if h.Hash() != log.BlockHash {
 		return opened, l1source.ErrReferencePending
 	}
-	err = request(ctx, func(ctx context.Context) error {
+	opened, err = readExecutionBlock(ctx, r.el, h)
+	if err != nil {
+		return opened, err
+	}
+	r.blocks[log.BlockHash] = opened
+	return opened, nil
+}
+
+func readExecutionBlock(ctx context.Context, el *ethclient.Client, h *types.Header) (executionBlock, error) {
+	var opened executionBlock
+	hash := h.Hash()
+	err := request(ctx, func(ctx context.Context) error {
 		var err error
-		opened.block, err = r.el.BlockByHash(ctx, log.BlockHash)
+		opened.block, err = el.BlockByHash(ctx, hash)
 		return err
 	})
 	if err != nil {
@@ -137,7 +140,7 @@ func (r l1LogReader) blockAt(ctx context.Context, log types.Log) (executionBlock
 	}
 	err = request(ctx, func(ctx context.Context) error {
 		var err error
-		opened.receipts, err = r.el.BlockReceipts(ctx, rpc.BlockNumberOrHashWithHash(log.BlockHash, true))
+		opened.receipts, err = el.BlockReceipts(ctx, rpc.BlockNumberOrHashWithHash(hash, true))
 		return err
 	})
 	if err != nil {
@@ -146,7 +149,6 @@ func (r l1LogReader) blockAt(ctx context.Context, log types.Log) (executionBlock
 	if err := verifyExecutionBlock(h, opened); err != nil {
 		return opened, err
 	}
-	r.blocks[log.BlockHash] = opened
 	return opened, nil
 }
 
@@ -168,24 +170,19 @@ func verifyExecutionBlock(h *types.Header, opened executionBlock) error {
 	return nil
 }
 
-func (b *batch) publicationSlice(log types.Log) (uint32, []common.Hash, error) {
-	hashes := b.manifest.BlobVersionedHashes
-	if len(log.Topics) != 3 || log.Topics[0] != daPublished || log.Topics[1] != b.id {
-		return 0, nil, errors.New("invalid DA publication topics")
+func (b *batch) publicationSlice(log types.Log) (offset, count int, err error) {
+	if len(log.Topics) != 2 || log.Topics[0] != daPublished || log.Topics[1] != b.id || len(log.Data) != 2*common.HashLength {
+		return 0, 0, errors.New("invalid DA publication log")
 	}
 	values, err := publicationLogArgs.Unpack(log.Data)
 	if err != nil {
-		return 0, nil, err
+		return 0, 0, err
 	}
-	start, slice := values[0].(uint32), values[1].([][32]byte)
-	if len(slice) == 0 || uint64(start)+uint64(len(slice)) > uint64(len(hashes)) {
-		return 0, nil, nil
+	start, size := values[0].(uint32), values[1].(uint32)
+	if size == 0 || int64(start)+int64(size) > int64(b.manifest.BlobCount()) {
+		return 0, 0, errors.New("DA publication is outside manifest positions")
 	}
-	published := hashes[int(start) : int(start)+len(slice)]
-	if !slices.EqualFunc(slice, published, func(a [32]byte, b common.Hash) bool { return a == b }) {
-		return 0, nil, nil
-	}
-	return start, published, nil
+	return int(start), int(size), nil
 }
 
 type l1Event struct {
@@ -196,36 +193,6 @@ type l1Event struct {
 
 func eventPoint(log types.Log) l1Event {
 	return l1Event{logPoint(log), log.TxHash, log.Index}
-}
-
-// coverBatch finds one complete non-overlapping partition of the ordered hashes.
-func coverBatch(starts [][]publication) []l1Event {
-	type step struct {
-		previous int
-		event    l1Event
-		reached  bool
-	}
-	path := make([]step, len(starts)+1)
-	path[0].reached = true
-	for i, options := range starts {
-		if path[i].reached {
-			for _, chunk := range options {
-				end := i + chunk.count
-				if !path[end].reached {
-					path[end] = step{i, eventPoint(chunk.log), true}
-				}
-			}
-		}
-	}
-	if !path[len(starts)].reached {
-		return nil
-	}
-	var events []l1Event
-	for i := len(starts); i > 0; i = path[i].previous {
-		events = append(events, path[i].event)
-	}
-	slices.Reverse(events)
-	return events
 }
 
 func logPoint(log types.Log) l1Point { return l1Point{log.BlockNumber, log.BlockHash} }

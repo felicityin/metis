@@ -266,8 +266,8 @@ Implement freezing of S13, and acceptance of SC17 (Appendix D/E). T17/T18 is res
 | --- | --- | --- | --- |
 | L1Settlement | P0 | Transparent Proxy, Independent ProxyAdmin Owner | GenesisAnchor, two independent authorization collections, HistoryRegistry, Approval State Verifier routing |
 | L1StateProofVerifier[v] | P0 | Immutable version deployment | Precise ProgramID/VK/True Verification Dependencies |
-| L1HistoryRegistry | P0 | Transparent Proxy | EIP-4788, Realistic Historical SSZ Schema; Public Authentication |
-| L1AcceptedFinalityVerifier | P0 | Transparent Proxy | HistoryRegistry, Settlement Historical Identities, Approval, Finality Verifier |
+| L1HistoryRegistry | P0 | Standalone immutable deployment | EIP-4788, Realistic Historical SSZ Schema; Public Authentication |
+| L1AcceptedFinalityVerifier | P0 | Standalone immutable deployment | HistoryRegistry, Settlement Historical Identities, Approval, Finality Verifier |
 | FinalityProofVerifier[v] | P0 | Immutable version deployment | Special Program/VK/Public Input |
 | L1BridgeHub (Gateway + Outbox) | P1 | Transparent Proxy | Escrow, Mapping, Dispatcher/Historical preparation; Disabled |
 | L1BridgeEscrow | P1 | Transparent Proxy | Fixed Hub/Dispatcher direct authorization; real funds; Adapter has no rights of disposition |
@@ -317,7 +317,7 @@ The addresses in the following table are entirely in the `0x42000000000000000000
 | L2 System Code Change | Native Hard Fork STF | Approved boundaries, old/new code/Layout, complete proof of actual state; no regular upgrade selector |
 | L1 Proxy Upgrade | Independent ProxyAdmin Upgrade to Owner | Approved version/historical preservation; business owner does not automatically own |
 | L1Settlement setDAPublisher/setProver | Settlement Owner | Two sets are independent; historical roots/proof bypassing rights are not granted |
-| publishDA / acceptRange | Corresponding Authorization Address | True BLOBHASH/Full official coverage/Continuous parent anchor/True Proof; Wrapper self-authentication |
+| `publishDA` / `acceptRange` | Corresponding Authorization Address | True BLOBHASH/Full official coverage/Continuous parent anchor/True Proof; Wrapper self-authentication |
 | registerFinalizedCheckpoint / authenticateAcceptedFinality | Public | Strict History/Proof, precise ID; no arbitrary setRoot/setFinalized |
 | L1Origin setter / Hub dequeue / Escrow sync | SYSTEM_ADDRESS | Fixed target/selector/code, actual system scope, zero value, standard budget |
 | Hub native request management | Hub Owner | Only real join permissions are allowed; CL is accepted in the legal order, and the next H takes effect |
@@ -364,7 +364,7 @@ The interfaces in the document are logical ABIs; binding is generated from froze
 | DepositRecorded / DepositResultSynced / DepositRefunded | Real whole Gwei principal, corresponding real results or actual refunds (system logs are not ordinary Receipts, and ordinary transactions without fabricated system events are not classified as such). |
 | Withdrawal / RewardPoolFundingRequested | Actual regular withdrawal for Treasury/Vault; the actual capital injection request is not equivalent to CL acceptance |
 | DAPublisherUpdated / ProverUpdated | Independent actual authorization changes |
-| BatchRegistered / DAPublished | First Complete Manifest, Actual PublicationID/Blob Offset, Complete Ordered VersionedHashes |
+| BatchRegistered / DAPublished | First canonical Manifest, then each successful Blob offset and count. The type-3 transaction provides the ordered versioned hashes. |
 | RangeAccepted | Actual range/AcceptedID/BatchID/Authentication anchor |
 | HistoryCheckpointRegistered / AcceptedFinalityAuthenticated | Specific immutable authentication facts and necessary historical evidence locations |
 | AssetMappingRegistered | Immutable mapping version full identity/actual configuration and MappingCommitment |

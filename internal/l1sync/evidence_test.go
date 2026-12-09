@@ -1,58 +1,57 @@
 package l1sync
 
 import (
-	"strings"
+	"slices"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
-	"github.com/ethereum/go-ethereum/crypto"
 
 	"github.com/metisl2/metis/da"
 )
 
-func TestPublicationEvidenceRequiresAcceptedPartition(t *testing.T) {
-	batchID, instance := common.Hash{1}, common.Hash{2}
-	var r route
-	r.Instance, r.Address = instance, common.Address{3}
-	hashes := []common.Hash{{4}, {5}}
-	b := batch{id: batchID, manifest: da.BatchManifest{BlobVersionedHashes: hashes}}
+func TestPublicationEvidenceUsesPositionsBeforeAcceptance(t *testing.T) {
+	hashes := []common.Hash{{1, 4}, {1, 4}, {1, 5}}
+	b := batch{id: common.Hash{1}, manifest: da.BatchManifest{EncodedLength: 2*da.BlobCapacity + 1, BlobHashesRoot: da.BlobHashRoot(hashes)}}
 	entry := publicationRange{
-		Accept:   types.Log{BlockNumber: 3},
-		Register: types.Log{BlockNumber: 1},
+		Register: types.Log{BlockNumber: 2, TxIndex: 1, Index: 3},
+		Accept:   types.Log{BlockNumber: 2, TxIndex: 2, Index: 6},
 	}
-	carriers := make(map[l1Event]authenticatedPublication)
-	for i, hash := range hashes {
-		slice := []common.Hash{hash}
-		offset := uint32(i)
-		data, err := publicationLogArgs.Pack(offset, slice)
+	carriers := make(map[l1Event]publicationCarrier)
+	build := func(offset uint32, index, tx uint, part []common.Hash) types.Log {
+		t.Helper()
+		data, err := publicationLogArgs.Pack(offset, uint32(len(part)))
 		if err != nil {
 			t.Fatal(err)
 		}
-		raw, err := publicationIDArgs.Pack(publicationDomain, instance, batchID, offset, slice)
-		if err != nil {
-			t.Fatal(err)
-		}
-		log := types.Log{BlockNumber: 2, Index: uint(i), Address: r.Address, Data: data,
-			Topics: []common.Hash{daPublished, batchID, crypto.Keccak256Hash(raw)}}
-		entry.Blobs = append(entry.Blobs, log)
-		carriers[eventPoint(log)] = authenticatedPublication{BlobHashes: slice}
+		log := types.Log{BlockNumber: 2, TxIndex: tx, Index: index, TxHash: common.Hash{byte(tx)}, Data: data, Topics: []common.Hash{daPublished, b.id}}
+		carriers[eventPoint(log)] = publicationCarrier{part, BeaconBlobLocation{8, int(index)}}
+		return log
 	}
-	carriers[eventPoint(entry.Accept)] = authenticatedPublication{AcceptanceCoverage: []uint32{2}}
-	if err := b.verifyPublicationCoverage(r, entry, carriers); err == nil || !strings.Contains(err.Error(), "differs from acceptance calldata") {
-		t.Fatalf("alternate complete partition was accepted: %v", err)
-	}
-	carriers[eventPoint(entry.Accept)] = authenticatedPublication{AcceptanceCoverage: []uint32{1, 1}}
-	selected, err := b.selectPublications(entry.Accept, []types.Log{entry.Blobs[1], entry.Blobs[0]}, []uint32{1, 1})
+	first := build(1, 4, 1, hashes[1:])
+	second := build(0, 5, 2, hashes[:2])
+	duplicate := build(0, 4, 2, hashes[:2])
+	tooEarly := build(0, 2, 1, hashes)
+	tooLate := build(0, 7, 2, hashes)
+	var err error
+	entry.Blobs, err = b.selectPublications(entry.Register, entry.Accept, []types.Log{tooEarly, second, first, duplicate, tooLate})
 	if err != nil {
 		t.Fatal(err)
 	}
-	entry.Blobs = selected
-	if err := b.verifyPublicationCoverage(r, entry, carriers); err != nil {
-		t.Fatalf("accepted partition rejected: %v", err)
+	got, locations, err := b.verifyPublicationCoverage(entry, carriers)
+	if err != nil || !slices.Equal(got, hashes) {
+		t.Fatalf("overlapping publication coverage: %v, %v", got, err)
 	}
-	delete(carriers, eventPoint(entry.Blobs[1]))
-	if err := b.verifyPublicationCoverage(r, entry, carriers); err == nil || !strings.Contains(err.Error(), "Blob 1") {
-		t.Fatalf("unverified transaction hashes were accepted: %v", err)
+	if len(locations[0]) != 2 || len(locations[1]) != 3 || len(locations[2]) != 1 {
+		t.Fatalf("recovery lost repeated carriers: %v", locations)
+	}
+	if _, err := b.selectPublications(entry.Register, entry.Accept, []types.Log{first, tooLate}); err == nil {
+		t.Fatal("post-acceptance coverage was accepted")
+	}
+	for _, part := range [][]common.Hash{nil, {{1, 9}, hashes[2]}, {hashes[1], {1, 9}}} {
+		carriers[eventPoint(first)] = publicationCarrier{Hashes: part}
+		if _, _, err := b.verifyPublicationCoverage(entry, carriers); err == nil {
+			t.Fatalf("substituted carrier was accepted: %v", part)
+		}
 	}
 }

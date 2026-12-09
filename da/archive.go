@@ -19,17 +19,37 @@ import (
 	"github.com/metisl2/metis/protocol"
 )
 
-// Archive owns a single local scheduling domain. Pebble locks out concurrent writers.
+// Archive owns a single Metis network. Pebble locks out concurrent writers.
 type Archive struct {
 	db         ethdb.KeyValueStore
 	writer     sync.Mutex
 	handoff    sync.RWMutex
 	handoffErr error
 }
+
+// SettlementTarget identifies one local submission and proof domain.
+type SettlementTarget struct {
+	ChainID     string
+	GenesisHash common.Hash
+	Address     common.Address
+	Instance    common.Hash
+	Profile     common.Hash
+}
+
+func (t SettlementTarget) Key() string {
+	return fmt.Sprintf("%s/%s/%s/%s/%s", t.ChainID, t.GenesisHash, t.Address, t.Instance, t.Profile)
+}
+
+type pendingFreeze struct {
+	Prepared
+	Target SettlementTarget
+}
+
 type Prepared struct {
 	ID                    common.Hash
 	Parent                protocol.Head
 	Manifest              BatchManifest
+	BlobVersionedHashes   []common.Hash
 	CollectionStartedAt   time.Time
 	FinalizationStartedAt time.Time
 	PreparedAt            time.Time
@@ -59,18 +79,35 @@ func (a *Archive) resumeFreeze() error {
 	if err != nil {
 		return err
 	}
-	var p Prepared
+	var p pendingFreeze
 	if err := json.Unmarshal(data, &p); err != nil {
 		return err
 	}
-	_, err = a.publishPrepared(p)
+	_, err = a.publishPrepared(p.Prepared, p.Target)
 	return err
 }
 
 func (a *Archive) Close() error { return a.db.Close() }
 
 func objectKey(kind byte, id common.Hash) []byte { return append([]byte{kind}, id[:]...) }
-func slotKey(height uint64) []byte               { return binary.BigEndian.AppendUint64([]byte{'s'}, height) }
+func signatureWitnessKey(batch common.Hash, h uint64) []byte {
+	return binary.BigEndian.AppendUint64(objectKey('w', batch), h)
+}
+
+// SignedWitness returns the original native record archived with a frozen Batch.
+func (a *Archive) SignedWitness(batch common.Hash, height uint64) ([]byte, error) {
+	a.handoff.RLock()
+	defer a.handoff.RUnlock()
+	if a.handoffErr != nil {
+		return nil, a.handoffErr
+	}
+	if exists, err := a.db.Has(objectKey('m', batch)); err != nil || !exists {
+		return nil, errors.Join(errUnusableArtifact, err)
+	}
+	return a.db.Get(signatureWitnessKey(batch, height))
+}
+
+func slotKey(height uint64) []byte { return binary.BigEndian.AppendUint64([]byte{'s'}, height) }
 
 // PreparedPage is ordered by durable publication to the local read API. A
 // consumer can resume at Next even if lower-valued BatchIDs appear later.
@@ -146,7 +183,7 @@ func (a *Archive) prepared(id common.Hash) (Prepared, error) {
 		return p, err
 	}
 	got, err := p.Manifest.ID()
-	if err != nil || got != id || p.ID != id || p.Parent.H == math.MaxUint64 || p.Parent.H+1 != p.Manifest.StartHeight || p.Parent.BlockID != p.Manifest.ParentBlockID {
+	if err != nil || got != id || p.ID != id || p.Manifest.VerifyBlobHashes(p.BlobVersionedHashes) != nil || p.Parent.H == math.MaxUint64 || p.Parent.H+1 != p.Manifest.StartHeight || p.Parent.BlockID != p.Manifest.ParentBlockID {
 		return p, errors.New("invalid archived manifest or parent")
 	}
 	return p, nil
@@ -183,20 +220,20 @@ func (a *Archive) Blob(id common.Hash, index uint32) (kzg4844.Blob, error) {
 	return blob, nil
 }
 
-func (a *Archive) freeze(ctx context.Context, active collection, finalizing time.Time, m BatchManifest, blobs []kzg4844.Blob, domain protocol.BlockIDDomain) (Prepared, error) {
+func (a *Archive) freeze(ctx context.Context, active collection, finalizing time.Time, m BatchManifest, blobs []kzg4844.Blob, hashes []common.Hash, domain protocol.BlockIDDomain) (Prepared, error) {
 	id, err := m.ID()
 	if err != nil {
 		return Prepared{}, err
 	}
 	parent := active.Parent
-	p := Prepared{ID: id, Parent: parent, Manifest: m, CollectionStartedAt: active.First.UTC(), FinalizationStartedAt: finalizing.UTC()}
+	p := Prepared{ID: id, Parent: parent, Manifest: m, BlobVersionedHashes: hashes, CollectionStartedAt: active.First.UTC(), FinalizationStartedAt: finalizing.UTC()}
 	if parent.H == math.MaxUint64 || m.StartHeight != parent.H+1 || m.ParentBlockID != parent.BlockID {
 		return Prepared{}, errors.New("batch does not extend selected parent")
 	}
 	if _, err = RecoverBatch(m, blobs, domain); err != nil {
 		return Prepared{}, err
 	}
-	b, err := json.Marshal(p)
+	b, err := json.Marshal(pendingFreeze{p, active.Target})
 	if err != nil {
 		return Prepared{}, err
 	}
@@ -206,6 +243,18 @@ func (a *Archive) freeze(ctx context.Context, active collection, finalizing time
 		key := binary.BigEndian.AppendUint32(objectKey('b', id), uint32(i))
 		if err = tx.Put(key, blobs[i][:]); err != nil {
 			return Prepared{}, err
+		}
+	}
+	for h := m.StartHeight; ; h++ {
+		witness, err := a.db.Get(recordKey(h))
+		if err != nil {
+			return Prepared{}, fmt.Errorf("signature witness H%d: %w", h, err)
+		}
+		if err := tx.Put(signatureWitnessKey(id, h), witness); err != nil {
+			return Prepared{}, err
+		}
+		if h == m.EndHeight {
+			break
 		}
 	}
 	// Freeze bytes and the recovery intent before making the task discoverable.
@@ -223,12 +272,12 @@ func (a *Archive) freeze(ctx context.Context, active collection, finalizing time
 	if a.handoffErr = a.db.SyncKeyValue(); a.handoffErr != nil {
 		return Prepared{}, a.handoffErr
 	}
-	return a.publishPrepared(p)
+	return a.publishPrepared(p, active.Target)
 }
 
 // publishPrepared completes a durable freeze, including one interrupted by restart.
 // The caller owns the handoff lock or has exclusive access during OpenArchive.
-func (a *Archive) publishPrepared(p Prepared) (Prepared, error) {
+func (a *Archive) publishPrepared(p Prepared, target SettlementTarget) (Prepared, error) {
 	key := objectKey('m', p.ID)
 	found, err := a.db.Has(key)
 	if err != nil {
@@ -261,6 +310,9 @@ func (a *Archive) publishPrepared(p Prepared) (Prepared, error) {
 	if err = tx.Put(slotKey(p.Manifest.StartHeight), p.ID[:]); err != nil {
 		return Prepared{}, err
 	}
+	if err = tx.Put(taskSlot(p.Manifest.StartHeight, target), p.ID[:]); err != nil {
+		return Prepared{}, err
+	}
 	if err = tx.DeleteRange([]byte{'r'}, []byte{'s'}); err != nil {
 		return Prepared{}, err
 	}
@@ -276,7 +328,7 @@ func (a *Archive) publishPrepared(p Prepared) (Prepared, error) {
 
 // CoveredHead walks only the selected contiguous frozen tasks. The caller supplies
 // the authenticated settlement anchor and local jointly installed source heads.
-func (a *Archive) CoveredHead(anchor protocol.Head, settlement common.Hash, domain protocol.BlockIDDomain, installed func(uint64) (protocol.Head, error)) (protocol.Head, error) {
+func (a *Archive) CoveredHead(anchor protocol.Head, target SettlementTarget, domain protocol.BlockIDDomain, installed func(uint64) (protocol.Head, error)) (protocol.Head, error) {
 	local, err := installed(anchor.H)
 	if err != nil {
 		return anchor, err
@@ -285,7 +337,7 @@ func (a *Archive) CoveredHead(anchor protocol.Head, settlement common.Hash, doma
 		return anchor, fmt.Errorf("settlement anchor differs from installed history at %d", anchor.H)
 	}
 	for anchor.H != math.MaxUint64 {
-		p, ok, err := a.selected(anchor, settlement)
+		p, ok, err := a.selected(anchor, taskSlot(anchor.H+1, target))
 		if err != nil || !ok {
 			return anchor, err
 		}
@@ -308,11 +360,11 @@ func (a *Archive) CoveredHead(anchor protocol.Head, settlement common.Hash, doma
 }
 
 func (a *Archive) verifyFrozen(p Prepared, domain protocol.BlockIDDomain) error {
-	if len(p.Manifest.BlobVersionedHashes) > MaxBatchBlobs {
+	if p.Manifest.VerifyBlobHashes(p.BlobVersionedHashes) != nil {
 		return fmt.Errorf("%w: invalid archived blob count", errUnusableArtifact)
 	}
 	var err error
-	blobs := make([]kzg4844.Blob, len(p.Manifest.BlobVersionedHashes))
+	blobs := make([]kzg4844.Blob, len(p.BlobVersionedHashes))
 	for i := range blobs {
 		blobs[i], err = a.Blob(p.ID, uint32(i))
 		if err != nil {
@@ -328,7 +380,7 @@ func (a *Archive) verifyFrozen(p Prepared, domain protocol.BlockIDDomain) error 
 const deploymentKey = "deployment"
 
 // BoundTo checks the archive's authenticated deployment before serving it offline.
-func (a *Archive) BoundTo(network, instance common.Hash) (bool, error) {
+func (a *Archive) BoundTo(network common.Hash) (bool, error) {
 	found, err := a.db.Has([]byte(deploymentKey))
 	if err != nil || !found {
 		return false, err
@@ -337,25 +389,28 @@ func (a *Archive) BoundTo(network, instance common.Hash) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if !bytes.Equal(stored, append(bytes.Clone(network[:]), instance[:]...)) {
-		return false, errors.New("archive belongs to another deployment")
+	if !bytes.Equal(stored, network[:]) {
+		return false, errors.New("archive belongs to another Metis network")
 	}
 	return true, nil
 }
 
-// Bind keeps the selected task chain in exactly one Ethereum deployment domain.
-func (a *Archive) Bind(network, instance common.Hash) error {
-	if found, err := a.BoundTo(network, instance); err != nil || found {
+// Bind pins the network shared by every frozen artifact and settlement target.
+func (a *Archive) Bind(network common.Hash) error {
+	if found, err := a.BoundTo(network); err != nil || found {
 		return err
 	}
-	if err := a.db.Put([]byte(deploymentKey), append(bytes.Clone(network[:]), instance[:]...)); err != nil {
+	if err := a.db.Put([]byte(deploymentKey), network[:]); err != nil {
 		return err
 	}
 	return a.db.SyncKeyValue()
 }
 
-func (a *Archive) selected(parent protocol.Head, profile common.Hash) (Prepared, bool, error) {
-	key := slotKey(parent.H + 1)
+func taskSlot(height uint64, target SettlementTarget) []byte {
+	return append(binary.BigEndian.AppendUint64([]byte{'t'}, height), target.Key()...)
+}
+
+func (a *Archive) selected(parent protocol.Head, key []byte) (Prepared, bool, error) {
 	found, err := a.db.Has(key)
 	if err != nil || !found {
 		return Prepared{}, false, err
@@ -365,5 +420,5 @@ func (a *Archive) selected(parent protocol.Head, profile common.Hash) (Prepared,
 		return Prepared{}, false, err
 	}
 	p, err := a.Get(common.BytesToHash(id))
-	return p, err == nil && p.Parent == parent && p.Manifest.SettlementProfileID == profile, err
+	return p, err == nil && p.Parent == parent, err
 }

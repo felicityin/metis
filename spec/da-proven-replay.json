@@ -1,0 +1,108 @@
+{
+  "daCodecVersion": 1,
+  "batchID": {
+    "domain": "METIS_BATCH_V1",
+    "encoding": "keccak256(abi.encode(keccak256(domain), manifest))"
+  },
+  "manifest": {
+    "abiBytes": 320,
+    "fields": [
+      ["networkInstanceId", "bytes32"],
+      ["daCodecVersion", "uint32"],
+      ["authListCommitment", "bytes32"],
+      ["startHeight", "uint64"],
+      ["endHeight", "uint64"],
+      ["parentBlockId", "bytes32"],
+      ["lastBlockId", "bytes32"],
+      ["replayCommitment", "bytes32"],
+      ["encodedLength", "uint64"],
+      ["blobHashesRoot", "bytes32"]
+    ]
+  },
+  "blobCoverage": {
+    "count": "1 + (encodedLength - 1) / 126976, after checking 1 <= encodedLength <= 16777216",
+    "width": "nextPowerOfTwo(count)",
+    "leaf": "keccak256(abi.encode(keccak256(UTF8(METIS_BLOB_LEAF_V1)), uint32(position), versionedHash))",
+    "pad": "keccak256(abi.encode(keccak256(UTF8(METIS_BLOB_PAD_V1)), uint32(position)))",
+    "node": "keccak256(abi.encode(keccak256(UTF8(METIS_BLOB_NODE_V1)), left, right))",
+    "root": "keccak256(abi.encode(keccak256(UTF8(METIS_BLOB_ROOT_V1)), uint32(count), treeRoot))",
+    "rangeProof": "Depth-first left-to-right. Rebuild covered leaves from BLOBHASH and all padding locally. Consume one node per disjoint all-real subtree. Split mixed subtrees and consume the proof exactly.",
+    "maxProofNodes": 16,
+    "publish": "publishDA(BatchManifest,uint32,bytes32[])",
+    "countSource": "complete ordered BLOBHASH sequence from the current transaction with one zero terminator",
+    "bitmap": "OR the authenticated position mask into publishedBitmap[BatchID]",
+    "events": ["BatchRegistered(bytes32 indexed batchID,bytes manifest)", "DAPublished(bytes32 indexed batchID,uint32 offset,uint32 count)"]
+  },
+  "settlement": {
+    "accept": "acceptRange(BatchManifest,bytes,bytes32,StateAnchor,bytes)",
+    "event": "RangeAccepted(uint64 start,uint64 end,bytes32 indexed accepted,bytes32 indexed batch,StateAnchor parent,StateAnchor post)",
+    "openingWidth": 160,
+    "openingOrder": ["z[32]", "y[32]", "commitment[48]", "proof[48]"],
+    "kzgInputWidth": 192,
+    "openingDigestDomain": "METIS_OPENINGS_V1",
+    "productionProfileBlobBinding": "keccak256(UTF8(METIS_BLOB_ROOT_V1))",
+    "publishedBitmapSlot": 10,
+    "acceptedRecordsSlot": 12
+  },
+  "blobRecovery": {
+    "archiveLookup": "BatchID and Batch position",
+    "beaconLookup": "slot derived from the authenticated execution timestamp and index in the authenticated block's concatenated transaction Blob hash lists",
+    "authentication": "recompute the KZG versioned hash from each candidate Blob and compare with the authenticated hash for its Batch position",
+    "copies": "any readable authenticated copy for each position"
+  },
+  "batchStream": {
+    "segmentStreamLength": "uint32-le",
+    "segmentCodecIDs": {"none": 0, "zstd": 1},
+    "maxEncodedBytes": 16777216,
+    "maxExpandedBytes": 16777216,
+    "maxExpandedSegmentBytes": 4194304,
+    "maxRecordBytes": 2097152,
+    "maxBlobs": 133
+  },
+  "replayRecord": {
+    "keyRevealFaultLocator": "required for predicate 3, absent from all other predicates",
+    "candidateReveals": "List[KeyRevealCommitment,16], fixed 74-byte elements, shared with 0x72",
+    "decisionEvidenceSelectors": {"none": 0, "recoveryNotice": 1, "keyRevealFaultLocator": 2, "recoveryNoticeAndKeyRevealFaultLocator": 3},
+    "keyRevealSpecification": "state/key-reveal.json"
+  },
+  "safeReplay": {
+    "l1View": "common non-optimistic Ethereum Safe execution prefix from two independent CL/EL references anchored to authenticated finality",
+    "target": "specific AcceptedID under the approved Settlement code and storage at the sampled Safe execution hash",
+    "carrierAuthentication": "canonical ancestry, transaction and receipt roots, successful pre-acceptance type-3 transactions covering every authenticated Manifest position, agreement on overlap, reconstructed Blob root and canonical Blob commitments",
+    "onSuccess": ["SafeView", "TargetAcceptedID", "ProvisionalHead"],
+    "requireReconfirmationAfterReplay": true,
+    "installState": false
+  },
+  "signaturePublicValues": {
+    "bytes": 208,
+    "contextDomain": "METIS_SIGNATURE_CONTEXT_V1",
+    "contextID": "keccak256(keccak256(contextDomain) || journal)",
+    "fields": [
+      ["networkInstanceID", "bytes32"],
+      ["sourceProfileID", "bytes32"],
+      ["signatureProfileID", "bytes32"],
+      ["startHeight", "uint64-be"],
+      ["endHeight", "uint64-be"],
+      ["parentBlockID", "bytes32"],
+      ["lastBlockID", "bytes32"],
+      ["authListCommitment", "bytes32"]
+    ]
+  },
+  "authList": {
+    "initialDomain": "METIS_AUTH_LIST",
+    "height": "uint64-be",
+    "count": "uint8",
+    "order": ["Bid", "RecoveryNotice (if present)", "Result", "KeyRevealPoP in candidate order"],
+    "maximumCount": 19,
+    "keyRevealPoP": {
+      "purpose": 6,
+      "fields": [["context", "AuthStatement"], ["requestID", "Bytes32"], ["algorithm", "uint16"], ["popCommitment", "Bytes32"], ["outcome", "uint8"]],
+      "contextEntity": "request sequence",
+      "contextObjectID": "winning Bid PayloadCommitment",
+      "digest": "request-bound METIS_OPERATOR_POP",
+      "outcomes": {"VALID": 1, "INVALID_PUBLIC_KEY": 2, "INVALID_POP": 3},
+      "predicate3": "prefix of successful reveals, followed by the failing reveal only for the public-key or PoP stage",
+      "offchainWitness": "SSZ List[KeyRevealSidecar,16] in obligation order; PoP bytes are not required for INVALID_PUBLIC_KEY"
+    }
+  }
+}

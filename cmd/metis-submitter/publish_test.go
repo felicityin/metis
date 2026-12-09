@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"math/big"
+	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -22,35 +24,61 @@ import (
 	"github.com/holiman/uint256"
 
 	"github.com/metisl2/metis/da"
+	"github.com/metisl2/metis/internal/dastore"
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/storage"
 )
 
 func TestPublicationVector(t *testing.T) {
 	t.Chdir("../..")
-	v, err := jsonfile.Read[struct {
-		Instance, Batch, ID common.Hash
-		Offset              uint32
-		Hashes              []common.Hash
-	}]("spec/testvectors/da/publication.json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	source, err := jsonfile.Read[struct{ Manifest da.BatchManifest }]("spec/testvectors/da/maximum-record-openings.json")
+	source, err := jsonfile.Read[struct {
+		Manifest            da.BatchManifest
+		BlobVersionedHashes []common.Hash
+	}]("spec/testvectors/da/maximum-record-openings.json")
 	if err != nil {
 		t.Fatal(err)
 	}
 	batch, err := source.Manifest.ID()
-	if err != nil || batch != v.Batch || !reflect.DeepEqual(source.Manifest.BlobVersionedHashes[1:3], v.Hashes) || v.Offset != 1 {
-		t.Fatalf("publication positions differ from the signed batch: %v", err)
-	}
-	registry, err := registryABI()
 	if err != nil {
 		t.Fatal(err)
 	}
-	id, err := publicationID(registry.Events["DAPublished"], v.Instance, v.Batch, v.Offset, v.Hashes)
-	if err != nil || id != v.ID {
-		t.Fatal("publication ABI", id, err)
+	const offset uint32 = 1
+	proof, err := da.BlobRangeProof(source.BlobVersionedHashes, int(offset), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	contract, err := registryABI()
+	if err != nil {
+		t.Fatal(err)
+	}
+	txData, err := contract.Pack("publishDA", source.Manifest, offset, proof)
+	if err != nil {
+		t.Fatal(err)
+	}
+	canonical, err := source.Manifest.ABIEncode()
+	if err != nil || len(txData) != 4+len(canonical)+(3+len(proof))*common.HashLength || !bytes.Equal(txData[4:4+len(canonical)], canonical) {
+		t.Fatal("publication calldata does not carry the canonical static manifest", err)
+	}
+	tx := types.NewTx(&types.BlobTx{
+		Data: txData, BlobHashes: []common.Hash{source.BlobVersionedHashes[offset]},
+		Sidecar: &types.BlobTxSidecar{Blobs: make([]kzg4844.Blob, 1)},
+	})
+	decoded, _, err := frozenPublication(tx, batch, offset, source.BlobVersionedHashes)
+	if err != nil || decoded != source.Manifest {
+		t.Fatal("publisher could not recover manifest from the signed archive input", err)
+	}
+	if _, _, err = frozenPublication(tx, batch, offset-1, source.BlobVersionedHashes); err == nil {
+		t.Fatal("archive accepted publication with the wrong position")
+	}
+	proof[0][0] ^= 1
+	wrong, err := contract.Pack("publishDA", source.Manifest, offset, proof)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx = types.NewTx(&types.BlobTx{Data: wrong, BlobHashes: tx.BlobHashes(), Sidecar: tx.BlobTxSidecar()})
+	if _, _, err = frozenPublication(tx, batch, offset, source.BlobVersionedHashes); err == nil {
+		t.Fatal("archive accepted a transaction with a substituted range proof")
 	}
 }
 
@@ -217,6 +245,7 @@ type versionReceiptRPC struct {
 	broadcasts int
 	external   *types.Transaction
 	logs       []types.Log
+	profile    common.Hash
 }
 
 func (p *versionReceiptRPC) SendRawTransaction(hexutil.Bytes) (common.Hash, error) {
@@ -225,7 +254,16 @@ func (p *versionReceiptRPC) SendRawTransaction(hexutil.Bytes) (common.Hash, erro
 }
 func (p *versionReceiptRPC) GetTransactionByHash(hash common.Hash) (json.RawMessage, error) {
 	if p.external != nil && p.external.Hash() == hash {
-		return json.Marshal(p.external)
+		raw, err := json.Marshal(p.external)
+		if err != nil {
+			return nil, err
+		}
+		var result map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &result); err != nil {
+			return nil, err
+		}
+		result["blockNumber"] = json.RawMessage(`"0xa"`)
+		return json.Marshal(result)
 	}
 	return json.RawMessage("null"), nil
 }
@@ -240,6 +278,9 @@ func (p *versionReceiptRPC) Call(call struct{ Input hexutil.Bytes }, _ json.RawM
 		}
 		return common.Hash{}.Bytes()
 	}
+	if p.profile != (common.Hash{}) && bytes.Equal(call.Input, crypto.Keccak256([]byte("settlementProfile()"))[:4]) {
+		return p.profile.Bytes()
+	}
 	return common.Hash{17}.Bytes()
 }
 
@@ -247,7 +288,6 @@ func (*versionReceiptRPC) ChainId() hexutil.Uint64 { return 777 }
 func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 	t.Chdir("../..")
 	id := common.Hash{7}
-	task := []byte(id.Hex() + "/0")
 	dir := t.TempDir()
 	backend := &versionReceiptRPC{receipts: make(map[common.Hash]*types.Receipt)}
 	backend.nonce = 2
@@ -274,12 +314,16 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 	endpoint := httptest.NewServer(server)
 	defer endpoint.Close()
 	header := backend.GetBlockByNumber("latest", false)
+	view := settlementView{Network: common.Hash{17}}
+	view.Address, view.ChainID, view.GenesisHash = to, chain.String(), header.Hash()
+	view.Instance, view.Profile = common.Hash{17}, common.Hash{17}
+	task := []byte(view.Key() + "/" + id.Hex() + "/0")
 	journal := filepath.Join(dir, header.Hash().Hex(), to.Hex(), sender.Hex())
 	store, err := storage.OpenSignerJournal(journal)
 	if err != nil {
 		t.Fatal(err)
 	}
-	observation := publicationObservation{BatchID: id, Publisher: sender}
+	observation := publicationObservation{BatchID: id, Publisher: sender, Network: view.Network, Target: view.SettlementTarget}
 	for _, price := range []uint64{2, 5} {
 		tx, err := types.SignNewTx(key, types.LatestSignerForChainID(chain), &types.BlobTx{ChainID: uint256.MustFromBig(chain), Nonce: 1, GasTipCap: uint256.NewInt(1), GasFeeCap: uint256.NewInt(price), Gas: 60000, To: to, Value: new(uint256.Int), BlobFeeCap: uint256.NewInt(price), BlobHashes: sidecar.BlobHashes(), Sidecar: sidecar})
 		if err != nil {
@@ -301,7 +345,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = store.Close() }()
-	restored := publicationObservation{BatchID: id, Publisher: sender}
+	restored := publicationObservation{BatchID: id, Publisher: sender, Network: view.Network, Target: view.SettlementTarget}
 	if err = restored.load(store); err != nil {
 		t.Fatal(err)
 	}
@@ -311,18 +355,14 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 	}
 	event := contract.Events["DAPublished"]
 	hashes := sidecar.BlobHashes()
-	pub, err := publicationID(event, common.Hash{17}, id, 0, hashes)
-	if err != nil {
-		t.Fatal(err)
-	}
-	data, err := event.Inputs.NonIndexed().Pack(uint32(0), hashes)
+	data, err := event.Inputs.NonIndexed().Pack(uint32(0), uint32(1))
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	for _, winner := range versions {
 		clear(backend.receipts)
-		receipt := &types.Receipt{Status: types.ReceiptStatusSuccessful, TxHash: winner.Hash(), BlockHash: header.Hash(), BlockNumber: header.Number, Logs: []*types.Log{{Address: to, Topics: []common.Hash{event.ID, id, pub}, Data: data}}}
+		receipt := &types.Receipt{Status: types.ReceiptStatusSuccessful, TxHash: winner.Hash(), BlockHash: header.Hash(), BlockNumber: header.Number, Logs: []*types.Log{{Address: to, Topics: []common.Hash{event.ID, id}, Data: data}}}
 		backend.receipts[winner.Hash()] = receipt
 		got, state, err := pending(t.Context(), store, task, client, sender, to, id, 0, &restored)
 		if err != nil || state != included || got.Hash() != winner.Hash() {
@@ -333,7 +373,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		if err = store.Close(); err != nil {
 			t.Fatal(err)
 		}
-		if err = publish(t.Context(), id.Hex(), "", endpoint.URL, to.Hex(), keyFile, dir, 0, nil); err != nil || backend.broadcasts != 1 {
+		if err = publish(t.Context(), id.Hex(), "", endpoint.URL, keyFile, dir, 0, nil, view); err != nil || backend.broadcasts != 1 {
 			t.Fatal(err)
 		}
 		store, err = storage.OpenSignerJournal(journal)
@@ -346,18 +386,49 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 			t.Fatal("orphaned inclusion retained", state, err)
 		}
 	}
+	wrongTarget := view
+	wrongTarget.Profile[0] ^= 1
+	if err := publish(t.Context(), id.Hex(), "", endpoint.URL, keyFile, dir, 0, nil, wrongTarget); err == nil ||
+		!strings.Contains(err.Error(), "differs from approved settlement target") || backend.broadcasts != 1 {
+		t.Fatal("misrouted journal recovery", err)
+	}
+	if err = store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	backend.profile = wrongTarget.Profile
+	if err := publish(t.Context(), id.Hex(), "", endpoint.URL, keyFile, dir, 0, nil, wrongTarget); err == nil ||
+		!strings.Contains(err.Error(), "requires a Prepared URL") || backend.broadcasts != 1 {
+		t.Fatal("new target resumed the old signed task", err)
+	}
+	backend.profile = common.Hash{}
+	store, err = storage.OpenSignerJournal(journal)
+	if err != nil {
+		t.Fatal(err)
+	}
 	clear(backend.receipts)
 	otherKey, err := crypto.GenerateKey()
 	if err != nil {
 		t.Fatal(err)
 	}
-	external, err := types.SignNewTx(otherKey, types.LatestSignerForChainID(chain), &types.BlobTx{ChainID: uint256.MustFromBig(chain), Nonce: 4, Gas: 60000, GasFeeCap: uint256.NewInt(3), GasTipCap: uint256.NewInt(1), To: to, Value: new(uint256.Int), BlobFeeCap: uint256.NewInt(3), BlobHashes: sidecar.BlobHashes()})
+	external, err := types.SignNewTx(otherKey, types.LatestSignerForChainID(chain), &types.BlobTx{ChainID: uint256.MustFromBig(chain), Nonce: 4, Gas: 60000, GasFeeCap: uint256.NewInt(3), GasTipCap: uint256.NewInt(1), To: to, Value: new(uint256.Int), BlobFeeCap: uint256.NewInt(3), BlobHashes: append(sidecar.BlobHashes(), common.Hash{1, 42})})
 	if err != nil {
 		t.Fatal(err)
 	}
 	backend.external = external
-	entry := types.Log{Address: to, Topics: []common.Hash{event.ID, id, pub}, Data: data, TxHash: external.Hash(), BlockHash: header.Hash()}
-	backend.logs = []types.Log{entry}
+	data, err = event.Inputs.NonIndexed().Pack(uint32(0), uint32(2))
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry := types.Log{Address: to, Topics: []common.Hash{event.ID, id}, Data: data, TxHash: external.Hash(), BlockHash: header.Hash()}
+	otherData, err := event.Inputs.NonIndexed().Pack(uint32(2), uint32(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The execution node has preserved the receipt and log for another part
+	// of this Batch, but its transaction hash lookup is unavailable.
+	unrelated := types.Log{Address: to, Topics: entry.Topics, Data: otherData, TxHash: common.Hash{2}, BlockHash: header.Hash()}
+	backend.logs = []types.Log{unrelated, entry}
+	backend.receipts[unrelated.TxHash] = &types.Receipt{Status: types.ReceiptStatusSuccessful, TxHash: unrelated.TxHash, BlockHash: header.Hash(), BlockNumber: header.Number, Logs: []*types.Log{&unrelated}}
 	backend.receipts[external.Hash()] = &types.Receipt{Status: types.ReceiptStatusSuccessful, TxHash: external.Hash(), BlockHash: header.Hash(), BlockNumber: header.Number, Logs: []*types.Log{&entry}}
 	actual, state, err := pending(t.Context(), store, task, client, sender, to, id, 0, &restored)
 	if err != nil || state != included || actual.Hash() != external.Hash() {
@@ -370,7 +441,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	peer := publicationObservation{BatchID: id, Publisher: sender, BlobHashes: hashes}
+	peer := publicationObservation{BatchID: id, Publisher: sender, BlobHashes: hashes, Network: view.Network, Target: view.SettlementTarget}
 	peer.reconcile(backend.receipts[external.Hash()])
 	if err = peer.save(observed); err != nil {
 		t.Fatal(err)
@@ -380,7 +451,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 	}
 	backend.logs = nil
 	clear(backend.receipts)
-	if err = publish(t.Context(), id.Hex(), "", endpoint.URL, to.Hex(), keyFile, observerDir, 0, nil); err == nil || !strings.Contains(err.Error(), "requires a Prepared URL") {
+	if err = publish(t.Context(), id.Hex(), "", endpoint.URL, keyFile, observerDir, 0, nil, view); err == nil || !strings.Contains(err.Error(), "requires a Prepared URL") {
 		t.Fatal("did not reopen the orphaned external publication", err)
 	}
 	var status bytes.Buffer
@@ -392,4 +463,81 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		t.Fatal("offline status retained orphan or retried broadcast", status.String(), err)
 	}
 
+}
+
+func TestCoveredPositionDoesNotReadPreparedBlob(t *testing.T) {
+	t.Chdir("../..")
+	hashes := []common.Hash{{1, 2}}
+	manifest := da.BatchManifest{EncodedLength: 1, BlobHashesRoot: da.BlobHashRoot(hashes)}
+	batchID, err := manifest.ID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	to := common.Address{1}
+	carrier := types.NewTx(&types.BlobTx{ChainID: uint256.NewInt(1), To: to, BlobHashes: hashes})
+	contract, err := registryABI()
+	if err != nil {
+		t.Fatal(err)
+	}
+	event := contract.Events["DAPublished"]
+	data, err := event.Inputs.NonIndexed().Pack(uint32(0), uint32(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	backend := &versionReceiptRPC{external: carrier}
+	head := backend.GetBlockByNumber("latest", false)
+	log := types.Log{Address: to, Topics: []common.Hash{event.ID, batchID}, TxHash: carrier.Hash(), BlockHash: head.Hash(), Data: data}
+	backend.logs = []types.Log{log}
+	backend.receipts = map[common.Hash]*types.Receipt{
+		carrier.Hash(): {Status: types.ReceiptStatusSuccessful, TxHash: carrier.Hash(), BlockHash: head.Hash(), BlockNumber: head.Number, Logs: []*types.Log{&log}},
+	}
+	rpcServer := rpc.NewServer()
+	defer rpcServer.Stop()
+	if err := rpcServer.RegisterName("eth", backend); err != nil {
+		t.Fatal(err)
+	}
+	client := ethclient.NewClient(rpc.DialInProc(rpcServer))
+	defer client.Close()
+	prepared := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/batches/"+batchID.Hex() {
+			t.Errorf("unexpected prepared Blob read: %s", r.URL.Path)
+			http.NotFound(w, r)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(da.Prepared{ID: batchID, Manifest: manifest, BlobVersionedHashes: hashes})
+	}))
+	defer prepared.Close()
+	observation := publicationObservation{BatchID: batchID}
+	got, err := prepareTransaction(t.Context(), client, nil, nil, to, prepared.URL, batchID, 0, nil, newPublication, &observation)
+	if err != nil || got == nil || got.Hash() != carrier.Hash() || observation.Included == nil {
+		t.Fatalf("expected existing carrier without signing: %v, %+v", err, observation.Included)
+	}
+}
+
+// The isolated Anvil fixture pins its deployment directly and replaces the EL
+// branch twice. The public publish command authenticates a CL/EL route.
+func TestPublishDevelopmentEL(t *testing.T) {
+	path := os.Getenv("METIS_DA_ANVIL_ROUTE")
+	if path == "" {
+		t.Skip("no isolated EL deployment")
+	}
+	route, err := jsonfile.Read[struct {
+		Network, GenesisHash, Instance, SettlementProfile common.Hash
+		Address                                           common.Address
+		Execution                                         string
+	}](path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	view := settlementView{Network: route.Network}
+	view.Address, view.ChainID, view.GenesisHash = route.Address, "754157", route.GenesisHash
+	view.Instance, view.Profile = route.Instance, route.SettlementProfile
+	archives, err := dastore.Open(t.Context(), os.Getenv("METIS_DA_ARCHIVE_CONFIG"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := publish(t.Context(), os.Getenv("METIS_DA_ANVIL_BATCH"), os.Getenv("METIS_DA_ANVIL_PREPARED"),
+		route.Execution, os.Getenv("METIS_DA_ANVIL_KEY"), os.Getenv("METIS_DA_ANVIL_JOURNAL"), 0, archives, view); err != nil {
+		t.Fatal(err)
+	}
 }

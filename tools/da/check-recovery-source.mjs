@@ -53,6 +53,13 @@ export async function checkRecoverySource(work, route, view, batch, expected) {
         config,
         join(work, "source"),
         join(work, "mirror-recovery"),
+        join(work, "history"),
+        "--records",
+        join(work, "history"),
+        "--prepared-index",
+        join(work, "first.json"),
+        "--prepared-index",
+        join(work, "tail.jsonl"),
         "--at",
         view,
       ]);

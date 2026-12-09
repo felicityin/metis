@@ -84,11 +84,15 @@ func TestDirectRevealLostACK(t *testing.T) {
 			s := validatorSigner(t, t.TempDir(), 1)
 			defer func() { _ = s.Close() }()
 			raw := []byte("selected input")
+			wire, err := protocol.MarshalSSZ(&protocol.CandidateDelivery{OriginalInput: raw})
+			if err != nil {
+				t.Fatal(err)
+			}
 			r := protocol.Record{Open: protocol.Open{Height: 1}, Selection: protocol.Selection{SignedTime: 10, RevealDeadline: 12},
 				Winner: protocol.SignedBid{Descriptor: protocol.DescribeObject(protocol.CandidateObject, protocol.NativeSSZ, raw)}}
 			clock := testClock(tc.firstAt)
-			winner := Offer{Direct: retryReveal{clock: &clock, raw: raw, retryAt: tc.retryAt}}
-			got, err := new(Auction).receiveDirect(t.Context(), &clock, s, &winner, &r, nil, 10)
+			winner := Offer{Direct: retryReveal{clock: &clock, raw: wire, retryAt: tc.retryAt}}
+			got, err := new(Auction).receiveDirect(t.Context(), &clock, s, &winner, &protocol.AuctionRecord{Record: r}, nil, 10)
 			if err != nil || got.durable != (tc.firstAt <= 12) || got.at != tc.firstAt {
 				t.Fatalf("first timely receipt lost: %+v, %v", got, err)
 			}
@@ -98,12 +102,12 @@ func TestDirectRevealLostACK(t *testing.T) {
 					t.Fatal("late duplicate produced timely judgment", err)
 				}
 				preparedAt, prepared, err := s.PreparedDelivery(r.Open.Height)
-				if err != nil || preparedAt != tc.firstAt || !bytes.Equal(prepared, raw) {
+				if err != nil || preparedAt != tc.firstAt || !bytes.Equal(prepared, wire) {
 					t.Fatal("first complete receipt lost", err)
 				}
 				return
 			}
-			if err != nil || at != tc.firstAt || !bytes.Equal(saved, raw) {
+			if err != nil || at != tc.firstAt || !bytes.Equal(saved, wire) {
 				t.Fatalf("durable receipt: %d, %x, %v", at, saved, err)
 			}
 		})
@@ -149,7 +153,7 @@ func TestDirectCircuitFailoverCannotAttestAbsence(t *testing.T) {
 			clock := testClock(10)
 			r := protocol.Record{Open: protocol.Open{Height: 1}, Selection: protocol.Selection{SignedTime: 10, RevealDeadline: 12}}
 			d := observedWindow{clock: &clock, end: 13, interrupted: tc.interrupted}
-			got, err := new(Auction).receiveDirect(t.Context(), &clock, s, &Offer{Direct: d}, &r, nil, 10)
+			got, err := new(Auction).receiveDirect(t.Context(), &clock, s, &Offer{Direct: d}, &protocol.AuctionRecord{Record: r}, nil, 10)
 			if (err != nil) != tc.interrupted || got.fullService == tc.interrupted {
 				t.Fatalf("full service %v, interrupted %v, err %v", got.fullService, tc.interrupted, err)
 			}
@@ -167,7 +171,7 @@ func TestInterruptedCircuitCannotCloseSameRound(t *testing.T) {
 	dropped := errors.New("circuit interrupted")
 	d := observedWindow{clock: &clock, end: 13, err: dropped}
 	receive := func() (deliveryReceipt, error) {
-		return new(Auction).receiveDirect(t.Context(), &clock, s, &Offer{Direct: d}, &r, nil, 10)
+		return new(Auction).receiveDirect(t.Context(), &clock, s, &Offer{Direct: d}, &protocol.AuctionRecord{Record: r}, nil, 10)
 	}
 	if _, err := receive(); !errors.Is(err, dropped) {
 		t.Fatal(err)

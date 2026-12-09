@@ -10,12 +10,14 @@ import (
 
 	"github.com/consensys/gnark-crypto/ecc/bls12-381/fr"
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/crypto/kzg4844"
 	"github.com/ethereum/go-ethereum/params"
 
+	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/protocol"
 )
 
@@ -90,10 +92,39 @@ func TestBlobOpening(t *testing.T) {
 	}
 }
 
+func TestPackedSettlementOpening(t *testing.T) {
+	vector, err := jsonfile.Read[struct {
+		PackedOpenings, PointEvaluationInput hexutil.Bytes
+		BlobVersionedHashes                  []common.Hash
+		Opening                              struct {
+			Z, Y       common.Hash
+			Commitment kzg4844.Commitment
+			Proof      kzg4844.Proof
+		}
+	}]("../spec/testvectors/da/accepted-range.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	o := vector.Opening
+	packed := PackOpening(o.Z, o.Y, o.Commitment, o.Proof)
+	if !bytes.Equal(packed[:], vector.PackedOpenings) {
+		t.Fatal("packed opening differs from vector")
+	}
+	hash := kzg4844.CalcBlobHashV1(sha256.New(), &o.Commitment)
+	input := bytes.Join([][]byte{hash[:], o.Z[:], o.Y[:], o.Commitment[:], o.Proof[:]}, nil)
+	if hash != vector.BlobVersionedHashes[0] || !bytes.Equal(input, vector.PointEvaluationInput) {
+		t.Fatal("point evaluation input differs from vector")
+	}
+	precompile := vm.PrecompiledContractsCancun[common.BytesToAddress([]byte{0x0a})]
+	if _, err := precompile.Run(input); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // Maximum canonical acceptRange envelope for the development verifier. The Solidity
 // ABI and the full nonzero Accepted storage write set are checked in L1Settlement.t.sol.
 func TestMaximumDevelopmentSettlementGasComponents(t *testing.T) {
-	const calldataBytes = 56900
+	const calldataBytes = 22116
 	// Treat every ABI byte as nonzero to bound both zero/nonzero charging regimes.
 	data := bytes.Repeat([]byte{0xff}, calldataBytes)
 	from, to := common.Address{1}, common.Address{2}
@@ -102,8 +133,8 @@ func TestMaximumDevelopmentSettlementGasComponents(t *testing.T) {
 		amsterdam        bool
 		intrinsic, floor uint64
 	}{
-		{"Osaka", false, 931400, 2297000},
-		{"Amsterdam", true, 925400, 3656600},
+		{"Osaka", false, 374856, 905640},
+		{"Amsterdam", true, 368856, 1430424},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rules := params.Rules{IsIstanbul: true, IsOsaka: true, IsAmsterdam: tc.amsterdam}

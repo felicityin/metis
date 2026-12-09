@@ -15,9 +15,8 @@ The same physical contract management DA Registry and Accepted state; verifier i
 ```solidity
 mapping(address => bool) authorizedDAPublishers;
 mapping(address => bool) authorizedProvers;
-// Non-zero count indicates registration; max count is limited by the Profile.
-mapping(bytes32 => uint32) registeredBatchBlobCounts;
-mapping(bytes32 => bool) registeredPublications;
+// Each set bit authenticates one manifest position.
+mapping(bytes32 => uint256) publishedBitmap;
 struct AcceptedRecord {
     bytes32 batchID;
     bytes32 settlementProfileID;
@@ -27,30 +26,31 @@ uint64 latestAcceptedHeight;
 mapping(uint64 => AcceptedRecord) acceptedRecords;
 ```
 
-The GenesisAnchor and SettlementInstanceID are authenticated by the deployed Profile, and the Genesis Accepted is not forged. When H=0, the real GenesisAnchor is read; subsequently, latest points to the real immutable record. The AcceptedID uses the format `Keccak256(abi.encode(DOMAIN_ACCEPTED, NetworkInstanceID, SettlementInstanceID, batchID, settlementProfileID, postAnchor))`; the start/parent/Blob sequences are bound by the Manifest of the BatchID, and the specific Accepted authentication is derived from this immutable record. There is no root/cursor write allowed by an administrator. The Owner undergoes a two-stage transition, is non-zero, and does not renounce; `setDAPublisher` and `setProver` are independent collections and events, which are not synchronized from the L2 Registry, and neither DAAdmin nor ProverAdmin are added. The msg.sender is directly checked, and the wrapper is authorized to be checked with its own address; unauthorized wrappers do not have permission for external callers. The right to revoke publication does not revoke the historical Publication; the right to revoke Prover does not revoke the legitimate historical Accepted; without authorization, new publication/acceptance is not possible. The ordinary authorization management on L1 does not alter the protocol upgrade permissions.
+The GenesisAnchor and SettlementInstanceID are authenticated by the deployed Profile, and the Genesis Accepted is not forged. For the implemented fresh deployment, `currentAnchor()` derives H=0, E=0 and an absent Outbox from the four stored Genesis commitments before the first acceptance. After that, the cursor identifies the immutable Accepted record at the range endpoint. The AcceptedID uses the format `Keccak256(abi.encode(DOMAIN_ACCEPTED, NetworkInstanceID, SettlementInstanceID, batchID, settlementProfileID, postAnchor))`; the start/parent/Blob sequences are bound by the Manifest of the BatchID, and the specific Accepted authentication is derived from this immutable record. There is no root/cursor write allowed by an administrator. The Owner undergoes a two-stage transition, is non-zero, and does not renounce; `setDAPublisher` and `setProver` are independent collections and events, which are not synchronized from the L2 Registry, and neither DAAdmin nor ProverAdmin are added. The msg.sender is directly checked, and the wrapper is authorized to be checked with its own address; unauthorized wrappers do not have permission for external callers. The right to revoke publication does not revoke the historical Publication; the right to revoke Prover does not revoke the legitimate historical Accepted; without authorization, new publication/acceptance is not possible. The ordinary authorization management on L1 does not alter the protocol upgrade permissions.
 
 ### 11.2 Acceptance Algorithm
 
 ```text
-acceptRange(manifest, publications, openings, publicValues, proof):
+acceptRange(manifest, packedOpenings, historyCheckpointID, post, proof):
     require authorizedProvers[msg.sender]
-    require protected settlement route enabled
-    parse strict manifest; compute BatchID; check network/profile/resource limits
-    require registeredBatchBlobCounts[BatchID] == len(manifest.blob_versioned_hashes) > 0
+    compute BatchID from the Manifest
+    validate Manifest and derive positive Blob count N
+    require publishedBitmap[BatchID] == (1 << N) - 1
     require manifest.start_height == latestAcceptedHeight + 1 (checked)
-    require publicValues.parent_anchor == currentAcceptedOrGenesisAnchor() // all fields
+    parent = currentAnchor()
     require manifest.parent_block_id == parent.consensus_block_id
-    require manifest.end_height == publicValues.post_anchor.consensus_height
-    require manifest.last_block_id == publicValues.post_anchor.consensus_block_id
-    require publicValues matches BatchID, ReplayCommitment, domain, authorized profiles
-    require valid H/E bounds (full equality/transition certified by final proof)
-    verify ordered Publication coverage for complete Manifest from registered IDs
-    verify OpeningDigest matches PublicValues and every KZG Opening (§6)
+    require manifest.end_height == post.consensus_height
+    require manifest.last_block_id == post.consensus_block_id
+    require valid H/E bounds, CL-only inheritance and Outbox transition
     require approved HistoryRegistry authenticates exact historyCheckpointID
-    require approved historical verifier validates proof over exact PublicValues
+    require exactly 160 * N opening bytes
+    derive ordered versioned hashes from commitments and check blobHashesRoot
+    verify every KZG Opening and compute OpeningDigest (§6)
+    construct PublicValues using configuration, Manifest, OpeningDigest, checkpoint, parent and post
+    require approved verifier returns exact ABI true over the canonical PublicValues
     store immutable AcceptedRecord at manifest.end_height
     advance latestAcceptedHeight atomically
-    emit RangeAccepted(start, end, AcceptedID, BatchID, authenticated anchors)
+    emit RangeAccepted(start, end, AcceptedID, BatchID, parentAnchor, postAnchor)
 ```
 
 Any failure will trigger a rollback of the entire call, with no PendingAccepted, challenge period, or manual approval. The verification entry prevents external calls from re-entering and errors; Verifier routing is used for controlled verification calls. The system must not show a semi-accepted state before or after a unique atomic commit. Multiple authorizations exist; only a complete Batch that meets the current cursor and parent anchor can succeed at the same time. Duplicate acceptations, jumps, partial Batches, and cross-Batch aggregate acceptations are all rejected. The competitive release does not equal the fork selection rules. If an accepted H causes the local Batch prefix to expire, the remaining unaccepted history that has not been covered by a valid continuous task will be replanned according to §7.1.2, without retaining the old Batch acceptance. The authorization Prover can use the historical registrations of other authorization DA Publishers without additional DA rights. The proof calculator can be different from the submitter.
@@ -100,7 +100,9 @@ The standard EVM tags resolve the chosen endpoint to its actual installed execut
 
 ### 13.2 Independent official DA replay
 
-The replay command selects a concrete Accepted-finalized target. Its publication index carries the L1 finality evidence, approved registry proof and target Accepted proof. Parent-hash-linked execution headers connect every publication block to the authenticated finalized endpoint. Transactions and receipts are rebuilt against the corresponding header roots. Their logs authenticate the accepted ranges, revision-free Manifest registration, and complete publication coverage before acceptance. For a direct call the evidence matches the partition supplied in its authenticated calldata. For a forwarding call the approved contract’s successful acceptance establishes its authorization and the replay verifier independently checks a complete canonical partition. The ordered transaction versioned hashes bind the original bytes fetched by BatchID and Blob index from S3. The tool recovers the complete signed Replay stream, checks each endpoint during joint installation, and reports the verified prefix or the first blocker. History Witnesses used by L2 execution have their own authenticated inputs. The replay directory and progress belong to the offline verifier.
+Replay locates the Manifest and published positions by BatchID in canonical L1 history. Each successful publication must follow the registration and precede the concrete acceptance, ordered by block, transaction and receipt log. A publication's count equals the entire type-3 transaction's ordered hash count. Each transaction hash belongs to position `offset + j` and overlapping positions must agree. Fill every position, rebuild the ordered root, and then authenticate bytes fetched by BatchID and position. Archives and Beacon sources may provide equivalent copies of the same authenticated position. Historical receipt and transaction proofs determine the location and the expected versioned hash. Each downloaded Blob is checked against that hash.
+
+Finalized replay opens the specific Accepted record and approved proxy route against the finalized L1 state root. Parent-linked execution headers connect publication blocks to that authenticated endpoint. The execution header's transaction and receipt roots verify the events and actual Blob hashes, including calls forwarded through wrappers. Safe replay uses the same carrier checks, verifies the complete post-anchor in its temporary workspace, and reconfirms the sampled common Safe block before reporting. Finalized replay installs only after the full requested prefix matches all Accepted anchors. Missing data blocks recovery. Contradictions with independently authenticated Metis history enter SAFETY_HALT.
 
 ## 14. Archive, Snapshot, and Recovery
 

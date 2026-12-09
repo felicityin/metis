@@ -10,6 +10,14 @@ fn published_segment_and_pair_match_go_openings() -> anyhow::Result<()> {
         expected
     );
 
+    let mut suffixed = *blob;
+    let mut context = expected[..SEGMENT_CONTEXT_BYTES].to_vec();
+    let extent = u32::from_be_bytes(context[132..].try_into()?);
+    let offset = usize::try_from(extent)?;
+    suffixed[offset / 31 * 32 + offset % 31 + 1] = 1;
+    context[132..].copy_from_slice(&(extent + 1).to_be_bytes());
+    assert!(segment_public_values(&context, &suffixed).is_err());
+
     let bytes = include_bytes!("../../../spec/testvectors/da/pair/blob.bin");
     let expected = include_bytes!("../../../spec/testvectors/da/pair/public.bin");
     let (chunks, _) = bytes.as_chunks::<BLOB_BYTES>();
@@ -39,6 +47,7 @@ fn zstd_and_plain_record_share_replay_commitment() -> anyhow::Result<()> {
         "../../../spec/testvectors/da/segment/manifest.json"
     ))?;
     let m: BatchManifest = serde_json::from_value(v["Manifest"].clone())?;
+    let hashes: Vec<B256> = serde_json::from_value(v["BlobVersionedHashes"].clone())?;
     let hash = |name: &str| -> B256 { v[name].as_str().unwrap().parse().unwrap() };
     let domain = BlockIDDomain(Hash(hash("BlockDomain").0));
     let raw = include_bytes!("../../../spec/testvectors/normal.ssz");
@@ -49,16 +58,16 @@ fn zstd_and_plain_record_share_replay_commitment() -> anyhow::Result<()> {
     use metis_protocol::normal::ReplayRecord;
     use ssz::{Decode, Encode};
     let signed = ReplayRecord::from_ssz_bytes(raw).unwrap();
-    let expanded_bytes =
-        4 + 1 + 32 + 1 + 4 * (4 + 3309) + 4 + signed.replay_inputs().ssz_bytes_len();
+    let unsigned = signed.replay_inputs().as_ssz_bytes();
+    let expanded_bytes = 4 + 4 + unsigned.len();
     let actual = m.bind_replay(
         hash("Batch"),
         hash("Settlement"),
         domain,
-        std::slice::from_ref(blob),
+        (&hashes, std::slice::from_ref(blob)),
         expanded_bytes,
         |record| {
-            assert_eq!(record.as_ssz_bytes(), raw);
+            assert_eq!(record.as_ssz_bytes(), unsigned);
             Ok(())
         },
     )?;
@@ -68,12 +77,15 @@ fn zstd_and_plain_record_share_replay_commitment() -> anyhow::Result<()> {
             hash("Batch"),
             hash("Settlement"),
             domain,
-            std::slice::from_ref(blob),
+            (&hashes, std::slice::from_ref(blob)),
             expanded_bytes - 1,
             |_| anyhow::bail!("visited record outside budget"),
         )
         .unwrap_err();
     assert_eq!(error.to_string(), "batch raw byte budget exceeded");
+    let mut tampered = signed;
+    tampered.selection.signed_time += 1;
+    assert!(tampered.replay_inputs().verify_body_commitments().is_err());
     Ok(())
 }
 
@@ -94,28 +106,16 @@ fn maximum_signed_record_matches_geth_openings() -> anyhow::Result<()> {
         serde_json::from_slice(&std::fs::read(dir.join("da/maximum-record-openings.json"))?)?;
     let hash = |v: &Value| -> B256 { v.as_str().unwrap().parse().unwrap() };
     let manifest: BatchManifest = serde_json::from_value(vector["Manifest"].clone())?;
+    let hashes: Vec<B256> = serde_json::from_value(vector["BlobVersionedHashes"].clone())?;
+    let reframed_hashes: Vec<B256> =
+        serde_json::from_value(vector["ReframedBlobVersionedHashes"].clone())?;
     let mut stream = Vec::new();
     let mut raw_bytes = 0;
     let mut merged_body = Vec::new();
     use ssz::{Decode, Encode};
-    let mut sidecar = vec![1u8];
-    sidecar.extend_from_slice(&manifest.authListCommitment.0);
     for step in history["Steps"].as_array().unwrap() {
         let record = hex::decode(step["Record"].as_str().unwrap().strip_prefix("0x").unwrap())?;
         let signed = metis_protocol::normal::ReplayRecord::from_ssz_bytes(&record).unwrap();
-        let notice = signed.body.recovery.actual_recovery_notice();
-        sidecar.push((4 + usize::from(notice.is_some())) as u8);
-        let mut append_signature = |raw: &[u8]| {
-            sidecar.extend_from_slice(&u32::try_from(raw.len()).unwrap().to_le_bytes());
-            sidecar.extend_from_slice(raw);
-        };
-        append_signature(&signed.open_signature);
-        append_signature(&signed.winner.signature);
-        append_signature(&signed.selection_signature);
-        if let Some(n) = notice {
-            append_signature(n.original_height_validator_signature());
-        }
-        append_signature(&signed.signature);
         let record = signed.replay_inputs().as_ssz_bytes();
         let length = (record.len() + 4) as u64;
         stream.extend_from_slice(&0u16.to_le_bytes());
@@ -144,15 +144,8 @@ fn maximum_signed_record_matches_geth_openings() -> anyhow::Result<()> {
             })
             .collect()
     };
-    let frame = |segments: &[u8]| {
-        [
-            &(segments.len() as u32).to_le_bytes()[..],
-            segments,
-            &sidecar,
-        ]
-        .concat()
-    };
-    let expanded_bytes = 4 + sidecar.len() + raw_bytes;
+    let frame = |segments: &[u8]| [&(segments.len() as u32).to_le_bytes()[..], segments].concat();
+    let expanded_bytes = 4 + raw_bytes;
     let stream = frame(&stream);
     assert_eq!(
         stream.len(),
@@ -170,14 +163,26 @@ fn maximum_signed_record_matches_geth_openings() -> anyhow::Result<()> {
         .map(|v| (hash(&v[1]), hash(&v[2])))
         .collect();
     assert_eq!(
-        manifest.bind_replay(id, settlement, domain, &blobs, expanded_bytes, |_| Ok(()))?,
+        manifest.bind_replay(
+            id,
+            settlement,
+            domain,
+            (&hashes, &blobs),
+            expanded_bytes,
+            |_| Ok(())
+        )?,
         expected
     );
     assert!(
         manifest
-            .bind_replay(id, settlement, domain, &blobs, expanded_bytes - 1, |_| Ok(
-                ()
-            ))
+            .bind_replay(
+                id,
+                settlement,
+                domain,
+                (&hashes, &blobs),
+                expanded_bytes - 1,
+                |_| Ok(())
+            )
             .is_err()
     );
     let alternate: BatchManifest = serde_json::from_value(vector["ReframedManifest"].clone())?;
@@ -198,7 +203,7 @@ fn maximum_signed_record_matches_geth_openings() -> anyhow::Result<()> {
         alternate.id(),
         settlement,
         domain,
-        &pack(&frame(&joined)),
+        (&reframed_hashes, &pack(&frame(&joined))),
         expanded_bytes,
         |_| Ok(()),
     )?;
@@ -209,7 +214,7 @@ fn maximum_signed_record_matches_geth_openings() -> anyhow::Result<()> {
             id,
             settlement,
             domain,
-            &pack(&changed_bytes),
+            (&hashes, &pack(&changed_bytes)),
             expanded_bytes,
             |_| Ok(()),
         )
@@ -219,59 +224,104 @@ fn maximum_signed_record_matches_geth_openings() -> anyhow::Result<()> {
             .contains("batch replay commitment or terminal identity"),
         "{err}"
     );
-    for field in ["replay", "tail", "range", "profile", "parent", "position"] {
+    for field in ["replay", "tail", "range", "auth", "parent", "position"] {
         let mut changed = manifest.clone();
         match field {
             "replay" => changed.replayCommitment = B256::ZERO,
             "tail" => changed.lastBlockId = B256::ZERO,
             "range" => changed.endHeight += 1,
-            "profile" => changed.sourceProtocolProfileId = B256::ZERO,
+            "auth" => changed.authListCommitment = B256::ZERO,
             "parent" => changed.parentBlockId = B256::ZERO,
-            _ => changed.blobVersionedHashes.swap(0, 1),
+            _ => {
+                let mut reordered = hashes.clone();
+                reordered.swap(0, 1);
+                changed.blobHashesRoot = metis_da_blob::manifest::blob_hash_root(&reordered);
+            }
         }
         assert_ne!(changed.id(), id);
         assert!(
             changed
-                .bind_replay(id, settlement, domain, &blobs, expanded_bytes, |_| Ok(()))
+                .bind_replay(
+                    id,
+                    settlement,
+                    domain,
+                    (&hashes, &blobs),
+                    expanded_bytes,
+                    |_| Ok(())
+                )
                 .is_err()
         );
         let result = changed.bind_replay(
             changed.id(),
             settlement,
             domain,
-            &blobs,
+            (&hashes, &blobs),
             expanded_bytes,
             |_| Ok(()),
         );
-        if field == "position" {
-            assert_ne!(result?, expected);
-        } else {
-            assert!(result.is_err());
-        }
+        assert!(result.is_err());
     }
     Ok(())
 }
 
 #[test]
-fn publication_position_vector() -> anyhow::Result<()> {
-    use alloy_primitives::B256;
-    use metis_da_blob::manifest::publication_id;
+fn ordered_blob_merkle_root() -> anyhow::Result<()> {
+    use alloy_primitives::{B256, keccak256};
+    use alloy_sol_types::SolValue;
+    use metis_da_blob::manifest::blob_hash_root;
     #[derive(serde::Deserialize)]
     struct Vector {
-        instance: B256,
-        batch: B256,
-        offset: u32,
         hashes: Vec<B256>,
-        id: B256,
+        boundaries: Vec<Boundary>,
+        #[serde(flatten)]
+        range: Boundary,
+    }
+    #[derive(serde::Deserialize)]
+    struct Boundary {
+        #[serde(default)]
+        total: usize,
+        root: B256,
+        offset: usize,
+        count: usize,
+        proof: Vec<B256>,
     }
     let v: Vector = serde_json::from_str(include_str!(
-        "../../../spec/testvectors/da/publication.json"
+        "../../../spec/testvectors/da/merkle-range.json"
     ))?;
-    assert_eq!(
-        publication_id(v.instance, v.batch, v.offset, &v.hashes),
-        v.id
-    );
-    assert_ne!(publication_id(v.instance, v.batch, 0, &v.hashes), v.id);
+    let leaf = keccak256(b"METIS_BLOB_LEAF_V1");
+    let node = keccak256(b"METIS_BLOB_NODE_V1");
+    for range in std::iter::once(v.range).chain(v.boundaries) {
+        let total = if range.total == 0 {
+            v.hashes.len()
+        } else {
+            range.total
+        };
+        let hashes: Vec<_> = (0..total).map(|i| v.hashes[i % 63]).collect();
+        assert_eq!(blob_hash_root(&hashes), range.root);
+
+        // Decompose the two disjoint real intervals into maximal aligned
+        // subtrees, independent of the depth-first verifier traversal.
+        let mut proof = Vec::new();
+        for (mut start, end) in [(0, range.offset), (range.offset + range.count, total)] {
+            while start < end {
+                let size = 1 << (end - start).ilog2().min(start.trailing_zeros());
+                let mut roots: Vec<_> = (start..start + size)
+                    .map(|i| keccak256((leaf, i as u32, hashes[i]).abi_encode_params()))
+                    .collect();
+                while roots.len() > 1 {
+                    roots = roots
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|pair| keccak256((node, pair[0], pair[1]).abi_encode_params()))
+                        .collect();
+                }
+                proof.push(roots[0]);
+                start += size;
+            }
+        }
+        assert_eq!(proof, range.proof);
+    }
     Ok(())
 }
 
@@ -281,7 +331,7 @@ fn accepted_fulu_range_matches_native_blob_and_solidity_record() -> anyhow::Resu
     use alloy_sol_types::SolValue;
     use metis_da_blob::{
         manifest::BatchManifest,
-        settlement::{OpeningPosition, SettlementPublicValues, opening_digest},
+        settlement::{OpeningPosition, SettlementPublicValues, opening_digest, pack_opening},
     };
     use metis_protocol::{BlockIDDomain, Hash};
     let vector: serde_json::Value = serde_json::from_str(include_str!(
@@ -302,18 +352,38 @@ fn accepted_fulu_range_matches_native_blob_and_solidity_record() -> anyhow::Resu
     {
         word[1..1 + src.len()].copy_from_slice(src);
     }
+    let hashes: Vec<B256> = serde_json::from_value(vector["blobVersionedHashes"].clone())?;
     let results = manifest.bind_replay(
         values.batch,
         values.instance,
         BlockIDDomain(Hash(hash("blockDomain")?.0)),
-        &[blob],
+        (&hashes, &[blob]),
         16 << 20,
         |_| Ok(()),
     )?;
     let (z, y) = results[0];
+    let opening = &vector["opening"];
+    let commitment = hex::decode(
+        opening["Commitment"]
+            .as_str()
+            .unwrap()
+            .trim_start_matches("0x"),
+    )?;
+    let proof = hex::decode(opening["Proof"].as_str().unwrap().trim_start_matches("0x"))?;
+    let packed = pack_opening(
+        z,
+        y,
+        commitment.as_slice().try_into()?,
+        proof.as_slice().try_into()?,
+    );
+    assert_eq!(packed.as_slice(), bytes("packedOpenings")?);
+    assert_eq!(
+        [&hashes[0][..], &z[..], &y[..], &commitment, &proof].concat(),
+        bytes("pointEvaluationInput")?,
+    );
     let digest = opening_digest(&[OpeningPosition {
         index: 0,
-        versionedHash: manifest.blobVersionedHashes[0],
+        versionedHash: hashes[0],
         z,
         y,
     }]);
@@ -357,7 +427,10 @@ fn deferred_profiles_bind_five_signed_records() -> anyhow::Result<()> {
         .parse()?;
     let ranges = fixture["Ranges"].as_array().unwrap();
     assert_eq!(ranges.len(), 3);
-    for (range, (first, last)) in ranges.iter().zip([(1, 1), (2, 2), (3, 5)]) {
+    for (i, (range, (first, last))) in ranges.iter().zip([(1, 1), (2, 2), (3, 5)]).enumerate() {
+        use metis_protocol::normal::ReplayRecord;
+        let expected_profile: B256 =
+            serde_json::from_value(fixture["Profiles"][i]["profile"].clone())?;
         let manifest =
             BatchManifest::abi_decode_validate(&hex::decode(range["Manifest"].as_str().unwrap())?)?;
         assert_eq!(
@@ -375,10 +448,71 @@ fn deferred_profiles_bind_five_signed_records() -> anyhow::Result<()> {
                     .as_str()
                     .unwrap(),
             )?;
+            assert_eq!(
+                ReplayRecord::decode_canonical(&record)?
+                    .open
+                    .protocol_profile,
+                expected_profile.0
+            );
             replay.push(&record)?;
         }
         assert_eq!(replay.finish()?, manifest.replayCommitment);
         parent = manifest.lastBlockId;
     }
+    Ok(())
+}
+
+#[test]
+fn proven_replay_stream_rejects_authentication_suffix_and_over_budget() -> anyhow::Result<()> {
+    use alloy_primitives::{B256, keccak256};
+    use alloy_sol_types::SolValue;
+    use metis_da_blob::manifest::{BatchManifest, ReplayAccumulator, visit_proven_stream};
+    use metis_protocol::{BlockIDDomain, Hash};
+    use serde_json::Value;
+
+    let vector: Value = serde_json::from_str(include_str!(
+        "../../../spec/testvectors/da/proven-stream.json"
+    ))?;
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../spec/testvectors/da/accepted-range.json"
+    ))?;
+    assert_eq!(vector["source"], "accepted-range.json");
+    let raw = hex::decode(fixture["stream"].as_str().unwrap())?;
+    let size = usize::try_from(vector["encodedBytes"].as_u64().unwrap())?;
+    let expanded = usize::try_from(vector["expandedBytes"].as_u64().unwrap())?;
+    let stream = &raw[..size];
+    let digest: B256 = serde_json::from_value(vector["streamKeccak256"].clone())?;
+    assert_eq!(keccak256(stream), digest);
+    let manifest =
+        BatchManifest::abi_decode_validate(&hex::decode(fixture["manifest"].as_str().unwrap())?)?;
+    let block_domain: B256 = serde_json::from_value(fixture["blockDomain"].clone())?;
+    let domain = BlockIDDomain(Hash(block_domain.0));
+    let mut replay = ReplayAccumulator::new(&manifest, domain)?;
+    let mut heights = Vec::new();
+    visit_proven_stream(stream, expanded, |record| {
+        replay.push_replay(&record)?;
+        heights.push(record.header.height);
+        Ok(())
+    })?;
+    assert_eq!(replay.finish()?, manifest.replayCommitment);
+    assert_eq!(heights, [1, 2]);
+    assert_eq!(
+        heights.len() as u64,
+        vector["recordCount"].as_u64().unwrap()
+    );
+
+    for invalid in [&stream[..stream.len() - 1], &[0; 4], &[]] {
+        assert!(visit_proven_stream(invalid, expanded, |_| Ok(())).is_err());
+    }
+    let mut extended = stream.to_vec();
+    extended.push(1);
+    let size = u32::try_from(extended.len() - 4)?;
+    extended[..4].copy_from_slice(&size.to_le_bytes());
+    assert!(visit_proven_stream(&extended, expanded, |_| Ok(())).is_err());
+    let err = visit_proven_stream(stream, expanded - 1, |_| {
+        panic!("visited over-budget segment")
+    })
+    .unwrap_err();
+    assert_eq!(err.to_string(), "batch raw byte budget exceeded");
     Ok(())
 }
