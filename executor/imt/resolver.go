@@ -19,7 +19,7 @@ func StaticProof(ctx context.Context, client *http.Client, origin *url.URL, spac
 		if err != nil {
 			return nil, err
 		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, origin.JoinPath(path).String(), nil)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, origin.JoinPath(path).String(), nil) // #nosec G125 -- Tile.Path builds the key from fixed segments, hashes and validated numeric coordinates.
 		if err != nil {
 			return nil, err
 		}

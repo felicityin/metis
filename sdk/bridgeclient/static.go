@@ -117,7 +117,7 @@ func openEnvelopes(ctx context.Context, client *http.Client, origin *url.URL, do
 }
 
 func readObject(ctx context.Context, client *http.Client, origin *url.URL, key string, limit int64) ([]byte, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, origin.JoinPath(key).String(), nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, origin.JoinPath(key).String(), nil) // #nosec G125 -- Callers build keys from fixed segments, hashes and numeric coordinates.
 	if err != nil {
 		return nil, err
 	}

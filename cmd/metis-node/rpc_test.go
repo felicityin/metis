@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -42,7 +43,7 @@ func TestRunRPCEndpoints(t *testing.T) {
 		cmd.SetArgs(append([]string{"run", "--dir", dir}, args...))
 		return cmd.ExecuteContext(ctx)
 	}
-	getAdmin := func(path string) (*http.Response, error) {
+	getAdmin := func(ctx context.Context, path string) (*http.Response, error) {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://127.0.0.1:"+admin+path, nil)
 		if err != nil {
 			return nil, err
@@ -64,7 +65,7 @@ func TestRunRPCEndpoints(t *testing.T) {
 				cancel()
 				t.Fatal(ctx.Err())
 			case <-ticker.C:
-				resp, err := getAdmin("/ready")
+				resp, err := getAdmin(ctx, "/ready")
 				if err == nil {
 					_ = resp.Body.Close()
 					if resp.StatusCode == 200 {
@@ -148,14 +149,36 @@ func TestRunRPCEndpoints(t *testing.T) {
 		if err := ipc.CallContext(ctx, &version, "net_version"); err != nil {
 			t.Fatal(err)
 		}
-		resp, err := getAdmin("/metrics")
-		if err != nil {
-			t.Fatal(err)
-		}
-		metrics, err := io.ReadAll(resp.Body)
-		_ = resp.Body.Close()
-		if err != nil || !bytes.Contains(metrics, []byte(`metis_rpc_calls_total{method_group="chain",result="ok"} 2`)) {
-			t.Fatalf("missing WS and IPC method counts: %v", err)
+		// Geth can send WS and IPC responses before ending the dispatch spans
+		// that record the RPC counters.
+		metricsCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		ticker := time.NewTicker(10 * time.Millisecond)
+		defer ticker.Stop()
+		const want = `metis_rpc_calls_total{method_group="chain",result="ok"} 2`
+		var metrics []byte
+		for {
+			resp, err := getAdmin(metricsCtx, "/metrics")
+			if err != nil {
+				t.Fatalf("read metrics: %v\nlast metrics:\n%s", err, metrics)
+			}
+			body, err := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if err != nil {
+				t.Fatalf("read metrics body (HTTP %d): %v\nlast metrics:\n%s", resp.StatusCode, err, metrics)
+			}
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("metrics HTTP status: %d\nresponse:\n%s\nlast metrics:\n%s", resp.StatusCode, body, metrics)
+			}
+			metrics = body
+			if slices.Contains(strings.Split(string(metrics), "\n"), want) {
+				break
+			}
+			select {
+			case <-metricsCtx.Done():
+				t.Fatalf("missing WS and IPC method counts: %v\nwant: %s\nlast metrics:\n%s", metricsCtx.Err(), want, metrics)
+			case <-ticker.C:
+			}
 		}
 		if c, err := rpc.DialWebsocket(ctx, ws, "https://foreign.example"); err == nil {
 			c.Close()
