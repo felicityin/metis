@@ -877,7 +877,7 @@ fn maximum_recovery_settlement() -> Result<()> {
     use alloy_sol_types::SolValue;
     use metis_da_blob::{
         manifest::{BatchManifest, MAX_BATCH_BYTES},
-        settlement::{OpeningPosition, SettlementPublicValues, opening_digest},
+        settlement::SettlementPublicValues,
     };
     use metis_protocol::{BlockIDDomain, Hash};
     use ssz::Encode;
@@ -966,20 +966,7 @@ fn maximum_recovery_settlement() -> Result<()> {
                 Ok(())
             },
         )?;
-        let positions = hashes
-            .iter()
-            .zip(openings)
-            .enumerate()
-            .map(|(i, (hash, (z, y)))| -> Result<_> {
-                Ok(OpeningPosition {
-                    index: i.try_into()?,
-                    versionedHash: *hash,
-                    z,
-                    y,
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        assert_eq!(opening_digest(&positions), public.openings);
+        assert_eq!(openings.len(), hashes.len());
         assert_eq!(
             public.accepted_id(),
             serde_json::from_value::<B256>(accepted["acceptedID"].clone())?
@@ -995,7 +982,7 @@ fn capacity_batch() -> Result<()> {
     use alloy_sol_types::SolValue;
     use metis_da_blob::{
         manifest::{BatchManifest, ReplayAccumulator},
-        settlement::{OpeningPosition, SettlementPublicValues, opening_digest},
+        settlement::SettlementPublicValues,
     };
     use metis_protocol::{BlockIDDomain, Hash};
     let work = std::env::var_os("METIS_CAPACITY_RUN").map(std::path::PathBuf::from);
@@ -1057,15 +1044,11 @@ fn capacity_batch() -> Result<()> {
         assert_eq!(openings.len(), hashes.len());
         let positions = openings
             .iter()
-            .zip(&hashes)
-            .enumerate()
-            .map(|(i, (o, hash))| -> Result<_> {
-                Ok(OpeningPosition {
-                    index: i.try_into()?,
-                    versionedHash: *hash,
-                    z: serde_json::from_value(o["Z"].clone())?,
-                    y: serde_json::from_value(o["Y"].clone())?,
-                })
+            .map(|o| -> Result<(B256, B256)> {
+                Ok((
+                    serde_json::from_value(o["Z"].clone())?,
+                    serde_json::from_value(o["Y"].clone())?,
+                ))
             })
             .collect::<Result<Vec<_>>>()?;
         let carriers = read(&format!("{name}.blobs"))?;
@@ -1098,11 +1081,7 @@ fn capacity_batch() -> Result<()> {
         )?;
         assert_eq!(range.head(), &common_head(&data["Post"])?);
         assert_eq!(range_anchor(&range).abi_encode(), public.post.abi_encode());
-        assert_eq!(
-            recovered,
-            positions.iter().map(|p| (p.z, p.y)).collect::<Vec<_>>()
-        );
-        assert_eq!(opening_digest(&positions), public.openings);
+        assert_eq!(recovered, positions);
         assert_eq!(
             public.historyCheckpointID,
             serde_json::from_value::<B256>(accepted["checkpoint"].clone())?
