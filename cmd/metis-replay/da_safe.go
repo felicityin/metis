@@ -48,8 +48,8 @@ func daSafeCommand() *cobra.Command {
 			}
 		}
 		var head protocol.Head
-		view, err := l1sync.WithSafePublications(ctx, image, *route, *references, *through, id, func(batches []l1sync.BatchPublication) error {
-			head, err = replaySafe(ctx, image, *history, batches, sources)
+		view, err := l1sync.WithSafePublications(ctx, image, *route, *references, *through, id, func(settlements []l1sync.SettlementPublication) error {
+			head, err = replaySafe(ctx, image, *history, settlements, sources)
 			return err
 		})
 		if err != nil {
@@ -64,7 +64,7 @@ func daSafeCommand() *cobra.Command {
 	return cmd
 }
 
-func replaySafe(ctx context.Context, image *genesis.Image, history string, batches []l1sync.BatchPublication, sources replayBlobSources) (_ protocol.Head, err error) {
+func replaySafe(ctx context.Context, image *genesis.Image, history string, settlements []l1sync.SettlementPublication, sources replayBlobSources) (_ protocol.Head, err error) {
 	// There is no destination, replay cursor or node to publish from this view.
 	dir, err := os.MkdirTemp("", "metis-safe-replay-*")
 	if err != nil {
@@ -76,8 +76,8 @@ func replaySafe(ctx context.Context, image *genesis.Image, history string, batch
 		return protocol.Head{}, err
 	}
 	defer func() { err = errors.Join(err, stage.close()) }()
-	for _, batch := range batches {
-		if _, gap := replayBatch(ctx, image, stage.node, history, batch, sources); gap != nil {
+	for _, settlement := range settlements {
+		if _, gap := replaySettlement(ctx, image, stage.node, history, settlement, sources); gap != nil {
 			return protocol.Head{}, gap
 		}
 	}

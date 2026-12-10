@@ -44,6 +44,31 @@ type batch struct {
 	manifest da.BatchManifest
 }
 
+// batchesTag is BATCHES_TAG of the settlement contract.
+var batchesTag = crypto.Keccak256Hash([]byte("METIS_BATCHES_V1"))
+
+// extendBatchCommitment is the settlement contract's
+// chainDigest(BATCHES_TAG, previous, next): the commitment to the Batches
+// through next, given the commitment to the Batches before it.
+func extendBatchCommitment(previous, next common.Hash) common.Hash {
+	return crypto.Keccak256Hash(batchesTag[:], previous[:], next[:])
+}
+
+// batchCommitment folds ordered Batch IDs into the value a RangeAccepted event
+// and its Accepted record carry. One Batch commits to its own ID, so a
+// single-Batch settlement keeps the ID it always had. There is no commitment
+// to zero Batches.
+func batchCommitment(ids []common.Hash) (common.Hash, bool) {
+	if len(ids) == 0 {
+		return common.Hash{}, false
+	}
+	commitment := ids[0]
+	for _, id := range ids[1:] {
+		commitment = extendBatchCommitment(commitment, id)
+	}
+	return commitment, true
+}
+
 func parseRegistered(log types.Log, r route) (*batch, error) {
 	if len(log.Topics) != 2 || log.Topics[0] != batchRegistered {
 		return nil, errors.New("invalid settlement log topics")

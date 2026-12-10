@@ -83,7 +83,7 @@ func TestIndependentSignatureArchiveRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	b := l1sync.BatchPublication{Manifest: m, Accepted: checkpoint.VerifiedAccepted{Head: head, BatchID: id, Outbox: box}, BlobVersionedHashes: hashes}
+	b := l1sync.SettlementPublication{Accepted: checkpoint.VerifiedAccepted{Head: head, BatchID: id, Outbox: box}, Batches: []l1sync.BatchPublication{{BatchID: id, Manifest: m, BlobVersionedHashes: hashes}}}
 	encoded, err := m.ABIEncode()
 	if err != nil {
 		t.Fatal(err)
@@ -124,7 +124,7 @@ func TestIndependentSignatureArchiveRecovery(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer func() { _ = n.Close() }()
-		if err := recoveryarchive.RestoreBatch(t.Context(), img, root, n, b); err != nil {
+		if err := recoveryarchive.RestoreSettlement(t.Context(), img, root, n, b); err != nil {
 			return err
 		}
 		logCount := 0
@@ -223,12 +223,12 @@ func TestFinalizedArchiveMaintenance(t *testing.T) {
 	if err := s.bootstrap(ctx, history, 5); err != nil {
 		t.Fatal(err)
 	}
-	tail, err := jsonfile.Read[l1sync.BatchPublication](filepath.Join(fixture, "gloas.verified-publication.json"))
+	tail, err := jsonfile.Read[l1sync.SettlementPublication](filepath.Join(fixture, "gloas.verified-publication.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	evidence := filepath.Join(fixture, "publication-evidence-gloas")
-	batches, err := l1sync.VerifyPublications(ctx, s.image, route, evidence, tail.Accepted.H, tail.ID)
+	batches, err := l1sync.VerifyPublications(ctx, s.image, route, evidence, tail.Accepted.H, tail.AcceptedID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -238,13 +238,13 @@ func TestFinalizedArchiveMaintenance(t *testing.T) {
 	}
 	var facts []protocol.FinalizedRange
 	for _, b := range batches {
-		checkpoint, err := jsonfile.Read[struct{ Checkpoint struct{ ID common.Hash } }](filepath.Join(fixture, "window", "accepted-"+b.ID.Hex()+".json"))
+		checkpoint, err := jsonfile.Read[struct{ Checkpoint struct{ ID common.Hash } }](filepath.Join(fixture, "window", "accepted-"+b.AcceptedID.Hex()+".json"))
 		if err != nil {
 			t.Fatal(err)
 		}
-		facts = append(facts, protocol.FinalizedRange{Head: b.Accepted.Head, BatchID: b.Accepted.BatchID, ID: b.ID, RegisteredID: checkpoint.Checkpoint.ID, Outbox: &b.Accepted.Outbox})
+		facts = append(facts, protocol.FinalizedRange{Head: b.Accepted.Head, BatchID: b.Accepted.BatchID, ID: b.AcceptedID, RegisteredID: checkpoint.Checkpoint.ID, Outbox: &b.Accepted.Outbox})
 	}
-	if err := s.node.PublishSettlement(protocol.SettlementView{Network: s.image.ConsensusProfile().Instance, Genesis: s.image.Commitments.GenesisBlockID, Instance: deployment.Instance, Finalized: &tail.Accepted.Head, FinalizedID: tail.ID, FinalizedRecords: facts}); err != nil {
+	if err := s.node.PublishSettlement(protocol.SettlementView{Network: s.image.ConsensusProfile().Instance, Genesis: s.image.Commitments.GenesisBlockID, Instance: deployment.Instance, Finalized: &tail.Accepted.Head, FinalizedID: tail.AcceptedID, FinalizedRecords: facts}); err != nil {
 		t.Fatal(err)
 	}
 	pair := []da.RecoveryArchive{{FailureDomain: "a", Root: t.TempDir()}, {FailureDomain: "b", Root: t.TempDir()}}
@@ -258,7 +258,7 @@ func TestFinalizedArchiveMaintenance(t *testing.T) {
 			t.Fatal(err)
 		}
 		for j, name := range []string{"fulu", "gloas"} {
-			b := batches[j]
+			b := batches[j].Batches[0]
 			data, err := os.ReadFile(filepath.Join(fixture, name+".blobs"))
 			if err != nil {
 				t.Fatal(err)
@@ -267,7 +267,7 @@ func TestFinalizedArchiveMaintenance(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			manifest := filepath.Join(a.Root, dastore.ManifestKey(b.Manifest.NetworkInstanceID, b.Accepted.BatchID))
+			manifest := filepath.Join(a.Root, dastore.ManifestKey(b.Manifest.NetworkInstanceID, b.BatchID))
 			if err := os.MkdirAll(filepath.Join(filepath.Dir(manifest), "blobs"), 0700); err != nil {
 				t.Fatal(err)
 			}
@@ -279,7 +279,7 @@ func TestFinalizedArchiveMaintenance(t *testing.T) {
 				t.Fatal("wrong fixture blob count")
 			}
 			for n := range b.BlobVersionedHashes {
-				path := filepath.Join(a.Root, dastore.BlobKey(b.Manifest.NetworkInstanceID, b.Accepted.BatchID, n))
+				path := filepath.Join(a.Root, dastore.BlobKey(b.Manifest.NetworkInstanceID, b.BatchID, n))
 				value := data[n*size : (n+1)*size]
 				if i == 1 && j == 0 && n == 0 {
 					withheld, complete = path, value
@@ -384,7 +384,7 @@ func TestFinalizedArchiveMaintenance(t *testing.T) {
 		t.Fatal("second finalized Batch", changed, err)
 	}
 	p, err = s.node.SignatureProgress()
-	if err != nil || p.Through != tail.Accepted.H || p.AcceptedID != tail.ID || p.RemovedSidecars != p.Through || s.signer.RetiredThrough() != p.Through {
+	if err != nil || p.Through != tail.Accepted.H || p.AcceptedID != tail.AcceptedID || p.RemovedSidecars != p.Through || s.signer.RetiredThrough() != p.Through {
 		t.Fatal("incomplete multi-Batch retirement", p, err)
 	}
 	if _, err := s.node.Records().InstalledRecord(p.Through); !errors.Is(err, storage.ErrSignedRecordUnavailable) {
@@ -399,9 +399,10 @@ func TestFinalizedArchiveMaintenance(t *testing.T) {
 	if _, err := prepared.Blob(first, 0); err != nil {
 		t.Fatal("release lost durable Blob", err)
 	}
-	for i, b := range batches {
-		receipt, err := s.node.History().SignatureArchiveReceipt(b.Accepted.BatchID)
-		if err != nil || receipt == nil || receipt.BatchID != b.Accepted.BatchID || receipt.AcceptedID != facts[i].ID || receipt.StartHeight != b.Manifest.StartHeight || receipt.EndHeight != b.Manifest.EndHeight || receipt.FailureDomains != [2]string{"a", "b"} {
+	for i, settled := range batches {
+		b := settled.Batches[0]
+		receipt, err := s.node.History().SignatureArchiveReceipt(b.BatchID)
+		if err != nil || receipt == nil || receipt.BatchID != b.BatchID || receipt.AcceptedID != facts[i].ID || receipt.StartHeight != b.Manifest.StartHeight || receipt.EndHeight != b.Manifest.EndHeight || receipt.FailureDomains != [2]string{"a", "b"} {
 			t.Fatal("lost independent coverage record", receipt, err)
 		}
 	}
