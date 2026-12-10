@@ -17,15 +17,15 @@ func maximumSelectionPacket() SelectionPacket {
 	rec := protocol.Record{
 		Winner: protocol.SignedBid{Signature: signature}, Signature: signature,
 		Selection: protocol.Selection{SignedTime: 1},
-		Body: protocol.ResultBody{Recovery: protocol.DecisionRecovery{
-			DecisionRecoveryRound: 1,
-			ActualRecoveryNotice: &protocol.SignedRecoveryNotice{
-				Notice:                           protocol.RecoveryNotice{RecoveryRound: 1},
-				OriginalHeightValidatorSignature: signature,
-			},
-		}},
 	}
-	return SelectionPacket{Record: protocol.AuctionRecord{Record: rec, OpenSignature: signature, SelectionSignature: signature}, Plan: make([]byte, 1024)}
+	recovery := protocol.DeliveryRecovery{
+		RecoveryRound: 1,
+		Notice: &protocol.SignedRecoveryNotice{
+			Notice:                           protocol.RecoveryNotice{RecoveryRound: 1},
+			OriginalHeightValidatorSignature: signature,
+		},
+	}
+	return SelectionPacket{Record: protocol.AuctionRecord{Record: rec, Recovery: recovery, OpenSignature: signature, SelectionSignature: signature}, Plan: make([]byte, 1024)}
 }
 
 func TestMaximumAuctionFrames(t *testing.T) {
@@ -35,6 +35,38 @@ func TestMaximumAuctionFrames(t *testing.T) {
 	checkAuctionFrame(t, deliveryStream, requestFrame, &selectionRequest{Route: route, Packet: packet})
 	checkAuctionFrame(t, AuctionPublication, requestFrame, &AuctionEnvelope{Route: route, Auction: snapshot})
 	checkAuctionFrame(t, AuctionObject, responseFrame, &snapshot)
+}
+
+func TestCompletedNoticeCache(t *testing.T) {
+	var store AuctionStore
+	packet := maximumSelectionPacket()
+	snapshot := packet.Record.PublicAuction(packet.Plan)
+	snapshot.Open.Height = 1
+	first, err := AuctionReference(&snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.PutVerified(first, &snapshot); err != nil {
+		t.Fatal(err)
+	}
+	store.Installed(first.Height)
+	if store.Read(first) != nil || len(store.Inventory(first.Height).Refs) != 0 || store.publicObject(first) == nil {
+		t.Fatal("installation should retain the Notice only for public object retrieval")
+	}
+	var latest AuctionRef
+	for range completedNoticeCacheSize {
+		snapshot.Open.Height++
+		latest, err = AuctionReference(&snapshot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.PutCompletedNotice(latest, &snapshot); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if store.publicObject(first) != nil || store.publicObject(latest) == nil || len(store.Inventory(latest.Height).Refs) != 0 {
+		t.Fatal("completed Notice cache failed to evict or leaked into live inventory")
+	}
 }
 
 func checkAuctionFrame[T selectionRequest | AuctionEnvelope | protocol.PublicAuction](t *testing.T, m method, kind byte, value *T) {
