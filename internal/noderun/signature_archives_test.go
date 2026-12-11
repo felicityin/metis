@@ -409,3 +409,112 @@ func TestFinalizedArchiveMaintenance(t *testing.T) {
 	t.Logf("Through H%d, %d sidecars, %d logical bytes; last CL and signer compaction file deltas %+d and %+d bytes", p.Through, p.RemovedSidecars, p.ReleasedBytes, s.lastSignatureDiskDelta, s.lastSignerDiskDelta)
 
 }
+
+// A settlement of two Batches is restored from an archive as a whole: both
+// Batches in order, to the endpoint of the Accepted record.
+func TestArchiveRecoveryOfSeveralBatches(t *testing.T) {
+	t.Chdir("../..")
+	src := serviceAtGenesis(t, "spec/genesis", "")
+	img := src.image
+	archiveFile, err := os.Open("spec/testvectors/requests/TestOperatorRotation.json.gz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = archiveFile.Close() }()
+	z, err := gzip.NewReader(archiveFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = z.Close() }()
+	var history struct {
+		Steps []struct{ Record hexutil.Bytes }
+	}
+	if err := json.NewDecoder(z).Decode(&history); err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	var batches []l1sync.BatchPublication
+	var settled da.SettledManifests
+	for _, step := range history.Steps[:2] {
+		if err := src.node.Import(t.Context(), step.Record); err != nil {
+			t.Fatal(err)
+		}
+		m, blobs, err := da.BuildBatch([][]byte{step.Record}, protocol.BlockIDDomain(img.ConsensusProfile().BlockDomain))
+		if err != nil {
+			t.Fatal(err)
+		}
+		id, err := m.ID()
+		if err != nil {
+			t.Fatal(err)
+		}
+		hashes, err := da.BlobHashes(blobs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		encoded, err := m.ABIEncode()
+		if err != nil {
+			t.Fatal(err)
+		}
+		files := map[string][]byte{dastore.ManifestKey(m.NetworkInstanceID, id): encoded}
+		for i := range blobs {
+			files[dastore.BlobKey(m.NetworkInstanceID, id, i)] = blobs[i][:]
+		}
+		for key, raw := range files {
+			name := filepath.Join(root, key)
+			if err := os.MkdirAll(filepath.Dir(name), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(name, raw, 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		batches = append(batches, l1sync.BatchPublication{BatchID: id, Manifest: m, BlobVersionedHashes: hashes})
+		settled = append(settled, m)
+	}
+	head := src.node.Head()
+	box, err := src.node.InstalledOutbox(head)
+	if err != nil {
+		t.Fatal(err)
+	}
+	commitment, err := settled.ID()
+	if err != nil || settled.Check() != nil || commitment == batches[0].BatchID || commitment == batches[1].BatchID {
+		t.Fatal("settlement commitment", err)
+	}
+	restore := func(s l1sync.SettlementPublication) (protocol.Head, error) {
+		t.Helper()
+		dir := t.TempDir()
+		if err := img.Install(dir); err != nil {
+			t.Fatal(err)
+		}
+		n, err := node.OpenNodeContext(t.Context(), dir, img)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = n.Close() }()
+		err = recoveryarchive.RestoreSettlement(t.Context(), img, root, n, s)
+		return n.Head(), err
+	}
+	accepted := checkpoint.VerifiedAccepted{Head: head, BatchID: commitment, Outbox: box}
+	if got, err := restore(l1sync.SettlementPublication{Accepted: accepted, Batches: batches}); err != nil || got != head {
+		t.Fatal("two Batches of one settlement", got, err)
+	}
+	if _, err := restore(l1sync.SettlementPublication{Accepted: accepted, Batches: batches[:1]}); err == nil {
+		t.Fatal("a settlement restored without its second Batch")
+	}
+	if _, err := restore(l1sync.SettlementPublication{Accepted: accepted, Batches: []l1sync.BatchPublication{batches[1], batches[0]}}); err == nil {
+		t.Fatal("a settlement restored with its Batches out of order")
+	}
+	// The same history reaches the same head from either grouping; only the
+	// Accepted record says which Batches settle together.
+	first, err := src.node.Records().InstalledHeadAt(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstBox, err := src.node.InstalledOutbox(first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := restore(l1sync.SettlementPublication{Accepted: checkpoint.VerifiedAccepted{Head: first, BatchID: batches[0].BatchID, Outbox: firstBox}, Batches: batches[:1]}); err != nil || got != first {
+		t.Fatal("first Batch settled alone", got, err)
+	}
+}

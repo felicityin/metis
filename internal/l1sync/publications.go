@@ -44,14 +44,8 @@ type batch struct {
 	manifest da.BatchManifest
 }
 
-// batchesTag is BATCHES_TAG of the settlement contract.
-var batchesTag = crypto.Keccak256Hash([]byte("METIS_BATCHES_V1"))
-
-// extendBatchCommitment is the settlement contract's
-// chainDigest(BATCHES_TAG, previous, next): the commitment to the Batches
-// through next, given the commitment to the Batches before it.
 func extendBatchCommitment(previous, next common.Hash) common.Hash {
-	return crypto.Keccak256Hash(batchesTag[:], previous[:], next[:])
+	return da.ExtendBatchCommitment(previous, next)
 }
 
 // batchCommitment folds ordered Batch IDs into the value a RangeAccepted event

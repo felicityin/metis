@@ -36,8 +36,8 @@ func readArchiveObject(path string, size int) ([]byte, error) {
 }
 
 // Verify authenticates the publication history and restores its full prefix from root.
-func Verify(ctx context.Context, image *genesis.Image, route, root string, target protocol.FinalizedRange) (_ da.BatchManifest, err error) {
-	var empty da.BatchManifest
+func Verify(ctx context.Context, image *genesis.Image, route, root string, target protocol.FinalizedRange) (_ da.SettledManifests, err error) {
+	var empty da.SettledManifests
 	dirName := filepath.Join(root, "finality", target.ID.Hex())
 	if _, err := os.Stat(dirName); errors.Is(err, os.ErrNotExist) {
 		dirName = filepath.Join(root, "finality")
@@ -78,11 +78,12 @@ func Verify(ctx context.Context, image *genesis.Image, route, root string, targe
 	if err != nil || len(missing) > 0 {
 		return empty, errors.Join(err, errors.New("incomplete recovered public keys"))
 	}
-	if len(last.Batches) != 1 {
-		// The caller ties the finalized range to one manifest.
-		return empty, errors.New("archive recovery of a settlement of several Batches is not supported")
+	// The caller ties the finalized range to the manifests of its settlement.
+	settled := make(da.SettledManifests, 0, len(last.Batches))
+	for _, b := range last.Batches {
+		settled = append(settled, b.Manifest)
 	}
-	return last.Batches[0].Manifest, nil
+	return settled, nil
 }
 
 // RestoreSettlement replays the Batches of one settlement, in order, against a

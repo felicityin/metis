@@ -52,7 +52,7 @@ func TestFinalizedSignaturePrune(t *testing.T) {
 		t.Fatal(err)
 	}
 	f := protocol.FinalizedRange{Head: head, ID: common.Hash{1}, BatchID: id, RegisteredID: common.Hash{2}, Outbox: &box}
-	coverage, err := da.VerifyRecoveryPair([]da.RecoveryArchive{{FailureDomain: "east", Root: t.TempDir()}, {FailureDomain: "west", Root: t.TempDir()}}, f, func(da.RecoveryArchive) (da.BatchManifest, error) { return m, nil })
+	coverage, err := da.VerifyRecoveryPair([]da.RecoveryArchive{{FailureDomain: "east", Root: t.TempDir()}, {FailureDomain: "west", Root: t.TempDir()}}, f, func(da.RecoveryArchive) (da.SettledManifests, error) { return da.SettledManifests{m}, nil })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -65,7 +65,7 @@ func TestFinalizedSignaturePrune(t *testing.T) {
 	if err := n.PublishSettlement(protocol.SettlementView{Network: n.profile.Instance, Genesis: img.Commitments.GenesisBlockID, Instance: common.Hash{3}, Finalized: &head, FinalizedID: f.ID, FinalizedRecords: []protocol.FinalizedRange{f}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := n.InstallFinalizedRange(t.Context(), m, nil); err != nil {
+	if err := n.InstallFinalizedRange(t.Context(), da.SettledManifests{m}, nil); err != nil {
 		t.Fatal(err)
 	}
 	pin := common.Hash{7}
@@ -187,10 +187,10 @@ func TestSignaturePruneCrash(t *testing.T) {
 		if err := n.PublishSettlement(protocol.SettlementView{Network: n.profile.Instance, Genesis: img.Commitments.GenesisBlockID, Instance: common.Hash{3}, Finalized: &head, FinalizedID: f.ID, FinalizedRecords: []protocol.FinalizedRange{f}}); err != nil {
 			return da.RecoveryCoverage{}, err
 		}
-		if err := n.InstallFinalizedRange(t.Context(), m, nil); err != nil {
+		if err := n.InstallFinalizedRange(t.Context(), da.SettledManifests{m}, nil); err != nil {
 			return da.RecoveryCoverage{}, err
 		}
-		return da.VerifyRecoveryPair([]da.RecoveryArchive{{FailureDomain: "a", Root: src}, {FailureDomain: "b", Root: n.cl.Path()}}, f, func(da.RecoveryArchive) (da.BatchManifest, error) { return m, nil })
+		return da.VerifyRecoveryPair([]da.RecoveryArchive{{FailureDomain: "a", Root: src}, {FailureDomain: "b", Root: n.cl.Path()}}, f, func(da.RecoveryArchive) (da.SettledManifests, error) { return da.SettledManifests{m}, nil })
 	}
 	if dir != "" {
 		n, err := OpenNode(dir, img)
@@ -293,10 +293,10 @@ func checkPrunedKeyRevealPenalty(t *testing.T, n *Node, steps []requestStep, ref
 	if err := n.PublishSettlement(protocol.SettlementView{Network: n.profile.Instance, Genesis: n.image.Commitments.GenesisBlockID, Instance: common.Hash{3}, Finalized: &head, FinalizedID: f.ID, FinalizedRecords: []protocol.FinalizedRange{f}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := n.InstallFinalizedRange(t.Context(), m, nil); err != nil {
+	if err := n.InstallFinalizedRange(t.Context(), da.SettledManifests{m}, nil); err != nil {
 		t.Fatal(err)
 	}
-	c, err := da.VerifyRecoveryPair([]da.RecoveryArchive{{FailureDomain: "a", Root: t.TempDir()}, {FailureDomain: "b", Root: t.TempDir()}}, f, func(da.RecoveryArchive) (da.BatchManifest, error) { return m, nil })
+	c, err := da.VerifyRecoveryPair([]da.RecoveryArchive{{FailureDomain: "a", Root: t.TempDir()}, {FailureDomain: "b", Root: t.TempDir()}}, f, func(da.RecoveryArchive) (da.SettledManifests, error) { return da.SettledManifests{m}, nil })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -358,7 +358,7 @@ func checkPrunedKeyRevealPenalty(t *testing.T, n *Node, steps []requestStep, ref
 			}
 			install := func() error {
 				if method == "finalized" {
-					return dst.InstallFinalizedRange(ctx, m, load)
+					return dst.InstallFinalizedRange(ctx, da.SettledManifests{m}, load)
 				}
 				return dst.InstallSignatureRange(ctx, profile, testRangeVerifier{j}, &proof, load)
 			}
