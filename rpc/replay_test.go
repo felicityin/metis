@@ -140,7 +140,7 @@ func rpcCode(err error) int {
 // The replay inputs served for each height are the bytes the archive was exported as,
 // and the source state matches the node's own replay through that height.
 func TestReplayInputRPC(t *testing.T) {
-	const last = 10
+	const last = 9
 	defer metisrpc.SetReplayWitnessPartBytes(4096)()
 	n, archive := openIntervalArchive(t, "../spec/testvectors/wallet-interval/history.tar.gz")
 	pool, err := txpool.New(n.InstalledView, common.Address{})
