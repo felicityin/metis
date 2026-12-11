@@ -637,7 +637,9 @@ func TestFinalizedArchiveMaintenanceOfSeveralBatches(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.signer, err = testkeys.Open(filepath.Join(s.dataDir, "signer"), key, l1source.ArchivedFacts{})
+	// Retirement measures the journal's directory; an unset one is the working directory.
+	s.signerJournal = filepath.Join(s.dataDir, "signer")
+	s.signer, err = testkeys.Open(s.signerJournal, key, l1source.ArchivedFacts{})
 	if err != nil {
 		t.Fatal(err)
 	}
