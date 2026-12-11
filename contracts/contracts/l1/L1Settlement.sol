@@ -171,7 +171,7 @@ contract L1Settlement is Ownable2StepUpgradeable {
 
     /// @notice Set the implementation's proof dependencies and execution Outbox identity schedule.
     /// @param history Ethereum history registry.
-    /// @param verifier Ziren verifier of the range proof.
+    /// @param verifier Range-proof verifier.
     /// @param outboxDomain_ Initial Outbox identity or zero.
     /// @param successor_ Scheduled successor identity or zero.
     /// @param activationE_ Successor activation execution height or zero.
