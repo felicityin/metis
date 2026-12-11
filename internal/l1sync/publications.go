@@ -21,6 +21,8 @@ import (
 var (
 	batchRegistered    = crypto.Keccak256Hash([]byte("BatchRegistered(bytes32,bytes)"))
 	daPublished        = crypto.Keccak256Hash([]byte("DAPublished(bytes32,uint32,uint32)"))
+	batchesAccepted    = crypto.Keccak256Hash([]byte("BatchesAccepted(bytes32,bytes32[])"))
+	batchesLogArgs     = abiArgs("bytes32[]")
 	manifestLogArgs    = abiArgs("bytes")
 	publicationLogArgs = abiArgs("uint32", "uint32")
 )

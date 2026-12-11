@@ -309,13 +309,19 @@ type publicationLogs struct {
 	byEnd        map[uint64]types.Log
 	registration map[common.Hash]types.Log
 	publications map[common.Hash][]types.Log
+	// batches holds, by Accepted ID, the Batch IDs a BatchesAccepted event names.
+	batches map[common.Hash][]common.Hash
+}
+
+func newPublicationLogs() publicationLogs {
+	return publicationLogs{make(map[uint64]types.Log), make(map[common.Hash]types.Log), make(map[common.Hash][]types.Log), make(map[common.Hash][]common.Hash)}
 }
 
 func readPublicationLogs(ctx context.Context, el *ethclient.Client, event abi.Event, r route, through uint64) (publicationLogs, error) {
-	index := publicationLogs{make(map[uint64]types.Log), make(map[common.Hash]types.Log), make(map[common.Hash][]types.Log)}
+	index := newPublicationLogs()
 	for first := r.FromBlock; first <= through; {
 		last := first + min(l1LogWindow-1, through-first)
-		query := ethereum.FilterQuery{FromBlock: new(big.Int).SetUint64(first), ToBlock: new(big.Int).SetUint64(last), Addresses: []common.Address{r.Address}, Topics: [][]common.Hash{{event.ID, batchRegistered, daPublished}}}
+		query := ethereum.FilterQuery{FromBlock: new(big.Int).SetUint64(first), ToBlock: new(big.Int).SetUint64(last), Addresses: []common.Address{r.Address}, Topics: [][]common.Hash{{event.ID, batchRegistered, daPublished, batchesAccepted}}}
 		var logs []types.Log
 		err := request(ctx, func(ctx context.Context) error {
 			var err error
@@ -353,6 +359,17 @@ func (index publicationLogs) add(logs []types.Log, event abi.Event, address comm
 				return errors.New("duplicate Accepted endpoint in L1 log response")
 			}
 			index.byEnd[end] = log
+		case batchesAccepted:
+			args, err := batchesLogArgs.Unpack(log.Data)
+			if err != nil {
+				return err
+			}
+			if _, found := index.batches[log.Topics[1]]; found || len(log.Topics) != 2 {
+				return errors.New("duplicate or invalid BatchesAccepted in L1 log response")
+			}
+			for _, id := range args[0].([][32]byte) {
+				index.batches[log.Topics[1]] = append(index.batches[log.Topics[1]], id)
+			}
 		case batchRegistered:
 			index.registration[log.Topics[1]] = log
 		case daPublished:
@@ -375,18 +392,17 @@ func collectPublicationRanges(ctx context.Context, el *ethclient.Client, event a
 // settled. The result is evidence to verify, not a verdict: both callers pass
 // it to verifyPublicationRanges after authenticating every log it names.
 func (logs publicationLogs) ranges(event abi.Event, r route, target uint64) ([]publicationRange, error) {
-	candidates := logs.registeredByStart(r)
 	var ranges []publicationRange
 	for end := target; end != 0; {
 		a, ok := logs.byEnd[end]
 		if !ok {
 			return nil, fmt.Errorf("missing RangeAccepted at H%d", end)
 		}
-		start, _, parent, post, err := acceptedRange(event, a)
+		start, _, _, _, err := acceptedRange(event, a)
 		if err != nil {
 			return nil, err
 		}
-		members, err := logs.settledBatches(r, candidates, a, start, end, parent, post)
+		members, err := logs.settledBatches(r, a, end)
 		if err != nil {
 			return nil, err
 		}
@@ -411,93 +427,28 @@ type registeredBatch struct {
 	log types.Log
 }
 
-// registeredByStart indexes the well-formed registrations by their first
-// height, in L1 order. Any authorized publisher may register a Manifest, so a
-// height can have several. A registration this reader cannot parse is left
-// out: it can only make a settlement unresolvable, never resolve one.
-func (logs publicationLogs) registeredByStart(r route) map[uint64][]registeredBatch {
-	byStart := make(map[uint64][]registeredBatch)
-	for _, log := range logs.registration {
-		b, err := parseRegistered(log, r)
-		if err != nil {
-			continue
+// settledBatches returns the registered Batches one acceptance settled, in
+// the order its BatchesAccepted event names them. An acceptance without that
+// event names one Batch, by the ID it carries as its commitment. The event is
+// a hint and is not authenticated: verifyPublicationRanges requires the IDs to
+// fold to the commitment of the RangeAccepted event, and the fold is collision
+// resistant, so no other list can pass.
+func (logs publicationLogs) settledBatches(r route, accept types.Log, end uint64) ([]registeredBatch, error) {
+	ids := logs.batches[accept.Topics[1]]
+	if len(ids) == 0 {
+		ids = []common.Hash{accept.Topics[2]}
+	}
+	members := make([]registeredBatch, 0, len(ids))
+	for _, id := range ids {
+		log, ok := logs.registration[id]
+		if !ok {
+			return nil, fmt.Errorf("missing registration for Batch %s accepted at H%d", id, end)
 		}
-		start := b.manifest.StartHeight
-		byStart[start] = append(byStart[start], registeredBatch{b, log})
-	}
-	for _, list := range byStart {
-		slices.SortFunc(list, func(a, b registeredBatch) int {
-			switch {
-			case earlierLog(a.log, b.log):
-				return -1
-			case earlierLog(b.log, a.log):
-				return 1
-			}
-			return 0
-		})
-	}
-	return byStart
-}
-
-// maxSettlementSearch bounds the registrations tried while resolving the
-// Batches of one acceptance. A settlement without competing registrations
-// costs one try per Batch. Competing registrations multiply the orders to
-// try, and past this bound the search fails instead of running on.
-const maxSettlementSearch = 1 << 16
-
-// settledBatches finds the registered Batches one acceptance settled. The
-// event names them only by their commitment, so the Batches are searched: the
-// first starts at start on the parent anchor's block, each next one starts
-// right after the previous one on its last block, and the last ends at end on
-// the post anchor's block. Several registered Manifests can continue the same
-// block, so structure alone does not identify the Batches. Only an order whose
-// Batch IDs fold to the event's commitment is returned; the fold is collision
-// resistant, so no other order can match.
-func (logs publicationLogs) settledBatches(r route, byStart map[uint64][]registeredBatch, accept types.Log, start, end uint64, parent, post publicationAnchor) ([]registeredBatch, error) {
-	commitment := accept.Topics[2]
-	// A single Batch commits to its own ID, so its registration is found
-	// directly. verifyPublicationRanges checks its heights and block IDs.
-	if log, ok := logs.registration[commitment]; ok {
 		b, err := parseRegistered(log, r)
 		if err != nil {
 			return nil, err
 		}
-		return []registeredBatch{{b, log}}, nil
-	}
-	var members []registeredBatch
-	var tried int
-	var search func(height uint64, blockID, partial common.Hash) (bool, error)
-	search = func(height uint64, blockID, partial common.Hash) (bool, error) {
-		for _, candidate := range byStart[height] {
-			m := candidate.manifest
-			if m.ParentBlockID != blockID || m.EndHeight > end || !earlierLog(candidate.log, accept) {
-				continue
-			}
-			if tried++; tried > maxSettlementSearch {
-				return false, fmt.Errorf("too many competing registrations to resolve the Batches accepted at H%d", end)
-			}
-			extended := candidate.id
-			if len(members) != 0 {
-				extended = extendBatchCommitment(partial, candidate.id)
-			}
-			members = append(members, candidate)
-			if m.EndHeight == end {
-				if m.LastBlockID == post.ConsensusBlockID && extended == commitment {
-					return true, nil
-				}
-			} else if found, err := search(m.EndHeight+1, m.LastBlockID, extended); found || err != nil {
-				return found, err
-			}
-			members = members[:len(members)-1]
-		}
-		return false, nil
-	}
-	found, err := search(start, parent.ConsensusBlockID, common.Hash{})
-	if err != nil {
-		return nil, err
-	}
-	if !found {
-		return nil, fmt.Errorf("missing registration for the Batches %s accepted at H%d", commitment, end)
+		members = append(members, registeredBatch{b, log})
 	}
 	return members, nil
 }

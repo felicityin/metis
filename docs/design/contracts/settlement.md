@@ -84,7 +84,7 @@ SettlementPublicValues binds network/settlement instance/Profile, the Batch comm
 
 ```solidity
 struct SettlementClaim {
-    bytes32 batch;               // BatchID, or the fold of the ordered BatchIDs
+    bytes32[] batches;           // BatchIDs in height order, at least one
     bytes32 replay;              // ReplayCommitment, or the fold of the ordered ReplayCommitments
     bytes32 historyCheckpointID;
     StateAnchor post;
@@ -102,17 +102,22 @@ acceptRange(configName, claim, proof):
     require valid H/E bounds, CL-only inheritance and Outbox transition
     require approved HistoryRegistry authenticates exact claim.historyCheckpointID
     config = the proof configuration approved under configName, not past its retirement time
-    construct ProofValues from own network, instance, profile and address, the claim, config's rollup
-        configuration hash and child program key commitments, parent and post
+    require claim.batches is not empty
+    batch = claim.batches[0], extended by each further ID (the fold below)
+    construct ProofValues from own network, instance, profile and address, batch and the rest of the
+        claim, config's rollup configuration hash and child program key commitments, parent and post
     require the Ziren verifier accepts the proof under config.aggregationVkey over the exact ProofValues
-    store immutable AcceptedRecord(claim.batch, profile, post) at post.consensus_height
+    store immutable AcceptedRecord(batch, profile, post) at post.consensus_height
     advance latestAcceptedHeight atomically
-    emit RangeAccepted(parent.H + 1, post.H, AcceptedID, claim.batch, parentAnchor, postAnchor)
+    emit RangeAccepted(parent.H + 1, post.H, AcceptedID, batch, parentAnchor, postAnchor)
+    emit BatchesAccepted(AcceptedID, claim.batches)
 ```
 
-One call accepts one or more complete contiguous Batches. `claim.batch` and `claim.replay` commit to the ordered Batches. For one Batch they are its BatchID and ReplayCommitment. For several, each is a fold: the first value, then `Keccak256(abi.encode(DOMAIN, previous, next))` for each further Batch, with `DOMAIN` the Keccak-256 of `METIS_BATCHES_V1` or `METIS_REPLAYS_V1`. Interior Batch endpoints have no Accepted record.
+One call accepts one or more complete contiguous Batches. `claim.batches` lists their BatchIDs in height order. The contract commits to the list, and `claim.replay` commits to the ordered ReplayCommitments. For one Batch the two commitments are its BatchID and ReplayCommitment. For several, each is a fold: the first value, then `Keccak256(abi.encode(DOMAIN, previous, next))` for each further Batch, with `DOMAIN` the Keccak-256 of `METIS_BATCHES_V1` or `METIS_REPLAYS_V1`. Interior Batch endpoints have no Accepted record.
 
-The contract does not receive the Manifests or KZG openings. The approved proof takes over these checks for every Batch of the claim: the Manifest against the network, codec, limits and source Profile schedule; contiguity from the parent anchor to the post-anchor through each `parentBlockID` and `lastBlockID`; every Blob against the position-bound root its BatchID commits to; and complete publication. For publication it reads `publishedBitmap[BatchID]` in the Settlement's own storage under the execution state root of the history checkpoint's Ethereum block and requires `(1 << N) - 1`. A bit is never cleared, so what the proof read still holds at acceptance. The transaction does not grow with the number of Batches or Blobs.
+The Accepted record and `RangeAccepted` carry the commitment only. `BatchesAccepted` names the Batches, so a reader takes them from the event and checks that they fold to the commitment. The contract does not look the listed Batches up: a list of Batches that are not registered, not published or not contiguous has no proof.
+
+The contract does not receive the Manifests or KZG openings. The approved proof takes over these checks for every Batch of the claim: the Manifest against the network, codec, limits and source Profile schedule; contiguity from the parent anchor to the post-anchor through each `parentBlockID` and `lastBlockID`; every Blob against the position-bound root its BatchID commits to; and complete publication. For publication it reads `publishedBitmap[BatchID]` in the Settlement's own storage under the execution state root of the history checkpoint's Ethereum block and requires `(1 << N) - 1`. A bit is never cleared, so what the proof read still holds at acceptance. The transaction grows by one word for each Batch, and not with their Blobs.
 
 The acceptance event carries the Batch commitment and both anchors. The preceding registration logs supply the member Manifests, whose BatchIDs must fold to the event's commitment, and the publication logs and their authenticated Blob transactions provide position coverage for independent replay. `proofPublicValues` returns the exact bytes the proof of the next settlement must commit for a claim.
 

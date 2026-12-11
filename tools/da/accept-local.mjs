@@ -96,7 +96,8 @@ const claimType = settlement.abi
   .inputs.find((v) => v.name === "claim");
 const anchorType = claimType.components.find((v) => v.name === "post");
 const claim = {
-  batch: values.batch,
+  // One Batch: its ID is the commitment the proof's public values carry.
+  batches: [values.batch],
   replay: values.replay,
   historyCheckpointID: checkpoint,
   post: values.post,

@@ -21,6 +21,7 @@ import {
     SettlementProofValues,
     SettlementClaim,
     acceptedID,
+    batchCommitment,
     childProgramsCommitment,
     isValidProofConfig,
     GENESIS_PROOF_CONFIG,
@@ -148,6 +149,12 @@ contract L1Settlement is Ownable2StepUpgradeable {
     event RangeAccepted(
         uint64 start, uint64 end, bytes32 indexed accepted, bytes32 indexed batch, StateAnchor parent, StateAnchor post
     );
+    /// @notice Names the Batches of an Accepted record, in height order. Emitted with every `RangeAccepted`.
+    /// @dev The record and `RangeAccepted` carry only the commitment to these IDs. A reader takes the IDs from
+    ///      here and checks them against that commitment.
+    /// @param accepted Identifier of the Accepted record.
+    /// @param batches IDs of the settled Batches.
+    event BatchesAccepted(bytes32 indexed accepted, bytes32[] batches);
     /// @notice The range, anchor, proof inputs or verifier configuration fail settlement validation.
     error InvalidRange();
     /// @notice Emitted when a proof configuration is approved.
@@ -434,7 +441,10 @@ contract L1Settlement is Ownable2StepUpgradeable {
     }
 
     /// @notice As an authorized prover, extend the accepted chain by one or more verified contiguous Batches.
-    /// @dev The prover supplies the claim and names a proof configuration. The contract builds the proof's public
+    /// @dev The prover supplies the claim and names a proof configuration. The claim lists the IDs of the Batches;
+    ///      the contract commits to them (`batchCommitment`), stores the commitment in the Accepted record and
+    ///      emits the IDs in `BatchesAccepted`. It does not look the Batches up: the proof shows they are
+    ///      registered and published. The contract builds the proof's public
     ///      values from its own state (`proofPublicValues`): its network, instance, profile and address, the
     ///      configuration's rollup configuration hash and child program key commitments, and its current anchor
     ///      as the parent. A proof made for another settlement, parent or configuration commits other bytes and is
@@ -445,10 +455,10 @@ contract L1Settlement is Ownable2StepUpgradeable {
     ///      Profile schedule, every Blob against the position-bound root its BatchID commits to, and that every
     ///      position of every Batch is published. It reads `publishedBitmap` in this contract's storage, at
     ///      `PUBLISHED_BITMAP_SLOT`, under the state root of the checkpoint's Ethereum block. A bit is never
-    ///      cleared, so what the proof read still holds. The transaction does not grow with the Batches or their
+    ///      cleared, so what the proof read still holds. The transaction grows by one word for each Batch, and not with their
     ///      Blobs.
     /// @param configName Name of the proof configuration the proof was made under.
-    /// @param claim Batch and replay commitments, history checkpoint and proposed post-anchor.
+    /// @param claim Batch IDs, replay commitment, history checkpoint and proposed post-anchor.
     /// @param proof Ziren proof of the configuration's aggregation program over `proofPublicValues`.
     function acceptRange(bytes32 configName, SettlementClaim calldata claim, bytes calldata proof) external {
         if (!authorizedProvers[msg.sender]) revert Unauthorized();
@@ -475,25 +485,21 @@ contract L1Settlement is Ownable2StepUpgradeable {
                     || parent.executionStateRoot != post.executionStateRoot
                     || keccak256(abi.encode(parent.outbox)) != keccak256(abi.encode(post.outbox)))
         ) revert InvalidRange();
-        if (!historyRegistry.registered(claim.historyCheckpointID)) revert InvalidRange();
+        if (claim.batches.length == 0 || !historyRegistry.registered(claim.historyCheckpointID)) revert InvalidRange();
         ProofConfig memory config = _proofConfig(configName);
         if (!isValidProofConfig(config)) revert InvalidRange();
+        bytes32 batch = batchCommitment(claim.batches);
         try IZKMVerifier(rangeVerifier)
-            .verifyProof(config.aggregationVkey, _proofPublicValues(config, parent, claim), proof) {}
+            .verifyProof(config.aggregationVkey, _proofPublicValues(config, parent, batch, claim), proof) {}
         catch {
             revert InvalidRange();
         }
-        AcceptedRecord memory record = AcceptedRecord(claim.batch, settlementProfile, post);
+        AcceptedRecord memory record = AcceptedRecord(batch, settlementProfile, post);
         acceptedRecords[post.consensusHeight] = record;
         latestAcceptedHeight = post.consensusHeight;
-        emit RangeAccepted(
-            parent.consensusHeight + 1,
-            post.consensusHeight,
-            acceptedID(network, settlementInstance, record),
-            claim.batch,
-            parent,
-            post
-        );
+        bytes32 accepted = acceptedID(network, settlementInstance, record);
+        emit RangeAccepted(parent.consensusHeight + 1, post.consensusHeight, accepted, batch, parent, post);
+        emit BatchesAccepted(accepted, claim.batches);
     }
 
     /// @notice The exact bytes the proof of the next settlement must commit, under a configuration: this
@@ -504,7 +510,7 @@ contract L1Settlement is Ownable2StepUpgradeable {
     ///      commits other bytes and is rejected. Reverts for a name that is not accepted now. The result changes
     ///      with every settlement.
     /// @param configName Name of the proof configuration.
-    /// @param claim Batch and replay commitments, history checkpoint and post-anchor, as passed to `acceptRange`.
+    /// @param claim Batch IDs, replay commitment, history checkpoint and post-anchor, as passed to `acceptRange`.
     /// @return ABI encoding of the `SettlementProofValues`.
     function proofPublicValues(bytes32 configName, SettlementClaim calldata claim)
         external
@@ -512,22 +518,23 @@ contract L1Settlement is Ownable2StepUpgradeable {
         returns (bytes memory)
     {
         ProofConfig memory config = _proofConfig(configName);
-        if (!isValidProofConfig(config)) revert InvalidRange();
-        return _proofPublicValues(config, currentAnchor(), claim);
+        if (claim.batches.length == 0 || !isValidProofConfig(config)) revert InvalidRange();
+        return _proofPublicValues(config, currentAnchor(), batchCommitment(claim.batches), claim);
     }
 
-    function _proofPublicValues(ProofConfig memory config, StateAnchor memory parent, SettlementClaim calldata claim)
-        private
-        view
-        returns (bytes memory)
-    {
+    function _proofPublicValues(
+        ProofConfig memory config,
+        StateAnchor memory parent,
+        bytes32 batch,
+        SettlementClaim calldata claim
+    ) private view returns (bytes memory) {
         return abi.encode(
             SettlementProofValues({
                 network: network,
                 instance: settlementInstance,
                 settlement: address(this),
                 profile: settlementProfile,
-                batch: claim.batch,
+                batch: batch,
                 replay: claim.replay,
                 historyCheckpointID: claim.historyCheckpointID,
                 rollupConfigHash: config.rollupConfigHash,

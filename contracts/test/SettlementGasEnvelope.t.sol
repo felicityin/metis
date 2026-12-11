@@ -24,7 +24,10 @@ contract SettlementGasEnvelopeTest is SignedTransaction {
     bytes32 private constant EPOCH = keccak256("epoch");
     uint256 private constant PROVER_KEY = 1;
     uint256 private constant CALL_GAS = 2_000_000;
-    uint256 private constant CALLDATA_BYTES = 4 + 32 + 13 * 32 + 2 * 32 + 32;
+    /// @dev The contract does not bound the Batches of one settlement. Each adds one calldata word, one hash and
+    ///      one word of event data; the envelope is measured for this many.
+    uint256 private constant SETTLED_BATCHES = 64;
+    uint256 private constant CALLDATA_BYTES = 4 + 3 * 32 + 13 * 32 + 32 + SETTLED_BATCHES * 32 + 32 + 32;
     uint64 private constant ACTIVATION = 20;
 
     L1Settlement private registry;
@@ -42,8 +45,8 @@ contract SettlementGasEnvelopeTest is SignedTransaction {
 
     function testWorstCalldataByteCostFitsTransactionCap() external pure {
         // Both forks charge at most 12 extra intrinsic gas when an ABI byte becomes nonzero.
-        assertEq(CALL_GAS + 12 * CALLDATA_BYTES, 2_006_576);
-        assertLt(uint256(2_006_576), 1 << 24);
+        assertEq(CALL_GAS + 12 * CALLDATA_BYTES, 2_031_920);
+        assertLt(uint256(2_031_920), 1 << 24);
     }
 
     function testMaximumSettlementTransactionOsaka() external {
@@ -164,9 +167,12 @@ contract SettlementGasEnvelopeTest is SignedTransaction {
             post.executionStateRoot = keccak256("next state");
         }
         if (path.postDomain != 0) post.outbox = OutboxCheckpoint(true, path.postDomain, EPOCH, path.increment ? 4 : 3);
-        // A settlement of several Batches: the commitments are folds, and no Batch is named in the call.
-        bytes32 batch = keccak256("batches");
-        SettlementClaim memory claim = SettlementClaim(batch, INSTANCE, PROFILE, post);
+        // A settlement of several Batches: the call names each by its ID.
+        bytes32[] memory batches = new bytes32[](SETTLED_BATCHES);
+        for (uint256 i; i < SETTLED_BATCHES; ++i) {
+            batches[i] = keccak256(abi.encode("batch", i));
+        }
+        SettlementClaim memory claim = SettlementClaim(batches, INSTANCE, PROFILE, post);
         bytes memory values = registry.proofPublicValues(GENESIS_PROOF_CONFIG, claim);
         bytes memory proof = abi.encode(keccak256(values));
         verifier.pin(values, proof);

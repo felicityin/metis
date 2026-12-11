@@ -123,15 +123,24 @@ contract L1SettlementTest is Test {
         registry.setDAPublisher(publisher, true);
     }
 
-    function testSettlementCalldataIsIndependentOfBatches() public pure {
-        // Selector, configuration name, 13 claim words, offset and length of the proof, and the proof.
+    function testSettlementCalldataGrowsByOneWordPerBatch() public pure {
+        // Selector, configuration name, offsets of the claim and the proof, 13 claim words, the length and
+        // the IDs of the Batches, the length of the proof and the proof.
         SettlementClaim memory c;
-        bytes memory callData = abi.encodeCall(L1Settlement.acceptRange, (GENESIS_PROOF_CONFIG, c, new bytes(32)));
-        assertEq(callData.length, 4 + 32 + 13 * 32 + 2 * 32 + 32);
+        for (uint256 n = 1; n <= 3; ++n) {
+            c.batches = new bytes32[](n);
+            bytes memory callData = abi.encodeCall(L1Settlement.acceptRange, (GENESIS_PROOF_CONFIG, c, new bytes(32)));
+            assertEq(callData.length, 4 + 3 * 32 + 13 * 32 + 32 + n * 32 + 32 + 32);
+        }
+    }
+
+    function one(bytes32 id) private pure returns (bytes32[] memory ids) {
+        ids = new bytes32[](1);
+        ids[0] = id;
     }
 
     function claim(Range memory r) private pure returns (SettlementClaim memory) {
-        return SettlementClaim(r.v.batch, r.v.replay, r.v.historyCheckpointID, r.v.post);
+        return SettlementClaim(one(r.v.batch), r.v.replay, r.v.historyCheckpointID, r.v.post);
     }
 
     function testFirstActiveSettlementWritesOnlyAcceptedRecordAndHead() public {
@@ -453,12 +462,12 @@ contract L1SettlementTest is Test {
         pin(v, hex"01");
         assertEq(
             registry.proofPublicValues(
-                GENESIS_PROOF_CONFIG, SettlementClaim(v.batch, v.replay, v.historyCheckpointID, v.post)
+                GENESIS_PROOF_CONFIG, SettlementClaim(one(v.batch), v.replay, v.historyCheckpointID, v.post)
             ),
             committed(v)
         );
         registry.acceptRange(
-            GENESIS_PROOF_CONFIG, SettlementClaim(v.batch, v.replay, v.historyCheckpointID, v.post), hex"01"
+            GENESIS_PROOF_CONFIG, SettlementClaim(one(v.batch), v.replay, v.historyCheckpointID, v.post), hex"01"
         );
         (, bytes32 actual) = registry.readAcceptedRecord(v.post.consensusHeight);
         assertEq(actual, expected);
@@ -647,10 +656,15 @@ contract L1SettlementTest is Test {
         vm.recordLogs();
         forwarder.accept(registry, claim(r), hex"aa");
         Vm.Log[] memory logs = vm.getRecordedLogs();
-        assertEq(logs.length, 1);
+        assertEq(logs.length, 2);
         assertEq(logs[0].emitter, address(registry));
         assertEq(logs[0].topics[2], r.v.batch);
         assertEq(logs[0].data, abi.encode(uint64(1), uint64(1), r.v.parent, r.v.post));
+        // The Batches follow under the same Accepted ID.
+        assertEq(logs[1].emitter, address(registry));
+        assertEq(logs[1].topics[0], L1Settlement.BatchesAccepted.selector);
+        assertEq(logs[1].topics[1], logs[0].topics[1]);
+        assertEq(logs[1].data, abi.encode(one(r.v.batch)));
     }
 
     /// @dev The verifier reverts for an invalid proof. Any revert rejects the range and writes nothing.
@@ -825,29 +839,45 @@ contract L1SettlementTest is Test {
         v.replay = chainDigest(REPLAYS_TAG, chainDigest(REPLAYS_TAG, rs[0].v.replay, rs[1].v.replay), rs[2].v.replay);
         v.post.consensusHeight = 3;
         v.post.consensusBlockID = rs[2].m.lastBlockId;
-        SettlementClaim memory all = SettlementClaim(v.batch, v.replay, v.historyCheckpointID, v.post);
+        // The claim names the Batches; the contract commits to them in the order given.
+        bytes32[] memory ids = new bytes32[](3);
+        (ids[0], ids[1], ids[2]) = (first, rs[1].v.batch, rs[2].v.batch);
+        SettlementClaim memory all = SettlementClaim(ids, v.replay, v.historyCheckpointID, v.post);
         assertEq(registry.proofPublicValues(GENESIS_PROOF_CONFIG, all), committed(v));
         // A proof of the first Batch's commitment does not settle all three, nor the reverse.
         SettlementPublicValues memory firstOnly = abi.decode(abi.encode(v), (SettlementPublicValues));
         firstOnly.batch = first;
-        SettlementClaim memory one =
-            SettlementClaim(firstOnly.batch, firstOnly.replay, firstOnly.historyCheckpointID, firstOnly.post);
+        SettlementClaim memory single =
+            SettlementClaim(one(first), firstOnly.replay, firstOnly.historyCheckpointID, firstOnly.post);
         pin(firstOnly, hex"aa");
         vm.expectRevert(L1Settlement.InvalidRange.selector);
         registry.acceptRange(GENESIS_PROOF_CONFIG, all, hex"aa");
         pin(v, hex"bb");
         vm.expectRevert(L1Settlement.InvalidRange.selector);
-        registry.acceptRange(GENESIS_PROOF_CONFIG, one, hex"bb");
+        registry.acceptRange(GENESIS_PROOF_CONFIG, single, hex"bb");
+        // Nor do the same Batches in another order, their commitment passed as one ID, or no Batch at all.
+        bytes32[] memory swapped = new bytes32[](3);
+        (swapped[0], swapped[1], swapped[2]) = (ids[1], ids[0], ids[2]);
+        SettlementClaim memory other = SettlementClaim(swapped, v.replay, v.historyCheckpointID, v.post);
+        vm.expectRevert(L1Settlement.InvalidRange.selector);
+        registry.acceptRange(GENESIS_PROOF_CONFIG, other, hex"bb");
+        other.batches = new bytes32[](0);
+        vm.expectRevert(L1Settlement.InvalidRange.selector);
+        registry.acceptRange(GENESIS_PROOF_CONFIG, other, hex"bb");
+        vm.expectRevert(L1Settlement.InvalidRange.selector);
+        registry.proofPublicValues(GENESIS_PROOF_CONFIG, other);
         assertEq(registry.latestAcceptedHeight(), 0);
-        // The transaction is as large for three Batches as for one.
+        // The transaction grows by one word for each further Batch.
         assertEq(
             abi.encodeCall(L1Settlement.acceptRange, (GENESIS_PROOF_CONFIG, all, hex"bb")).length,
-            abi.encodeCall(L1Settlement.acceptRange, (GENESIS_PROOF_CONFIG, one, hex"bb")).length
+            abi.encodeCall(L1Settlement.acceptRange, (GENESIS_PROOF_CONFIG, single, hex"bb")).length + 2 * 32
         );
 
         AcceptedRecord memory record = AcceptedRecord(v.batch, PROFILE, v.post);
         vm.expectEmit(address(registry));
         emit L1Settlement.RangeAccepted(1, 3, acceptedID(NETWORK, INSTANCE, record), v.batch, v.parent, v.post);
+        vm.expectEmit(address(registry));
+        emit L1Settlement.BatchesAccepted(acceptedID(NETWORK, INSTANCE, record), ids);
         registry.acceptRange(GENESIS_PROOF_CONFIG, all, hex"bb");
         assertEq(registry.latestAcceptedHeight(), 3);
         assertEq(abi.encode(registry.currentAnchor()), abi.encode(v.post));

@@ -213,9 +213,10 @@ contract SettlementProofConfigTest is Test {
         post.consensusHeight = height;
         post.consensusBlockID = keccak256(abi.encode("H", height));
         post.consensusStateRoot = keccak256(abi.encode("CL", height));
-        return SettlementClaim(
-            keccak256(abi.encode("batches", height)), keccak256(abi.encode("replays", height)), CHECKPOINT, post
-        );
+        bytes32[] memory batches = new bytes32[](2);
+        batches[0] = keccak256(abi.encode("first batch", height));
+        batches[1] = keccak256(abi.encode("second batch", height));
+        return SettlementClaim(batches, keccak256(abi.encode("replays", height)), CHECKPOINT, post);
     }
 
     /// @dev `acceptRange` verifies under the named configuration's aggregation key, over values the settlement

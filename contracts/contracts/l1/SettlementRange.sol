@@ -32,7 +32,8 @@ struct AcceptedRecord {
 ///      `batch` and `replay` commit to the ordered Batches with `chainDigest`. For a single Batch they are its ID
 ///      and replay commitment. The proof checks every Blob against the position-bound root its BatchID commits to,
 ///      and that `publishedBitmap` covers every position of every Batch in the settlement's storage under the
-///      history checkpoint. `acceptRange` takes the `SettlementClaim` part and derives the rest from its own state.
+///      history checkpoint. `acceptRange` takes the `SettlementClaim` part, commits to its Batch IDs and derives the rest from its own
+///      state.
 ///      The Ziren proof commits these fields within `SettlementProofValues`.
 struct SettlementPublicValues {
     bytes32 network;
@@ -175,8 +176,8 @@ function childProgramsCommitment(ProofConfig memory c) pure returns (bytes32) {
 /// @dev What a prover claims in `acceptRange`: the settlement public values `L1Settlement` cannot derive from its
 ///      own state. The network, instance, profile and parent anchor are the contract's own.
 struct SettlementClaim {
-    /// @dev Batch commitment of the ordered Batches: the single BatchID, or their `chainDigest` under `BATCHES_TAG`.
-    bytes32 batch;
+    /// @dev IDs of the settled Batches, in height order. The contract commits to them with `batchCommitment`.
+    bytes32[] batches;
     /// @dev Replay commitment of the ordered Batches, folded under `REPLAYS_TAG`.
     bytes32 replay;
     /// @dev Registered history checkpoint the proof authenticates Ethereum under.
@@ -197,6 +198,17 @@ bytes32 constant REPLAYS_TAG = keccak256("METIS_REPLAYS_V1");
 /// @return Commitment to the Batches through `next`.
 function chainDigest(bytes32 tag, bytes32 previous, bytes32 next) pure returns (bytes32) {
     return keccak256(abi.encode(tag, previous, next));
+}
+
+/// @dev Commit to ordered Batch IDs: the ID of a single Batch, or the `chainDigest` of several under
+///      `BATCHES_TAG`. The caller rejects an empty list, which has no commitment.
+/// @param batches Batch IDs in height order, at least one.
+/// @return commitment Commitment an Accepted record and the proof's public values carry.
+function batchCommitment(bytes32[] calldata batches) pure returns (bytes32 commitment) {
+    commitment = batches[0];
+    for (uint256 i = 1; i < batches.length; ++i) {
+        commitment = chainDigest(BATCHES_TAG, commitment, batches[i]);
+    }
 }
 
 /// @dev Bind an accepted record to the network and settlement instance.
