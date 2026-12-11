@@ -24,8 +24,8 @@ contract SettlementGasEnvelopeTest is SignedTransaction {
     bytes32 private constant EPOCH = keccak256("epoch");
     uint256 private constant PROVER_KEY = 1;
     uint256 private constant CALL_GAS = 2_000_000;
-    /// @dev The contract does not bound the Batches of one settlement. Each adds one calldata word, one hash and
-    ///      one word of event data; the envelope is measured for this many.
+    /// @dev The contract does not bound the Batches of one settlement. Each adds one calldata word, one storage read,
+    ///      one hash and one word of event data; the envelope is measured for this many.
     uint256 private constant SETTLED_BATCHES = 64;
     uint256 private constant CALLDATA_BYTES = 4 + 3 * 32 + 13 * 32 + 32 + SETTLED_BATCHES * 32 + 32 + 32;
     uint64 private constant ACTIVATION = 20;
@@ -171,6 +171,12 @@ contract SettlementGasEnvelopeTest is SignedTransaction {
         bytes32[] memory batches = new bytes32[](SETTLED_BATCHES);
         for (uint256 i; i < SETTLED_BATCHES; ++i) {
             batches[i] = keccak256(abi.encode("batch", i));
+            // Registered, as `publishDA` leaves a Batch: a nonzero bitmap, read cold by the settlement.
+            vm.store(
+                address(registry),
+                keccak256(abi.encode(batches[i], registry.PUBLISHED_BITMAP_SLOT())),
+                bytes32(uint256(1))
+            );
         }
         SettlementClaim memory claim = SettlementClaim(batches, INSTANCE, PROFILE, post);
         bytes memory values = registry.proofPublicValues(GENESIS_PROOF_CONFIG, claim);

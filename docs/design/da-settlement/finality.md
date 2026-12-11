@@ -40,6 +40,7 @@ acceptRange(configName, claim, proof):
     require approved HistoryRegistry authenticates exact claim.historyCheckpointID
     config = the proof configuration approved under configName, not past its retirement time
     require claim.batches is not empty
+    require publishedBitmap[id] != 0 for every id in claim.batches
     batch = claim.batches[0], extended by each further ID (the fold below)
     construct ProofValues from own network, instance, profile and address, batch and the rest of the
         claim, config's rollup configuration hash and child program key commitments, parent and post
@@ -52,7 +53,7 @@ acceptRange(configName, claim, proof):
 
 One call accepts one or more complete contiguous Batches. `claim.batches` lists their BatchIDs in height order. The contract commits to the list, and `claim.replay` commits to the ordered ReplayCommitments. For one Batch the two commitments are its BatchID and ReplayCommitment. For several, each is a fold: the first value, then `Keccak256(abi.encode(DOMAIN, previous, next))` for each further Batch, with `DOMAIN` the Keccak-256 of `METIS_BATCHES_V1` or `METIS_REPLAYS_V1`. Interior Batch endpoints have no Accepted record.
 
-The Accepted record and `RangeAccepted` carry the commitment only. `BatchesAccepted` names the Batches, so a reader takes them from the event and checks that they fold to the commitment. The contract does not look the listed Batches up: a list of Batches that are not registered, not published or not contiguous has no proof.
+The Accepted record and `RangeAccepted` carry the commitment only. `BatchesAccepted` names the Batches, so a reader takes them from the event and checks that they fold to the commitment. The contract requires every listed ID to be a registered Batch, one with a nonzero `publishedBitmap`. Without this the commitment to the first Batches could stand in their place and fold to the same value, and a reader could not resolve the list. With it the list is the only one that folds to the commitment. A list of Batches that are not completely published or not contiguous has no proof.
 
 The contract does not receive the Manifests or KZG openings. The approved proof takes over these checks for every Batch of the claim: the Manifest against the network, codec, limits and source Profile schedule; contiguity from the parent anchor to the post-anchor through each `parentBlockID` and `lastBlockID`; every Blob against the position-bound root its BatchID commits to; and complete publication. For publication it reads `publishedBitmap[BatchID]` in the Settlement's own storage under the execution state root of the history checkpoint's Ethereum block and requires `(1 << N) - 1`. A bit is never cleared, so what the proof read still holds at acceptance. The transaction grows by one word for each Batch, and not with their Blobs.
 

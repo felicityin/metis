@@ -429,10 +429,12 @@ type registeredBatch struct {
 
 // settledBatches returns the registered Batches one acceptance settled, in
 // the order its BatchesAccepted event names them. An acceptance without that
-// event names one Batch, by the ID it carries as its commitment. The event is
-// a hint and is not authenticated: verifyPublicationRanges requires the IDs to
-// fold to the commitment of the RangeAccepted event, and the fold is collision
-// resistant, so no other list can pass.
+// event names one Batch, by the ID it carries as its commitment. The event
+// itself is not authenticated here: verifyPublicationRanges requires the IDs
+// to fold to the commitment of the RangeAccepted event. Several lists fold to
+// one commitment, since the commitment to the first Batches can stand in
+// their place, but only one of them names registered Batches throughout, and
+// the settlement contract accepts no other.
 func (logs publicationLogs) settledBatches(r route, accept types.Log, end uint64) ([]registeredBatch, error) {
 	ids := logs.batches[accept.Topics[1]]
 	if len(ids) == 0 {

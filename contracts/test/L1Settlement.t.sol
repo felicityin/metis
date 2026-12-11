@@ -855,10 +855,22 @@ contract L1SettlementTest is Test {
         pin(v, hex"bb");
         vm.expectRevert(L1Settlement.InvalidRange.selector);
         registry.acceptRange(GENESIS_PROOF_CONFIG, single, hex"bb");
-        // Nor do the same Batches in another order, their commitment passed as one ID, or no Batch at all.
+        // Nor do the same Batches in another order, or no Batch at all.
         bytes32[] memory swapped = new bytes32[](3);
         (swapped[0], swapped[1], swapped[2]) = (ids[1], ids[0], ids[2]);
         SettlementClaim memory other = SettlementClaim(swapped, v.replay, v.historyCheckpointID, v.post);
+        vm.expectRevert(L1Settlement.InvalidRange.selector);
+        registry.acceptRange(GENESIS_PROOF_CONFIG, other, hex"bb");
+        // The commitment to the first two Batches in their place folds to the same value, and so does the whole
+        // commitment as one ID. The proof covers these public values, but neither ID is a registered Batch.
+        bytes32[] memory collapsed = new bytes32[](2);
+        (collapsed[0], collapsed[1]) = (chainDigest(BATCHES_TAG, ids[0], ids[1]), ids[2]);
+        other.batches = collapsed;
+        assertEq(registry.proofPublicValues(GENESIS_PROOF_CONFIG, other), committed(v));
+        vm.expectRevert(L1Settlement.InvalidRange.selector);
+        registry.acceptRange(GENESIS_PROOF_CONFIG, other, hex"bb");
+        other.batches = one(v.batch);
+        assertEq(registry.proofPublicValues(GENESIS_PROOF_CONFIG, other), committed(v));
         vm.expectRevert(L1Settlement.InvalidRange.selector);
         registry.acceptRange(GENESIS_PROOF_CONFIG, other, hex"bb");
         other.batches = new bytes32[](0);

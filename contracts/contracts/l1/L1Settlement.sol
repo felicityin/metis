@@ -443,8 +443,9 @@ contract L1Settlement is Ownable2StepUpgradeable {
     /// @notice As an authorized prover, extend the accepted chain by one or more verified contiguous Batches.
     /// @dev The prover supplies the claim and names a proof configuration. The claim lists the IDs of the Batches;
     ///      the contract commits to them (`batchCommitment`), stores the commitment in the Accepted record and
-    ///      emits the IDs in `BatchesAccepted`. It does not look the Batches up: the proof shows they are
-    ///      registered and published. The contract builds the proof's public
+    ///      emits the IDs in `BatchesAccepted`. It requires every listed ID to be a registered Batch, so the list
+    ///      is the only one that folds to the commitment; the proof shows the Batches are completely published.
+    ///      The contract builds the proof's public
     ///      values from its own state (`proofPublicValues`): its network, instance, profile and address, the
     ///      configuration's rollup configuration hash and child program key commitments, and its current anchor
     ///      as the parent. A proof made for another settlement, parent or configuration commits other bytes and is
@@ -488,6 +489,11 @@ contract L1Settlement is Ownable2StepUpgradeable {
         if (claim.batches.length == 0 || !historyRegistry.registered(claim.historyCheckpointID)) revert InvalidRange();
         ProofConfig memory config = _proofConfig(configName);
         if (!isValidProofConfig(config)) revert InvalidRange();
+        // An ID of a registered Batch has a nonzero bitmap. A commitment to several IDs has none, so the list
+        // cannot name the commitment to some of its Batches in their place and still fold to the same value.
+        for (uint256 i = 0; i < claim.batches.length; ++i) {
+            if (publishedBitmap[claim.batches[i]] == 0) revert InvalidRange();
+        }
         bytes32 batch = batchCommitment(claim.batches);
         try IZKMVerifier(rangeVerifier)
             .verifyProof(config.aggregationVkey, _proofPublicValues(config, parent, batch, claim), proof) {}

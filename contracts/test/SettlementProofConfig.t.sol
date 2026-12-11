@@ -208,7 +208,7 @@ contract SettlementProofConfigTest is Test {
         assertEq(abi.encode(registry.proofConfigs(GENESIS_PROOF_CONFIG)), abi.encode(genesisConfig()));
     }
 
-    function claimAt(uint64 height) private view returns (SettlementClaim memory) {
+    function claimAt(uint64 height) private returns (SettlementClaim memory) {
         StateAnchor memory post = registry.currentAnchor();
         post.consensusHeight = height;
         post.consensusBlockID = keccak256(abi.encode("H", height));
@@ -216,6 +216,14 @@ contract SettlementProofConfigTest is Test {
         bytes32[] memory batches = new bytes32[](2);
         batches[0] = keccak256(abi.encode("first batch", height));
         batches[1] = keccak256(abi.encode("second batch", height));
+        // Registered, as `publishDA` leaves a Batch: a nonzero bitmap.
+        for (uint256 i; i < batches.length; ++i) {
+            vm.store(
+                address(registry),
+                keccak256(abi.encode(batches[i], registry.PUBLISHED_BITMAP_SLOT())),
+                bytes32(uint256(1))
+            );
+        }
         return SettlementClaim(batches, keccak256(abi.encode("replays", height)), CHECKPOINT, post);
     }
 
