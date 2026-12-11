@@ -225,7 +225,14 @@ func (n *Node) installFinalizedRange(ctx context.Context, s da.SettledManifests,
 	source, _ := n.image.ProfilesAt(first.StartHeight)
 	// The journal spans the settlement. Only one manifest has a list commitment
 	// for all of it; several are each compared with their own heights instead.
-	j := protocol.SignaturePublicValues{StartHeight: first.StartHeight, EndHeight: last.EndHeight, ParentBlockID: first.ParentBlockID, LastBlockID: last.LastBlockID, NetworkInstanceID: first.NetworkInstanceID, SourceProfileID: source}
+	j := protocol.SignaturePublicValues{
+		StartHeight:       first.StartHeight,
+		EndHeight:         last.EndHeight,
+		ParentBlockID:     first.ParentBlockID,
+		LastBlockID:       last.LastBlockID,
+		NetworkInstanceID: first.NetworkInstanceID,
+		SourceProfileID:   source,
+	}
 	if len(s) == 1 {
 		j.AuthListCommitment = first.AuthListCommitment
 	}
@@ -252,7 +259,7 @@ func (n *Node) installFinalizedRange(ctx context.Context, s da.SettledManifests,
 // endpoint too. The endpoints between the manifests have no record.
 func (n *Node) finalizedEndpoints(view *protocol.SettlementView, s da.SettledManifests, id common.Hash) (*protocol.FinalizedRange, error) {
 	var end *protocol.FinalizedRange
-	m := da.BatchManifest{StartHeight: s.First().StartHeight, ParentBlockID: s.First().ParentBlockID, EndHeight: s.Last().EndHeight}
+	m := s.Span()
 	parentOK := m.StartHeight == 1
 	for i := range view.FinalizedRecords {
 		r := &view.FinalizedRecords[i]
@@ -278,7 +285,7 @@ func (n *Node) finalizedEndpoints(view *protocol.SettlementView, s da.SettledMan
 }
 
 func (n *Node) hasFinalizedCertificate(s da.SettledManifests, id common.Hash, end *protocol.FinalizedRange, route common.Hash) (bool, error) {
-	m := da.BatchManifest{StartHeight: s.First().StartHeight, EndHeight: s.Last().EndHeight}
+	m := s.Span()
 	if m.EndHeight > n.head.H {
 		return false, nil
 	}
@@ -306,7 +313,13 @@ func (n *Node) hasFinalizedCertificate(s da.SettledManifests, id common.Hash, en
 		if err := json.Unmarshal(raw, &prior); err != nil {
 			return false, err
 		}
-		if prior.Route != route || !prior.Manifests.Equal(s) || prior.Record.ID != end.ID || prior.Record.BatchID != id || prior.Record.Outbox == nil || *prior.Record.Outbox != outbox || !sameSettlementHead(installed, prior.Record.Head) {
+		if prior.Route != route ||
+			!prior.Manifests.Equal(s) ||
+			prior.Record.ID != end.ID ||
+			prior.Record.BatchID != id ||
+			prior.Record.Outbox == nil ||
+			*prior.Record.Outbox != outbox ||
+			!sameSettlementHead(installed, prior.Record.Head) {
 			return false, errors.New("retained certificate differs from finalized view")
 		}
 		return true, nil
@@ -386,7 +399,12 @@ func checkEvidenceSummaries(ctx context.Context, j protocol.SignaturePublicValue
 		}
 		return nil
 	}
-	if derived := summaries[0]; derived.StartHeight != j.StartHeight || derived.EndHeight != j.EndHeight || derived.NetworkInstanceID != j.NetworkInstanceID || derived.ParentBlockID != j.ParentBlockID || derived.LastBlockID != j.LastBlockID || derived.AuthListCommitment != j.AuthListCommitment {
+	if derived := summaries[0]; derived.StartHeight != j.StartHeight ||
+		derived.EndHeight != j.EndHeight ||
+		derived.NetworkInstanceID != j.NetworkInstanceID ||
+		derived.ParentBlockID != j.ParentBlockID ||
+		derived.LastBlockID != j.LastBlockID ||
+		derived.AuthListCommitment != j.AuthListCommitment {
 		return errors.New("signature journal differs from complete history")
 	}
 	return v.Verify(ctx, j, a)

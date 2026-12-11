@@ -68,6 +68,15 @@ func (s SettledManifests) ID() (common.Hash, error) {
 func (s SettledManifests) First() BatchManifest { return s[0] }
 func (s SettledManifests) Last() BatchManifest  { return s[len(s)-1] }
 
+// Span is the range the settlement covers as a whole: the start height and
+// parent of the first manifest and the end height and last block of the last
+// one. Its other fields are zero, and it is the manifest of no Batch. It
+// panics on an empty list.
+func (s SettledManifests) Span() BatchManifest {
+	first, last := s.First(), s.Last()
+	return BatchManifest{StartHeight: first.StartHeight, ParentBlockID: first.ParentBlockID, EndHeight: last.EndHeight, LastBlockID: last.LastBlockID}
+}
+
 func (s SettledManifests) Equal(other SettledManifests) bool { return slices.Equal(s, other) }
 
 // ABIEncode concatenates the ABI manifests in order.

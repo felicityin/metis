@@ -321,7 +321,12 @@ func readPublicationLogs(ctx context.Context, el *ethclient.Client, event abi.Ev
 	index := newPublicationLogs()
 	for first := r.FromBlock; first <= through; {
 		last := first + min(l1LogWindow-1, through-first)
-		query := ethereum.FilterQuery{FromBlock: new(big.Int).SetUint64(first), ToBlock: new(big.Int).SetUint64(last), Addresses: []common.Address{r.Address}, Topics: [][]common.Hash{{event.ID, batchRegistered, daPublished, batchesAccepted}}}
+		query := ethereum.FilterQuery{
+			FromBlock: new(big.Int).SetUint64(first),
+			ToBlock:   new(big.Int).SetUint64(last),
+			Addresses: []common.Address{r.Address},
+			Topics:    [][]common.Hash{{event.ID, batchRegistered, daPublished, batchesAccepted}},
+		}
 		var logs []types.Log
 		err := request(ctx, func(ctx context.Context) error {
 			var err error
@@ -360,15 +365,21 @@ func (index publicationLogs) add(logs []types.Log, event abi.Event, address comm
 			}
 			index.byEnd[end] = log
 		case batchesAccepted:
+			if len(log.Topics) != 2 {
+				return errors.New("invalid BatchesAccepted in L1 log response")
+			}
+			accepted := log.Topics[1]
+			if _, found := index.batches[accepted]; found {
+				return errors.New("duplicate BatchesAccepted in L1 log response")
+			}
 			args, err := batchesLogArgs.Unpack(log.Data)
 			if err != nil {
 				return err
 			}
-			if _, found := index.batches[log.Topics[1]]; found || len(log.Topics) != 2 {
-				return errors.New("duplicate or invalid BatchesAccepted in L1 log response")
-			}
-			for _, id := range args[0].([][32]byte) {
-				index.batches[log.Topics[1]] = append(index.batches[log.Topics[1]], id)
+			ids := args[0].([][32]byte)
+			index.batches[accepted] = make([]common.Hash, len(ids))
+			for i, id := range ids {
+				index.batches[accepted][i] = id
 			}
 		case batchRegistered:
 			index.registration[log.Topics[1]] = log

@@ -32,9 +32,8 @@ struct AcceptedRecord {
 ///      `batch` and `replay` commit to the ordered Batches with `chainDigest`. For a single Batch they are its ID
 ///      and replay commitment. The proof checks every Blob against the position-bound root its BatchID commits to,
 ///      and that `publishedBitmap` covers every position of every Batch in the settlement's storage under the
-///      history checkpoint. `acceptRange` takes the `SettlementClaim` part, commits to its Batch IDs and derives the rest from its own
-///      state.
-///      The Ziren proof commits these fields within `SettlementProofValues`.
+///      history checkpoint. `acceptRange` takes the `SettlementClaim` part, commits to its Batch IDs and derives
+///      the rest from its own state. The Ziren proof commits these fields within `SettlementProofValues`.
 struct SettlementPublicValues {
     bytes32 network;
     bytes32 instance;
@@ -201,7 +200,7 @@ function chainDigest(bytes32 tag, bytes32 previous, bytes32 next) pure returns (
 }
 
 /// @dev Commit to ordered Batch IDs: the ID of a single Batch, or the `chainDigest` of several under
-///      `BATCHES_TAG`. The caller rejects an empty list, which has no commitment.
+///      `BATCHES_TAG`. An empty list has no commitment; `L1Settlement` rejects it before calling.
 /// @param batches Batch IDs in height order, at least one.
 /// @return commitment Commitment an Accepted record and the proof's public values carry.
 function batchCommitment(bytes32[] calldata batches) pure returns (bytes32 commitment) {

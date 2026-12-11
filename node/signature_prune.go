@@ -87,7 +87,15 @@ func (n *History) SignatureReleaseCheckpoint() (protocol.FinalizedRange, common.
 		return f.Record, common.Hash{}, err
 	}
 	_, last, err := f.span()
-	if err != nil || f.Route == (common.Hash{}) || last.NetworkInstanceID != n.profile.Instance || f.Record.ID != p.AcceptedID || f.Record.RegisteredID == (common.Hash{}) || f.Record.Head.BlockID != last.LastBlockID || last.EndHeight != p.Through || f.Record.Head.H != p.Through || f.Record.Outbox == nil {
+	if err != nil ||
+		f.Route == (common.Hash{}) ||
+		last.NetworkInstanceID != n.profile.Instance ||
+		f.Record.ID != p.AcceptedID ||
+		f.Record.RegisteredID == (common.Hash{}) ||
+		f.Record.Head.BlockID != last.LastBlockID ||
+		last.EndHeight != p.Through ||
+		f.Record.Head.H != p.Through ||
+		f.Record.Outbox == nil {
 		return protocol.FinalizedRange{}, common.Hash{}, errors.New("invalid retained signature release checkpoint")
 	}
 	installed, err := n.Records().InstalledHeadAt(p.Through)
@@ -114,7 +122,7 @@ func (n *Node) PruneSignatureBatch(ctx context.Context, coverage da.RecoveryCove
 	if s.Check() != nil {
 		return errors.New("ineligible signature pruning range")
 	}
-	m := da.BatchManifest{StartHeight: s.First().StartHeight, EndHeight: s.Last().EndHeight}
+	m := s.Span()
 	if archives[0] == "" || archives[1] == "" || archives[0] == archives[1] || id == (common.Hash{}) || m.StartHeight == 0 || m.EndHeight < m.StartHeight || n.Records().FirstRecord() == 0 || m.StartHeight-1 != max(p.Through, n.Records().FirstRecord()-1) || m.EndHeight > n.head.H || n.head.H-m.EndHeight < window {
 		return errors.New("ineligible signature pruning range")
 	}
@@ -137,7 +145,13 @@ func (n *Node) PruneSignatureBatch(ctx context.Context, coverage da.RecoveryCove
 		return err
 	}
 	batchID, err := s.ID()
-	if err != nil || !cert.Manifests.Equal(s) || cert.Record.BatchID != batchID || cert.Record.ID != id || cert.Route == (common.Hash{}) || cert.Record.Outbox == nil || cert.Record.RegisteredID == (common.Hash{}) {
+	if err != nil ||
+		!cert.Manifests.Equal(s) ||
+		cert.Record.BatchID != batchID ||
+		cert.Record.ID != id ||
+		cert.Route == (common.Hash{}) ||
+		cert.Record.Outbox == nil ||
+		cert.Record.RegisteredID == (common.Hash{}) {
 		return errors.New("retained certificate differs from pruning target")
 	}
 	rows := n.cl.NewBatch()
@@ -313,7 +327,7 @@ func (n *Node) ReconcileSigningBatch(s *rolesigner.Signer, coverage da.RecoveryC
 	if settled.Check() != nil {
 		return errors.New("ineligible signer retirement range")
 	}
-	m := da.BatchManifest{StartHeight: settled.First().StartHeight, EndHeight: settled.Last().EndHeight, LastBlockID: settled.Last().LastBlockID}
+	m := settled.Span()
 	if accepted == (common.Hash{}) || m.EndHeight > n.head.H || n.head.H-m.EndHeight < window {
 		return errors.New("ineligible signer retirement range")
 	}
