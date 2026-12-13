@@ -161,6 +161,44 @@ fn check(sample: &str, height: u64, public: &str) -> Result<()> {
     if sample == "wallet-interval" {
         use ssz::Encode;
         let el: alloy_consensus::Header = decode_exact(&header)?;
+        for mix in [
+            B256::with_last_byte(1),
+            {
+                let mut first = B256::ZERO;
+                first[0] = 1;
+                first
+            },
+            B256::repeat_byte(0xff),
+            B256::ZERO,
+        ] {
+            let mut bad = el.clone();
+            if mix == B256::ZERO {
+                bad.beneficiary.0.0[0] ^= 1;
+            } else {
+                bad.mix_hash = mix;
+                let mut authenticated = context();
+                authenticated.execution_hash = bad.hash_slow();
+                assert_eq!(
+                    normal::execute(authenticated, &encode(&bad), &txs, &witness)
+                        .unwrap_err()
+                        .to_string(),
+                    "invalid Metis execution randomness or difficulty"
+                );
+            }
+            assert_eq!(
+                replay::verify(
+                    &parent.head(r.open.parent.e, r.open.parent.execution_root),
+                    joint(),
+                    &record,
+                    &witness,
+                    &encode(&bad),
+                    &requests
+                )
+                .unwrap_err()
+                .to_string(),
+                "candidate header environment mismatch"
+            );
+        }
         let mut wrong_number = el.clone();
         wrong_number.number += 1;
         let mut wrong_root = el;
@@ -578,7 +616,37 @@ fn request_histories() -> Result<()> {
                 .map(|v| serde_json::from_value::<Vec<Bytes>>(v.clone()))
                 .transpose()?
                 .unwrap_or_default();
-            let (header, requests) = if r.header.kind == 1 {
+            let recommitted = name == "TestRecommittedBeneficiary.json.gz" && r.header.height == 2;
+            let (header, requests) = if recommitted {
+                use ssz::Encode;
+                let parent = range.head().clone();
+                let false_normal = raw("FalseNormal")?;
+                let claimed = ReplayRecord::decode_canonical(&false_normal)?;
+                let wrong = raw("WrongPayoutHeader")?;
+                let wrong_header: alloy_consensus::Header = decode_exact(&wrong)?;
+                let actual = raw("CandidateHeader")?;
+                let actual_header: alloy_consensus::Header = decode_exact(&actual)?;
+                assert_ne!(actual_header.beneficiary, wrong_header.beneficiary);
+                assert_eq!(r.winner.bid.sequencer_index, 1);
+                assert_eq!(claimed.winner.as_ssz_bytes(), r.winner.as_ssz_bytes());
+                assert_eq!(claimed.original_input, r.original_input);
+                assert_eq!(claimed.header.kind, 1);
+                assert_eq!(claimed.header.execution_hash, wrong_header.hash_slow().0);
+                assert_eq!(r.winner.bid.execution_hash, claimed.header.execution_hash);
+                assert_eq!(
+                    range
+                        .advance(&false_normal, &witness, &wrong, &[], &code, None)
+                        .unwrap_err()
+                        .to_string(),
+                    "candidate header environment mismatch"
+                );
+                assert_eq!(range.head(), &parent);
+                assert_eq!(
+                    (r.header.kind, r.body.predicate),
+                    (3, metis_protocol::normal::INVALID_EXECUTION_HASH)
+                );
+                (actual, vec![])
+            } else if r.header.kind == 1 {
                 (
                     raw("Header")?,
                     serde_json::from_value::<Option<Vec<Bytes>>>(step["Requests"].clone())?
@@ -810,7 +878,7 @@ fn request_histories() -> Result<()> {
             if expiry && r.header.height == 5 || maximum_expiry && r.header.height == 4 {
                 use metis_protocol::native::KeyRevealFeeAction::{Admit, RefundTip, Settle};
                 let expected: Vec<_> = if expiry {
-                    vec![(4, RefundTip), (2, Settle), (5, Admit), (5, RefundTip)]
+                    vec![(4, RefundTip), (2, Settle), (6, Admit), (6, RefundTip)]
                 } else {
                     (2..=17)
                         .map(|seq| (seq, RefundTip))
@@ -839,6 +907,15 @@ fn request_histories() -> Result<()> {
             let signed = range
                 .advance(&record, &witness, &header, &requests, &code, None)
                 .with_context(|| format!("{} H{}", path.display(), r.header.height))?;
+            if recommitted {
+                let head = range.head();
+                let parent = &r.open.parent;
+                assert!(signed.is_none());
+                assert_eq!(head.h, parent.h + 1);
+                assert_eq!(head.e, parent.e);
+                assert_eq!(head.execution_hash, parent.execution_hash);
+                assert_eq!(head.execution_root, parent.execution_root);
+            }
             if let Some(unsigned) = &mut unsigned {
                 let (result, roots) = unsigned.advance_unsigned(
                     r.replay_inputs(),

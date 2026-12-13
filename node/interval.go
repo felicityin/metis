@@ -82,10 +82,9 @@ func replayInterval[T any](ctx context.Context, n *Node, b storage.ReplayBundle,
 	if err = protocol.UnmarshalSSZ(&input, r.OriginalInput); err != nil {
 		return nil, err
 	}
-	parent := n.CurrentHeader()
 	frozen := n.frozenExecution()
 	frozen.KeyRevealWitnesses = r.KeyRevealWitnesses
-	h, err := execution.NormalHeader(n.config, parent, protocol.ConsensusHeight(n.head.H), n.head.BlockID, r.Open.ExecutionTime, input.Random, input.Coinbase)
+	parent, h, err := n.round().CandidateHeaders(r.Open, r.Winner.Bid.SequencerIndex)
 	if err != nil {
 		return nil, err
 	}
