@@ -50,7 +50,6 @@ function settlementInstance(c, proxy) {
   );
 }
 
-const genesisProofConfig = keccak256(stringToHex("metis_genesis_proof_config"));
 const proofConfigKeys = [
   "aggregationVkey",
   "rangeVkeyCommitment",
@@ -60,7 +59,7 @@ const proofConfigKeys = [
 ];
 
 // The production profile commits to the genesis proof configuration and the Ziren verifier's key hash. A proof
-// configuration approved later does not change it.
+// configuration set later does not change it.
 export function productionProfile(c, history, verifierHash) {
   const config = proofConfigKeys.map((key) => c.proofConfig?.[key]);
   assert(
@@ -221,19 +220,14 @@ async function state(client, plan, contracts, blockNumber, verifyGrants = true) 
       outboxDomain: c.outboxDomain,
       successorOutboxDomain: c.successorOutboxDomain,
       outboxActivationE: c.outboxActivationE,
-      // One proof configuration is approved at initialization.
-      currentProofConfig: genesisProofConfig,
-      previousProofConfig: zeroHash,
     }))
       await check("Settlement", "L1Settlement", fn, expected);
     await check("Settlement", "L1Settlement", "genesisAnchor", c.anchor);
     // A development deployment gets placeholder program keys from the script.
     if (!c.development) {
-      const approved = await read("Settlement", "L1Settlement", "proofConfigs", [
-        genesisProofConfig,
-      ]);
+      const approved = await read("Settlement", "L1Settlement", "proofConfig", []);
       for (const key of proofConfigKeys)
-        equal(approved[key], c.proofConfig[key], "Settlement.proofConfigs." + key);
+        equal(approved[key], c.proofConfig[key], "Settlement.proofConfig." + key);
     }
     for (let i = 0; i < c.profiles.length; i++)
       await check(

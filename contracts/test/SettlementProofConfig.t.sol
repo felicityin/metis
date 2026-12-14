@@ -28,7 +28,6 @@ import {
     rollupConfigHash,
     childProgramsCommitment,
     isValidProofConfig,
-    GENESIS_PROOF_CONFIG,
     ZIREN_CHILD_PROGRAMS_TAG,
     ZIREN_JOURNAL_SCHEMA
 } from "../contracts/l1/SettlementRange.sol";
@@ -51,7 +50,7 @@ contract PinnedZirenVerifier is IZKMVerifierWithHash {
 }
 
 /// @dev Checks the proof configuration of a production settlement: the values the proof commits, the genesis
-///      program commitment, and a new configuration approved on the upgrade path.
+///      program commitment, and the configuration replaced or withdrawn on the upgrade path.
 contract SettlementProofConfigTest is Test {
     bytes32 private constant AGGREGATION = keccak256("aggregation vkey");
     bytes32 private constant RANGE = bytes32(uint256(9));
@@ -204,8 +203,7 @@ contract SettlementProofConfigTest is Test {
             new TransparentUpgradeableProxy(address(implementation), UPGRADE_OWNER, init);
         }
         assertEq(registry.settlementProgram(), program(genesisConfig()));
-        assertEq(registry.currentProofConfig(), GENESIS_PROOF_CONFIG);
-        assertEq(abi.encode(registry.proofConfigs(GENESIS_PROOF_CONFIG)), abi.encode(genesisConfig()));
+        assertEq(abi.encode(registry.proofConfig()), abi.encode(genesisConfig()));
     }
 
     function claimAt(uint64 height) private returns (SettlementClaim memory) {
@@ -227,11 +225,11 @@ contract SettlementProofConfigTest is Test {
         return SettlementClaim(batches, keccak256(abi.encode("replays", height)), CHECKPOINT, post);
     }
 
-    /// @dev `acceptRange` verifies under the named configuration's aggregation key, over values the settlement
+    /// @dev `acceptRange` verifies under the proof configuration's aggregation key, over values the settlement
     ///      builds itself.
     function testProductionSettlementVerifiesUnderGenesisConfiguration() public {
         SettlementClaim memory claim = claimAt(2);
-        bytes memory values = registry.proofPublicValues(GENESIS_PROOF_CONFIG, claim);
+        bytes memory values = registry.proofPublicValues(claim);
         SettlementProofValues memory c = abi.decode(values, (SettlementProofValues));
         assertEq(c.settlement, address(registry));
         assertEq(c.profile, profile);
@@ -242,48 +240,42 @@ contract SettlementProofConfigTest is Test {
         assertEq(c.signatureVkeyCommitment, SIGNATURE);
 
         vm.expectRevert(L1Settlement.InvalidRange.selector);
-        registry.acceptRange(GENESIS_PROOF_CONFIG, claim, hex"aa");
+        registry.acceptRange(claim, hex"aa");
         // The right values under another program key.
         zkm.pin(keccak256("other aggregation vkey"), values, hex"aa");
         vm.expectRevert(L1Settlement.InvalidRange.selector);
-        registry.acceptRange(GENESIS_PROOF_CONFIG, claim, hex"aa");
+        registry.acceptRange(claim, hex"aa");
         zkm.pin(AGGREGATION, values, hex"aa");
         claim.replay = keccak256("other replays");
         vm.expectRevert(L1Settlement.InvalidRange.selector);
-        registry.acceptRange(GENESIS_PROOF_CONFIG, claim, hex"aa");
+        registry.acceptRange(claim, hex"aa");
         claim = claimAt(2);
-        registry.acceptRange(GENESIS_PROOF_CONFIG, claim, hex"aa");
+        registry.acceptRange(claim, hex"aa");
         assertEq(registry.latestAcceptedHeight(), 2);
     }
 
-    function accept(bytes32 name, bytes32 key, uint64 height, bytes memory proof) private {
+    function accept(bytes32 key, uint64 height, bytes memory proof) private {
         SettlementClaim memory claim = claimAt(height);
-        zkm.pin(key, registry.proofPublicValues(name, claim), proof);
-        registry.acceptRange(name, claim, proof);
+        zkm.pin(key, registry.proofPublicValues(claim), proof);
+        registry.acceptRange(claim, proof);
     }
 
-    /// @dev A Ziren upgrade: new program keys, approved under a new name through `upgradeAndCall` with the
-    ///      implementation left in place. The implementation, the profile, the published Batches and the Accepted
-    ///      records do not change. A proof under the previous configuration is accepted until its retirement
-    ///      time and rejected from then on.
-    function testApprovingConfigurationKeepsImplementationProfileAndRecords() public {
-        accept(GENESIS_PROOF_CONFIG, AGGREGATION, 2, hex"aa");
-        bytes32 name = keccak256("ziren 2");
+    /// @dev A Ziren upgrade: new program keys, set through `upgradeAndCall` with the implementation left in
+    ///      place. The implementation, the profile, the published Batches and the Accepted records do not change.
+    ///      A proof under the replaced configuration is rejected from the same transaction on.
+    function testSettingConfigurationKeepsImplementationProfileAndRecords() public {
+        accept(AGGREGATION, 2, hex"aa");
         ProofConfig memory next =
             ProofConfig(keccak256("next aggregation vkey"), keccak256("next range"), DA, SIGNATURE, ROLLUP);
-        uint64 retiresAt = uint64(vm.getBlockTimestamp() + 7 days);
         bytes32 published = keccak256("published batch");
         vm.store(address(registry), keccak256(abi.encode(published, uint256(10))), bytes32(uint256(7)));
         bytes memory recordBefore = acceptedRecord(registry, 2);
         bytes32 codeHash = address(implementation).codehash;
+        // A proof in flight under the configuration about to be replaced.
+        SettlementClaim memory claim = claimAt(3);
+        zkm.pin(AGGREGATION, registry.proofPublicValues(claim), hex"cc");
 
-        ProxyAdmin admin = ProxyAdmin(slotAddress(address(registry), ERC1967Utils.ADMIN_SLOT));
-        vm.prank(UPGRADE_OWNER);
-        admin.upgradeAndCall(
-            ITransparentUpgradeableProxy(address(registry)),
-            address(implementation),
-            abi.encodeCall(L1Settlement.approveProofConfig, (name, next, retiresAt))
-        );
+        onUpgradePath(abi.encodeCall(L1Settlement.setProofConfig, (next)));
         assertEq(slotAddress(address(registry), ERC1967Utils.IMPLEMENTATION_SLOT), address(implementation));
         assertEq(address(implementation).codehash, codeHash);
         assertEq(registry.settlementProfile(), profile);
@@ -292,46 +284,43 @@ contract SettlementProofConfigTest is Test {
         assertEq(registry.publishedBitmap(published), 7);
         assertEq(acceptedRecord(registry, 2), recordBefore);
         assertEq(registry.latestAcceptedHeight(), 2);
-        assertEq(registry.currentProofConfig(), name);
-        assertEq(registry.previousProofConfig(), GENESIS_PROOF_CONFIG);
+        assertEq(abi.encode(registry.proofConfig()), abi.encode(next));
 
-        // A proof under the new configuration is not one under the previous name.
-        SettlementClaim memory claim = claimAt(3);
-        zkm.pin(next.aggregationVkey, registry.proofPublicValues(name, claim), hex"bb");
+        // The proof under the replaced configuration no longer settles, also not with its values under the new key.
         vm.expectRevert(L1Settlement.InvalidRange.selector);
-        registry.acceptRange(GENESIS_PROOF_CONFIG, claim, hex"bb");
-        // It settles under its own key, and its record carries the same profile.
-        registry.acceptRange(name, claim, hex"bb");
+        registry.acceptRange(claim, hex"cc");
+        zkm.pin(next.aggregationVkey, _valuesUnder(genesisConfig(), claim), hex"cc");
+        vm.expectRevert(L1Settlement.InvalidRange.selector);
+        registry.acceptRange(claim, hex"cc");
+        // A proof under the new one settles, and its record carries the same profile.
+        zkm.pin(next.aggregationVkey, registry.proofPublicValues(claim), hex"bb");
+        registry.acceptRange(claim, hex"bb");
         (AcceptedRecord memory record,) = registry.readAcceptedRecord(3);
         assertEq(record.settlementProfileID, profile);
         assertEq(acceptedRecord(registry, 2), recordBefore);
-
-        // A proof in flight under the previous configuration is accepted until its retirement time.
-        claim = claimAt(4);
-        zkm.pin(AGGREGATION, registry.proofPublicValues(GENESIS_PROOF_CONFIG, claim), hex"cc");
-        uint256 snapshot = vm.snapshotState();
-        vm.warp(retiresAt - 1);
-        registry.acceptRange(GENESIS_PROOF_CONFIG, claim, hex"cc");
-        assertEq(registry.latestAcceptedHeight(), 4);
-        vm.revertToState(snapshot);
-        // From then on it is rejected.
-        vm.warp(retiresAt);
-        vm.expectRevert(L1Settlement.InvalidRange.selector);
-        registry.acceptRange(GENESIS_PROOF_CONFIG, claim, hex"cc");
-        assertEq(registry.latestAcceptedHeight(), 3);
     }
 
-    function reject(bytes32 name, SettlementClaim memory claim, bytes memory proof) private {
+    /// @dev The public values of the next settlement as they would be under another configuration.
+    function _valuesUnder(ProofConfig memory config, SettlementClaim memory claim) private view returns (bytes memory) {
+        SettlementProofValues memory v = abi.decode(registry.proofPublicValues(claim), (SettlementProofValues));
+        v.rollupConfigHash = config.rollupConfigHash;
+        v.rangeVkeyCommitment = config.rangeVkeyCommitment;
+        v.daVkeyCommitment = config.daVkeyCommitment;
+        v.signatureVkeyCommitment = config.signatureVkeyCommitment;
+        return abi.encode(v);
+    }
+
+    function reject(SettlementClaim memory claim, bytes memory proof) private {
         vm.expectRevert(L1Settlement.InvalidRange.selector);
-        registry.acceptRange(name, claim, proof);
+        registry.acceptRange(claim, proof);
         assertEq(registry.latestAcceptedHeight(), 0);
     }
 
-    /// @dev The contract fills in its own network, instance, address, profile and parent anchor and the named
+    /// @dev The contract fills in its own network, instance, address, profile and parent anchor and the proof
     ///      configuration's values: a proof that commits others is rejected, whatever the prover submits.
     function testRangeProofBindsSettlementIdentityProgramKeysAndRollupConfig() public {
         SettlementClaim memory claim = claimAt(1);
-        bytes memory values = registry.proofPublicValues(GENESIS_PROOF_CONFIG, claim);
+        bytes memory values = registry.proofPublicValues(claim);
         // One word of each field the claim does not carry: network, instance, settlement, profile, rollup
         // configuration, range, DA and Signature keys, and the parent's consensus state root.
         uint8[9] memory words = [0, 1, 2, 3, 7, 8, 9, 10, 13];
@@ -339,7 +328,7 @@ contract SettlementProofConfigTest is Test {
             bytes memory other = bytes.concat(values);
             other[uint256(words[i]) * 32 + 31] ^= 0x01;
             zkm.pin(AGGREGATION, other, hex"aa");
-            reject(GENESIS_PROOF_CONFIG, claim, hex"aa");
+            reject(claim, hex"aa");
         }
         // The address is the proxy's, whose storage holds the publications the proof read; not the
         // implementation's.
@@ -347,13 +336,13 @@ contract SettlementProofConfigTest is Test {
         assertEq(c.parent.consensusStateRoot, NETWORK);
         c.settlement = address(implementation);
         zkm.pin(AGGREGATION, abi.encode(c), hex"aa");
-        reject(GENESIS_PROOF_CONFIG, claim, hex"aa");
+        reject(claim, hex"aa");
         // The bare claim values without the settlement's additions.
         zkm.pin(AGGREGATION, abi.encode(c.network, c.instance, c.profile, claim, c.parent), hex"aa");
-        reject(GENESIS_PROOF_CONFIG, claim, hex"aa");
+        reject(claim, hex"aa");
 
         zkm.pin(AGGREGATION, values, hex"aa");
-        registry.acceptRange(GENESIS_PROOF_CONFIG, claim, hex"aa");
+        registry.acceptRange(claim, hex"aa");
         assertEq(registry.latestAcceptedHeight(), 1);
     }
 
@@ -375,33 +364,28 @@ contract SettlementProofConfigTest is Test {
         );
     }
 
-    /// @dev Only the protected upgrade path approves and retires configurations; the Owner cannot.
-    function testOnlyUpgradePathManagesProofConfigs() public {
-        bytes32 name = keccak256("v2");
-        uint64 retiresAt = uint64(vm.getBlockTimestamp() + 7 days);
+    /// @dev Only the protected upgrade path sets and withdraws the configuration; the Owner cannot.
+    function testOnlyUpgradePathManagesProofConfig() public {
         // Not the Owner, which this test is, nor the upgrade owner directly: only the proxy admin, and it only by
         // an upgrade call.
         assertEq(registry.owner(), address(this));
         vm.expectRevert(L1Settlement.Unauthorized.selector);
-        registry.approveProofConfig(name, nextConfig(), retiresAt);
+        registry.setProofConfig(nextConfig());
         vm.expectRevert(L1Settlement.Unauthorized.selector);
-        registry.retireProofConfig(GENESIS_PROOF_CONFIG, retiresAt);
-        vm.prank(UPGRADE_OWNER);
+        registry.withdrawProofConfig();
+        vm.startPrank(UPGRADE_OWNER);
         vm.expectRevert(L1Settlement.Unauthorized.selector);
-        registry.approveProofConfig(name, nextConfig(), retiresAt);
+        registry.setProofConfig(nextConfig());
+        vm.expectRevert(L1Settlement.Unauthorized.selector);
+        registry.withdrawProofConfig();
+        vm.stopPrank();
         // The upgrade owner is the owner of the proxy admin, not of the settlement.
         ProxyAdmin admin = ProxyAdmin(slotAddress(address(registry), ERC1967Utils.ADMIN_SLOT));
-        bytes memory approve = abi.encodeCall(L1Settlement.approveProofConfig, (name, nextConfig(), retiresAt));
+        bytes memory set = abi.encodeCall(L1Settlement.setProofConfig, (nextConfig()));
         vm.expectRevert(abi.encodeWithSignature("OwnableUnauthorizedAccount(address)", address(this)));
-        admin.upgradeAndCall(ITransparentUpgradeableProxy(address(registry)), address(implementation), approve);
+        admin.upgradeAndCall(ITransparentUpgradeableProxy(address(registry)), address(implementation), set);
 
-        // The name nonzero and never approved; every value nonzero; a retirement time for the replaced one.
-        vm.expectRevert(L1Settlement.InvalidProofConfig.selector);
-        onUpgradePath(abi.encodeCall(L1Settlement.approveProofConfig, (0, nextConfig(), retiresAt)));
-        vm.expectRevert(L1Settlement.InvalidProofConfig.selector);
-        onUpgradePath(abi.encodeCall(L1Settlement.approveProofConfig, (GENESIS_PROOF_CONFIG, nextConfig(), retiresAt)));
-        vm.expectRevert(L1Settlement.InvalidProofConfig.selector);
-        onUpgradePath(abi.encodeCall(L1Settlement.approveProofConfig, (name, nextConfig(), 0)));
+        // Every value nonzero.
         for (uint256 i; i < 5; ++i) {
             ProofConfig memory config = nextConfig();
             if (i == 0) config.aggregationVkey = 0;
@@ -410,89 +394,48 @@ contract SettlementProofConfigTest is Test {
             if (i == 3) config.signatureVkeyCommitment = 0;
             if (i == 4) config.rollupConfigHash = 0;
             vm.expectRevert(L1Settlement.InvalidProofConfig.selector);
-            onUpgradePath(abi.encodeCall(L1Settlement.approveProofConfig, (name, config, retiresAt)));
+            onUpgradePath(abi.encodeCall(L1Settlement.setProofConfig, (config)));
         }
-        // Only the current or the previous configuration is retired, at a nonzero time.
-        vm.expectRevert(L1Settlement.InvalidProofConfig.selector);
-        onUpgradePath(abi.encodeCall(L1Settlement.retireProofConfig, (name, retiresAt)));
-        vm.expectRevert(L1Settlement.InvalidProofConfig.selector);
-        onUpgradePath(abi.encodeCall(L1Settlement.retireProofConfig, (0, retiresAt)));
-        vm.expectRevert(L1Settlement.InvalidProofConfig.selector);
-        onUpgradePath(abi.encodeCall(L1Settlement.retireProofConfig, (GENESIS_PROOF_CONFIG, 0)));
-
-        // A name never approved has no public values and settles nothing.
-        assertEq(registry.currentProofConfig(), GENESIS_PROOF_CONFIG);
-        assertEq(registry.previousProofConfig(), 0);
-        SettlementClaim memory claim = claimAt(1);
-        vm.expectRevert(L1Settlement.InvalidRange.selector);
-        registry.proofPublicValues(name, claim);
-        reject(name, claim, hex"aa");
+        assertEq(abi.encode(registry.proofConfig()), abi.encode(genesisConfig()));
 
         vm.expectEmit(address(registry));
-        emit L1Settlement.ProofConfigRetired(GENESIS_PROOF_CONFIG, retiresAt);
-        vm.expectEmit(address(registry));
-        emit L1Settlement.ProofConfigApproved(name, nextConfig());
-        onUpgradePath(approve);
-        assertEq(registry.currentProofConfig(), name);
-        assertEq(registry.previousProofConfig(), GENESIS_PROOF_CONFIG);
-        assertEq(registry.proofConfigRetiresAt(GENESIS_PROOF_CONFIG), retiresAt);
-        assertEq(registry.proofConfigRetiresAt(name), 0);
-        assertEq(abi.encode(registry.proofConfigs(name)), abi.encode(nextConfig()));
+        emit L1Settlement.ProofConfigSet(nextConfig());
+        onUpgradePath(set);
+        assertEq(abi.encode(registry.proofConfig()), abi.encode(nextConfig()));
     }
 
-    /// @dev At most two configurations are accepted, each until its retirement time, and a retired name stays
-    ///      retired.
-    function testProofConfigRetirement() public {
-        bytes32 name = keccak256("v2");
-        uint64 retiresAt = uint64(vm.getBlockTimestamp() + 7 days);
-        onUpgradePath(abi.encodeCall(L1Settlement.approveProofConfig, (name, nextConfig(), retiresAt)));
+    /// @dev There is one configuration. One that was withdrawn for a faulty program is not accepted again when
+    ///      another is set, whatever time passes: nothing but setting it again brings it back.
+    function testWithdrawnProofConfigStaysWithdrawn() public {
         SettlementClaim memory claim = claimAt(1);
-        bytes memory old = registry.proofPublicValues(GENESIS_PROOF_CONFIG, claim);
-        zkm.pin(AGGREGATION, old, hex"aa");
+        zkm.pin(AGGREGATION, registry.proofPublicValues(claim), hex"aa");
 
-        // A third approval retires the oldest at once, whatever its time was.
-        uint256 snapshot = vm.snapshotState();
-        bytes32 third = keccak256("v3");
-        uint64 later = retiresAt + 30 days;
         vm.expectEmit(address(registry));
-        emit L1Settlement.ProofConfigRetired(GENESIS_PROOF_CONFIG, uint64(vm.getBlockTimestamp()));
-        onUpgradePath(abi.encodeCall(L1Settlement.approveProofConfig, (third, nextConfig(), later)));
-        assertEq(registry.currentProofConfig(), third);
-        assertEq(registry.previousProofConfig(), name);
-        assertEq(registry.proofConfigRetiresAt(name), later);
-        assertEq(registry.proofConfigs(GENESIS_PROOF_CONFIG).aggregationVkey, 0);
-        reject(GENESIS_PROOF_CONFIG, claim, hex"aa");
-        // It cannot be brought back.
-        vm.expectRevert(L1Settlement.InvalidProofConfig.selector);
-        onUpgradePath(abi.encodeCall(L1Settlement.retireProofConfig, (GENESIS_PROOF_CONFIG, later)));
-        vm.revertToState(snapshot);
-
-        // From its retirement time on a configuration reads as all zero and settles nothing, and its name cannot
-        // be approved again.
-        vm.warp(retiresAt);
-        assertEq(registry.proofConfigs(GENESIS_PROOF_CONFIG).aggregationVkey, 0);
+        emit L1Settlement.ProofConfigWithdrawn();
+        onUpgradePath(abi.encodeCall(L1Settlement.withdrawProofConfig, ()));
+        // Withdrawn: all zero, no public values, nothing settles.
+        assertEq(abi.encode(registry.proofConfig()), abi.encode(ProofConfig(0, 0, 0, 0, 0)));
         vm.expectRevert(L1Settlement.InvalidRange.selector);
-        registry.proofPublicValues(GENESIS_PROOF_CONFIG, claim);
-        reject(GENESIS_PROOF_CONFIG, claim, hex"aa");
-        vm.expectRevert(L1Settlement.InvalidProofConfig.selector);
-        onUpgradePath(abi.encodeCall(L1Settlement.approveProofConfig, (GENESIS_PROOF_CONFIG, nextConfig(), retiresAt)));
+        registry.proofPublicValues(claim);
+        reject(claim, hex"aa");
 
-        // The current one has no retirement time. A time that has passed withdraws it at once.
-        vm.warp(uint256(retiresAt) + 3650 days);
-        bytes memory values = registry.proofPublicValues(name, claim);
+        // Setting the next one does not bring the withdrawn one back, now or later.
+        onUpgradePath(abi.encodeCall(L1Settlement.setProofConfig, (nextConfig())));
+        reject(claim, hex"aa");
+        vm.warp(vm.getBlockTimestamp() + 3650 days);
+        reject(claim, hex"aa");
+        // Nor do its public values under the new aggregation key.
+        zkm.pin(nextConfig().aggregationVkey, _valuesUnder(genesisConfig(), claim), hex"aa");
+        reject(claim, hex"aa");
+
+        // The new one settles. Replacing it withdraws it in the same way.
+        bytes memory values = registry.proofPublicValues(claim);
         zkm.pin(nextConfig().aggregationVkey, values, hex"bb");
-        snapshot = vm.snapshotState();
-        onUpgradePath(abi.encodeCall(L1Settlement.retireProofConfig, (name, 1)));
-        reject(name, claim, hex"bb");
+        uint256 snapshot = vm.snapshotState();
+        onUpgradePath(abi.encodeCall(L1Settlement.setProofConfig, (genesisConfig())));
+        reject(claim, hex"bb");
         vm.revertToState(snapshot);
-        // The retirement time of the previous one can be moved: later brings it back while it is the previous one.
-        snapshot = vm.snapshotState();
-        onUpgradePath(abi.encodeCall(L1Settlement.retireProofConfig, (GENESIS_PROOF_CONFIG, retiresAt + 3650 days + 1)));
-        registry.acceptRange(GENESIS_PROOF_CONFIG, claim, hex"aa");
-        assertEq(registry.latestAcceptedHeight(), 1);
-        vm.revertToState(snapshot);
-
-        registry.acceptRange(name, claim, hex"bb");
+        registry.acceptRange(claim, hex"bb");
         assertEq(registry.latestAcceptedHeight(), 1);
         assertEq(slotAddress(address(registry), ERC1967Utils.IMPLEMENTATION_SLOT), address(implementation));
         assertEq(registry.settlementProfile(), profile);

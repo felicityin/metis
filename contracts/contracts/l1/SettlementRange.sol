@@ -45,10 +45,9 @@ struct SettlementPublicValues {
     StateAnchor post;
 }
 
-/// @dev Approved programs and configuration of a range proof. `L1Settlement` keeps them under names that only its
-///      protected upgrade path approves, and the prover names the one its proof was made under. They are kept in
-///      storage, apart from the settlement profile, because a Ziren upgrade gives the programs new keys and is more
-///      frequent than a change of the settlement.
+/// @dev Programs and configuration of a range proof. `L1Settlement` keeps one, which only its protected upgrade
+///      path sets. It is kept in storage, apart from the settlement profile, because a Ziren upgrade gives the
+///      programs new keys and is more frequent than a change of the settlement.
 struct ProofConfig {
     /// @dev Ziren key of the aggregation program, whose proof `acceptRange` verifies.
     bytes32 aggregationVkey;
@@ -66,10 +65,7 @@ struct ProofConfig {
     bytes32 rollupConfigHash;
 }
 
-/// @dev Name of the proof configuration set when the settlement is initialized.
-bytes32 constant GENESIS_PROOF_CONFIG = keccak256("metis_genesis_proof_config");
-
-/// @dev Whether every value of a proof configuration is set. An unset name reads as an invalid configuration.
+/// @dev Whether every value of a proof configuration is set. A withdrawn configuration reads as an invalid one.
 /// @param c Proof configuration.
 /// @return Whether all five values are nonzero.
 function isValidProofConfig(ProofConfig memory c) pure returns (bool) {

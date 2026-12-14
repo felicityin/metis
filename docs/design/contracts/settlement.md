@@ -95,19 +95,19 @@ struct SettlementClaim {
     bytes32 historyCheckpointID;
     StateAnchor post;
 }
-function acceptRange(bytes32 configName, SettlementClaim calldata claim, bytes calldata proof) external;
-function proofPublicValues(bytes32 configName, SettlementClaim calldata claim) external view returns (bytes memory);
+function acceptRange(SettlementClaim calldata claim, bytes calldata proof) external;
+function proofPublicValues(SettlementClaim calldata claim) external view returns (bytes memory);
 ```
 
 ```text
-acceptRange(configName, claim, proof):
+acceptRange(claim, proof):
     require authorizedProvers[msg.sender]
     parent = currentAnchor()
     post = claim.post
     require post.consensus_height > parent.consensus_height
     require valid H/E bounds, CL-only inheritance and Outbox transition
     require approved HistoryRegistry authenticates exact claim.historyCheckpointID
-    config = the proof configuration approved under configName, not past its retirement time
+    config = the proof configuration, which must be set
     require claim.batches is not empty
     require publishedBitmap[id] != 0 for every id in claim.batches
     batch = claim.batches[0], extended by each further ID (the fold below)
@@ -218,7 +218,7 @@ FreshSettlementInstanceID = keccak256(abi.encode(D("METIS_SETTLEMENT_INSTANCE_V1
     uint256(ethereumChainID), ethereumGenesisHash, address(settlementProxy)))
 ```
 
-**Proof configurations.** The Settlement verifies range proofs with a Ziren verifier fixed in the implementation (`rangeVerifier`) and keeps the programs in its own storage as named proof configurations:
+**Proof configuration.** The Settlement verifies range proofs with a Ziren verifier fixed in the implementation (`rangeVerifier`) and keeps the programs in its own storage as one proof configuration:
 
 ```solidity
 struct ProofConfig {
@@ -228,23 +228,20 @@ struct ProofConfig {
     bytes32 signatureVkeyCommitment;  // Signature program
     bytes32 rollupConfigHash;         // network configuration the range program replays under
 }
-function approveProofConfig(bytes32 configName, ProofConfig calldata config, uint64 previousRetiresAt) external;
-function retireProofConfig(bytes32 configName, uint64 retiresAt) external;
-function proofConfigs(bytes32 configName) external view returns (ProofConfig memory);
-function proofConfigRetiresAt(bytes32 configName) external view returns (uint64);
-function currentProofConfig() external view returns (bytes32);
-function previousProofConfig() external view returns (bytes32);
+function setProofConfig(ProofConfig calldata config) external;
+function withdrawProofConfig() external;
+function proofConfig() external view returns (ProofConfig memory);
 ```
 
-The prover names the configuration its proof was made under. `acceptRange` verifies the proof under that configuration's `aggregationVkey`, over the Settlement's public values extended with the Settlement's address and the configuration's rollup configuration hash and child key commitments (`SettlementProofValues`). A proof that read another contract's storage, verified other child programs or replayed under another configuration commits other bytes. The initializer approves one configuration under `keccak256("metis_genesis_proof_config")`.
+`acceptRange` verifies the proof under the configuration's `aggregationVkey`, over the Settlement's public values extended with the Settlement's address and the configuration's rollup configuration hash and child key commitments (`SettlementProofValues`). A proof that read another contract's storage, verified other child programs or replayed under another configuration commits other bytes. The initializer sets the genesis configuration.
 
-For the production profile, `Program` commits to that genesis configuration and the verifier: `aggregationProgramID` is its aggregation key, `childProgramsCommitment = keccak256(abi.encode(D("METIS_ZIREN_CHILD_PROGRAMS_V1"), rangeVkeyCommitment, daVkeyCommitment, signatureVkeyCommitment, rollupConfigHash))`, `verificationKeyCommitment` is the `VERIFIER_HASH` of the Ziren verifier and `backendJournalSchema = D("METIS_ZIREN_SETTLEMENT_PROOF_VALUES_V1")`. The implementation holds the commitment as `settlementProgram`, and a production initializer requires the genesis configuration and the verifier to produce it. The profile therefore identifies the programs the Settlement started with. A configuration approved later changes neither `settlementProgram` nor `settlementProfile`.
+For the production profile, `Program` commits to that genesis configuration and the verifier: `aggregationProgramID` is its aggregation key, `childProgramsCommitment = keccak256(abi.encode(D("METIS_ZIREN_CHILD_PROGRAMS_V1"), rangeVkeyCommitment, daVkeyCommitment, signatureVkeyCommitment, rollupConfigHash))`, `verificationKeyCommitment` is the `VERIFIER_HASH` of the Ziren verifier and `backendJournalSchema = D("METIS_ZIREN_SETTLEMENT_PROOF_VALUES_V1")`. The implementation holds the commitment as `settlementProgram`, and a production initializer requires the genesis configuration and the verifier to produce it. The profile therefore identifies the programs the Settlement started with. A configuration set later changes neither `settlementProgram` nor `settlementProfile`.
 
-**Program upgrade.** The configurations are in storage because a Ziren upgrade gives every program a new key and happens more often than the Settlement changes. `approveProofConfig` and `retireProofConfig` accept only the proxy's ERC-1967 admin as caller. The admin is the ProxyAdmin, which calls only through `upgradeAndCall`, so the upgrade owner approves a configuration by calling `upgradeAndCall(proxy, currentImplementation, approveProofConfig(...))`. The business Owner cannot approve or retire one.
+**Program upgrade.** The configuration is in storage because a Ziren upgrade gives every program a new key and happens more often than the Settlement changes. `setProofConfig` and `withdrawProofConfig` accept only the proxy's ERC-1967 admin as caller. The admin is the ProxyAdmin, which calls only through `upgradeAndCall`, so the upgrade owner sets the configuration by calling `upgradeAndCall(proxy, currentImplementation, setProofConfig(...))`. The business Owner cannot set or withdraw it.
 
-Approving a configuration changes no implementation address or code, no profile and no Accepted record, and leaves registered Batches and `publishedBitmap` in place. `L1AcceptedFinalityVerifier`, its verifier and the bridges, which are bound to the Settlement's implementation and profile, are untouched, and a Batch published before the approval settles after it.
+Setting the configuration changes no implementation address or code, no profile and no Accepted record, and leaves registered Batches and `publishedBitmap` in place. `L1AcceptedFinalityVerifier`, its verifier and the bridges, which are bound to the Settlement's implementation and profile, are untouched, and a Batch published before the change settles after it.
 
-The new configuration becomes the current one. The one it replaces stays accepted until `previousRetiresAt`, so proofs in flight still settle. At most two are accepted at a time: a further approval retires the older one at once. `retireProofConfig` sets or changes the retirement time of the current or the previous configuration, and a time that has passed withdraws it immediately. A name is approved once, with all five values nonzero, and reads as all zero from its retirement time on.
+There is one configuration and no overlap. `setProofConfig` requires all five values nonzero and replaces the configuration in the same transaction: a proof in flight under the replaced one no longer settles, and its range is proven again under the new one. `withdrawProofConfig` clears the configuration, for example for a faulty program; it then reads as all zero and `acceptRange` rejects every range until `setProofConfig` sets one. A configuration that was replaced or withdrawn is not accepted again unless the upgrade path sets it again.
 
 The program fields are nonzero. The external release fixes the serialization used for the aggregation ProgramID, the commitment to the ordered child program and VK selection rules, the final verification key commitment, and the identifier of the canonical backend journal/hash schema. `METIS_SETTLEMENT_PUBLIC_VALUES_V1` identifies the existing fixed Solidity public-value layout. The [Proven Replay Manifest](../da-settlement/proven-replay.md#publication-and-proof-inputs) uses codec 1 and the existing BatchID domain. Production approval requires the aggregate program to authenticate the off-chain Signature Proof. The HistoryRegistry network is the Ethereum genesis hash and the Settlement network is the Metis NetworkInstanceID. H selects the source STF Profile and E selects the Outbox domain.
 

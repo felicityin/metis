@@ -31,14 +31,14 @@ The deployed configuration binds the GenesisAnchor and SettlementInstanceID. Gen
 ### 11.2 Acceptance Algorithm
 
 ```text
-acceptRange(configName, claim, proof):
+acceptRange(claim, proof):
     require authorizedProvers[msg.sender]
     parent = currentAnchor()
     post = claim.post
     require post.consensus_height > parent.consensus_height
     require valid H/E bounds, CL-only inheritance and Outbox transition
     require approved HistoryRegistry authenticates exact claim.historyCheckpointID
-    config = the proof configuration approved under configName, not past its retirement time
+    config = the proof configuration, which must be set
     require claim.batches is not empty
     require publishedBitmap[id] != 0 for every id in claim.batches
     batch = claim.batches[0], extended by each further ID (the fold below)

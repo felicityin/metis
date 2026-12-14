@@ -88,9 +88,7 @@ const previous =
     : [];
 assert(previous.length <= 1);
 if (!previous.length) assert.deepEqual(await read("currentAnchor"), values.parent);
-// The claim is what the prover supplies, with the name of the proof configuration its proof was made under. The
-// contract derives the rest of the public values from its own state.
-const configName = keccak256(stringToHex("metis_genesis_proof_config"));
+// The claim is what the prover supplies. The contract derives the rest of the public values from its own state.
 const claimType = settlement.abi
   .find((v) => v.name === "acceptRange")
   .inputs.find((v) => v.name === "claim");
@@ -115,8 +113,8 @@ const valuesType = {
 };
 const publicValues = encodeAbiParameters([valuesType], [values]);
 // The proof commits the public values with the settlement's address and the configuration's rollup configuration
-// hash and child program key commitments. The genesis configuration is not retired on a local network.
-const config = await read("proofConfigs", [configName]);
+// hash and child program key commitments.
+const config = await read("proofConfig");
 const word = (name) => ({ type: "bytes32", name });
 const proofValues = encodeAbiParameters(
   [
@@ -140,8 +138,7 @@ const proofValues = encodeAbiParameters(
   ],
   [{ ...values, ...config, settlement: route.address }],
 );
-if (!previous.length)
-  assert.equal(await read("proofPublicValues", [configName, claim]), proofValues);
+if (!previous.length) assert.equal(await read("proofPublicValues", [claim]), proofValues);
 const proof = keccak256(proofValues);
 async function send(contract, signer, functionName, args) {
   const hash = await wallet.writeContract({
@@ -165,7 +162,7 @@ if (!previous.length)
   ]);
 // The development verifier does not check publication. A real proof reads this bitmap under the checkpoint.
 assert.equal(await read("publishedBitmap", [Prepared.ID]), (1n << BigInt(hashes.length)) - 1n);
-const args = [configName, claim, proof];
+const args = [claim, proof];
 const receipt = previous.length
   ? await reader.getTransactionReceipt({ hash: previous[0].transactionHash })
   : await send(settlement, 1, "acceptRange", args);

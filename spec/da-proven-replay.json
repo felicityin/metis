@@ -34,7 +34,7 @@
     "events": ["BatchRegistered(bytes32 indexed batchID,bytes manifest)", "DAPublished(bytes32 indexed batchID,uint32 offset,uint32 count)"]
   },
   "settlement": {
-    "accept": "acceptRange(bytes32 configName,SettlementClaim,bytes)",
+    "accept": "acceptRange(SettlementClaim,bytes)",
     "claim": [
       ["batches", "bytes32[]"],
       ["replay", "bytes32"],
@@ -45,7 +45,6 @@
     "publicValues": ["network", "instance", "profile", "batch", "replay", "historyCheckpointID", "parent", "post"],
     "proofValues": ["network", "instance", "settlement", "profile", "batch", "replay", "historyCheckpointID", "rollupConfigHash", "rangeVkeyCommitment", "daVkeyCommitment", "signatureVkeyCommitment", "parent", "post"],
     "proofConfig": ["aggregationVkey", "rangeVkeyCommitment", "daVkeyCommitment", "signatureVkeyCommitment", "rollupConfigHash"],
-    "genesisProofConfig": "keccak256(UTF8(metis_genesis_proof_config))",
     "batchFold": "first value, then keccak256(abi.encode(keccak256(UTF8(tag)), previous, next))",
     "batchTag": "METIS_BATCHES_V1",
     "replayTag": "METIS_REPLAYS_V1",

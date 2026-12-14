@@ -6,13 +6,7 @@ import {TransparentUpgradeableProxy} from "@openzeppelin/contracts/proxy/transpa
 import {L1Settlement} from "../contracts/l1/L1Settlement.sol";
 import {HistoryRegistry} from "../contracts/l1/HistoryRegistry.sol";
 import {DevelopmentProofFixtures} from "../contracts/dev/l1/DevelopmentProofFixtures.sol";
-import {
-    StateAnchor,
-    OutboxCheckpoint,
-    SettlementClaim,
-    ProofConfig,
-    GENESIS_PROOF_CONFIG
-} from "../contracts/l1/SettlementRange.sol";
+import {StateAnchor, OutboxCheckpoint, SettlementClaim, ProofConfig} from "../contracts/l1/SettlementRange.sol";
 
 /// @dev Checks settlement gas limits under Osaka and Amsterdam, including Outbox domain cutover.
 contract SettlementGasEnvelopeTest is SignedTransaction {
@@ -27,7 +21,7 @@ contract SettlementGasEnvelopeTest is SignedTransaction {
     /// @dev The contract does not bound the Batches of one settlement. Each adds one calldata word, one storage read,
     ///      one hash and one word of event data; the envelope is measured for this many.
     uint256 private constant SETTLED_BATCHES = 64;
-    uint256 private constant CALLDATA_BYTES = 4 + 3 * 32 + 13 * 32 + 32 + SETTLED_BATCHES * 32 + 32 + 32;
+    uint256 private constant CALLDATA_BYTES = 4 + 2 * 32 + 13 * 32 + 32 + SETTLED_BATCHES * 32 + 32 + 32;
     uint64 private constant ACTIVATION = 20;
 
     L1Settlement private registry;
@@ -45,8 +39,8 @@ contract SettlementGasEnvelopeTest is SignedTransaction {
 
     function testWorstCalldataByteCostFitsTransactionCap() external pure {
         // Both forks charge at most 12 extra intrinsic gas when an ABI byte becomes nonzero.
-        assertEq(CALL_GAS + 12 * CALLDATA_BYTES, 2_031_920);
-        assertLt(uint256(2_031_920), 1 << 24);
+        assertEq(CALL_GAS + 12 * CALLDATA_BYTES, 2_031_536);
+        assertLt(uint256(2_031_536), 1 << 24);
     }
 
     function testMaximumSettlementTransactionOsaka() external {
@@ -179,10 +173,10 @@ contract SettlementGasEnvelopeTest is SignedTransaction {
             );
         }
         SettlementClaim memory claim = SettlementClaim(batches, INSTANCE, PROFILE, post);
-        bytes memory values = registry.proofPublicValues(GENESIS_PROOF_CONFIG, claim);
+        bytes memory values = registry.proofPublicValues(claim);
         bytes memory proof = abi.encode(keccak256(values));
         verifier.pin(values, proof);
-        bytes memory data = abi.encodeCall(L1Settlement.acceptRange, (GENESIS_PROOF_CONFIG, claim, proof));
+        bytes memory data = abi.encodeCall(L1Settlement.acceptRange, (claim, proof));
         assertEq(data.length, CALLDATA_BYTES);
         gasSpent = _execute(data);
         assertEq(registry.latestAcceptedHeight(), post.consensusHeight);
