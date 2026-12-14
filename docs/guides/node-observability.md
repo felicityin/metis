@@ -55,6 +55,15 @@ Counters accumulate within one process lifetime. Histograms record one completed
 | `metis_recovery_round` | Gauge | Active Validator recovery round observed during signing or resumption. Removed on installation. |
 | `metis_recovery_events_total{event}` | Counter | Validator observes `round_started`, `notice_signed`, and `preimage_reused`. Sequencer observes `notice_delivered` on accepted recovery delivery requests and `stale_worker_rejected` on superseded delivery authorization. |
 
+### Execution and bid diagnostics
+
+| Metric | Type | Meaning |
+| --- | --- | --- |
+| `metis_sequencer_bid_spent_gwei_total{index}` | Counter | Gwei charged on installation of each NORMAL, by Sequencer index. Zero bids leave the sum unchanged. |
+| `metis_auction_selections_total{tie,max_bid}` | Counter | Local winning selections, with boolean labels for a tie at the winning amount and a win at the parent protocol ceiling. |
+
+Compare the charged amount with Active Bond, MinBond and the configured reserve. Frequent ceiling hits warrant reviewing the budget before increasing traffic. Check the `transaction pool capacity` logs for occupied slots, executable and queued transactions, concentration and sustained saturation. `slots` and `pending_slots` measure geth storage across the entire pool and its pending lists respectively. `pending` counts each account’s contiguous executable prefix at the current parent, including the next base fee and cumulative execution, value and DA reservations. `queued` includes blocked suffixes. Concentration uses executable counts, and the slot cost estimate uses `executable_slots` divided by `pending` when nonzero. A DA price change can move transactions between these groups without changing physical occupancy. Inspect `signed candidate` for retries, declared gas, actual execution and state gas, and gas left. Correlate discarded candidates with deadline misses. Adjust [local settings](devnet.md#execution-limits-and-sequencer-pricing) separately from governance.
+
 ### Networking and resources
 
 | Metric | Type | Meaning |

@@ -12,6 +12,7 @@ import (
 	"github.com/ethereum/go-ethereum/rlp"
 	"github.com/ethereum/go-ethereum/triedb"
 
+	"github.com/metisl2/metis/execution"
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/protocol"
 	"github.com/metisl2/metis/state"
@@ -74,9 +75,24 @@ func NativeValues(s state.BidState) ([][]byte, error) {
 	return rows, nil
 }
 
+// CandidateOpening proves an execution penalty without publishing a canonical block.
+type CandidateOpening struct {
+	Header   []byte
+	Requests [][]byte
+}
+
+func NewCandidateOpening(c *execution.Candidate) (*CandidateOpening, error) {
+	header, err := rlp.EncodeToBytes(c.Block.Header())
+	if err != nil {
+		return nil, err
+	}
+	return &CandidateOpening{Header: header, Requests: c.ExecutionRequests}, nil
+}
+
 // WitnessResult carries the authenticated successor and, for NORMAL, the new
 // origin storage root needed for verifying the next record.
 type WitnessResult struct {
+	Candidate         *CandidateOpening
 	Outbox            protocol.OutboxCheckpoint
 	Head              protocol.Head
 	OriginStorageRoot common.Hash
@@ -137,6 +153,11 @@ func (round Round) withWitness(encoded []byte, headers func(ethdb.Database) core
 	if result.Head.E != parent.E {
 		result.OriginStorageRoot = next.Candidate.OriginStorageRoot
 		result.Outbox = next.Candidate.Outbox
+	} else if c := next.Candidate; c != nil {
+		result.Candidate, err = NewCandidateOpening(c)
+		if err != nil {
+			return WitnessResult{}, err
+		}
 	}
 	return result, nil
 }

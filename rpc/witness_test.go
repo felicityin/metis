@@ -74,7 +74,7 @@ func TestArchivedWitnessRPC(t *testing.T) {
 		name          string
 		height, count uint64
 	}{
-		{"wallet-interval", 9, 1},
+		{"wallet-interval", 10, 1},
 		{"full-block-interval", 4, 4},
 		{"state-block-interval", 4, 2},
 	} {
@@ -149,7 +149,7 @@ func TestArchivedWitnessRPC(t *testing.T) {
 				t.Fatalf("invalid prefix count: %v", err)
 			}
 			if sample.name != "wallet-interval" {
-				a, err := n.ExportArchive(sample.height)
+				a, err := n.ExportArchive(t.Context(), sample.height)
 				if err != nil {
 					t.Fatal(err)
 				}

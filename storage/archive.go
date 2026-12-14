@@ -23,12 +23,12 @@ const ReplaySourceLimit = 4 << 20
 
 // SignedReplay carries the inputs for replay on an installed parent state.
 type SignedReplay struct {
-	Record []byte `ssz-max:"2097152"`
+	Record []byte `ssz-max:"12582912"`
 	Source []byte `ssz-max:"4194304"`
 }
 
 type ReplayBundle struct {
-	Record  []byte `ssz-max:"2097152"`
+	Record  []byte `ssz-max:"12582912"`
 	Witness []byte `ssz-max:"8388608"`
 	Source  []byte `ssz-max:"4194304"`
 }
@@ -197,7 +197,11 @@ func HasAuthenticatedReplay(db ethdb.Iteratee) (bool, error) {
 }
 
 func WitnessKey(h uint64) []byte { return binary.BigEndian.AppendUint64([]byte("witness/"), h) }
-func CommitKey(h uint64) []byte  { return binary.BigEndian.AppendUint64([]byte("commit/"), h) }
+
+// CandidateKey shares the Witness lifetime. Its one-byte suffix is distinct
+// from the segment index and the eight-byte part numbers.
+func CandidateKey(h uint64) []byte { return append(WitnessKey(h), 'c') }
+func CommitKey(h uint64) []byte    { return binary.BigEndian.AppendUint64([]byte("commit/"), h) }
 
 func PendingRecord(db ethdb.KeyValueReader) ([]byte, error) {
 	return readOptional(db, []byte(PendingRecordKey))

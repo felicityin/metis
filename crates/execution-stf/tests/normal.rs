@@ -5,7 +5,9 @@ use alloy_rlp::{Header, PayloadView, decode_exact, encode};
 use anyhow::{Result, ensure};
 use archive::Fixture;
 use metis_execution_stf::{Public, normal, replay};
-use metis_protocol::normal::{Input, ReplayRecord};
+use metis_protocol::normal::{
+    INVALID_EXECUTION_BLOCK_SIZE, INVALID_EXECUTION_HASH, Input, ReplayRecord,
+};
 use ssz::Decode;
 use std::{path::Path, process::Command};
 
@@ -31,9 +33,167 @@ fn encode_raw_list(items: &[&[u8]]) -> Vec<u8> {
 }
 
 #[test]
+fn oversized_execution_block() -> Result<()> {
+    check_execution_penalty("oversized", INVALID_EXECUTION_BLOCK_SIZE, true)
+}
+
+#[test]
+fn oversized_wrong_hash_archive() -> Result<()> {
+    check_execution_penalty("oversized-wrong-hash", INVALID_EXECUTION_BLOCK_SIZE, false)
+}
+
+#[test]
+fn wrong_hash_archive() -> Result<()> {
+    check_execution_penalty("wrong-hash", INVALID_EXECUTION_HASH, false)
+}
+
+fn execution_vector(name: &str) -> Result<serde_json::Value> {
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+        "../../spec/testvectors/execution-parameters/{name}.json.gz"
+    ));
+    let output = Command::new("gzip").arg("-dc").arg(file).output()?;
+    ensure!(output.status.success(), "cannot read execution fixture");
+    Ok(serde_json::from_slice(&output.stdout)?)
+}
+
+fn check_execution_penalty(name: &str, predicate: u8, hash_matches: bool) -> Result<()> {
+    use metis_protocol::normal::ReplayInputs;
+    use ssz::Encode;
+    let v = execution_vector(name)?;
+    let parent = common_head(&v["Parent"])?;
+    let head = common_head(&v["Head"])?;
+    let raw = |field: &str| serde_json::from_value::<Bytes>(v[field].clone());
+    let record = raw("Record")?;
+    let witness = raw("Witness")?;
+    let header = raw("CandidateHeader")?;
+    let requests: Vec<Bytes> = serde_json::from_value(v["Requests"].clone())?;
+    assert_eq!(requests[0][0], metis_protocol::bridge::OUTBOX_REQUEST_TYPE);
+    let r = ReplayRecord::decode_canonical(&record)?;
+    assert_eq!(r.body.predicate, predicate);
+    assert_eq!(
+        r.winner.bid.execution_hash == alloy_primitives::keccak256(&header).0,
+        hash_matches
+    );
+    let ctx = || replay::ReplayContext {
+        instance: r.header.network_id.into(),
+        chain_id: 761001,
+        execution_genesis: 0,
+        outbox_domain: Some(serde_json::from_value(v["Domain"].clone()).unwrap()),
+        upgrades: [0, 0],
+        release_code: &[],
+        publication_plan: r.open.publication_plan.into(),
+        updated_source: Some(r.open.publication_plan),
+        projection: None,
+        origin_storage_root: None,
+        da_price: serde_json::from_value(v["Price"].clone()).unwrap(),
+    };
+    let (verified, block) = replay::verify(&parent, ctx(), &record, &witness, &header, &requests)?;
+    assert_eq!(verified, head);
+    assert_eq!(verified.execution_hash, parent.execution_hash);
+    assert_eq!(verified.execution_root, parent.execution_root);
+    assert_eq!(verified.e, parent.e);
+    assert!(block.is_none());
+    let da = raw("Replay")?;
+    assert_eq!(da.as_ref(), r.replay_inputs().as_ssz_bytes());
+    let input = ReplayInputs::from_ssz_bytes(&da).unwrap();
+    let unsigned = replay::verify_unsigned(&parent, ctx(), input, &witness, &header, &requests)?;
+    assert_eq!(unsigned.head, head);
+    assert!(unsigned.block.is_none());
+    assert!(!unsigned.auth_roots.is_empty());
+    if !hash_matches {
+        let wrong = raw("Misclassified")?;
+        let alternate = ReplayRecord::decode_canonical(&wrong)?;
+        assert_eq!(
+            alternate.body.predicate,
+            if predicate == INVALID_EXECUTION_BLOCK_SIZE {
+                INVALID_EXECUTION_HASH
+            } else {
+                INVALID_EXECUTION_BLOCK_SIZE
+            }
+        );
+        let signed = replay::verify(&parent, ctx(), &wrong, &witness, &header, &requests);
+        let unsigned = replay::verify_unsigned(
+            &parent,
+            ctx(),
+            alternate.replay_inputs(),
+            &witness,
+            &header,
+            &requests,
+        );
+        for err in [signed.err(), unsigned.err()] {
+            assert_eq!(
+                err.expect("misclassified execution accepted").to_string(),
+                "candidate contradicts signed execution judgment",
+                "{name}"
+            );
+        }
+    }
+    for (h, reqs) in [(&[][..], requests.as_slice()), (header.as_ref(), &[][..])] {
+        assert!(replay::verify(&parent, ctx(), &record, &witness, h, reqs).is_err());
+        assert!(
+            replay::verify_unsigned(&parent, ctx(), r.replay_inputs(), &witness, h, reqs).is_err()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn signed_open_parent_budget() -> Result<()> {
+    let fixtures = execution_vector("stale-open")?;
+    let samples = fixtures.as_array().unwrap();
+    let expected = [(1, 0), (2, 0), (3, 1), (3, 2), (3, 3), (3, 4), (3, 5)];
+    assert_eq!(samples.len(), expected.len());
+    for (v, kind) in samples.iter().zip(expected) {
+        let record: Bytes = serde_json::from_value(v["Record"].clone())?;
+        let witness: Bytes = serde_json::from_value(v["Witness"].clone())?;
+        let r = ReplayRecord::decode_canonical(&record)?;
+        assert_eq!((r.header.kind, r.body.predicate), kind);
+        let (header, requests) = if r.header.kind == 1 {
+            (
+                serde_json::from_value::<Bytes>(v["Header"].clone())?,
+                serde_json::from_value::<Vec<Bytes>>(v["Requests"].clone())?,
+            )
+        } else {
+            (Bytes::new(), Vec::new())
+        };
+        let ctx = || replay::ReplayContext {
+            instance: r.header.network_id.into(),
+            chain_id: 761001,
+            execution_genesis: 0,
+            outbox_domain: None,
+            upgrades: [0, 0],
+            release_code: &[],
+            publication_plan: r.open.publication_plan.into(),
+            updated_source: None,
+            projection: None,
+            origin_storage_root: None,
+            da_price: 0,
+        };
+        let parent = &r.open.parent;
+        let signed = replay::verify(parent, ctx(), &record, &witness, &header, &requests);
+        let unsigned = replay::verify_unsigned(
+            parent,
+            ctx(),
+            r.replay_inputs(),
+            &witness,
+            &header,
+            &requests,
+        );
+        for err in [signed.err(), unsigned.err()] {
+            assert_eq!(
+                err.expect("stale budget accepted").to_string(),
+                "Open differs from parent byte limit",
+                "{kind:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn signed_normals() -> Result<()> {
     for (sample, height, public) in [
-        ("wallet-interval", 9, "normal-public.json"),
+        ("wallet-interval", 10, "normal-public.json"),
         ("full-block-interval", 4, "public.json"),
         ("state-block-interval", 4, "public.json"),
     ] {
@@ -580,7 +740,8 @@ fn request_histories() -> Result<()> {
         let expiry = name == "TestKeyRevealExpiry.json.gz";
         let seeded = name == "TestSeededKeyRevealDifferential.json.gz";
         let maximum_expiry = name == "TestMaximumKeyRevealExpiryWork.json.gz";
-        let mut unsigned = (fee_lifecycle
+        let mut unsigned = (name == "TestExecutionGovernance.json.gz"
+            || fee_lifecycle
             || deferred_admission
             || maximum_fee_work
             || fee_repricing
