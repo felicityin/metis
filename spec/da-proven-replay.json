@@ -41,7 +41,8 @@
       ["historyCheckpointID", "bytes32"],
       ["post", "StateAnchor"]
     ],
-    "claimBatches": "IDs of the settled Batches in height order, at least one; the contract folds them into batch",
+    "claimBatches": "IDs of the settled Batches in height order, 1 to 64; the contract folds them into batch",
+    "maxHeights": "post.consensusHeight - parent.consensusHeight is at most 1024",
     "publicValues": ["network", "instance", "profile", "batch", "replay", "historyCheckpointID", "parent", "post"],
     "proofValues": ["network", "instance", "settlement", "profile", "batch", "replay", "historyCheckpointID", "rollupConfigHash", "rangeVkeyCommitment", "daVkeyCommitment", "signatureVkeyCommitment", "parent", "post"],
     "proofConfig": ["aggregationVkey", "rangeVkeyCommitment", "daVkeyCommitment", "signatureVkeyCommitment", "rollupConfigHash"],

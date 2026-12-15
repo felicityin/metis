@@ -18,8 +18,8 @@ contract SettlementGasEnvelopeTest is SignedTransaction {
     bytes32 private constant EPOCH = keccak256("epoch");
     uint256 private constant PROVER_KEY = 1;
     uint256 private constant CALL_GAS = 2_000_000;
-    /// @dev The contract does not bound the Batches of one settlement. Each adds one calldata word, one storage read,
-    ///      one hash and one word of event data; the envelope is measured for this many.
+    /// @dev `MAX_SETTLED_BATCHES`, the most Batches of one settlement. Each adds one calldata word, one storage
+    ///      read, one hash and one word of event data; the envelope is measured for the most.
     uint256 private constant SETTLED_BATCHES = 64;
     uint256 private constant CALLDATA_BYTES = 4 + 2 * 32 + 13 * 32 + 32 + SETTLED_BATCHES * 32 + 32 + 32;
     uint64 private constant ACTIVATION = 20;

@@ -904,6 +904,61 @@ contract L1SettlementTest is Test {
     }
 
     /// @dev The proof reads `publishedBitmap[id]` at `keccak256(abi.encode(id, PUBLISHED_BITMAP_SLOT))`.
+    /// @dev A claim of `count` registered Batches that advances the consensus height by `heights`.
+    function boundedClaim(uint256 count, uint64 heights) private returns (SettlementClaim memory c) {
+        c.batches = new bytes32[](count);
+        for (uint256 i; i < count; ++i) {
+            c.batches[i] = keccak256(abi.encode("bounded batch", i));
+            // Registered, as `publishDA` leaves a Batch: a nonzero bitmap.
+            vm.store(
+                address(registry),
+                keccak256(abi.encode(c.batches[i], registry.PUBLISHED_BITMAP_SLOT())),
+                bytes32(uint256(1))
+            );
+        }
+        c.replay = INSTANCE;
+        c.historyCheckpointID = PROFILE;
+        c.post = registry.currentAnchor();
+        c.post.consensusHeight += heights;
+        c.post.consensusBlockID = keccak256("bounded head");
+    }
+
+    /// @dev One settlement names at most `MAX_SETTLED_BATCHES` Batches and advances at most `MAX_SETTLED_HEIGHTS`
+    ///      consensus heights, which is what a node recovers as one range. A valid proof of more is rejected.
+    function testSettlementIsBoundedInBatchesAndHeights() public {
+        registry.setProver(address(this), true);
+        vm.mockCall(
+            address(registry.historyRegistry()),
+            abi.encodeWithSignature("registered(bytes32)", PROFILE),
+            abi.encode(true)
+        );
+        DevelopmentProofFixtures verifier = DevelopmentProofFixtures(registry.rangeVerifier());
+        uint256 maxBatches = registry.MAX_SETTLED_BATCHES();
+        uint64 maxHeights = registry.MAX_SETTLED_HEIGHTS();
+        assertEq(maxBatches, 64);
+        assertEq(maxHeights, 1024);
+
+        // One Batch too many: no public values, and nothing settles.
+        SettlementClaim memory c = boundedClaim(maxBatches + 1, 1);
+        vm.expectRevert(L1Settlement.InvalidRange.selector);
+        registry.proofPublicValues(c);
+        vm.expectRevert(L1Settlement.InvalidRange.selector);
+        registry.acceptRange(c, hex"aa");
+
+        // One height too many, with the proof the verifier accepts.
+        c = boundedClaim(maxBatches, maxHeights + 1);
+        verifier.pin(registry.proofPublicValues(c), hex"aa");
+        vm.expectRevert(L1Settlement.InvalidRange.selector);
+        registry.acceptRange(c, hex"aa");
+        assertEq(registry.latestAcceptedHeight(), 0);
+
+        // The most of both settles.
+        c = boundedClaim(maxBatches, maxHeights);
+        verifier.pin(registry.proofPublicValues(c), hex"bb");
+        registry.acceptRange(c, hex"bb");
+        assertEq(registry.latestAcceptedHeight(), maxHeights);
+    }
+
     function testPublicationStorageIsWhatTheProofReads() public {
         Range memory r = rangeFixture();
         bytes32 slot = keccak256(abi.encode(r.v.batch, registry.PUBLISHED_BITMAP_SLOT()));

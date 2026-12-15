@@ -32,6 +32,15 @@ contract L1Settlement is Ownable2StepUpgradeable {
     uint256 internal constant BLOB_CAPACITY = 4096 * 31;
     uint256 internal constant MAX_BATCH_BYTES = 16 << 20;
     uint32 internal constant CODEC_VERSION = 1;
+    /// @notice Most Batches one settlement names.
+    /// @dev A node reads the Manifests of one settlement in a bounded reply, so a settlement of more could be
+    ///      accepted here and not recovered there.
+    // TODO: The value is to be confirmed. Adjust it once the node's limits are final.
+    uint256 public constant MAX_SETTLED_BATCHES = 64;
+    /// @notice Most consensus heights one settlement advances.
+    /// @dev The heights a node synchronizes as one range.
+    // TODO: The value is to be confirmed. Adjust it once the node's limits are final.
+    uint64 public constant MAX_SETTLED_HEIGHTS = 1024;
 
     /// @dev Consensus and execution commitments for the fresh-genesis profile at H=0 and E=0 with no Outbox.
     struct GenesisAnchor {
@@ -405,7 +414,9 @@ contract L1Settlement is Ownable2StepUpgradeable {
         StateAnchor memory parent = currentAnchor();
         StateAnchor calldata post = claim.post;
         if (
-            post.consensusHeight <= parent.consensusHeight || post.executionHeight < parent.executionHeight
+            post.consensusHeight <= parent.consensusHeight
+                || post.consensusHeight - parent.consensusHeight > MAX_SETTLED_HEIGHTS
+                || post.executionHeight < parent.executionHeight
                 || post.executionHeight - parent.executionHeight > post.consensusHeight - parent.consensusHeight
                 || (post.outbox.present
                         ? outboxDomain == 0 || post.outbox.identity != outboxDomainAt(post.executionHeight)
@@ -462,9 +473,9 @@ contract L1Settlement is Ownable2StepUpgradeable {
         return _proofPublicValues(config, currentAnchor(), _batchCommitment(claim.batches), claim);
     }
 
-    /// @dev `batchCommitment` of a list that names at least one Batch.
+    /// @dev `batchCommitment` of a list that names at least one Batch and at most `MAX_SETTLED_BATCHES`.
     function _batchCommitment(bytes32[] calldata batches) private pure returns (bytes32) {
-        if (batches.length == 0) revert InvalidRange();
+        if (batches.length == 0 || batches.length > MAX_SETTLED_BATCHES) revert InvalidRange();
         return batchCommitment(batches);
     }
 
