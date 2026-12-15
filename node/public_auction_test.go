@@ -271,14 +271,22 @@ func TestPublicAuctionConflict(t *testing.T) {
 			defer func() { _ = validator.Close() }()
 			n := installed(t, t.TempDir(), img)
 			defer func() { _ = n.Close() }()
+			if _, err := validator.SignOpen(t.Context(), &r.Open, nil); err != nil {
+				t.Fatal(err)
+			}
+			for _, pending := range []bool{true, false} {
+				if err := validator.SetBidIntakePending(r.Open, pending); err != nil {
+					t.Fatal(err)
+				}
+			}
 			draft := *r
 			draft.Signature = nil
-			materials, err := protocol.MarshalSSZ(&draft)
+			materials, err := protocol.MarshalSSZ(&rolesigner.SelectionMaterials{Record: draft})
 			if err != nil {
 				t.Fatal(err)
 			}
 			clock := testClock(r.Selection.SignedTime)
-			if _, err = validator.SignSelection(t.Context(), &r.Open, &r.Selection, materials, &clock); err != nil {
+			if _, _, err = validator.SignSelection(t.Context(), &r.Open, &r.Selection, materials, &clock); err != nil {
 				t.Fatal(err)
 			}
 			if _, err := validator.SignNotice(t.Context(), &first.Recovery.Notice.Notice); err != nil {
@@ -484,10 +492,10 @@ func TestLosingBidDoesNotChangePublication(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		f.block(consensus.Offer{Index: 2, Signer: f.other, Input: protocol.Input{BidGwei: amount}}, consensus.Offer{Index: 1, Signer: f.seq, Input: protocol.Input{BidGwei: 3}})
+		f.block(consensus.Offer{Index: 1, Signer: f.other, Input: protocol.Input{BidGwei: amount}}, consensus.Offer{Index: 0, Signer: f.seq, Input: protocol.Input{BidGwei: 3}})
 		raw := f.steps[0].Record
 		r, err := protocol.DecodeRecord(raw)
-		if err != nil || r.Winner.Bid.SequencerIndex != 1 || len(snapshot) == 0 {
+		if err != nil || r.Winner.Bid.SequencerIndex != 0 || len(snapshot) == 0 {
 			t.Fatal("missing selected winner", err)
 		}
 		digest, err := protocol.SigningDigest(protocol.SelectionSigning, &r.Selection)

@@ -40,19 +40,15 @@ func (round Round) Verify(ctx context.Context, r *protocol.Record, domain protoc
 	if err != nil {
 		return VerifiedResult{}, err
 	}
-	if !SameBody(body, r.Body) {
+	if !body.Equal(r.Body) {
 		return VerifiedResult{}, errors.New("result body differs from replay")
 	}
 	inputs, err := r.ReplayInputs()
 	if err != nil {
 		return VerifiedResult{}, err
 	}
-	pops, err := inputs.KeyRevealAuthStatements()
-	if err != nil {
+	if _, err := inputs.CheckKeyRevealWitnessCount(len(r.KeyRevealWitnesses)); err != nil {
 		return VerifiedResult{}, err
-	}
-	if len(pops) != len(r.KeyRevealWitnesses) {
-		return VerifiedResult{}, errors.New("signed record contains an incorrect key reveal witness count")
 	}
 	h, err := round.Finalize(r, native, c, body, r.Header.Time)
 	if err != nil {
@@ -141,15 +137,6 @@ func (round Round) replayResult(h protocol.ResultHeader, native state.BidState, 
 		e, root = c.Block.NumberU64(), c.Block.Root()
 	}
 	return VerifiedResult{protocol.Head{H: h.Height, E: e, Time: h.Time, BlockID: common.Hash(id), ConsensusRoot: h.ConsensusRoot, ExecutionHash: h.ExecutionHash, ExecutionRoot: root}, native, c}, nil
-}
-
-func SameBody(a, b protocol.ResultBody) bool {
-	x, err := protocol.HashTreeRoot(&a)
-	if err != nil {
-		return false
-	}
-	y, err := protocol.HashTreeRoot(&b)
-	return err == nil && x == y
 }
 
 type VerifiedResult struct {

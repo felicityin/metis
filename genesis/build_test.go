@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"reflect"
+
 	"strconv"
 	"strings"
 	"testing"
@@ -107,30 +107,15 @@ func setAllBonds(m *Manifest, bond uint64) {
 		m.Sequencers[i].BondGwei = bond
 	}
 }
-func TestGenesisSecondMemberEligible(t *testing.T) {
+func TestGenesisBondAdmission(t *testing.T) {
 	path := writeManifest(t, func(m *Manifest) {
 		m.LiquidGwei += m.Sequencers[0].BondGwei - (m.MinBondGwei - 1)
 		m.Sequencers[0].BondGwei = m.MinBondGwei - 1
 	})
-	i := image(t, path)
-	if err := i.Install(t.TempDir()); err != nil {
+	if _, err := Build(path, authorityPath, evidencePath, "../contracts/out"); err == nil || err.Error() != "genesis bond below minimum" {
 		t.Fatal(err)
-	}
-	s, err := i.BidState()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if s.Members[1].EverQualified || !s.Members[2].EverQualified {
-		t.Fatal("wrong initial member qualification")
-	}
-	if err := s.ValidateBid(1, 1); err == nil || err.Error() != "bid outside parent budget" {
-		t.Fatalf("underfunded first member: %v", err)
-	}
-	if err := s.ValidateBid(2, 1); err != nil {
-		t.Fatalf("eligible second member: %v", err)
 	}
 }
-
 func TestRewardPoolBoundaries(t *testing.T) {
 	for _, pool := range []uint64{0, 4, 5} {
 		path := writeManifest(t, func(m *Manifest) {
@@ -143,26 +128,17 @@ func TestRewardPoolBoundaries(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		next, err := s.ApplyBid(1, 1)
+		next, _, err := s.BeginNormal(0, 1, 1)
 		if err != nil {
 			t.Fatal(err)
 		}
-		key := state.RewardKey{Kind: state.SequencerRewardClaimable, Index: 1, Beneficiary: s.Members[1].Beneficiary}
-		claim, ok, err := next.Tree.Get(key)
-		if err != nil {
-			t.Fatal(err)
-		}
+		out, err := next.EndNormal(state.RequestContext{Parent: &s, Height: 1, ExecutionHeight: 1}, 0, 1, nil)
+		want := uint64(0)
 		if pool == 5 {
-			if !ok || claim.Total.Uint64() != 5 || next.Custody.RewardPoolGwei != 0 {
-				t.Fatal("exactly funded reward")
-			}
-		} else if ok || next.Custody.RewardPoolGwei != pool {
-			t.Fatal("partial or deferred reward")
+			want = 5
 		}
-		other := s.Members[2]
-		_, credited, err := next.Tree.Get(state.RewardKey{Kind: state.SequencerRewardClaimable, Index: 2, Beneficiary: other.Beneficiary})
-		if err != nil || credited || !reflect.DeepEqual(next.Members[2], other) {
-			t.Fatal("reward or bid charged to the other sequencer", err)
+		if err != nil || out.Rewards.PaidFixedRewardGwei != want || out.Rewards.BidGwei != 1 || out.Rewards.Coinbase != common.Address(s.Members[0].Beneficiary) || next.Custody.RewardPoolGwei != pool-want || next.Members[1] != s.Members[1] {
+			t.Fatal(out, err)
 		}
 		if s.Custody.RewardPoolGwei != pool || s.Members[1].ActiveGwei != 21000 {
 			t.Fatal("mutated parent")
@@ -183,7 +159,13 @@ func signFixtureRole(t *testing.T, instance common.Hash, index uint64, owner com
 		if !bytes.Equal(pub.PublicKey, role.Key) {
 			continue
 		}
-		digest := protocol.GenesisProofDigest(protocol.NetworkInstanceID(instance), index, owner, role.Beneficiary, pub)
+		network := protocol.NetworkInstanceID(instance)
+		var digest common.Hash
+		if owner == (common.Address{}) {
+			digest = protocol.ValidatorGenesisProofDigest(network, role.Beneficiary, pub)
+		} else {
+			digest = protocol.SequencerGenesisProofDigest(network, index, owner, role.Beneficiary, pub)
+		}
 		pop, err := key.SignDigest(t.Context(), digest)
 		if err != nil {
 			t.Fatal(err)
@@ -198,7 +180,7 @@ func signFixtureNetwork(t *testing.T, m *Manifest) {
 	signFixtureRole(t, m.Instance, 0, common.Address{}, &m.Validator)
 	for i := range m.Sequencers {
 		member := &m.Sequencers[i]
-		signFixtureRole(t, m.Instance, uint64(i+1), member.Owner, &member.Role)
+		signFixtureRole(t, m.Instance, uint64(i), member.Owner, &member.Role)
 	}
 }
 func TestGenesisAtMinimumBond(t *testing.T) {
@@ -207,8 +189,8 @@ func TestGenesisAtMinimumBond(t *testing.T) {
 		t.Fatal(err)
 	}
 	s, err := image.BidState()
-	if err != nil || s.ValidateBid(1, 0) != nil || s.ValidateBid(1, 1) == nil {
-		t.Fatal("only zero should be eligible", err)
+	if err != nil || s.ValidateBid(1, 0) != nil || s.ValidateBid(1, 1) != nil {
+		t.Fatal("independently funded bids should be eligible", err)
 	}
 }
 
@@ -218,7 +200,7 @@ func TestRejectGenesisInputs(t *testing.T) {
 		name, want string
 		edit       func(*Manifest)
 	}{
-		{"bond below minimum", "no eligible bidder or zero maximum bid", func(m *Manifest) { setAllBonds(m, m.MinBondGwei-1) }},
+		{"bond below minimum", "genesis bond below minimum", func(m *Manifest) { setAllBonds(m, m.MinBondGwei-1) }},
 		{"jail duration outside profile", "genesis duration outside profile range", func(m *Manifest) { m.Economics.JailSeconds = state.MaxDurationSeconds + 1 }},
 		{"principal delay outside profile", "genesis duration outside profile range", func(m *Manifest) { m.Economics.WithdrawalDelaySeconds = state.MaxDurationSeconds + 1 }},
 		{"missing operations owner", "missing genesis role", func(m *Manifest) { m.OperationsVaultOwner = common.Address{} }},
@@ -228,12 +210,12 @@ func TestRejectGenesisInputs(t *testing.T) {
 		{"key reveal timeout outside profile", "invalid genesis key reveal fee or timeout", func(m *Manifest) {
 			m.Economics.KeyRevealTimeout = state.MaxKeyRevealTimeout + 1
 		}},
-		{"no positive bid", "no eligible bidder or zero maximum bid", func(m *Manifest) { m.MaxBidGwei = 0 }},
+		{"no positive bid", "invalid genesis auction parameters", func(m *Manifest) { m.MaxBidGwei = 0 }},
 		{"invalid validator", "incorrect native public key length", func(m *Manifest) { m.Validator.Key = badKey }},
 		{"invalid second sequencer key", "incorrect native public key length", func(m *Manifest) { m.Sequencers[1].Key = badKey }},
 		{"duplicate sequencer key", "invalid sequencer identity", func(m *Manifest) {
 			m.Sequencers[1].Key = m.Sequencers[0].Key
-			signFixtureRole(t, m.Instance, 2, m.Sequencers[1].Owner, &m.Sequencers[1].Role)
+			signFixtureRole(t, m.Instance, 1, m.Sequencers[1].Owner, &m.Sequencers[1].Role)
 		}},
 		{"missing fee ledger owner", "missing genesis role", func(m *Manifest) { m.FeeLedgerOwner = common.Address{} }},
 		{"double counted bond", "native supply mismatch", func(m *Manifest) { m.SupplyGwei += m.Sequencers[0].BondGwei }},
@@ -417,6 +399,120 @@ func TestGenesisAddressConflicts(t *testing.T) {
 			_, err := Build(manifest, authorityPath, evidencePath, "../contracts/out")
 			if err == nil || !strings.Contains(err.Error(), "liquid account collides with system deployment") {
 				t.Fatalf("expected address rejection, got %v", err)
+			}
+		})
+	}
+}
+
+func TestGenesisAuctionBounds(t *testing.T) {
+	for _, source := range []string{"../spec/genesis/manifest.json", "../spec/testvectors/migration/network/manifest.json"} {
+		m, err := ReadManifest(source)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, d := range []uint64{0, 1, 300, 301, 600, state.MaxDurationSeconds} {
+			m.Economics.JailSeconds = d
+			if _, err := m.validateNativeGenesis(); err != nil {
+				t.Fatal(source, d, err)
+			}
+		}
+		for _, boost := range []uint64{0, 1999, 2000, 2001, 5000} {
+			m.MaxBondBoostBPS = boost
+			_, err := m.validateNativeGenesis()
+			if boost <= 2000 && err != nil || boost > 2000 && (err == nil || err.Error() != "invalid genesis auction parameters") {
+				t.Fatal(source, boost, err)
+			}
+		}
+	}
+}
+
+func TestManifestSlashPresence(t *testing.T) {
+	for _, source := range []string{manifestPath, "../spec/testvectors/migration/network/manifest.json"} {
+		t.Run(filepath.Base(filepath.Dir(source)), func(t *testing.T) {
+			original, err := os.ReadFile(source)
+			if err != nil {
+				t.Fatal(err)
+			}
+			base, err := ReadManifest(source)
+			if err != nil {
+				t.Fatal(err)
+			}
+			dir := t.TempDir()
+			file := filepath.Join(dir, "manifest.json")
+			const slashField = "Economics.SlashGwei"
+			const invalidBounds = "invalid genesis auction parameters"
+			for _, tc := range []struct{ name, field, value, wantErr string }{
+				{"no economics", "Economics", "", slashField},
+				{"null economics", "Economics", "null", slashField},
+				{"invalid economics", "Economics", "[]", slashField},
+				{"missing", "SlashGwei", "", slashField},
+				{"null", "SlashGwei", "null", slashField},
+				{"negative", "SlashGwei", "-1", slashField},
+				{"string", "SlashGwei", `"1"`, slashField},
+				{"fraction", "SlashGwei", "1.25", slashField},
+				{"overflow", "SlashGwei", "18446744073709551616", slashField},
+				{"zero", "SlashGwei", "0", ""},
+				{"minimum", "SlashGwei", strconv.FormatUint(base.MinBondGwei, 10), ""},
+				{"above minimum", "SlashGwei", strconv.FormatUint(base.MinBondGwei+1, 10), invalidBounds},
+				{"missing minimum", "MinBondGwei", "", invalidBounds},
+				{"missing maximum", "MaxBidGwei", "", invalidBounds},
+				{"missing cap", "MaxBondGwei", "", invalidBounds},
+				{"missing boost", "MaxBondBoostBPS", "", "missing auction boost"},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					var manifest, econ map[string]json.RawMessage
+					if err := json.Unmarshal(original, &manifest); err != nil {
+						t.Fatal(err)
+					}
+					target := manifest
+					if tc.field == "SlashGwei" {
+						if err := json.Unmarshal(manifest["Economics"], &econ); err != nil {
+							t.Fatal(err)
+						}
+						target = econ
+					}
+					if tc.value == "" {
+						delete(target, tc.field)
+					} else {
+						target[tc.field] = json.RawMessage(tc.value)
+					}
+					if econ != nil {
+						raw, err := json.Marshal(econ)
+						if err != nil {
+							t.Fatal(err)
+						}
+						manifest["Economics"] = raw
+					}
+					raw, err := json.Marshal(manifest)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err = os.WriteFile(file, raw, 0600); err != nil {
+						t.Fatal(err)
+					}
+					m, err := ReadManifest(file)
+					if tc.wantErr != "" && tc.wantErr != invalidBounds {
+						if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+							t.Fatalf("want %s, got %v", tc.wantErr, err)
+						}
+						for _, build := range []func(string, string) (*Image, error){BuildNetwork, BuildInstalled} {
+							if _, err := build(dir, ""); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+								t.Fatal("build or restart", err)
+							}
+						}
+						return
+					}
+					if err != nil {
+						t.Fatal(err)
+					}
+					if tc.field == "SlashGwei" && strconv.FormatUint(m.Economics.SlashGwei, 10) != tc.value {
+						t.Fatal("changed slash")
+					}
+					_, err = m.validateNativeGenesis()
+					if tc.wantErr == "" && err != nil || tc.wantErr != "" && (err == nil || err.Error() != tc.wantErr) {
+						t.Fatal("auction bounds", err)
+					}
+				})
 			}
 		})
 	}

@@ -21,6 +21,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/ethdb/pebble"
+	"github.com/ethereum/go-ethereum/params"
 	"github.com/ethereum/go-ethereum/rlp"
 	gethrpc "github.com/ethereum/go-ethereum/rpc"
 	"github.com/ethereum/go-ethereum/trie"
@@ -35,7 +36,7 @@ import (
 	"github.com/metisl2/metis/protocol"
 	metisrpc "github.com/metisl2/metis/rpc"
 	rolesigner "github.com/metisl2/metis/signer"
-	"github.com/metisl2/metis/state"
+
 	"github.com/metisl2/metis/storage"
 	"github.com/metisl2/metis/txpool"
 )
@@ -378,14 +379,13 @@ func TestIndependentHistory(t *testing.T) {
 // The single-bid history charges 200 Gwei and awards 1 Gwei while the pool lasts.
 func checkNormalFunds(t *testing.T, n *Node, h uint64) {
 	t.Helper()
-	claim, found, err := n.native.Tree.Get(state.RewardKey{Kind: state.ValidatorBidClaimable, Beneficiary: n.native.Validator})
-	if err != nil || !found || claim.Total.Uint64() != h*200 || n.native.Members[1].ActiveGwei+claim.Total.Uint64() != 21000 {
+	m := n.native.Members[0]
+	if m.ActiveGwei != 21000 || m.BidBalanceGwei != 20000-h*200 || n.native.Custody.RewardPoolGwei != 32-min(h, uint64(32)) {
 		t.Fatalf("native funds at %d", h)
 	}
-	member := n.native.Members[1]
-	earned, ok, err := n.native.Tree.Get(state.RewardKey{Kind: state.SequencerRewardClaimable, Index: 1, Beneficiary: member.Beneficiary})
-	if err != nil || !ok || earned.Total.Uint64() != min(h, uint64(32)) || n.native.Custody.RewardPoolGwei+earned.Total.Uint64() != 32 {
-		t.Fatalf("reward pool boundary at %d", h)
+	db, err := n.openExecutionState(n.head.ExecutionRoot)
+	if err != nil || db.GetBalance(common.Address(n.native.Validator)).CmpUint64(h*200*params.GWei) != 0 {
+		t.Fatalf("validator payment H%d: %v", h, err)
 	}
 }
 
@@ -555,12 +555,26 @@ func TestInterruptedCommit(t *testing.T) {
 			}
 		}
 		sequencer.OnSigningStage = func(p protocol.SigningPurpose, stage string) {
-			if p == protocol.BidSigning && stage == "signature" && target == "bid" {
+			if p == protocol.BidSigning && stage == "signature" && (target == "bid" || target == "bid-intake") {
 				os.Exit(crashExit)
 			}
 		}
 		clock := testClock(n.head.Time)
 		input := workload(t, n)
+		if target == "bid" {
+			// Crash the Sequencer after sealing its Bid, before the Validator
+			// starts intake. The same Open can still receive the stored bytes.
+			a := n.auction()
+			o, sig, err := a.SignOpen(t.Context(), &clock, validator, protocol.FirstAttempt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := protocol.AuctionRecord{Open: o, OpenSignature: sig}
+			if err := a.SignBid(t.Context(), &clock, sequencer, &r, 0, input); err != nil {
+				t.Fatal(err)
+			}
+			t.Fatal("Bid signature crash point not reached")
+		}
 		data, err := n.Produce(t.Context(), &clock, validator, sequencer, input)
 		if err != nil {
 			t.Fatal(err)
@@ -591,7 +605,7 @@ func TestInterruptedCommit(t *testing.T) {
 				}
 				view := n.InstalledView()
 				pinned := func() *chainview.View { return view }
-				pool, err := txpool.New(pinned, 0)
+				pool, err := txpool.New(pinned, nil)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -711,7 +725,7 @@ func TestInterruptedCommit(t *testing.T) {
 			}
 		})
 	}
-	for _, stage := range []string{"opened", "bid", "selected", "intent", "signed", "signature", "prepare", "trie", "execution", "consensus", "published"} {
+	for _, stage := range []string{"opened", "bid", "bid-intake", "selected", "intent", "signed", "signature", "prepare", "trie", "execution", "consensus", "published"} {
 		t.Run(stage, func(t *testing.T) {
 			t.Parallel()
 			dir := t.TempDir()
@@ -777,7 +791,7 @@ func TestInterruptedCommit(t *testing.T) {
 					}
 				}
 				var sealed []byte
-				if stage == "opened" || stage == "bid" || stage == "selected" {
+				if stage == "opened" || stage == "bid" || stage == "bid-intake" || stage == "selected" {
 					seq := sequencerSigner(t, filepath.Join(dir, "sequencer"), 2)
 					defer func() {
 						if err := seq.Close(); err != nil {
@@ -790,7 +804,7 @@ func TestInterruptedCommit(t *testing.T) {
 						resumed += testClock(consensus.BidWindowSeconds)
 						input = protocol.Input{}
 					}
-					if stage == "bid" {
+					if stage == "bid" || stage == "bid-intake" {
 						input.Transactions = nil
 						seq.OnSigningStage = func(p protocol.SigningPurpose, event string) {
 							if p == protocol.BidSigning && event == "signed" {
@@ -801,6 +815,20 @@ func TestInterruptedCommit(t *testing.T) {
 					sealed, err = n.Produce(t.Context(), &resumed, s, seq, input)
 				} else {
 					sealed, err = n.RecoverResult(t.Context(), s)
+				}
+				if stage == "bid-intake" {
+					// Both roles crashed during collection. A durable Sequencer
+					// response cannot establish a complete Validator receipt set.
+					if !errors.Is(err, rolesigner.ErrAttemptClosed) || len(sealed) != 0 || n.Halted() || n.Head().H != 0 {
+						t.Fatal("interrupted intake did not close safely", err)
+					}
+					if attempt, err := s.ActiveAttempt(1, protocol.FirstAttempt); err != nil || attempt != 2 {
+						t.Fatal("wrong successor attempt", attempt, err)
+					}
+					if body, _, err := s.Intent(1, protocol.SelectionSigning); err != nil || body != nil {
+						t.Fatal("reserved Selection from interrupted intake", err)
+					}
+					return
 				}
 				if err != nil || !bytes.Equal(sealed, want) {
 					t.Fatalf("recovered different signed result: %v", err)

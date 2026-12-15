@@ -1,6 +1,7 @@
 package p2p
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"log/slog"
@@ -18,12 +19,11 @@ import (
 
 // AuctionCircuit delivers one sequencer's auction messages through its authorized gateways.
 type AuctionCircuit struct {
-	Host      *Host
-	Gateways  []peer.AddrInfo
-	Target    uint64
-	Route     protocol.SignedRoute
-	prepared  [][]protocol.SignedRoute
-	providers map[protocol.Bid]peer.ID
+	Host     *Host
+	Gateways []peer.AddrInfo
+	Target   uint64
+	Route    protocol.SignedRoute
+	prepared [][]protocol.SignedRoute
 }
 
 // PrepareBids verifies both routes and opens the preferred available Circuit before Open.
@@ -36,7 +36,7 @@ func (d *AuctionCircuit) PrepareBids(ctx context.Context) {
 	var wg sync.WaitGroup
 	for i, g := range d.Gateways {
 		if d.Host.Network().Connectedness(g.ID) == network.Connected {
-			wg.Go(func() { d.prepared[i], _ = d.Host.lookupCandidates(ctx, g, d.Target) })
+			wg.Go(func() { d.prepared[i], _ = d.Host.lookupCandidates(ctx, g, protocol.SequencerRoute(d.Target)) })
 		}
 	}
 	wg.Wait()
@@ -64,7 +64,7 @@ func (d AuctionCircuit) gatewayAttempt(ctx context.Context, i int, available fun
 	return context.WithCancel(ctx)
 }
 
-func (d *AuctionCircuit) Bid(ctx context.Context, o protocol.Open, sig protocol.NativeSignature, receive func(func() (protocol.SignedBid, error)) error) error {
+func (d *AuctionCircuit) Bid(ctx context.Context, o protocol.Open, sig protocol.NativeSignature, receive consensus.BidReceiver) error {
 	ctx, cancel := context.WithDeadline(ctx, time.Unix(int64(o.BidDeadline+1), 0)) // #nosec G115 -- locally signed Open bounds the window
 	defer cancel()
 	body, err := protocol.MarshalSSZ(&protocol.SignedOpen{Open: o, Signature: sig})
@@ -84,12 +84,12 @@ func (d *AuctionCircuit) Bid(ctx context.Context, o protocol.Open, sig protocol.
 		err = nil
 		var routes []protocol.SignedRoute
 		if d.prepared == nil {
-			routes, err = d.Host.lookupCandidates(attempt, g, d.Target)
+			routes, err = d.Host.lookupCandidates(attempt, g, protocol.SequencerRoute(d.Target))
 		} else {
 			routes = d.prepared[i]
 		}
 		if err == nil {
-			err = d.exchangeBids(attempt, g, routes, req, receive)
+			err = d.exchangeBids(attempt, g, routes, req, o, receive)
 		}
 		stop()
 		if err == nil {
@@ -108,31 +108,31 @@ func (d AuctionCircuit) recordFallback(ctx context.Context, gateway int, operati
 	}
 }
 
-func (d *AuctionCircuit) exchangeBids(ctx context.Context, g peer.AddrInfo, routes []protocol.SignedRoute, req []byte, receive func(func() (protocol.SignedBid, error)) error) error {
+func (d *AuctionCircuit) exchangeBids(ctx context.Context, g peer.AddrInfo, routes []protocol.SignedRoute, req []byte, o protocol.Open, receive consensus.BidReceiver) error {
 	last := errors.New("no reachable bid provider")
 	for attempt := range d.Host.candidateAttempts(ctx, g, routes, "") {
 		if attempt.err != nil {
 			last = attempt.err
 			continue
 		}
-		_, err := d.Host.Exchange(attempt.ctx, attempt.id, Open, req, func(read func() ([]byte, error)) error {
-			var bid protocol.SignedBid
-			err := receive(func() (protocol.SignedBid, error) {
-				raw, err := read()
+		_, err := d.Host.exchange(attempt.ctx, attempt.id, Open, req, func(r *bufio.Reader, scope network.StreamScope) error {
+			return receive(string(attempt.id), func(complete func() uint64) (bid protocol.SignedBid, err error) {
+				frame, err := readObject(r, responseFrame, Open.responseLimit, Open.compressResponse, scope, complete)
+				if err != nil {
+					return bid, err
+				}
+				d.Host.lock.RLock()
+				a := d.Host.authority
+				d.Host.lock.RUnlock()
+				if a.Head != o.Parent || a.Instance != o.Instance || !a.AllowsRegisteredRoute(&attempt.route, frame.at) {
+					return bid, errors.New("stale bid response route")
+				}
+				raw, err := frame.decode()
 				if err == nil {
 					err = Decode(raw, &bid)
 				}
 				return bid, err
 			})
-			if err == nil {
-				if d.providers == nil {
-					d.providers = make(map[protocol.Bid]peer.ID)
-				}
-				if _, ok := d.providers[bid.Bid]; !ok {
-					d.providers[bid.Bid] = attempt.id
-				}
-			}
-			return err
 		})
 		if err == nil {
 			return nil
@@ -145,7 +145,7 @@ func (d *AuctionCircuit) exchangeBids(ctx context.Context, g peer.AddrInfo, rout
 func (d AuctionCircuit) PrepareRecovery(ctx context.Context) error {
 	for _, g := range d.Gateways {
 		if d.Host.Network().Connectedness(g.ID) == network.Connected {
-			if _, err := d.Host.Resolve(ctx, g, d.Target); err == nil {
+			if _, err := d.Host.Resolve(ctx, g, protocol.SequencerRoute(d.Target)); err == nil {
 				return nil
 			}
 		}
@@ -168,7 +168,7 @@ func (d AuctionCircuit) Reveal(ctx context.Context, delivery consensus.DirectDel
 			continue
 		}
 		setup, stop := d.gatewayAttempt(windowCtx, i, connected)
-		routes, err := d.Host.lookupCandidates(setup, g, d.Target)
+		routes, err := d.Host.lookupCandidates(setup, g, protocol.SequencerRoute(d.Target))
 		if err != nil {
 			stop()
 			if journalErr := delivery.RecordExchange(nil, true); journalErr != nil {
@@ -179,7 +179,7 @@ func (d AuctionCircuit) Reveal(ctx context.Context, delivery consensus.DirectDel
 		}
 		// Prefer the endpoint whose bid was received, even if a new route
 		// was registered before Selection. Resolve again on every recovery.
-		preferred := d.providers[delivery.Record.Winner.Bid]
+		preferred := peer.ID(delivery.Provider)
 		if j := slices.IndexFunc(routes, func(r protocol.SignedRoute) bool { return peer.ID(r.Record.Peer) == preferred }); j > 0 {
 			routes[0], routes[j] = routes[j], routes[0]
 		}
@@ -217,21 +217,29 @@ func (d AuctionCircuit) Reveal(ctx context.Context, delivery consensus.DirectDel
 	return nil, last
 }
 
-func (h *Host) ServeBids(ctx context.Context, bid func(context.Context, peer.ID, protocol.SignedRoute, *protocol.SignedOpen) (protocol.SignedBid, error)) {
-	h.handle(ctx, Open, func(ctx context.Context, id peer.ID, data []byte) ([]byte, error) {
-		var req RoleRequest
-		if err := Decode(data, &req); err != nil {
-			return nil, err
-		}
+func (h *Host) ServeBids(ctx context.Context, bid func(context.Context, peer.ID, protocol.SignedRoute, *protocol.SignedOpen) (protocol.SignedBid, error), afterAck func(context.Context, peer.ID, protocol.SignedOpen, protocol.SignedBid)) {
+	h.handleStream(ctx, Open, nil, func(ctx context.Context, s network.Stream) error {
 		var open protocol.SignedOpen
-		if err := Decode(req.Body, &open); err != nil {
-			return nil, err
+		var signed protocol.SignedBid
+		err := h.serve(ctx, s, Open, func(ctx context.Context, id peer.ID, data []byte) ([]byte, error) {
+			var req RoleRequest
+			if err := Decode(data, &req); err != nil {
+				return nil, err
+			}
+			if err := Decode(req.Body, &open); err != nil {
+				return nil, err
+			}
+			var err error
+			signed, err = bid(ctx, id, req.Route, &open)
+			if err != nil {
+				return nil, err
+			}
+			return protocol.MarshalSSZ(&signed)
+		})
+		if err == nil && afterAck != nil {
+			afterAck(ctx, s.Conn().RemotePeer(), open, signed)
 		}
-		signed, err := bid(ctx, id, req.Route, &open)
-		if err != nil {
-			return nil, err
-		}
-		return protocol.MarshalSSZ(&signed)
+		return err
 	})
 }
 

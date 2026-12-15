@@ -4,7 +4,6 @@ package execution
 import (
 	"bytes"
 	"context"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"math/big"
@@ -123,6 +122,7 @@ type NormalContext struct {
 }
 
 type Candidate struct {
+	Rewards                native.Rewards
 	ExecutionGas, StateGas uint64
 	traceSystemCall        func(SystemCall)
 	KeyRevealWitnesses     []protocol.KeyRevealSidecar
@@ -138,6 +138,8 @@ type Candidate struct {
 }
 
 // ExecuteNormal executes the EL side of a NORMAL candidate and its ordered system operations.
+// For witness collection, pass a newly opened parent state. geth can satisfy
+// reads from previously cached accounts without recording their trie paths.
 func ExecuteNormal(ctx context.Context, chain core.ChainContext, parent *types.Header, parentState *state.StateDB, header *types.Header, txs types.Transactions, frozen NormalContext, collectWitness bool) (result *Candidate, err error) {
 	if header.ParentHash != parent.Hash() {
 		return nil, errors.New("candidate references different execution parent")
@@ -296,13 +298,20 @@ func (candidate *Candidate) endBlock(evm *vm.EVM, frozen NormalContext, post uin
 		return err
 	}
 	if frozen.Consume == nil {
-		if len(requests) > 0 {
-			return errors.New("missing native Hub consumer")
-		}
-		return nil
+		return errors.New("missing native Hub consumer")
 	}
 	outcomes, err := frozen.Consume(requests)
 	if err != nil {
+		return err
+	}
+	exported, _, err := ReadHubCursors(candidate.State, frozen.Hub)
+	if err != nil {
+		return err
+	}
+	if exported != outcomes.ConsumedSequence {
+		return errors.New("inconsistent Hub export and native consumption")
+	}
+	if err := candidate.payRewards(evm, outcomes.Rewards, post, expectedDelta); err != nil {
 		return err
 	}
 	for _, resolution := range outcomes.Deposits {
@@ -314,6 +323,9 @@ func (candidate *Candidate) endBlock(evm *vm.EVM, frozen NormalContext, post uin
 		if err := candidate.resolveKeyRevealFee(evm, frozen, resolution, post, call); err != nil {
 			return fmt.Errorf("resolve key reveal fee %d: %w", resolution.Sequence, err)
 		}
+	}
+	if err := candidate.syncSequencers(evm, frozen.Hub, outcomes.Identities, post, call); err != nil {
+		return err
 	}
 	if len(requests) > 0 {
 		candidate.ExecutionRequests = [][]byte{append([]byte{protocol.HubRequestType}, prefix...)}
@@ -339,35 +351,10 @@ func (candidate *Candidate) systemCall(evm *vm.EVM, addr common.Address, data []
 	return output, remaining, err
 }
 
-func (candidate *Candidate) resolveDeposit(evm *vm.EVM, escrow common.Address, r protocol.HubRequest, accepted bool, post uint32, delta *big.Int, call systemCaller) error {
-	var data [4 + 5*32]byte
-	copy(data[:4], resolveDepositSelector[:])
-	binary.BigEndian.PutUint64(data[28:36], r.Sequence)
-	copy(data[48:68], r.Applicant[:])
-	copy(data[80:100], r.Recipient[:])
-	binary.BigEndian.PutUint64(data[124:132], r.GweiAmount)
-	if accepted {
-		data[163] = 1
-	}
-	if _, _, err := call(evm, escrow, data[:], post); err != nil {
-		return err
-	}
-	if accepted {
-		candidate.State.Prepare(evm.GetRules(), params.SystemAddress, candidate.Header.Coinbase, &escrow, nil, nil)
-		wei := new(uint256.Int).Mul(uint256.NewInt(r.GweiAmount), uint256.NewInt(params.GWei))
-		if candidate.State.GetBalance(escrow).Lt(wei) {
-			return errors.New("insufficient escrow backing")
-		}
-		candidate.State.SubBalance(escrow, wei, tracing.BalanceChangeTransfer)
-		candidate.Accesses.Merge(candidate.State.Finalise(evm.GetRules()))
-		delta.Sub(delta, wei.ToBig())
-	}
-	return nil
-}
-
 func (candidate *Candidate) checkSupply(parentState *state.StateDB, expected *big.Int) error {
-	// Every changed balance is represented in the Amsterdam access list. This
-	// execution delta must equal the native penalty released at BeginBlock.
+	// The canonical Amsterdam BAL groups all changes per address. Compare each
+	// terminal balance once against the parent, including deleted accounts.
+	// Expected EL balance change is penalties + principal payments + rewards - deposits.
 	delta := new(big.Int)
 	for _, account := range *candidate.Block.AccessList() {
 		if len(account.BalanceChanges) == 0 {
@@ -460,6 +447,12 @@ func BeginNormal(ctx context.Context, chain core.ChainContext, parent, h *types.
 }
 
 func beforeOrigin(ctx context.Context, chain core.ChainContext, parent, h *types.Header, db *state.StateDB, evm *vm.EVM, frozen NormalContext) (*Candidate, error) {
+	// EIP-8246 preserves even a newly created, self-destructed account's
+	// remaining balance at finalisation. Only zero-balance accounts disappear.
+	// This profile therefore has no native burn. Never infer it from the BAL.
+	if !evm.GetRules().IsAmsterdam {
+		return nil, errors.New("unsupported native burn rules")
+	}
 	if err := validateBlockEnvironment(h); err != nil {
 		return nil, err
 	}

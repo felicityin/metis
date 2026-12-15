@@ -27,10 +27,12 @@ import (
 
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/internal/telemetry"
+	"github.com/metisl2/metis/internal/testgenesis"
 	"github.com/metisl2/metis/internal/testkeys"
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/protocol"
 	rolesigner "github.com/metisl2/metis/signer"
+	"github.com/metisl2/metis/state"
 )
 
 func TestCoreGatewayEndpoints(t *testing.T) {
@@ -73,18 +75,24 @@ func TestCoreGatewayEndpoints(t *testing.T) {
 func TestDedicatedRelays(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
-	auth := consensus.RouteAuthority{SignaturePolicy: protocol.SignaturePolicyFor(testkeys.Profile), Operators: make(map[uint64]protocol.KeyRecord)}
+	image := testgenesis.Approved(t)
+	native, err := image.BidState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	round := consensus.Round{Image: image, Native: &native}
 	keys := make(map[protocol.KeyRecord][]byte)
-	auth.PublicKey = func(ref protocol.KeyRecord) ([]byte, error) { return keys[ref], nil }
+	round.PublicKey = func(ref protocol.KeyRecord) ([]byte, error) { return keys[ref], nil }
+	auth := round.RouteAuthority(false)
 	var signers []*rolesigner.Signer
 	for i := range 2 {
-		k, err := ethcrypto.GenerateKey()
+		k, err := ethcrypto.ToECDSA(common.LeftPadBytes([]byte{byte(i + 1)}, 32))
 		if err != nil {
 			t.Fatal(err)
 		}
 		key := (testkeys.Key{Private: k}).PublicKey()
 		ref := key.Record(protocol.NetworkInstanceID(auth.Instance))
-		auth.Operators[uint64(i)], keys[ref] = ref, key.PublicKey
+		keys[ref] = key.PublicKey
 		s, err := testkeys.Open(t.TempDir(), k, l1source.Reference{})
 		if err != nil {
 			t.Fatal(err)
@@ -171,7 +179,11 @@ func TestDedicatedRelays(t *testing.T) {
 		h := create(nil, gs)
 		cores = append(cores, h)
 		defer func() { _ = h.Close() }()
-		r, err := auth.Sign(t.Context(), signers[i], uint64(i), []byte(h.ID()), uint64(time.Now().Unix()))
+		id := protocol.ValidatorRoute()
+		if i > 0 {
+			id = protocol.SequencerRoute(uint64(i - 1))
+		}
+		r, err := auth.Sign(t.Context(), signers[i], id, []byte(h.ID()), uint64(time.Now().Unix()))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -203,15 +215,15 @@ func TestDedicatedRelays(t *testing.T) {
 		}
 	}
 	tcp := cores[0].Network().ConnsToPeer(gs[1].ID)[0]
-	state := tcp.ConnState()
-	if tcp.RemotePeer() != gs[1].ID || !tcp.RemoteMultiaddr().Equal(gs[1].Addrs[1]) || state.Security != noise.ID || state.StreamMultiplexer != yamux.ID {
-		t.Fatalf("unexpected TCP fallback endpoint or negotiation: %s %s %+v", tcp.RemotePeer(), tcp.RemoteMultiaddr(), state)
+	connState := tcp.ConnState()
+	if tcp.RemotePeer() != gs[1].ID || !tcp.RemoteMultiaddr().Equal(gs[1].Addrs[1]) || connState.Security != noise.ID || connState.StreamMultiplexer != yamux.ID {
+		t.Fatalf("unexpected TCP fallback endpoint or negotiation: %s %s %+v", tcp.RemotePeer(), tcp.RemoteMultiaddr(), connState)
 	}
 	t.Run("slow connected primary", func(t *testing.T) {
 		var calls atomic.Int32
 		release := make(chan struct{})
 		defer close(release)
-		o := protocol.Open{Height: 1, BidDeadline: routeTime() + 2}
+		o := protocol.Open{Instance: auth.Instance, Height: 1, BidDeadline: routeTime() + 2}
 		cores[1].ServeBids(ctx, func(_ context.Context, _ peer.ID, _ protocol.SignedRoute, packet *protocol.SignedOpen) (protocol.SignedBid, error) {
 			if packet.Open != o {
 				return protocol.SignedBid{}, errors.New("changed Open on retry")
@@ -223,15 +235,15 @@ func TestDedicatedRelays(t *testing.T) {
 				}
 			}
 			return protocol.SignedBid{}, nil
-		})
-		circuit := AuctionCircuit{Host: cores[0], Gateways: gs, Target: 1, Route: routes[0]}
+		}, nil)
+		circuit := AuctionCircuit{Host: cores[0], Gateways: gs, Target: 0, Route: routes[0]}
 		circuit.PrepareBids(ctx)
 		if len(cores[0].Network().ConnsToPeer(cores[1].ID())) == 0 {
 			t.Fatal("primary circuit was not established before Open")
 		}
 		receipts := 0
-		err := circuit.Bid(ctx, o, nil, func(read func() (protocol.SignedBid, error)) error {
-			_, err := read()
+		err := circuit.Bid(ctx, o, nil, func(provider string, read consensus.BidRead) error {
+			_, err := read(routeTime)
 			if err == nil {
 				receipts++
 			}
@@ -239,6 +251,51 @@ func TestDedicatedRelays(t *testing.T) {
 		})
 		if err != nil || receipts != 1 || calls.Load() != 2 || cores[0].Network().Connectedness(gs[0].ID) != network.Connected {
 			t.Fatalf("bid calls=%d receipts=%d err=%v", calls.Load(), receipts, err)
+		}
+	})
+	t.Run("BidUpdate route, reconnect and response codes", func(t *testing.T) {
+		v, seq := cores[0], cores[1]
+		circuit := AuctionCircuit{Host: v, Gateways: gs, Target: 0, Route: routes[0]}
+		const rejectedPrice = 13
+		var accepted atomic.Int32
+		closeWindow := circuit.ListenBidUpdates(ctx, protocol.Open{Instance: auth.Instance, BidDeadline: routeTime() + 10}, func(provider string, read consensus.BidRead) error {
+			packet, err := read(routeTime)
+			if err != nil {
+				return err
+			}
+			if provider != string(seq.ID()) {
+				return errors.New("wrong provider")
+			}
+			if packet.Bid.Amount == rejectedPrice {
+				return rolesigner.ErrProposalLimit
+			}
+			accepted.Add(1)
+			return nil
+		})
+		defer closeWindow()
+		send := func(r protocol.SignedRoute, index, price uint64) error {
+			return seq.SendBidUpdate(ctx, gs, v.ID(), r, protocol.SignedBid{Bid: protocol.Bid{SequencerIndex: index, Amount: price}})
+		}
+		if err := send(routes[1], 0, 10); err != nil {
+			t.Fatal(err)
+		}
+		if err := send(routes[0], 0, 11); err == nil {
+			t.Fatal("Validator route admitted as Sequencer zero")
+		}
+		if err := send(routes[1], 64, 11); err == nil {
+			t.Fatal("wrong bid index")
+		}
+		if err := seq.Network().ClosePeer(v.ID()); err != nil {
+			t.Fatal(err)
+		}
+		if err := send(routes[1], 0, 12); err != nil {
+			t.Fatal("disconnected update", err)
+		}
+		if err := send(routes[1], 0, rejectedPrice); !errors.Is(err, rolesigner.ErrProposalLimit) {
+			t.Fatal("missing budget response", err)
+		}
+		if accepted.Load() != 2 {
+			t.Fatal("unexpected admissions", accepted.Load())
 		}
 	})
 	t.Run("multiple peer IDs for one role", func(t *testing.T) {
@@ -251,7 +308,7 @@ func TestDedicatedRelays(t *testing.T) {
 		}
 		issued := routes[1].Record.Issued - 1
 		registerPeer := func(h *Host) error {
-			r, err := auth.Sign(ctx, signers[1], 1, []byte(h.ID()), issued)
+			r, err := auth.Sign(ctx, signers[1], protocol.SequencerRoute(0), []byte(h.ID()), issued)
 			if err != nil {
 				return err
 			}
@@ -268,7 +325,7 @@ func TestDedicatedRelays(t *testing.T) {
 		if err := registerPeer(standby); err != nil {
 			t.Fatal("renewal", err)
 		}
-		list, err := cores[0].lookupCandidates(ctx, g, 1)
+		list, err := cores[0].lookupCandidates(ctx, g, protocol.SequencerRoute(0))
 		if err != nil || len(list) != 2 {
 			t.Fatalf("candidate count %d: %v", len(list), err)
 		}
@@ -288,7 +345,7 @@ func TestDedicatedRelays(t *testing.T) {
 		standby.ServeBids(ctx, func(context.Context, peer.ID, protocol.SignedRoute, *protocol.SignedOpen) (protocol.SignedBid, error) {
 			unavailable.Add(1)
 			return protocol.SignedBid{}, errors.New("signer offline")
-		})
+		}, nil)
 		standby.ServeSelections(ctx, func(context.Context, peer.ID, protocol.SignedRoute, *SelectionPacket) (<-chan []byte, error) {
 			wrongWinner.Add(1)
 			return nil, errors.New("no matching durable bid")
@@ -296,17 +353,18 @@ func TestDedicatedRelays(t *testing.T) {
 		packet := maximumSelectionPacket()
 		cores[1].ServeBids(ctx, func(context.Context, peer.ID, protocol.SignedRoute, *protocol.SignedOpen) (protocol.SignedBid, error) {
 			return packet.Record.Winner, nil
-		})
+		}, nil)
 		cores[1].ServeSelections(ctx, func(context.Context, peer.ID, protocol.SignedRoute, *SelectionPacket) (<-chan []byte, error) {
 			ready := make(chan []byte, 1)
 			ready <- []byte("winner")
 			return ready, nil
 		})
-		c := AuctionCircuit{Host: cores[0], Gateways: []peer.AddrInfo{g}, Target: 1, Route: routes[0], prepared: [][]protocol.SignedRoute{list}}
+		c := AuctionCircuit{Host: cores[0], Gateways: []peer.AddrInfo{g}, Target: 0, Route: routes[0], prepared: [][]protocol.SignedRoute{list}}
 		o := packet.Record.Open
+		o.Parent, o.Instance = auth.Head, auth.Instance
 		o.BidDeadline = routeTime() + 2
-		err = c.Bid(ctx, o, nil, func(read func() (protocol.SignedBid, error)) error {
-			_, err := read()
+		err = c.Bid(ctx, o, nil, func(provider string, read consensus.BidRead) error {
+			_, err := read(routeTime)
 			return err
 		})
 		if err != nil || unavailable.Load() != 1 {
@@ -314,13 +372,15 @@ func TestDedicatedRelays(t *testing.T) {
 		}
 		// A new auction initially discovers the working provider first. Renew
 		// the standby after Bid so a fresh lookup reverses that ordering.
-		c.prepared, c.providers = nil, nil
-		current, err := cores[0].lookupCandidates(ctx, g, 1)
+		c.prepared = nil
+		current, err := cores[0].lookupCandidates(ctx, g, protocol.SequencerRoute(0))
 		if err != nil || len(current) != 2 || peer.ID(current[0].Record.Peer) != cores[1].ID() {
 			t.Fatalf("unexpected route order before Bid: %v, %v", current, err)
 		}
-		if err := c.Bid(ctx, o, nil, func(read func() (protocol.SignedBid, error)) error {
-			_, err := read()
+		var source string
+		if err := c.Bid(ctx, o, nil, func(provider string, read consensus.BidRead) error {
+			source = provider
+			_, err := read(routeTime)
 			return err
 		}); err != nil || unavailable.Load() != 1 {
 			t.Fatalf("new auction did not reach preferred provider: %v", err)
@@ -329,7 +389,7 @@ func TestDedicatedRelays(t *testing.T) {
 		if err := registerPeer(standby); err != nil {
 			t.Fatal(err)
 		}
-		deliver := consensus.DirectDelivery{Record: &packet.Record, Plan: packet.Plan, Deadline: routeTime() + 2,
+		deliver := consensus.DirectDelivery{Provider: source, Record: &packet.Record, Plan: packet.Plan, Deadline: routeTime() + 2,
 			Receive: func(read func() ([]byte, error)) error {
 				raw, err := read()
 				if err == nil && string(raw) != "winner" {
@@ -343,6 +403,7 @@ func TestDedicatedRelays(t *testing.T) {
 			t.Fatalf("did not prefer bid provider: %v", err)
 		}
 		// A fresh process has no provider hint and must retry the actual exchange.
+		deliver.Provider = ""
 		fresh := AuctionCircuit{Host: c.Host, Gateways: c.Gateways, Target: c.Target, Route: c.Route}
 		if _, err := fresh.Reveal(ctx, deliver); err != nil || wrongWinner.Load() != 1 {
 			t.Fatalf("recovery did not try both candidates: %v (%d rejected selections)", err, wrongWinner.Load())
@@ -371,12 +432,12 @@ func TestDedicatedRelays(t *testing.T) {
 	})
 	dial := func(t *testing.T, g peer.AddrInfo) {
 		t.Helper()
-		p, err := cores[0].Resolve(ctx, g, 1)
+		p, err := cores[0].Resolve(ctx, g, protocol.SequencerRoute(0))
 		if err != nil {
 			t.Fatal(err)
 		}
 		var raw []byte
-		circuit := AuctionCircuit{Host: cores[0], Gateways: []peer.AddrInfo{g}, Target: 1, Route: routes[0]}
+		circuit := AuctionCircuit{Host: cores[0], Gateways: []peer.AddrInfo{g}, Target: 0, Route: routes[0]}
 		_, err = circuit.Reveal(ctx, consensus.DirectDelivery{
 			Record: &packet.Record, Plan: packet.Plan, Deadline: routeTime() + 2,
 			Receive: func(read func() ([]byte, error)) error {
@@ -442,17 +503,45 @@ func TestDedicatedRelays(t *testing.T) {
 	if circuit.IsClosed() {
 		t.Fatal("failed witness request closed the active auction circuit")
 	}
-	reduced := auth
-	reduced.Operators = map[uint64]protocol.KeyRecord{0: auth.Operators[0]}
-	gateways[1].Update(reduced)
-	if !gateways[1].AllowReserve(cores[0].ID(), nil) {
-		t.Fatal("validator lost access after sequencer revocation")
+	apply := func(height uint64, requests ...protocol.HubRequest) {
+		t.Helper()
+		next, _, err := native.BeginNormal(1, 0, height)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := range requests {
+			requests[i].Instance = auth.Instance
+			requests[i].EnqueuedHeight = height
+			requests[i].Sequence = native.ConsumedSequence + uint64(i) + 1
+		}
+		if _, err = next.EndNormal(state.RequestContext{Parent: &native, Instance: auth.Instance, Height: height, ExecutionHeight: height, Time: height}, 1, 0, requests); err != nil {
+			t.Fatal(err)
+		}
+		native = next
+		gateways[1].Update(round.RouteAuthority(false))
+	}
+	admin := common.Address{4}
+	apply(1, protocol.HubRequest{Kind: protocol.RevokeSequencer, Applicant: admin})
+	if native.Members[0].Permission || !native.IsRegistered(0) || native.ValidateBid(0, 0) == nil {
+		t.Fatal("RevokeSequencer must disable bidding while retaining registration")
+	}
+	if !gateways[1].AllowReserve(cores[1].ID(), nil) || !gateways[1].AllowConnect(cores[0].ID(), nil, cores[1].ID()) {
+		t.Fatal("registered sequencer lost relay access")
+	}
+	if id, err := cores[0].Resolve(ctx, gs[1], protocol.SequencerRoute(0)); err != nil || id != cores[1].ID() {
+		t.Fatal("registered route", id, err)
+	}
+	member := native.Members[0]
+	owner := common.Address(member.Owner)
+	apply(2, protocol.HubRequest{Kind: protocol.WithdrawPrincipal, Applicant: owner, Recipient: owner, GweiAmount: member.ActiveGwei}, protocol.HubRequest{Kind: protocol.ForceRemoveSequencer, Applicant: admin})
+	if native.IsRegistered(0) || !gateways[1].AllowReserve(cores[0].ID(), nil) {
+		t.Fatal("unexpected registration after ForceRemoveSequencer")
 	}
 	if gateways[1].AllowReserve(cores[1].ID(), nil) || gateways[1].AllowConnect(cores[0].ID(), nil, cores[1].ID()) {
-		t.Fatal("revoked peer retains access")
+		t.Fatal("removed peer retains access")
 	}
-	if _, err := cores[0].Resolve(ctx, gs[1], 1); err == nil {
-		t.Fatal("revoked route available")
+	if _, err := cores[0].Resolve(ctx, gs[1], protocol.SequencerRoute(0)); err == nil {
+		t.Fatal("removed route available")
 	}
 	if err := gateways[1].Close(); err != nil {
 		t.Fatal(err)

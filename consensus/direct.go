@@ -7,6 +7,8 @@ import (
 	"log/slog"
 	"slices"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
@@ -16,42 +18,85 @@ import (
 	"github.com/metisl2/metis/internal/telemetry"
 	"github.com/metisl2/metis/protocol"
 	rolesigner "github.com/metisl2/metis/signer"
+	"github.com/metisl2/metis/storage"
 )
+
+// BidRead calls complete once at the last payload byte, before accounting,
+// decoding or route verification. A failed partial read never calls complete.
+type BidRead func(complete func() uint64) (protocol.SignedBid, error)
+
+// BidReceiver registers the read before the transport can consume the frame.
+type BidReceiver func(provider string, read BidRead) error
+
+// The Validator shares one update stream handler across every eligible route.
+// The intake seals registration before removing the listener.
+type BidUpdateListener interface {
+	ListenBidUpdates(context.Context, protocol.Open, BidReceiver) (closeWindow func())
+}
 
 // Each Direct bidder owns one bounded worker. Linearize complete receptions before
 // signature validation; join all workers before freezing the receipt set.
-func collectDirect(ctx context.Context, clock Clock, s *rolesigner.Signer, offers []Offer, r *protocol.AuctionRecord) ([]protocol.SignedBid, error) {
+func (n *Auction) collectDirect(ctx context.Context, clock Clock, s *rolesigner.Signer, offers []Offer, r *protocol.AuctionRecord) ([]protocol.SignedBid, error) {
 	o := r.Open
-	entries, err := s.BidReceipts(o)
+	active := n.Native.ActiveSequencerIndices(o.OpenTime)
+	entries, err := restoreBids(s, o, active)
 	if err != nil {
 		return nil, err
 	}
-	seen := make(map[bidReceiptKey]bool, len(entries))
+	counts := make(map[uint64]uint64)
+	seen := make(map[rolesigner.BidReceiptKey]bool, len(entries))
 	for _, e := range entries {
-		seen[receiptKey(e)] = true
+		seen[rolesigner.ReceiptKey(e)] = true
+		counts[e.Bid.SequencerIndex]++
 	}
-	intake := bidIntake{metrics: telemetry.From(ctx), clock: clock, s: s, o: o, seen: seen, entries: entries, tail: make(chan struct{})}
-	close(intake.tail)
+	auctionID, err := o.AuctionID()
+	if err != nil {
+		return nil, err
+	}
+	intake := bidIntake{auctionID: auctionID, eligible: active, metrics: telemetry.From(ctx), clock: clock, s: s, o: o, seen: seen, entries: entries, counts: counts}
 	var workers sync.WaitGroup
 	for _, offer := range offers {
 		if offer.Direct == nil {
 			return nil, errors.New("mixed direct and local auction services")
 		}
 	}
+	var closeWindow func()
+	if host, ok := offers[0].Direct.(BidUpdateListener); ok {
+		closeWindow = host.ListenBidUpdates(ctx, o, intake.receive)
+	}
 	for _, offer := range offers {
+		if _, ok := slices.BinarySearch(active, offer.Index); !ok {
+			continue
+		}
 		workers.Go(func() {
 			// A lost connection is a missing response; a journal failure invalidates the intake.
-			err := offer.Direct.Bid(ctx, o, r.OpenSignature, func(read func() (protocol.SignedBid, error)) error {
-				return intake.receive(offer.Index, read)
+			err := offer.Direct.Bid(ctx, o, r.OpenSignature, func(provider string, read BidRead) error {
+				return intake.receive(provider, func(complete func() uint64) (protocol.SignedBid, error) {
+					b, err := read(complete)
+					if err == nil && b.Bid.SequencerIndex != offer.Index {
+						return protocol.SignedBid{}, errors.New("unexpected bidder")
+					}
+					return b, err
+				})
 			})
 			if err != nil {
 				telemetry.Log(ctx, slog.LevelWarn, "incomplete remote bid", "height", o.Height, "attempt", o.Attempt, "result", telemetry.Result(err))
 			}
 		})
 	}
+	if closeWindow != nil {
+		err = clock.WaitUntil(ctx, o.BidDeadline+1)
+		intake.close(closeWindow)
+	}
 	workers.Wait()
-	if intake.storageErr != nil {
-		return nil, intake.storageErr
+	if intake.metrics != nil {
+		intake.metrics.BidWork.WithLabelValues("handoffs_peak").Set(float64(intake.peak))
+	}
+	if intake.intakeErr != nil {
+		return nil, errors.Join(intake.intakeErr, err)
+	}
+	if err != nil {
+		return nil, err
 	}
 	return intake.entries, ctx.Err()
 }
@@ -77,29 +122,6 @@ func (n *Auction) BuildPoolBid(ctx context.Context, clock Clock, s *rolesigner.S
 	found := false
 	for quote, err := range s.BidIntentQuotes(o.Height, o.Attempt) {
 		if err != nil {
-			return zero, err
-		}
-		body, raw, err := s.Intent(o.Height, protocol.BidSigning, o.Attempt, quote)
-		if err != nil {
-			return zero, err
-		}
-		var bid protocol.Bid
-		if protocol.UnmarshalSSZ(&bid, body) != nil || bid.Amount != quote || bid.SequencerIndex != index {
-			return zero, errors.New("invalid reserved bid")
-		}
-		auctionID, err := o.AuctionID()
-		if err != nil {
-			return zero, err
-		}
-		if bid.AuctionID != auctionID || bid.SequencerKeyID != m.Key.KeyID {
-			return zero, errors.New("reserved bid differs from Open or signer")
-		}
-		var original protocol.CandidateDelivery
-		if err := protocol.UnmarshalSSZ(&original, raw); err != nil {
-			return zero, err
-		}
-		d := protocol.DescribeObject(protocol.CandidateObject, protocol.NativeSSZ, original.OriginalInput)
-		if err := n.validateBid(&o, auctionID, bid, d); err != nil {
 			return zero, err
 		}
 		highest, found = max(highest, quote), true
@@ -140,7 +162,7 @@ func (n *Auction) buildFreshPoolBid(ctx context.Context, clock Clock, s *rolesig
 			if clock.Now() > o.BidDeadline {
 				return zero, errors.New("bid build deadline passed")
 			}
-			if err = n.signCandidate(ctx, clock, s, r, index, input, witnesses, transition, true); err != nil {
+			if err = n.signCandidate(ctx, clock, s, r, index, input, witnesses, transition); err != nil {
 				return zero, err
 			}
 			logCandidate(ctx, o.Height, transition.Execution, lenSelected, retries)
@@ -251,64 +273,177 @@ func (n *Auction) SelectedInput(s *rolesigner.Signer, r *protocol.AuctionRecord,
 	if err = n.AcceptWindow(s, r); err != nil {
 		return nil, err
 	}
+	delivery, err := protocol.DecodeCandidateDelivery(raw, r.Winner.Descriptor)
+	if err != nil {
+		return nil, err
+	}
+	if err = n.verifyDeliveryWitnesses(delivery); err != nil {
+		return nil, err
+	}
 	return raw, nil
 }
 
 type bidIntake struct {
-	metrics    *telemetry.Node
-	mu         sync.Mutex
-	tail       chan struct{}
-	clock      Clock
-	s          *rolesigner.Signer
-	o          protocol.Open
-	seen       map[bidReceiptKey]bool
-	entries    []protocol.SignedBid
-	storageErr error
+	auctionID     common.Hash
+	eligible      []uint64
+	metrics       *telemetry.Node
+	mu            sync.Mutex
+	closed        bool
+	reads         sync.WaitGroup
+	received      atomic.Uint64
+	next          uint64
+	ready         map[uint64]*pendingBid
+	counts        map[uint64]uint64
+	clock         Clock
+	s             *rolesigner.Signer
+	o             protocol.Open
+	seen          map[rolesigner.BidReceiptKey]bool
+	entries       []protocol.SignedBid
+	intakeErr     error
+	pending, peak int
 }
 
-func (in *bidIntake) receive(index uint64, read func() (protocol.SignedBid, error)) error {
+type pendingBid struct {
+	receipt storage.BidReceipt
+	done    chan struct{}
+	err     error
+}
+
+// Registration and closure share one lock. Only the payload read is subject
+// to the wire cutoff. Already complete events keep their original timestamp.
+func (in *bidIntake) close(removeListener func()) {
 	in.mu.Lock()
-	at := in.clock.Now()
-	before := in.tail
-	done := make(chan struct{})
-	in.tail = done
+	in.closed = true
 	in.mu.Unlock()
-	e, err := read()
-	<-before
-	defer close(done)
-	if err != nil {
-		return err
+	removeListener()
+	in.reads.Wait()
+}
+
+func (in *bidIntake) receive(provider string, read BidRead) error {
+	in.mu.Lock()
+	if in.closed {
+		in.mu.Unlock()
+		return errors.New("auction closed")
 	}
-	if in.storageErr != nil {
-		return in.storageErr
-	}
-	if e.Bid.SequencerIndex != index {
-		return errors.New("unexpected bidder")
-	}
-	if in.seen[receiptKey(e)] {
-		return nil
-	}
-	if at < in.o.OpenTime || at > in.o.BidDeadline {
-		if in.metrics != nil && at > in.o.BidDeadline {
-			in.metrics.Deadlines.WithLabelValues("bid").Inc()
+	in.reads.Add(1)
+	in.mu.Unlock()
+	defer in.reads.Done()
+
+	var order, at uint64
+	bid, err := read(func() uint64 {
+		order = in.received.Add(1)
+		at = in.clock.Now()
+		in.mu.Lock()
+		in.pending++
+		in.peak = max(in.peak, in.pending)
+		in.mu.Unlock()
+		return at
+	})
+	if order == 0 {
+		if err == nil {
+			return errors.New("missing complete bid frame")
 		}
-		return errors.New("bid outside intake window")
-	}
-	allowed, err := in.s.ReserveProposal(in.o, index)
-	if err != nil {
-		in.storageErr = err
 		return err
 	}
-	if !allowed {
-		return errors.New("bid work limit")
+	event := &pendingBid{receipt: storage.BidReceipt{At: at, Peer: []byte(provider), Bid: bid}, done: make(chan struct{}), err: err}
+	in.mu.Lock()
+	if in.ready == nil {
+		in.ready = make(map[uint64]*pendingBid)
 	}
-	if err = in.s.StoreBidReceipt(in.o.Height, in.o.Attempt, uint64(len(in.entries)), at, e); err != nil {
-		in.storageErr = err
-		return err
+	in.ready[order] = event
+	head := order == in.next+1
+	in.mu.Unlock()
+	if head {
+		go in.drain()
 	}
-	in.seen[receiptKey(e)] = true
-	in.entries = append(in.entries, e)
-	return nil
+	<-event.done
+	return event.err
+}
+
+// Only the next complete frame starts a writer. Hold its position across
+// the sync so successors cannot overtake it or start another writer.
+func (in *bidIntake) drain() {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	for {
+		var group []*pendingBid
+		for len(group) < protocol.MaxSequencers {
+			e := in.ready[in.next+uint64(len(group))+1]
+			if e == nil {
+				break
+			}
+			group = append(group, e)
+		}
+		if len(group) == 0 {
+			return
+		}
+		in.mu.Unlock()
+		if in.intakeErr == nil {
+			in.commit(group)
+		}
+		in.mu.Lock()
+		for _, e := range group {
+			in.next++
+			delete(in.ready, in.next)
+			if e.err == nil {
+				e.err = in.intakeErr
+			}
+			close(e.done)
+		}
+		in.pending -= len(group)
+	}
+}
+
+func (in *bidIntake) commit(group []*pendingBid) {
+	receipts := make([]storage.BidReceipt, 0, len(group))
+	for _, event := range group {
+		if event.err != nil {
+			// A timely frame with an unresolved route cannot be discarded
+			// like a bad signature. The journal prefix cannot decide this Open.
+			if errors.Is(event.err, protocol.ErrPublicKeyUnavailable) && event.receipt.At >= in.o.OpenTime && event.receipt.At <= in.o.BidDeadline {
+				in.intakeErr = event.err
+				return
+			}
+			continue
+		}
+		at, e := event.receipt.At, event.receipt.Bid
+		index := e.Bid.SequencerIndex
+		if _, ok := slices.BinarySearch(in.eligible, index); !ok || e.Bid.AuctionID != in.auctionID {
+			event.err = errors.New("unexpected bidder or auction")
+			continue
+		}
+		if at < in.o.OpenTime || at > in.o.BidDeadline {
+			if in.metrics != nil && at > in.o.BidDeadline {
+				in.metrics.Deadlines.WithLabelValues("bid").Inc()
+			}
+			event.err = errors.New("bid outside intake window")
+			continue
+		}
+		key := rolesigner.ReceiptKey(e)
+		if in.seen[key] {
+			continue
+		}
+		if in.counts[index] >= rolesigner.MaxProposalChecksPerMember {
+			event.err = rolesigner.ErrProposalLimit
+			continue
+		}
+		in.seen[key] = true
+		in.counts[index]++
+		receipts = append(receipts, event.receipt)
+	}
+	if len(receipts) == 0 {
+		return
+	}
+	started := time.Now()
+	in.intakeErr = in.s.RecordBids(in.o, uint64(len(in.entries)), receipts)
+	if in.metrics != nil {
+		in.metrics.AuctionStage.WithLabelValues("bid_persist", telemetry.Result(in.intakeErr)).Observe(time.Since(started).Seconds())
+	}
+	if in.intakeErr == nil {
+		for _, r := range receipts {
+			in.entries = append(in.entries, r.Bid)
+		}
+	}
 }
 
 func skipAccountSuffix(signer types.Signer, txs [][]byte, index int) ([][]byte, error) {

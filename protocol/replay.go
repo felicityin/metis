@@ -20,16 +20,26 @@ type ReplayRecord struct {
 }
 
 // EqualInputs compares canonical history bytes across storage and wire representations.
-func (r *ReplayRecord) EqualInputs(other *ReplayRecord) (bool, error) {
-	left, err := MarshalSSZ(r)
-	if err != nil {
-		return false, err
+// A nil record equals only another nil record. Oversized inputs and
+// noncanonical decision evidence never compare equal.
+func (r *ReplayRecord) EqualInputs(other *ReplayRecord) bool {
+	if r == nil || other == nil {
+		return r == other
 	}
-	right, err := MarshalSSZ(other)
-	if err != nil {
-		return false, err
+
+	if len(r.OriginalInput) > MaxCandidateBytes || len(other.OriginalInput) > MaxCandidateBytes {
+		return false
 	}
-	return bytes.Equal(left, right), nil
+	if r.Open != other.Open || r.Winner != other.Winner || r.Selection != other.Selection ||
+		r.Header != other.Header || !r.Body.Equal(other.Body) {
+		return false
+	}
+	// Identical bodies need only one canonicality check. SSZ encodes None as nil.
+	fault, err := r.Body.KeyRevealFault()
+	if err != nil || (fault == nil && r.Body.Evidence.Data != nil) {
+		return false
+	}
+	return bytes.Equal(r.OriginalInput, other.OriginalInput)
 }
 
 type ReplayBid struct {
