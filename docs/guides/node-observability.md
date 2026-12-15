@@ -11,6 +11,16 @@ The defaults are text logs on stderr, level `info`, and tracing disabled. Levels
 
 Scrape the loopback admin listener with `GET /metrics` or `GET /node/{peerID}/metrics`. The latter binds requests to the expected local node identity. Add deployment, network and instance labels in the scrape configuration. The endpoint shares its listener with privileged administrative operations. Use a local scraper or an authenticated proxy restricted to the metrics route for remote collection.
 
+## Check a local scrape
+
+Obtain `NODE_ADMIN` from the [running node](full-and-archive.md#check-the-running-node). Run the following in the same shell.
+
+```sh
+curl -fsS "$NODE_ADMIN/metrics" | grep -E '^metis_(node_info|consensus_height|execution_height|safety_halted)[{ ]'
+```
+
+Check the role and compare the two heights with the node's status. A safety halt reports 1. If the endpoint responds but consensus height stops advancing, follow [Diagnosing a stalled node](#diagnosing-a-stalled-node).
+
 ## Reading the metrics
 
 Counters accumulate within one process lifetime. Histograms record one completed operation per observation and expose `_count`, `_sum` and cumulative `_bucket` series. Time measurements use seconds. A failed attempt and its successful retry each contribute an observation. Scraping snapshots node state and in-memory telemetry. The history maintenance worker refreshes index coverage after installation and on periodic maintenance. A scrape reads the published CommonHead and L1 origin together and can complete while the validator holds the coordinator through a recovery round.

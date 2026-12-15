@@ -2,19 +2,69 @@
 
 ## Building, Publishing, and Recovering
 
-Build the tools, then run the Builder against the administrative API of a running node to read joint commits. A Publisher in a separate process can claim a particular Batch and index. The variables identify the node admin endpoint, deployment route, approved Genesis directory, Prepared service and publication key file.
+### Prepare the publication inputs
+
+Run from the repository root with `curl` and `jq`. The Builder follows a running node. The Publisher uses a separate terminal and sends an Ethereum transaction for one Blob position.
+
+| Input | Source |
+| --- | --- |
+| `SOURCE` | The [approved Genesis directory](genesis-and-l1.md#build-fresh-genesis-offline) used by the source node. |
+| `NODE_ADMIN` | The [node's loopback URL](full-and-archive.md#check-the-running-node), including `/node/<PeerID>`. |
+| `ROUTE` | The approved settlement route JSON file. Check all bindings against the [settlement export](l1-deployment.md#check-the-settlement-export). Use the corresponding `execution` and `beacon` endpoints. Local scenarios produce `route.json`. |
+| `ARCHIVES` | Path to the [S3 target array](#replay-from-the-s3-archive). Keep the S3 target configuration separate from the deployment route. The Publisher needs read and conditional write access to every required target. |
+| `KEY_FILE` | Private key file for the authorized, funded publication account. Use the hexadecimal key format accepted by the Publisher, without a `0x` prefix. |
+
+### Start the Builder
 
 ```sh
+make contracts-build
 go build -o build/metis-da ./cmd/metis-da
 build/metis-da builder run --node "$NODE_ADMIN" --route "$ROUTE" --network "$SOURCE" --archive build/prepared
-build/metis-da publisher publish "$BATCH_ID" --index 0 --prepared "$PREPARED" --route "$ROUTE" --network "$SOURCE" --key-file "$KEY_FILE" --journal build/publications --archive-config "$ARCHIVES"
 ```
 
-After the publication process exits, run `build/metis-da publisher status "$BATCH_ID" --journal build/publications --l1-genesis-hash "$ETH_GENESIS_HASH" --contract "$SETTLEMENT"` to read broadcast and receipt history offline by target, publisher and index. `LastCheckedAt` records the most recent check.
+Leave this process running. It prints its listener address. The default is `127.0.0.1:8080`. For offline builds, use `metis-da builder build --datadir ... --through ...`, then expose reads through a separate `metis-da archive serve --archive ...` process.
 
-`GET /batches?after=0` lists frozen jobs. `GET /batches/{id}` and `GET /batches/{id}/blobs/{index}` return the Manifest with a separate ordered hash index and the raw Blob at each index. For offline builds, use `metis-da builder build --datadir ... --through ...`, then expose reads through a separate `metis-da archive serve --archive ...` process. The recovery route contains `execution`, `beacon`, `address`, `genesisHash`, `settlementProfile`, and `fromBlock`. Keep the S3 target configuration separate from the deployment route.
+### Select a frozen Batch
 
-The deployment obtains its source height table with `go run ./cmd/metis-node genesis inspect source-profiles --network "$SOURCE"`. A network with one Profile has one row beginning at H1. A scheduled activation starts a new batch. The Publisher journal retains the ordered hash index and every signed transaction for a BatchID, offset and settlement target. Rerun the same publication command after an uncertain response. The Publisher checks the canonical receipts and matching registry events before deciding whether to replay, replace or allocate another nonce.
+In the second terminal, set the same `SOURCE` and `ROUTE` and supply `KEY_FILE` and `ARCHIVES`. Use the Builder's listener for `PREPARED`.
+
+```sh
+PREPARED=http://127.0.0.1:8080
+curl -fsS "$PREPARED/batches?after=0" | jq '{IDs, Next}'
+```
+
+Use the returned `Next` as the next `after` cursor to read subsequent pages. If the page is empty, wait for a frozen job and query the same cursor again. Set `BATCH_ID` to the intended ID from the list. Check its height range and last block against the source history before selecting a zero-based Blob index.
+
+```sh
+curl -fsS "$PREPARED/batches/$BATCH_ID" | jq '{ID, Manifest, BlobVersionedHashes}'
+```
+
+### Publish and verify one position
+
+This example publishes index 0. For additional assigned positions, use their offsets in `BlobVersionedHashes`. Keep the sender journal exclusive and persistent.
+
+```sh
+build/metis-da publisher publish "$BATCH_ID" --index 0 --prepared "$PREPARED" \
+  --route "$ROUTE" --network "$SOURCE" --key-file "$KEY_FILE" \
+  --journal build/publications --archive-config "$ARCHIVES"
+```
+
+The Publisher prints the included transaction hash. After the process exits, inspect the closed journal offline.
+
+```sh
+build/metis-da publisher status "$BATCH_ID" --journal build/publications \
+  --l1-genesis-hash "$(jq -er '.genesisHash' "$ROUTE")" --contract "$(jq -er '.address' "$ROUTE")"
+```
+
+Match `BatchID`, `Publisher`, `Index` and `Included.TxHash` to the publication. `LastCheckedAt` dates the observation. Previous inclusions can appear in `PastInclusions` after a reorganization. Check [settlement heads](#settlement-observation) separately for Safe and Finalized status.
+
+If the response is uncertain, repeat the same publication command with the original journal, account, route, Batch and index. The Publisher checks canonical receipts and matching registry events before deciding whether to replay, replace or allocate another nonce.
+
+### Read Prepared inputs
+
+`GET /batches/{id}` returns the Manifest and ordered hash index. `GET /batches/{id}/blobs/{index}` returns the raw Blob.
+
+The deployment obtains its source height table with `go run ./cmd/metis-node genesis inspect source-profiles --network "$SOURCE"`. A network with one Profile has one row beginning at H1. A scheduled activation starts a new batch. The Publisher journal retains the ordered hash index and every signed transaction for a BatchID, offset and settlement target.
 
 For external signature workers, pass `--prover-token-file FILE` to `builder run` or `archive serve`. Configure a private bearer token containing at least 32 non-whitespace bytes. Bind the listener to loopback and use authenticated TLS termination or a protected tunnel for remote access. The worker discovers durable batches from `GET /batches`. With the bearer credential it reads `GET /prover/batches/{BatchID}/heights/{H}/{part}`. The three SSZ parts are `replay`, `signature` and `signer-keys`. HTTP byte ranges support resumption. Verify the signature sidecar's RecordHash against the complete canonical replay bytes, and authenticate the two role openings against the historical parent state. The [external prover interface](../../prover/tasks.go) defines the logical task and artifact operations; the Prepared HTTP service currently exposes frozen input reads.
 

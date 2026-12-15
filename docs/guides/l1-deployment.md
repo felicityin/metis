@@ -43,6 +43,31 @@ node tools/deployment/l1.mjs broadcast build/deployment/settlement --account met
 
 When a separate business owner grants the DA roles, the plan lists each destination and exact calldata in `ownerActions`. After the deployment transactions have mined, execute these calls through that owner's governance mechanism, then run `export`. Export checks every configured grant, the implementation and both owners together at the recorded authorization block. A pending ownership transfer blocks export. The settlement stage verifies HistoryRegistry, the proof verifier bindings, the settlement implementation and transparent proxy, the accepted-finality verifier and their governance.
 
+### Check the settlement export
+
+After all deployment transactions and required owner actions have succeeded, read the saved broadcast using the original stage directory and L1 RPC.
+
+```sh
+stage=build/deployment/settlement
+node tools/deployment/l1.mjs export "$stage"
+jq '{genesisHash, authorizationBlock, settlement: .contracts.Settlement}' "$stage/addresses.json"
+jq '.genesisBindings.SettlementProfile' "$stage/plan.json"
+```
+
+The exporter writes `addresses.json`. If submission stopped partway through, [resume the original journal](#export-and-recovery). For the [DA route](da-settlement.md#prepare-the-publication-inputs), check the following fields against the same approved deployment.
+
+| Route fields | Source |
+| --- | --- |
+| `genesisHash`, `network` | Corresponding fields in `addresses.json`. |
+| `address`, `proxyCodeHash`, `fromBlock` | `contracts.Settlement` in `addresses.json`. Use its `address`, `codeHash` and decimal string `blockNumber`. |
+| `implementation`, `implementationCodeHash` | `contracts.SettlementImplementation.address` and `.codeHash` in the same record. |
+| `registry`, `registryCodeHash` | `contracts.HistoryRegistry.address` and `.codeHash` for registration history. |
+| `instance`, `settlementProfile` | `genesisBindings.SettlementInstance` and `genesisBindings.SettlementProfile` in `plan.json`. |
+| `outboxDomain`, `successorOutboxDomain`, `outboxActivationE` | The matching `plan.json` config fields derived from the approved Genesis. Preserve the activation height as an integer. |
+| `execution`, `beacon` | Operator-supplied EL and CL endpoints for this Ethereum network. |
+
+The [local DA deployment](../../tools/da/deploy-local.mjs) shows how the scenario assembles its route. Use the approved Profile and addresses for your deployment.
+
 ## Bridge and Genesis bindings
 
 A fresh Genesis with a bridge pins the settlement, Hub, Dispatcher and METIS identities. To prepare a new instance with these circular dependencies:

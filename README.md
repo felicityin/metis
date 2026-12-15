@@ -27,6 +27,8 @@ The status output lists one Validator, two Sequencers, and two Relays. Stop the 
 
 ## Documentation
 
+### Running and Operating Metis
+
 - [Genesis and Local Ethereum L1](docs/guides/genesis-and-l1.md)
 - [Deploy L1 Settlement and Bridge Contracts](docs/guides/l1-deployment.md)
 - [Devnet, Transactions, and Archiving](docs/guides/devnet.md)
@@ -34,4 +36,11 @@ The status output lists one Validator, two Sequencers, and two Relays. Stop the 
 - [Node Logs, Metrics and Traces](docs/guides/node-observability.md)
 - [Replay DA and Settlement](docs/guides/da-settlement.md)
 - [Browser Bridge, Dual-Chain Devnet and Executor](docs/guides/bridge-executor.md)
-- [Protocol and Implementation Audit by Responsibility](docs/design/README.md) / [Development Plan](docs/plans.md) / [Release Plan](docs/release.md) / [Legacy Cutover Plan](docs/legacy-cutover.md)
+
+### Development and Protocol
+
+- [Build and Development Checks](docs/development.md) and [Verification Strategy](docs/development.md#verification-strategy)
+- [Protocol Specifications and Implementation Audit](docs/design/README.md)
+- [Development Plan and Acceptance Evidence](docs/plans.md)
+- [Production Release Gates](docs/release.md#release-gates)
+- [Legacy Cutover Plan](docs/legacy-cutover.md)

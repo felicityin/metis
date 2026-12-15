@@ -15,6 +15,9 @@ The production commands are `metis-node`, `metis-da`, `metis-executor`, and `met
 
 ## Acceptance Evidence
 
+- [Commands](#cli-a01-command-surface) · [Signed replay](#cli-a03-signed-replay) · [Finalized replay](#cli-a04-finalized-replay) · [Safe replay](#cli-a05-safe-replay)
+- [DA Builder](#cli-a08-da-builder-and-http) · [Publisher](#cli-a09-publisher) · [Keys and Executor](#cli-a10-keys-and-executor)
+
 ### CLI-A01 Command surface
 
 `make check-cli` builds the four production commands and checks their recursive Help listings, required and inherited flags, replay mode conditions, publisher permissions, group errors, and unknown flags. Empty Genesis, replay, proof, pruning and export paths fail before opening the selected resources. Signed Batch replay returned exit 3 and Blob index 0 for a truncated carrier, then exit 2 and `SIGNATURE_AUTH_PENDING` for the restored carrier with no signed input. Neither run published the destination. The observed trees match the four target interfaces.

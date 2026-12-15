@@ -33,6 +33,55 @@ Run `pnpm install --frozen-lockfile` from the repository root to restore depende
 | `make check-replay` | Build contracts and run the Go and Rust Blob checks, cross-language claim proofs, six archive replays, interval Witness checks, and queue checks |
 | `make -k recovery-check` | Run the operator rotation, network isolation, and targeted Go race checks |
 
+## Verification Strategy
+
+Follow the [mandatory verification requirements](../AGENTS.md#risk-driven-verification). Identify the property at risk, the failure a check can detect, and the evidence needed to distinguish correct behavior from that failure. Use the [command table](#build-and-development-checks) and [individual acceptance checks](#running-individual-acceptance-checks) to find relevant checks.
+
+### Find a check for a change
+
+| Change | Check and observable result | Evidence to consult |
+| --- | --- | --- |
+| Production CLI | `make check-cli` exercises command trees, help and argument rejection. Verify the operation itself separately. | [CLI acceptance](plans/cli.md#acceptance-evidence) |
+| Blob encoding or Manifest | `make check-blob` runs Go and Rust Blob checks and the Solidity `BatchManifestTest`. Check the affected encoding and rejection cases in each implementation. | [Blob coverage](plans/m5.md#blob-coverage-development-acceptance) |
+| Replay or Witness handling | `make check-replay` exercises archived histories, Witness RPC, queue and MinBond cases. Compare the affected commitments with the reference outputs. | [Signed archive replay](plans/m4.md#height-by-height-replay-of-chunked-signed-archives) |
+| Operator rotation or network isolation | `make -k recovery-check` runs both scenarios and targeted Go race checks. Inspect each result even when another target fails. | [Role rotation](plans/m4.md#role-rotation-source-update-and-backup-relay) and [network isolation](plans/m1.md#execution-configuration-commitment-and-network-isolation) |
+
+These checks provide development evidence. Use the owning task for its acceptance criteria and the [release gates](release.md#release-gates) for target-network requirements.
+
+### Selecting Verification Methods
+
+Choose methods based on the property and failure mode. No method has universal priority, including E2E testing.
+
+| Verification Target | Methods to Consider First |
+| --- | --- |
+| Local logic and algorithms | Unit Testing |
+| Protocol invariants and conservation of funds | Property-based Testing, Invariant Testing |
+| Protocol specifications and state transitions | Specification-based Testing |
+| EVM compatibility and cross-client consistency | Differential Testing |
+| Consensus safety and liveness | Model Checking, Formal Verification |
+| Cryptographic algorithms | Test Vectors, Differential Testing, Formal Verification |
+| Untrusted inputs and exceptional cases | Fuzz Testing |
+| Distributed system fault tolerance | Fault Injection, Network Simulation |
+| Cross-component and cross-chain interactions | Integration Testing, E2E Testing |
+| ZK circuit correctness | Constraint Analysis, Soundness Analysis |
+| Effectiveness of the verification suite | Mutation Testing |
+
+### Independent Expectations and Shared Vectors
+
+For behavior shared by Go and Rust, use [shared vectors](../spec/testvectors) with expectations derived independently of the code under test. Check both implementations against the expected result. For rejected inputs, verify the intended failure. Agreement between implementations alone can hide a shared error.
+
+### Integration and End-to-End Verification
+
+Add the necessary integration and E2E tests for work spanning components, trust boundaries, or the full protocol lifecycle. Verify critical properties directly as well. For example, [joint installation](plans/m2.md#consensus-conversion-and-node-installation) needs evidence of what becomes visible after an interruption between commits. A successful uninterrupted devnet run leaves that recovery behavior untested.
+
+## Test Maintenance
+
+- Use the smallest maintainable test suite that prevents regressions. Choose tests for the properties they verify, regardless of test counts, assertion counts, or coverage percentages. Honor any additional verification explicitly requested by the user.
+- Assert observable behavior or the target property. Use stable inputs and avoid fixed sleeps. For randomized checks and fault injection, keep the inputs, seed, or event sequence needed to reproduce failures.
+- In Node.js and TypeScript, test the module's contract with its callers. When mocking, preserve the interaction being verified. Snapshots should distinguish contract violations from incidental output changes.
+- In Go, use table-driven tests for behavioral examples with shared assertions. When fuzzing reveals an input that needs ongoing coverage, retain it in the regression corpus.
+- In Solidity, cover precision and rounding boundaries that affect funds in accounting tests. Check state properties spanning multiple calls over the relevant operation sequences.
+
 ## GitHub Actions
 
 The [Check workflow](../.github/workflows/check.yml) runs on pushes to `main`, tag pushes, pull requests, merge groups, and manual requests. Updates to a pull request from a feature branch trigger one run via `pull_request`. Feature branches without a pull request can use a manual run. Solidity, Go, Rust, JavaScript, Replay, Devnet, and each Docker image job report their own results. A new run for the same pull request cancels the previous run.

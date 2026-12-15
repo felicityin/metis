@@ -1,5 +1,7 @@
 # Bidirectional Bridge and Executor
 
+For a local transfer, [start the browser devnet](#use-the-bridge-in-a-browser) and track the source transaction in Activity. To investigate a deployment, [inspect the index](#index-and-inspect-a-deployment) before choosing [reserve recovery](#recover-an-em-reserve-incident) or [fee claims and refunds](#claim-execution-fees-and-refund-principal).
+
 ## Use the bridge in a browser
 
 Run the local site and its two chains from the repository root. The first start builds the approved Genesis, funds the bridge and activates its routes. Allow the setup to finish before connecting a wallet. The signing nodes collect L1 finality in process. Route activation waits for both Sequencers to report the required applied L1 origin. For a fresh acceptance deployment alongside existing data, set `METIS_BRIDGE_WORK` to a new repository-relative directory and `COMPOSE_PROJECT_NAME` to a fresh lowercase Docker Compose project name. Use the same settings for subsequent commands that target that deployment.
@@ -21,6 +23,8 @@ Open the site URL printed by the startup command. Connect an injected Ethereum w
 - **Recovery and refunds.** The app records the source transaction hash when the wallet submits it. Import that hash in Activity on any device using the same deployment and direction. Choose the individual message if the receipt contains more than one. For a retired asset route, the app checks for a refund entitlement against authenticated destination state. Once eligible, anyone can submit the source-chain refund, which pays the recipient fixed at send time. For assets sent by this app, that address is the original sender.
 
 The review dialog separates principal, service fee, execution fee budget and the Metis DA estimate. Changing account, amount, recipient or deployment requires a fresh review. A successful source receipt means the bridge accepted the message. Message details use the destination Dispatcher outcome to report delivery and the source Dispatcher paid bit to report a refund.
+
+### Track a submitted message
 
 To locate an individual message, run `make bridge-devnet-status MESSAGE_ID=0x…` using its full ID from Activity. The output includes the source receipt, nonce, destination outcome and next stage. For deposits it checks the installed L1 origin and executor delivery. For withdrawals it compares the source execution block to the accepted settlement height and opens the published proof to distinguish authentication from execution. The command also recognizes a retired route's refund entitlement and payment.
 
@@ -49,6 +53,8 @@ node tools/bridge/static-wallet.mjs "$WALLET_ROUTE" "$STATIC_ORIGIN" "$TREE_ID" 
 ```
 
 `STATIC_ORIGIN` points to an HTTP directory that serves `v1/` objects directly. For one range, `rootRef` identifies the historical root and evidence. For multiple ranges, use `rootRefs`. The `transactions` array lists the target address, calldata, and amount in dependency order. If the destination chain has yet to register finality for that Accepted record, first sign `authenticateAcceptedFinality` and wait for a successful receipt. Run the same command again to simulate and sign `execute`. A root that has already been authenticated can be used directly. For consecutive messages in one Epoch, specify WIDTH to build one `executeRange` transaction. For multiple ranges, pass `--ranges ranges.json` in place of the tree, Epoch, and nonce arguments. The JSON array lists each range's `tree`, `epoch`, `nonce`, and `width` in execution order and encodes integers as decimal strings. The user pays Ethereum gas. The SDK verifies the message leaf, root, historical MPT proof, and authentication materials. The Ethereum contracts validate finality, message authorization, and terminal state.
+
+## Run the standalone Executor
 
 Start the standalone Executor with `go run ./cmd/metis-executor run --config run/service.json`. Proof publication and E→M workers can run independently or in one deployment. Configure the E→M worker’s sender and signer locally. Stop signing or withdraw access to the signer when retiring a worker. Query runtime status and the durable ledger by direction. [Service Configuration and Recovery](../../cmd/metis-executor/publication.md) / [Transactions and Budgets](../../cmd/metis-executor/transactions.md) / [M7 Acceptance Matrix](../plans/m7.md#acceptance-evidence)
 

@@ -4,6 +4,8 @@ The Genesis manifest requires `Economics.KeyRevealTimeout` in consensus heights 
 
 Assign Sequencers permanent indices from zero in manifest order. The Validator has no member index. Set `BidBalanceGwei` for every Sequencer, including zero. Budget the sum of bidding balances separately from Bond, unpaid principal and the reward pool. Each initial Bond must meet `MinBondGwei`. Supply a positive `MaxBidGwei`. Set `Economics.SlashGwei` explicitly in both fresh and migration manifests. Use an integer from zero through `MinBondGwei`. To disable the monetary penalty, write `"SlashGwei": 0`. Missing or null values prevent generation and restart. Set `MaxBondGwei` strictly above that threshold and specify `MaxBondBoostBPS` in the range 0–2,000. The cap limits the auction boost. An eligible Sequencer with no bidding principal may bid zero.
 
+For a new network, [reproduce the Genesis package](#build-fresh-genesis-offline) before distributing it to [node operators](full-and-archive.md#startup-and-synchronization). For a nonzero-height legacy import, follow [migration publication and installation](#publish-and-install-a-legacy-migration) and the [cutover gates](../legacy-cutover.md). For a development Ethereum source, [start local L1](#start-local-ethereum-l1) and then [synchronize the source](#l1-source-synchronization-and-the-public-publication-plan).
+
 ## Build Fresh Genesis Offline
 
 A fresh network package contains `manifest.json`, `authority.json`, `evidence.json`, `execution.l2state`, and the approved `commitments.json`. A scheduled Hub upgrade also requires the supplied `0x<code-hash>.bin` files. Distribute these files together.
@@ -27,6 +29,8 @@ cp spec/genesis/manifest.json spec/genesis/authority.json spec/genesis/evidence.
 cmp "$work/network/execution.l2state" spec/genesis/execution.l2state
 jq -e --slurpfile candidate "$work/candidate.json" '. == $candidate[0]' spec/genesis/commitments.json
 ```
+
+For this repository fixture, both `cmp` commands should exit successfully and the final `jq` comparison should print `true`. The generated `candidate.json` is the producer's output. Keep the independently approved commitments with the network package that operators use as `SOURCE`.
 
 `generate` authenticates the L1 anchor, executes precompiled constructors in the embedded EVM and checks their runtimes. It publishes the verified execution state and scheduled runtimes and prints candidate commitments. For a new network, independently review the manifest, L1 evidence and reproduced commitments before publishing the approved values as `commitments.json`. The development fixture derives role addresses and signing identities from local development scalars 1–9.
 

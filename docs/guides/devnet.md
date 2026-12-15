@@ -7,13 +7,22 @@ All node types support [node logs, metrics and traces](node-observability.md).
 `make core-devnet-up` starts the Validator, two Sequencers, and two dedicated Relays. Each process keeps its own identity and database under `build/core-devnet`. First startup reuses authenticated Fulu evidence, generates a local network instance ID, and starts live auctions from that instance's Genesis. Restarts reuse the same network directory. Once the Validator's H reaches 4, export as shown below, using a path that does not already exist. A normal empty candidate bids 1 Gwei, and a candidate with pending transactions bids 2 Gwei. Signing and charging are subject to economic eligibility in the parent state.
 
 ```sh
+make core-devnet-up
 node tools/devnet/network.mjs status
+```
+
+Wait for the Validator, both Sequencers and both Relays to report heads. If a member reports `starting or unavailable`, check its startup before using it for an export. Keep the network running for the [transaction example](#send-a-local-transaction).
+
+### Exercise member restarts and export history
+
+```sh
 node tools/devnet/network.mjs stop relay-a
 node tools/devnet/network.mjs restart sequencer-b
 node tools/devnet/network.mjs start relay-a
 node tools/devnet/network.mjs export validator --height 4 --output build/auction-export
-make core-devnet-down
 ```
+
+### Send a local transaction
 
 By default, the two Sequencers serve local JSON-RPC on ports 24713 and 24714. Submit the signed EIP-2718 transaction bytes to the receiving node. Fee estimation accepts the sender and encoded transaction, which may have an empty signature. The response includes the pinned parent block, native height, DA fee, gas estimate, and balance budget. Standard JSON receipt responses include the four historical fee fields. The transfer below uses a funded development account on a freshly created default devnet.
 
@@ -26,6 +35,8 @@ cast rpc --rpc-url "$rpc" metis_estimateTransactionFees "$sender" "$raw"
 tx=$(cast rpc --rpc-url "$rpc" eth_sendRawTransaction "$raw" | jq -r .)
 cast receipt --rpc-url "$rpc" "$tx"
 ```
+
+Check the receipt's transaction hash and status. A successful execution has status 1. When finished with the local network, run `make core-devnet-down`.
 
 The devnet script initializes the network directory with `build/metis-devnet init`. It starts a single member with `build/metis-devnet run --dir` and `--network` specifying the member directory and network materials respectively. Use `export --network DIR` to select the same network materials when exporting. The default is `source` under the devnet root.
 
