@@ -322,7 +322,7 @@ pub struct RangeReplay {
     chain_id: u64,
     execution_genesis: u64,
     upgrades: [u64; 2],
-    authority: serde_json::Value,
+    authority: metis_protocol::l1::Authority,
     finality: metis_protocol::l1::Finality,
     published: metis_protocol::l1::Anchor,
     pending: Option<metis_protocol::l1::Anchor>,
@@ -344,7 +344,7 @@ impl RangeReplay {
         head: metis_protocol::normal::Head,
         identity: GenesisIdentity,
         outbox_schedule: Option<OutboxSchedule>,
-        authority: serde_json::Value,
+        authority: metis_protocol::l1::Authority,
         finality: metis_protocol::l1::Finality,
         evidence: &serde_json::Value,
     ) -> Result<Self> {
@@ -373,7 +373,7 @@ impl RangeReplay {
         ensure!(block.0.0 == head.block_id, "invalid Genesis BlockID");
         let version = profile.auth_version.0;
         let applied = published.value_root(&authority, version)?;
-        let ethereum_genesis = serde_json::from_value(authority["genesis"].clone())?;
+        let ethereum_genesis = B256::from(authority.genesis.0);
         Ok(Self {
             execution_genesis: head.e,
             outbox_schedule,
@@ -415,7 +415,7 @@ impl RangeReplay {
         identity: GenesisIdentity,
         execution_genesis: u64,
         outbox_schedule: Option<OutboxSchedule>,
-        authority: serde_json::Value,
+        authority: metis_protocol::l1::Authority,
         finality: metis_protocol::l1::Finality,
         parent: ParentState<'_>,
     ) -> Result<Self> {
@@ -439,7 +439,7 @@ impl RangeReplay {
         );
         let head = header.head(execution.number, execution.state_root.0);
         let version = profile.auth_version.0;
-        let ethereum_genesis: B256 = serde_json::from_value(authority["genesis"].clone())?;
+        let ethereum_genesis = B256::from(authority.genesis.0);
         let source = parent.published.value_root(&authority, version)?;
         metis_protocol::native::authenticate_source(
             NetworkInstanceID(Hash(identity.instance.0)),

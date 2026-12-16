@@ -1,9 +1,12 @@
 use alloy_primitives::hex;
-use metis_protocol::l1::{Finality, FinalityConflict, advancing_anchor, authenticate, external};
+use metis_protocol::l1::{
+    Authority, BeaconPreset, Finality, FinalityConflict, Hex, advancing_anchor, authenticate,
+    external,
+};
 use serde_json::Value;
 #[test]
 fn fulu_genesis() {
-    let auth: Value =
+    let auth: Authority =
         serde_json::from_str(include_str!("../../../spec/genesis/authority.json")).unwrap();
     let mut e: Value =
         serde_json::from_str(include_str!("../../../spec/genesis/evidence.json")).unwrap();
@@ -20,7 +23,7 @@ fn fulu_genesis() {
 /// its execution header, but its finality is the caller's to show.
 #[test]
 fn external_finality() {
-    let auth: Value =
+    let auth: Authority =
         serde_json::from_str(include_str!("../../../spec/genesis/authority.json")).unwrap();
     let e: Value =
         serde_json::from_str(include_str!("../../../spec/genesis/evidence.json")).unwrap();
@@ -79,10 +82,11 @@ fn external_finality() {
 
 #[test]
 fn committee_transition() {
-    let mut auth: Value =
+    let mut auth: Authority =
         serde_json::from_str(include_str!("../../../spec/genesis/authority.json")).unwrap();
-    auth["lightClient"]["Checkpoint"] =
-        "0x04da30658a7a2c5eb07c67fa903c91b693ac8b7debafe2519c91949ac3db7e77".into();
+    auth.light_client.checkpoint = Hex(hex!(
+        "04da30658a7a2c5eb07c67fa903c91b693ac8b7debafe2519c91949ac3db7e77"
+    ));
     let archive = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../spec/testvectors/committee-transition.json.gz");
     let out = std::process::Command::new("gzip")
@@ -120,7 +124,7 @@ fn committee_transition() {
 
 #[test]
 fn normalized_state_branches_and_exact_payload_branches() {
-    let auth: Value =
+    let auth: Authority =
         serde_json::from_str(include_str!("../../../spec/genesis/authority.json")).unwrap();
     let evidence: Value =
         serde_json::from_str(include_str!("../../../spec/genesis/evidence.json")).unwrap();
@@ -155,7 +159,8 @@ fn gloas_inherit_and_skipped_signature_slots() {
         .unwrap();
     assert!(raw.status.success());
     let v: Value = serde_json::from_slice(&raw.stdout).unwrap();
-    let a = &v["authority"];
+    let a: Authority = serde_json::from_value(v["authority"].clone()).unwrap();
+    let a = &a;
     let mut e = v.clone();
     e["light"] = v["parent"].clone();
     let parent = authenticate(a, &e).unwrap();
@@ -218,8 +223,8 @@ fn gloas_inherit_and_skipped_signature_slots() {
 #[test]
 fn prysm_period_one_finality() {
     for (archive, mismatch) in [
-        ("prysm-period-one.json.gz", "minimal"),
-        ("minimal/period-one.json.gz", "mainnet"),
+        ("prysm-period-one.json.gz", BeaconPreset::Minimal),
+        ("minimal/period-one.json.gz", BeaconPreset::Mainnet),
     ] {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../spec/testvectors/checkpoint-history")
@@ -231,7 +236,8 @@ fn prysm_period_one_finality() {
             .unwrap();
         assert!(raw.status.success());
         let sample: Value = serde_json::from_slice(&raw.stdout).unwrap();
-        let anchor = authenticate(&sample["authority"], &sample["evidence"]).unwrap();
+        let authority: Authority = serde_json::from_value(sample["authority"].clone()).unwrap();
+        let anchor = authenticate(&authority, &sample["evidence"]).unwrap();
         let reference = &sample["reference"];
         assert_eq!(anchor.slot, reference["beaconSlot"].as_u64().unwrap());
         assert_eq!(
@@ -246,7 +252,7 @@ fn prysm_period_one_finality() {
             format!("0x{}", hex::encode(anchor.execution)),
             reference["executionHash"]
         );
-        if sample["authority"]["preset"] == "minimal" {
+        if authority.preset == BeaconPreset::Minimal {
             // Keep the original 32-signer signature: 22 reaches BLS verification, 21 cannot.
             for (mask, reason) in [
                 ("0xffff1f00", "insufficient participation"),
@@ -256,15 +262,15 @@ fn prysm_period_one_finality() {
                 let mut malformed = sample["evidence"].clone();
                 malformed["light"]["data"]["sync_aggregate"]["sync_committee_bits"] = mask.into();
                 assert_eq!(
-                    authenticate(&sample["authority"], &malformed)
+                    authenticate(&authority, &malformed)
                         .unwrap_err()
                         .to_string(),
                     reason
                 );
             }
         }
-        let mut wrong = sample["authority"].clone();
-        wrong["preset"] = mismatch.into();
+        let mut wrong = authority.clone();
+        wrong.preset = mismatch;
         assert!(authenticate(&wrong, &sample["evidence"]).is_err());
     }
 }

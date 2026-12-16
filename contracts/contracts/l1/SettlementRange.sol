@@ -76,6 +76,110 @@ function isValidProofConfig(ProofConfig memory c) pure returns (bool) {
         && c.signatureVkeyCommitment != 0 && c.rollupConfigHash != 0;
 }
 
+/// @dev One execution fork of the L1 authority that can carry a blob schedule.
+struct L1BlobFork {
+    /// @dev Whether the fork has an activation time.
+    bool hasTime;
+    /// @dev Activation time. Ignored without one.
+    uint64 time;
+    /// @dev Whether the fork has a blob schedule.
+    bool hasSchedule;
+    /// @dev Most blobs of a block. Ignored without a schedule.
+    uint64 max;
+    /// @dev Blob base fee update fraction. Ignored without a schedule.
+    uint64 baseFeeUpdateFraction;
+}
+
+/// @dev Number of forks of `L1Authority.blobForks`.
+uint256 constant L1_BLOB_FORKS = 7;
+
+/// @dev The Ethereum whose finalized history the network's L1 sources are: the fields of `authority.json` the
+///      range program reads. The file's other fields, its key order and its spacing are not part of it.
+struct L1Authority {
+    /// @dev Beacon preset: 0 mainnet, 1 minimal.
+    uint8 preset;
+    /// @dev Execution chain ID.
+    uint64 chainId;
+    /// @dev Hash of the execution Genesis block.
+    bytes32 executionGenesis;
+    /// @dev Beacon Genesis time.
+    uint64 genesisTime;
+    /// @dev Beacon Genesis validators root.
+    bytes32 genesisValidatorsRoot;
+    /// @dev Seconds of a slot.
+    uint64 slotSeconds;
+    /// @dev Fulu activation epoch.
+    uint64 fuluEpoch;
+    /// @dev Gloas activation epoch, `type(uint64).max` for none.
+    uint64 gloasEpoch;
+    /// @dev Root of the light client's trusted checkpoint header.
+    bytes32 checkpoint;
+    /// @dev Fulu fork version.
+    bytes4 forkVersion;
+    /// @dev Whether there is a Gloas fork version.
+    bool hasGloasVersion;
+    /// @dev Gloas fork version. Ignored without one.
+    bytes4 gloasVersion;
+    /// @dev Whether Osaka has an activation time.
+    bool hasOsaka;
+    /// @dev Osaka activation time. Ignored without one.
+    uint64 osakaTime;
+    /// @dev Whether Amsterdam has an activation time.
+    bool hasAmsterdam;
+    /// @dev Amsterdam activation time. Ignored without one.
+    uint64 amsterdamTime;
+    /// @dev Cancun, Prague and BPO1 to BPO5, in this order.
+    L1BlobFork[L1_BLOB_FORKS] blobForks;
+}
+
+/// @dev Domain tag of `l1AuthorityHash`.
+bytes32 constant L1_AUTHORITY_TAG = keccak256("METIS_L1_AUTHORITY_V1");
+
+/// @dev Hash of an L1 authority, a word of `rollupConfigHash`: the tag and the fields in their order, 52 words. An
+///      absent value hashes as a zero word. Same as the range program's `authority_hash`, with shared vectors.
+/// @param a L1 authority.
+/// @return L1 authority hash.
+function l1AuthorityHash(L1Authority memory a) pure returns (bytes32) {
+    bytes memory words = abi.encode(
+        L1_AUTHORITY_TAG,
+        a.preset,
+        a.chainId,
+        a.executionGenesis,
+        a.genesisTime,
+        a.genesisValidatorsRoot,
+        a.slotSeconds,
+        a.fuluEpoch,
+        a.gloasEpoch,
+        a.checkpoint,
+        a.forkVersion
+    );
+    words = bytes.concat(
+        words,
+        abi.encode(
+            a.hasGloasVersion,
+            a.hasGloasVersion ? a.gloasVersion : bytes4(0),
+            a.hasOsaka,
+            a.hasOsaka ? a.osakaTime : 0,
+            a.hasAmsterdam,
+            a.hasAmsterdam ? a.amsterdamTime : 0
+        )
+    );
+    for (uint256 i; i < L1_BLOB_FORKS; ++i) {
+        L1BlobFork memory f = a.blobForks[i];
+        words = bytes.concat(
+            words,
+            abi.encode(
+                f.hasTime,
+                f.hasTime ? f.time : 0,
+                f.hasSchedule,
+                f.hasSchedule ? f.max : 0,
+                f.hasSchedule ? f.baseFeeUpdateFraction : 0
+            )
+        );
+    }
+    return keccak256(words);
+}
+
 /// @dev Network configuration the range program replays under, the preimage of `ProofConfig.rollupConfigHash`.
 struct RollupConfig {
     /// @dev Metis network instance ID.
@@ -98,8 +202,8 @@ struct RollupConfig {
     uint64 successorActivationE;
     /// @dev Successor Outbox domain (`successorOutboxDomain`). Ignored without a successor.
     bytes32 successorDomain;
-    /// @dev Exact JSON text of the L1 light-client authority.
-    string authority;
+    /// @dev The L1 authority.
+    L1Authority authority;
 }
 
 /// @dev Domain tag of `rollupConfigHash`.
@@ -126,7 +230,7 @@ function rollupConfigHash(RollupConfig memory c) pure returns (bytes32) {
             successor,
             successor ? c.successorActivationE : 0,
             successor ? c.successorDomain : bytes32(0),
-            keccak256(bytes(c.authority))
+            l1AuthorityHash(c.authority)
         )
     );
 }

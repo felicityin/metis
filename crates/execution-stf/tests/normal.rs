@@ -517,7 +517,7 @@ fn request_histories() -> Result<()> {
         ensure!(output.status.success(), "cannot read {}", path.display());
         let history: serde_json::Value = serde_json::from_slice(&output.stdout)?;
         let upgrades: [u64; 2] = serde_json::from_value(history["HubUpgrades"].clone())?;
-        let authority: serde_json::Value =
+        let authority: metis_protocol::l1::Authority =
             serde_json::from_str(include_str!("../../../spec/genesis/authority.json"))?;
         let evidence: serde_json::Value =
             serde_json::from_str(include_str!("../../../spec/genesis/evidence.json"))?;
@@ -898,7 +898,8 @@ fn maximum_recovery_settlement() -> Result<()> {
         Ok(serde_json::from_slice(&fixture.read(path)?)?)
     };
     let history = json("maximum.json")?;
-    let authority = json("source/authority.json")?;
+    let authority: metis_protocol::l1::Authority =
+        serde_json::from_value(json("source/authority.json")?)?;
     let evidence = json("source/evidence.json")?;
     let initial = metis_protocol::l1::authenticate(&authority, &evidence)?;
     let manifest = json("source/manifest.json")?;
@@ -1008,7 +1009,7 @@ fn capacity_batch() -> Result<()> {
         common_head(&json("gloas.inputs.json")?["Parent"])?,
         serde_json::from_value(manifest)?,
         None,
-        json("source/authority.json")?,
+        serde_json::from_value(json("source/authority.json")?)?,
         metis_protocol::l1::Finality::LightClient,
         &json("source/evidence.json")?,
     )?;
@@ -1148,7 +1149,7 @@ fn source_replay(sample: &str, fees: Option<&serde_json::Value>) -> Result<()> {
     let json =
         |entry: &str| -> Result<serde_json::Value> { Ok(serde_json::from_slice(&read(entry)?)?) };
     let manifest = json("manifest.json")?;
-    let authority = json("authority.json")?;
+    let authority: metis_protocol::l1::Authority = serde_json::from_value(json("authority.json")?)?;
     let evidence = json("evidence.json")?;
     let initial = metis_protocol::l1::authenticate(&authority, &evidence)?;
     let commitments = json("commitments.json")?;
@@ -1307,7 +1308,8 @@ fn isolated_networks() -> Result<()> {
         let read = |name: &str| std::fs::read(path.join(name));
         let json =
             |name: &str| -> Result<serde_json::Value> { Ok(serde_json::from_slice(&read(name)?)?) };
-        let authority = json("authority.json")?;
+        let authority: metis_protocol::l1::Authority =
+            serde_json::from_value(json("authority.json")?)?;
         let evidence = json("evidence.json")?;
         let initial = metis_protocol::l1::authenticate(&authority, &evidence)?;
         let mut range = replay::RangeReplay::from_genesis(
@@ -1388,7 +1390,8 @@ fn bridge_ranges() -> Result<()> {
     let json = |p: &str| -> Result<serde_json::Value> {
         Ok(serde_json::from_slice(&std::fs::read(dir.join(p))?)?)
     };
-    let auth = json("source/authority.json")?;
+    let auth: metis_protocol::l1::Authority =
+        serde_json::from_value(json("source/authority.json")?)?;
     let proof = json("source/evidence.json")?;
     let initial = metis_protocol::l1::authenticate(&auth, &proof)?;
     let m = json("source/manifest.json")?;
@@ -1399,7 +1402,7 @@ fn bridge_ranges() -> Result<()> {
         sourceChainId: U256::from(chain),
         sourceNetworkInstanceId: instance,
         targetChainId: U256::from(b["L1ChainID"].as_u64().unwrap()),
-        targetNetworkInstanceId: serde_json::from_value(auth["genesis"].clone())?,
+        targetNetworkInstanceId: auth.genesis.0.into(),
         outboxInstanceId: serde_json::from_value(b["L2OutboxInstance"].clone())?,
         messageVersion: 1,
         commitmentVersion: 1,
@@ -1540,7 +1543,8 @@ fn source_resume() -> Result<()> {
             Ok(serde_json::from_slice(&read(entry)?)?)
         };
         let manifest = json("manifest.json")?;
-        let authority = json("authority.json")?;
+        let authority: metis_protocol::l1::Authority =
+            serde_json::from_value(json("authority.json")?)?;
         let evidence = json("evidence.json")?;
         let initial = metis_protocol::l1::authenticate(&authority, &evidence)?;
         let commitments = json("commitments.json")?;

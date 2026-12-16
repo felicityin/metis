@@ -26,6 +26,9 @@ import {
     OutboxCheckpoint,
     RollupConfig,
     rollupConfigHash,
+    L1Authority,
+    L1BlobFork,
+    l1AuthorityHash,
     childProgramsCommitment,
     isValidProofConfig,
     ZIREN_CHILD_PROGRAMS_TAG,
@@ -502,6 +505,54 @@ contract SettlementProofConfigTest is Test {
         assertEq(registry.settlementProfile(), profile);
     }
 
+    /// @dev The L1 authority of the hash vectors. The range program pins the same vectors.
+    function vectorAuthority() private pure returns (L1Authority memory a) {
+        a.preset = 1;
+        a.chainId = 754157;
+        a.executionGenesis = bytes32(uint256(0x5555555555555555555555555555555555555555555555555555555555555555));
+        a.genesisTime = 1795873690;
+        a.genesisValidatorsRoot = bytes32(uint256(0x6666666666666666666666666666666666666666666666666666666666666666));
+        a.slotSeconds = 3;
+        a.gloasEpoch = 16;
+        a.checkpoint = bytes32(uint256(0x7777777777777777777777777777777777777777777777777777777777777777));
+        a.forkVersion = 0x060b81ed;
+        (a.hasGloasVersion, a.gloasVersion) = (true, 0x070b81ed);
+        a.hasOsaka = true;
+        (a.hasAmsterdam, a.amsterdamTime) = (true, 1795874074);
+        a.blobForks[0] = L1BlobFork(true, 0, true, 6, 3338477);
+        a.blobForks[1] = L1BlobFork(true, 0, true, 9, 5007716);
+        a.blobForks[2] = L1BlobFork(true, 10, false, 0, 0);
+        a.blobForks[4] = L1BlobFork(false, 0, true, 12, 111);
+    }
+
+    function testL1AuthorityHashVectors() public pure {
+        L1Authority memory a = vectorAuthority();
+        bytes32 full = 0x31baebf44f9ccdf6bde16130758b18ca92fb0b8aa6a5be2547e37e37aa05ad86;
+        assertEq(l1AuthorityHash(a), full);
+
+        // An absent time or schedule hashes as zero, whatever the fields hold.
+        (a.blobForks[2].max, a.blobForks[2].baseFeeUpdateFraction) = (3, 4);
+        a.blobForks[3] = L1BlobFork(false, 9, false, 9, 9);
+        a.blobForks[4].time = 5;
+        assertEq(l1AuthorityHash(a), full);
+
+        // No Gloas: its version and the Amsterdam time hash as zero.
+        a = vectorAuthority();
+        (a.gloasEpoch, a.hasGloasVersion, a.hasAmsterdam) = (type(uint64).max, false, false);
+        bytes32 noGloas = 0x75bb297820f11ec6b974d8d6e1ba7ae0987b955450ca5946ac9676f1bbfb7436;
+        assertEq(l1AuthorityHash(a), noGloas);
+        (a.gloasVersion, a.amsterdamTime) = (0, 0);
+        assertEq(l1AuthorityHash(a), noGloas);
+
+        // A present value is bound, also in the last fork.
+        a = vectorAuthority();
+        a.checkpoint = bytes32(uint256(1));
+        assertNotEq(l1AuthorityHash(a), full);
+        a = vectorAuthority();
+        a.blobForks[6] = L1BlobFork(true, 0, false, 0, 0);
+        assertNotEq(l1AuthorityHash(a), full);
+    }
+
     function testRollupConfigHashVectors() public pure {
         RollupConfig memory c = RollupConfig({
             instance: bytes32(uint256(0x1111111111111111111111111111111111111111111111111111111111111111)),
@@ -514,14 +565,14 @@ contract SettlementProofConfigTest is Test {
             hasSuccessor: true,
             successorActivationE: 20,
             successorDomain: bytes32(uint256(0x4444444444444444444444444444444444444444444444444444444444444444)),
-            authority: '{"genesis":"0x01"}'
+            authority: vectorAuthority()
         });
-        bytes32 full = 0x1852e2bb220d243d2d3c025d55858ee3be8a46f975c5b90ea449cea938b1da4a;
+        bytes32 full = 0xf2607cd802b99cfe51f6a44954709f0ad32c48c9f141f70b2636692f12931f6c;
         assertEq(rollupConfigHash(c), full);
 
         // No successor: its flag, height and domain hash as zero, whatever the fields hold.
         c.hasSuccessor = false;
-        bytes32 noSuccessor = 0x2762d2979590812f80d5d0cf8adfa1cb157a66293f187696d14b5cd8091ba74f;
+        bytes32 noSuccessor = 0x49793b9bef05d8b6f0b69241ad361d29a7e1595918640159364a8cb40fd5d028;
         assertEq(rollupConfigHash(c), noSuccessor);
         (c.successorActivationE, c.successorDomain) = (0, 0);
         assertEq(rollupConfigHash(c), noSuccessor);
@@ -529,13 +580,13 @@ contract SettlementProofConfigTest is Test {
         // No Outbox and no Hub upgrade.
         c.hubUpgrades = [uint64(0), 0];
         c.hasOutbox = false;
-        bytes32 bare = 0x180548cee4e198c406c88f725b201c0265d11082bd61d3d1390b74225f74f3c1;
+        bytes32 bare = 0x399891dc9b38c016dc6f5341523fa8fd747456f460de75e70de48844af30eed3;
         assertEq(rollupConfigHash(c), bare);
         c.hasSuccessor = true;
         assertEq(rollupConfigHash(c), bare);
 
-        // The authority is bound by its exact text.
-        c.authority = '{"genesis":"0x01"} ';
+        // The L1 authority is bound by its hash.
+        c.authority.slotSeconds = 2;
         assertNotEq(rollupConfigHash(c), bare);
     }
 }

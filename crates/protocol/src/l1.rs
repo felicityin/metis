@@ -12,6 +12,12 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{cmp::Ordering, fmt};
 
+mod authority;
+pub use authority::{
+    Authority, BLOB_FORKS, BeaconGenesis, BeaconPreset, BlobSchedule, BlobSchedules, Chain, Hex,
+    LightClient,
+};
+
 struct Preset {
     slots_per_epoch: u64,
     epochs_per_period: u64,
@@ -321,7 +327,7 @@ fn verify_committee_slots(
 }
 /// The fork schedule and timing of an authority's L1.
 struct Schedule<'a> {
-    auth: &'a Value,
+    auth: &'a Authority,
     preset: &'static Preset,
     fork: [u8; 4],
     gloas_epoch: u64,
@@ -330,29 +336,25 @@ struct Schedule<'a> {
 }
 
 impl<'a> Schedule<'a> {
-    fn new(auth: &'a Value) -> Result<Self> {
-        let preset = match auth.get("preset") {
-            None => &MAINNET,
-            Some(v) if v == "mainnet" => &MAINNET,
-            Some(v) if v == "minimal" => &MINIMAL,
-            _ => anyhow::bail!("unsupported Beacon preset"),
+    fn new(auth: &'a Authority) -> Result<Self> {
+        let preset = match auth.preset {
+            BeaconPreset::Mainnet => &MAINNET,
+            BeaconPreset::Minimal => &MINIMAL,
         };
-        let config = &auth["chain"];
+        let config = &auth.chain;
         ensure!(
-            config["chainId"] == 754157 && num(&auth["fuluEpoch"])? == 0,
+            config.chain_id == 754157 && auth.fulu_epoch == 0,
             "unsupported chain"
         );
-        let fork = fixed::<4>(&auth["lightClient"]["ForkVersion"])?;
+        let fork = auth.light_client.fork_version.0;
         ensure!(fork == [6, 11, 129, 237], "unsupported fork");
-        let gloas_epoch = num(&auth["gloasEpoch"])?;
-        let genesis_time = num(&auth["beaconGenesis"]["genesis_time"])?;
+        let gloas_epoch = auth.gloas_epoch;
+        let genesis_time = auth.beacon_genesis.genesis_time;
         ensure!(
-            config["osakaTime"]
-                .as_u64()
-                .is_some_and(|t| t <= genesis_time),
+            config.osaka_time.is_some_and(|t| t <= genesis_time),
             "Fulu genesis requires Osaka execution"
         );
-        let duration = auth["slotSeconds"].as_u64().context("slot duration")?;
+        let duration = auth.slot_seconds;
         ensure!(matches!(duration, 2 | 3), "slot duration");
         if gloas_epoch != u64::MAX {
             let activation = gloas_epoch
@@ -361,12 +363,12 @@ impl<'a> Schedule<'a> {
                 .context("Gloas time")?;
             ensure!(
                 gloas_epoch > 0
-                    && fixed::<4>(&auth["lightClient"]["GloasVersion"])? == [7, 11, 129, 237]
-                    && config["amsterdamTime"].as_u64() == Some(activation),
+                    && auth.light_client.gloas_version == Some(Hex([7, 11, 129, 237]))
+                    && config.amsterdam_time == Some(activation),
                 "Gloas schedule"
             );
         } else {
-            ensure!(config["amsterdamTime"].is_null(), "Amsterdam without Gloas");
+            ensure!(config.amsterdam_time.is_none(), "Amsterdam without Gloas");
         }
         Ok(Self {
             auth,
@@ -376,6 +378,11 @@ impl<'a> Schedule<'a> {
             genesis_time,
             duration,
         })
+    }
+
+    fn gloas_version(&self) -> Result<[u8; 4]> {
+        let version = self.auth.light_client.gloas_version;
+        Ok(version.context("Gloas fork version")?.0)
     }
 
     fn fork_at(&self, slot: u64) -> &'static str {
@@ -394,7 +401,7 @@ impl<'a> Schedule<'a> {
     /// slot, the execution block its body proves, and that block's header
     /// fields. Nothing here shows that the header is finalized.
     fn anchor(&self, e: &Value) -> Result<Anchor> {
-        let config = &self.auth["chain"];
+        let config = &self.auth.chain;
         let f = &e["light"]["data"]["finalized_header"];
         let slot = num(&f["beacon"]["slot"])?;
         let finalized = beacon(&f["beacon"])?;
@@ -417,9 +424,9 @@ impl<'a> Schedule<'a> {
                 },
             "execution timestamp"
         );
-        let amsterdam = config["amsterdamTime"].as_u64().is_some_and(|t| t <= time);
+        let amsterdam = config.amsterdam_time.is_some_and(|t| t <= time);
         ensure!(
-            config["osakaTime"].as_u64().is_some_and(|t| t <= time)
+            config.osaka_time.is_some_and(|t| t <= time)
                 && amsterdam == !el["slotNumber"].is_null()
                 && (!amsterdam || quantity(&el["slotNumber"])? == BigUint::from(el_slot)),
             "execution fork"
@@ -431,7 +438,7 @@ impl<'a> Schedule<'a> {
         Ok(Anchor {
             finalized,
             fork_version: if self.fork_at(slot) == GLOAS {
-                fixed(&self.auth["lightClient"]["GloasVersion"])?
+                self.gloas_version()?
             } else {
                 self.fork
             },
@@ -464,7 +471,7 @@ pub enum Finality {
 
 impl Finality {
     /// The first source, from its evidence.
-    pub fn anchor(self, auth: &Value, evidence: &Value) -> Result<Anchor> {
+    pub fn anchor(self, auth: &Authority, evidence: &Value) -> Result<Anchor> {
         match self {
             Self::LightClient => authenticate(auth, evidence),
             Self::External => external(auth, evidence),
@@ -472,7 +479,7 @@ impl Finality {
     }
 
     /// A source after `parent`, from its History.
-    pub fn successor(self, auth: &Value, parent: &Anchor, history: &Value) -> Result<Anchor> {
+    pub fn successor(self, auth: &Authority, parent: &Anchor, history: &Value) -> Result<Anchor> {
         match self {
             Self::LightClient => successor(auth, parent, history),
             Self::External => {
@@ -492,7 +499,7 @@ impl Finality {
 /// The finalized header's body must prove the execution header's hash, and
 /// the time, fork and fee fields come from that execution header as in
 /// [`authenticate`]. See [`Finality::External`] for what the caller owes.
-pub fn external(auth: &Value, e: &Value) -> Result<Anchor> {
+pub fn external(auth: &Authority, e: &Value) -> Result<Anchor> {
     let schedule = Schedule::new(auth)?;
     let slot = num(&e["light"]["data"]["finalized_header"]["beacon"]["slot"])?;
     ensure!(
@@ -503,7 +510,7 @@ pub fn external(auth: &Value, e: &Value) -> Result<Anchor> {
 }
 
 /// Verify the complete finalized Fulu association at the selected trusted checkpoint.
-pub fn authenticate(auth: &Value, e: &Value) -> Result<Anchor> {
+pub fn authenticate(auth: &Authority, e: &Value) -> Result<Anchor> {
     let schedule = Schedule::new(auth)?;
     let Schedule {
         preset,
@@ -512,14 +519,13 @@ pub fn authenticate(auth: &Value, e: &Value) -> Result<Anchor> {
         ..
     } = schedule;
     let period_slots = preset.slots_per_epoch * preset.epochs_per_period;
-    let genesis = &auth["beaconGenesis"];
     let fork_at = |slot: u64| schedule.fork_at(slot);
     let supports_wire =
         |wire: &Value, slot: u64| wire == fork_at(slot) || (wire == GLOAS && epoch != u64::MAX);
     let domain = |signature_slot: u64| -> Result<Root> {
         let version = if fork_at(signature_slot.checked_sub(1).context("signature slot")?) == GLOAS
         {
-            fixed(&auth["lightClient"]["GloasVersion"])?
+            schedule.gloas_version()?
         } else {
             fork
         };
@@ -528,13 +534,13 @@ pub fn authenticate(auth: &Value, e: &Value) -> Result<Anchor> {
         domain[4..].copy_from_slice(
             &pair(
                 chunks(&version),
-                fixed(&genesis["genesis_validators_root"])?,
+                auth.beacon_genesis.genesis_validators_root.0,
             )[..28],
         );
         Ok(domain)
     };
     ensure!(
-        execution(&e["executionGenesis"])? == fixed::<32>(&auth["genesis"])?
+        execution(&e["executionGenesis"])? == auth.genesis.0
             && quantity(&e["executionGenesis"]["number"])? == BigUint::default(),
         "execution genesis"
     );
@@ -544,7 +550,7 @@ pub fn authenticate(auth: &Value, e: &Value) -> Result<Anchor> {
     ensure!(
         supports_wire(&e["bootstrap"]["version"], num(&start["slot"])?)
             && fork_at(num(&start["slot"])?) == FULU
-            && checkpoint == fixed::<32>(&auth["lightClient"]["Checkpoint"])?,
+            && checkpoint == auth.light_client.checkpoint.0,
         "checkpoint"
     );
     let mut keys = &boot["current_sync_committee"];
@@ -636,22 +642,16 @@ pub fn authenticate(auth: &Value, e: &Value) -> Result<Anchor> {
     executed_hash(h, wire, fork_at(observed))?;
     schedule.anchor(e)
 }
-fn blob_base_fee(config: &Value, time: u64, excess: u64) -> Result<BigUint> {
+fn blob_base_fee(config: &Chain, time: u64, excess: u64) -> Result<BigUint> {
     let mut schedule = None;
-    for name in ["cancun", "prague", "bpo1", "bpo2", "bpo3", "bpo4", "bpo5"] {
-        if config[format!("{name}Time")]
-            .as_u64()
-            .is_some_and(|t| t <= time)
-            && !config["blobSchedule"][name].is_null()
-        {
-            schedule = Some(&config["blobSchedule"][name]);
+    for (activation, fork) in config.blob_forks() {
+        if activation.is_some_and(|t| t <= time) && fork.is_some() {
+            schedule = fork;
         }
     }
     let s = schedule.context("blob schedule")?;
-    ensure!(s["max"].as_u64().unwrap_or(0) > 0, "no blobs");
-    let den = s["baseFeeUpdateFraction"]
-        .as_u64()
-        .context("blob fee fraction")?;
+    ensure!(s.max > 0, "no blobs");
+    let den = s.base_fee_update_fraction;
     ensure!(den != 0, "zero fraction");
     let mut term = BigUint::from(den);
     let mut sum = BigUint::default();
@@ -677,13 +677,17 @@ impl fmt::Display for FinalityConflict {
 impl std::error::Error for FinalityConflict {}
 
 /// Verify the descending hash paths from a newly authenticated endpoint.
-pub fn successor(auth: &Value, parent: &Anchor, history: &Value) -> Result<Anchor> {
+pub fn successor(auth: &Authority, parent: &Anchor, history: &Value) -> Result<Anchor> {
     advancing_anchor(auth, parent, history)?.context("non-advancing anchor")
 }
 
 /// Authenticate a later Beacon observation. A repeated EL block leaves the
 /// published Anchor intact after the Beacon ancestry has been checked.
-pub fn advancing_anchor(auth: &Value, parent: &Anchor, history: &Value) -> Result<Option<Anchor>> {
+pub fn advancing_anchor(
+    auth: &Authority,
+    parent: &Anchor,
+    history: &Value,
+) -> Result<Option<Anchor>> {
     let evidence = &history["Evidence"];
     let child = authenticate(auth, evidence)?;
     let beacon_order = child.slot.cmp(&parent.slot);
@@ -744,13 +748,13 @@ pub fn advancing_anchor(auth: &Value, parent: &Anchor, history: &Value) -> Resul
 
 impl Anchor {
     /// SSZ root of the native source record (namespace 9).
-    pub fn value_root(&self, authority: &Value, authentication_version: Root) -> Result<Root> {
+    pub fn value_root(&self, authority: &Authority, authentication_version: Root) -> Result<Root> {
         let projection = container(&[
             word(self.number),
             word(self.time),
             self.execution,
             self.state,
-            fixed(&authority["genesis"])?,
+            authority.genesis.0,
             authentication_version,
         ]);
         Ok(container(&[
@@ -789,8 +793,7 @@ mod tests {
     #[test]
     fn historical_blob_fee() {
         // Cancun expected values are from geth eip4844.TestCalcBlobFee.
-        let mut config = serde_json::json!({"cancunTime":0,"pragueTime":0,"blobSchedule":{"cancun":{"max":6,"baseFeeUpdateFraction":3338477},"prague":{"max":9,"baseFeeUpdateFraction":5007716}},"bpo1Time":10});
-        config["blobSchedule"]["bpo1"] = config["blobSchedule"]["cancun"].clone();
+        let config: Chain = serde_json::from_value(serde_json::json!({"chainId":754157,"cancunTime":0,"pragueTime":0,"blobSchedule":{"cancun":{"max":6,"baseFeeUpdateFraction":3338477},"prague":{"max":9,"baseFeeUpdateFraction":5007716},"bpo1":{"max":6,"baseFeeUpdateFraction":3338477}},"bpo1Time":10})).unwrap();
         for (time, excess, expected) in [
             (9, 10 * 1024 * 1024, 8u64),
             (10, 10 * 1024 * 1024, 23),
