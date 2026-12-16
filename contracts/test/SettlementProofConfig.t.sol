@@ -260,9 +260,10 @@ contract SettlementProofConfigTest is Test {
         registry.acceptRange(claim, proof);
     }
 
-    /// @dev A Ziren upgrade: new program keys, set through `upgradeAndCall` with the implementation left in
-    ///      place. The implementation, the profile, the published Batches and the Accepted records do not change.
-    ///      A proof under the replaced configuration is rejected from the same transaction on.
+    /// @dev A Ziren upgrade: new program keys, set by `setProgramKeys` through `upgradeAndCall` with the
+    ///      implementation left in place. The rollup configuration hash, the implementation, the profile, the
+    ///      published Batches and the Accepted records do not change. A proof under the replaced configuration is
+    ///      rejected from the same transaction on.
     function testSettingConfigurationKeepsImplementationProfileAndRecords() public {
         accept(AGGREGATION, 2, hex"aa");
         ProofConfig memory next =
@@ -275,7 +276,9 @@ contract SettlementProofConfigTest is Test {
         SettlementClaim memory claim = claimAt(3);
         zkm.pin(AGGREGATION, registry.proofPublicValues(claim), hex"cc");
 
-        onUpgradePath(abi.encodeCall(L1Settlement.setProofConfig, (next)));
+        vm.expectEmit(address(registry));
+        emit L1Settlement.ProofConfigSet(next);
+        onUpgradePath(programKeys(next));
         assertEq(slotAddress(address(registry), ERC1967Utils.IMPLEMENTATION_SLOT), address(implementation));
         assertEq(address(implementation).codehash, codeHash);
         assertEq(registry.settlementProfile(), profile);
@@ -401,6 +404,64 @@ contract SettlementProofConfigTest is Test {
         vm.expectEmit(address(registry));
         emit L1Settlement.ProofConfigSet(nextConfig());
         onUpgradePath(set);
+        assertEq(abi.encode(registry.proofConfig()), abi.encode(nextConfig()));
+    }
+
+    /// @dev The call that sets the program keys of a configuration, without its rollup configuration hash.
+    function programKeys(ProofConfig memory c) private pure returns (bytes memory) {
+        return abi.encodeCall(
+            L1Settlement.setProgramKeys,
+            (c.aggregationVkey, c.rangeVkeyCommitment, c.daVkeyCommitment, c.signatureVkeyCommitment)
+        );
+    }
+
+    /// @dev A program upgrade cannot change the rollup configuration: `setProgramKeys` takes no hash and keeps the
+    ///      one in place. Only `setProofConfig` changes it.
+    function testProgramKeysKeepRollupConfigHash() public {
+        // Only the protected upgrade path, as for the whole configuration.
+        vm.expectRevert(L1Settlement.Unauthorized.selector);
+        registry.setProgramKeys(AGGREGATION, RANGE, DA, SIGNATURE);
+        vm.prank(UPGRADE_OWNER);
+        vm.expectRevert(L1Settlement.Unauthorized.selector);
+        registry.setProgramKeys(AGGREGATION, RANGE, DA, SIGNATURE);
+
+        // Every key nonzero.
+        for (uint256 i; i < 4; ++i) {
+            ProofConfig memory zero = nextConfig();
+            if (i == 0) zero.aggregationVkey = 0;
+            if (i == 1) zero.rangeVkeyCommitment = 0;
+            if (i == 2) zero.daVkeyCommitment = 0;
+            if (i == 3) zero.signatureVkeyCommitment = 0;
+            vm.expectRevert(L1Settlement.InvalidProofConfig.selector);
+            onUpgradePath(programKeys(zero));
+        }
+        assertEq(abi.encode(registry.proofConfig()), abi.encode(genesisConfig()));
+
+        // The keys of the next configuration under the hash in place, not under its own.
+        ProofConfig memory kept = nextConfig();
+        kept.rollupConfigHash = ROLLUP;
+        vm.expectEmit(address(registry));
+        emit L1Settlement.ProofConfigSet(kept);
+        onUpgradePath(programKeys(nextConfig()));
+        assertEq(abi.encode(registry.proofConfig()), abi.encode(kept));
+        SettlementClaim memory claim = claimAt(1);
+        SettlementProofValues memory values = abi.decode(registry.proofPublicValues(claim), (SettlementProofValues));
+        assertEq(values.rollupConfigHash, ROLLUP);
+        assertEq(values.rangeVkeyCommitment, kept.rangeVkeyCommitment);
+
+        // A change of the rollup configuration goes through `setProofConfig`, and later keys keep the new hash.
+        onUpgradePath(abi.encodeCall(L1Settlement.setProofConfig, (nextConfig())));
+        onUpgradePath(programKeys(genesisConfig()));
+        ProofConfig memory changed = genesisConfig();
+        changed.rollupConfigHash = nextConfig().rollupConfigHash;
+        assertEq(abi.encode(registry.proofConfig()), abi.encode(changed));
+
+        // Withdrawn: there is no hash to keep, so the keys alone do not bring a configuration back.
+        onUpgradePath(abi.encodeCall(L1Settlement.withdrawProofConfig, ()));
+        vm.expectRevert(L1Settlement.InvalidProofConfig.selector);
+        onUpgradePath(programKeys(nextConfig()));
+        assertEq(abi.encode(registry.proofConfig()), abi.encode(ProofConfig(0, 0, 0, 0, 0)));
+        onUpgradePath(abi.encodeCall(L1Settlement.setProofConfig, (nextConfig())));
         assertEq(abi.encode(registry.proofConfig()), abi.encode(nextConfig()));
     }
 

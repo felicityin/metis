@@ -57,11 +57,14 @@ struct ProofConfig {
     bytes32 daVkeyCommitment;
     /// @dev Commitment to the Signature program key the aggregation program verifies every signature proof against.
     bytes32 signatureVkeyCommitment;
-    /// @dev Hash of the network configuration the range program replays under. The program takes the configuration
-    ///      as input and commits this hash, so pinning it fixes every field. Computed by
-    ///      `rollupConfigHash(RollupConfig)`, which defines it. It must carry the settlement's Outbox schedule
-    ///      (`outboxDomain`, `successorOutboxDomain`, `outboxActivationE`): the proof, not `acceptRange`, checks the
-    ///      Outbox identity against it.
+    /// @dev Hash of the network configuration the range program replays under: the execution profile, the Hub
+    ///      upgrade heights, the Outbox schedule and the L1 authority. The program takes the configuration as input
+    ///      and commits this hash, so pinning it fixes every field: a proof made under another configuration commits
+    ///      another hash and is rejected. Computed by `rollupConfigHash(RollupConfig)`, which defines it. It must
+    ///      carry the settlement's Outbox schedule (`outboxDomain`, `successorOutboxDomain`, `outboxActivationE`):
+    ///      the proof, not `acceptRange`, checks the Outbox identity against it.
+    /// @dev It is not what ties a proof to this settlement: `network`, `instance`, `settlement` and `parent` of
+    ///      `SettlementProofValues` do that.
     bytes32 rollupConfigHash;
 }
 

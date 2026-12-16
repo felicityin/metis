@@ -160,7 +160,7 @@ contract L1Settlement is Ownable2StepUpgradeable {
     event ProofConfigSet(ProofConfig config);
     /// @notice Emitted when the proof configuration is withdrawn. No range is accepted until one is set.
     event ProofConfigWithdrawn();
-    /// @notice A value of the proof configuration is zero.
+    /// @notice A value of the proof configuration is zero, or program keys are set while it is withdrawn.
     error InvalidProofConfig();
 
     /// @notice Set the implementation's proof dependencies and execution Outbox identity schedule.
@@ -324,13 +324,41 @@ contract L1Settlement is Ownable2StepUpgradeable {
         if (msg.sender != ERC1967Utils.getAdmin()) revert Unauthorized();
     }
 
-    /// @notice On the upgrade path, replace the proof configuration, for example for a new program version.
+    /// @notice On the upgrade path, replace the proof configuration with its rollup configuration hash, for a
+    ///         change of the network configuration or after a withdrawal.
     /// @dev The configuration it replaces stops being accepted in the same transaction: a proof in flight under
     ///      it no longer settles and its range is proven again. The implementation, `settlementProfile`, the
-    ///      published Batches and the Accepted records do not change.
+    ///      published Batches and the Accepted records do not change. A new program version alone uses
+    ///      `setProgramKeys`, which cannot change the hash.
     /// @param config Program keys and rollup configuration hash, all nonzero.
     function setProofConfig(ProofConfig calldata config) external onlyUpgradeAuthority {
         _setProofConfig(config);
+    }
+
+    /// @notice On the upgrade path, replace the program keys for a new Ziren or program version. The rollup
+    ///         configuration hash stays.
+    /// @dev A new program version replays under the same network configuration, so it does not pass the hash and
+    ///      cannot change it by mistake. Rejected while the configuration is withdrawn, when there is no hash to
+    ///      keep. In everything else as `setProofConfig`, and it emits `ProofConfigSet` with the hash it kept.
+    /// @param aggregationVkey Ziren key of the aggregation program, nonzero.
+    /// @param rangeVkeyCommitment Commitment to the range program key, nonzero.
+    /// @param daVkeyCommitment Commitment to the DA program key, nonzero.
+    /// @param signatureVkeyCommitment Commitment to the Signature program key, nonzero.
+    function setProgramKeys(
+        bytes32 aggregationVkey,
+        bytes32 rangeVkeyCommitment,
+        bytes32 daVkeyCommitment,
+        bytes32 signatureVkeyCommitment
+    ) external onlyUpgradeAuthority {
+        _setProofConfig(
+            ProofConfig(
+                aggregationVkey,
+                rangeVkeyCommitment,
+                daVkeyCommitment,
+                signatureVkeyCommitment,
+                _proofConfig.rollupConfigHash
+            )
+        );
     }
 
     /// @notice On the upgrade path, withdraw the proof configuration, for example for a faulty program.
@@ -340,7 +368,7 @@ contract L1Settlement is Ownable2StepUpgradeable {
         emit ProofConfigWithdrawn();
     }
 
-    function _setProofConfig(ProofConfig calldata config) private {
+    function _setProofConfig(ProofConfig memory config) private {
         if (!isValidProofConfig(config)) revert InvalidProofConfig();
         _proofConfig = config;
         emit ProofConfigSet(config);
