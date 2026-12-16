@@ -14,7 +14,6 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/libp2p/go-libp2p/core/network"
-	"github.com/libp2p/go-libp2p/core/peer"
 	ma "github.com/multiformats/go-multiaddr"
 
 	"github.com/metisl2/metis/consensus"
@@ -45,7 +44,7 @@ type MemberConfig struct {
 	Role          Role
 	Public        bool
 	Gateways      []string
-	OperatorIndex uint64
+	OperatorIndex *uint64
 
 	// FinalizedHistory supplies archived L1 history in order when network.json
 	// supplies no live L1 references.
@@ -60,6 +59,12 @@ type ArchiveReplay struct {
 }
 
 func RunMember(ctx context.Context, dir string, cfg MemberConfig, obs telemetry.Config) error {
+	if (cfg.Role == SequencerRole) != (cfg.OperatorIndex != nil) {
+		return errors.New("only sequencers must supply an explicit member index")
+	}
+	if len(cfg.Gateways) > 0 && (cfg.Role == GatewayRole || cfg.Role == ObserverRole) {
+		return errors.New("only a hidden core can configure a Gateways allowlist")
+	}
 	switch cfg.Role {
 	case ObserverRole:
 		if !cfg.Public {
@@ -68,7 +73,14 @@ func RunMember(ctx context.Context, dir string, cfg MemberConfig, obs telemetry.
 		if err := cfg.validate(); err != nil {
 			return err
 		}
-	case GatewayRole, ValidatorRole, SequencerRole:
+	case GatewayRole:
+		if err := cfg.validateListeners(); err != nil {
+			return err
+		}
+	case ValidatorRole, SequencerRole:
+		if cfg.Listen != "" || cfg.Announce != "" || cfg.TCPListen != "" || cfg.TCPAnnounce != "" {
+			return errors.New("hidden core cannot configure a listener or announce an address")
+		}
 	default:
 		return errors.New("invalid node runtime role")
 	}
@@ -122,7 +134,7 @@ func run(ctx context.Context, dir string, cfg MemberConfig, obs telemetry.Config
 	if err != nil {
 		return err
 	}
-	s := &service{dataDir: dir, metrics: metrics, node: n, mu: n.Coordinator(), index: cfg.OperatorIndex, observer: cfg.Role == ObserverRole, archives: archives, image: img, retention: retention, replayConfig: replayConfig, historyWake: make(chan struct{}, 1), signatureWake: make(chan struct{}, 1)}
+	s := &service{dataDir: dir, metrics: metrics, node: n, mu: n.Coordinator(), role: cfg.Role, observer: cfg.Role == ObserverRole, archives: archives, image: img, retention: retention, replayConfig: replayConfig, historyWake: make(chan struct{}, 1), signatureWake: make(chan struct{}, 1)}
 	if cfg.SignatureVerifier != "" {
 		var v *proofverify.SignatureVerifier
 		s.proofConfig, err = jsonfile.Read[proofverify.SignatureConfig](cfg.SignatureVerifier)
@@ -150,6 +162,7 @@ func run(ctx context.Context, dir string, cfg MemberConfig, obs telemetry.Config
 	}
 	if s.pool != nil {
 		s.pool.Telemetry = metrics
+		s.workers.Go(func() { s.pool.MonitorCapacity(ctx) })
 	}
 	gateway := cfg.Role == GatewayRole
 	defer func() {
@@ -170,6 +183,11 @@ func run(ctx context.Context, dir string, cfg MemberConfig, obs telemetry.Config
 		return err
 	}
 	s.handlers(ctx, gateway)
+	if gateway && !cfg.Public {
+		if err := s.startGatewayHistory(ctx, cfg.Seeds); err != nil {
+			return err
+		}
+	}
 	s.servePublicKeys(ctx, s.mesh != nil)
 	s.workers.Go(func() { s.recoverReplayPublicKeys(ctx) })
 	if cfg.Role != ValidatorRole {
@@ -219,32 +237,38 @@ func (s *service) openHost(cfg MemberConfig, dir string) error {
 			return err
 		}
 	}
-	for _, raw := range cfg.Gateways {
-		g, err := peer.AddrInfoFromString(raw)
+	s.gateways, err = peerAddresses(cfg.Gateways)
+	if err != nil {
+		return err
+	}
+	var tcpListen ma.Multiaddr
+	if cfg.TCPListen != "" {
+		tcpListen, err = ma.NewMultiaddr(cfg.TCPListen)
 		if err != nil {
 			return err
 		}
-		s.gateways = append(s.gateways, *g)
+	}
+	var announced []ma.Multiaddr
+	for _, raw := range []string{cfg.Announce, cfg.TCPAnnounce} {
+		if raw == "" {
+			continue
+		}
+		a, err := ma.NewMultiaddr(raw)
+		if err != nil {
+			return err
+		}
+		announced = append(announced, a)
 	}
 	key, err := networkKey(dir, false)
 	if err != nil {
 		return err
 	}
-	if cfg.Role == ObserverRole {
-		var announced []ma.Multiaddr
-		if cfg.Announce != "" {
-			a, err := ma.NewMultiaddr(cfg.Announce)
-			if err != nil {
-				return err
-			}
-			announced = append(announced, a)
-		}
-		s.host, err = p2p.NewPublic(key, s.node.RouteAuthority(), listen, announced...)
-	} else {
-		s.host, err = p2p.New(key, s.node.RouteAuthority(), listen, s.gateways)
-	}
+	s.host, err = p2p.NewHost(key, s.node.RouteAuthority(), listen, tcpListen, s.gateways, cfg.Role == GatewayRole, announced...)
 	if err == nil {
 		s.host.SetTelemetry(s.metrics)
+		if cfg.ReplayWitnessBytes == 0 && s.retention.Mode == HistoryArchive {
+			cfg.ReplayWitnessBytes = p2p.ArchiveReplayWitnessBytes
+		}
 		s.host.ConfigureWitnessStore(filepath.Join(dir, "witness-transfer"), cfg.ReplayWitnessBytes)
 	}
 	return err
@@ -261,10 +285,19 @@ func (s *service) bootstrap(ctx context.Context, sourceDir string, count uint64)
 // The member's peer ID and role index are fixed for the lifetime of this service.
 func (s *service) operatorRoute(ctx context.Context, auth consensus.RouteAuthority, previous protocol.SignedRoute, now uint64) (protocol.SignedRoute, error) {
 	r := &previous.Record
-	if r.Instance == auth.Instance && auth.AllowsRegisteredRoute(r, now) && now-r.Issued < protocol.RouteLifetimeSeconds/2 {
+	var identity protocol.RouteIdentity
+	switch s.role {
+	case ValidatorRole:
+		identity = protocol.ValidatorRoute()
+	case SequencerRole:
+		identity = protocol.SequencerRoute(s.index)
+	default:
+		return protocol.SignedRoute{}, consensus.ErrRouteSignerUnauthorized
+	}
+	if r.Identity() == identity && r.Instance == auth.Instance && auth.AllowsRegisteredRoute(r, now) && now-r.Issued < protocol.RouteLifetimeSeconds/2 {
 		return previous, nil
 	}
-	return auth.Sign(ctx, s.signer, s.index, []byte(s.host.ID()), now)
+	return auth.Sign(ctx, s.signer, identity, []byte(s.host.ID()), now)
 }
 
 func (s *service) operate(ctx context.Context, gateway bool) error {
@@ -294,8 +327,8 @@ func (s *service) operate(ctx context.Context, gateway bool) error {
 		route := r
 		s.roleRoute.Store(&route)
 		available := s.maintainGateways(ctx, renew, r)
-		if available && s.index == 0 {
-			_ = s.produce(ctx, auth, r)
+		if available && s.role == ValidatorRole {
+			_ = s.produce(ctx, r)
 		}
 		select {
 		case <-ctx.Done():
@@ -308,7 +341,7 @@ func (s *service) reconcileRetired(ctx context.Context) {
 	for _, g := range s.gateways {
 		attempt, stop := context.WithTimeout(ctx, 3*time.Second)
 		if s.host.Connect(attempt, g) == nil {
-			_ = s.synchronize(attempt, g, s.index == 0)
+			_ = s.synchronize(attempt, g, s.role == ValidatorRole)
 		}
 		stop()
 	}
@@ -320,7 +353,7 @@ func (s *service) maintainGateways(ctx context.Context, renew p2p.Reservations, 
 		err := renew.Ensure(ctx, s.host, g, r)
 		if err == nil {
 			s.recoverActivePublicKeys(ctx)
-			err = s.synchronize(ctx, g, s.index == 0)
+			err = s.synchronize(ctx, g, s.role == ValidatorRole)
 		} else if ctx.Err() == nil && s.host.Network().Connectedness(g.ID) == network.Connected {
 			// History remains available while the local signing role is catching up.
 			_ = s.synchronize(ctx, g, false)
@@ -340,20 +373,28 @@ func (s *service) maintainGateways(ctx context.Context, renew p2p.Reservations, 
 	}
 	return usable > 0
 }
-func (s *service) produce(ctx context.Context, auth consensus.RouteAuthority, r protocol.SignedRoute) (retErr error) {
+func (s *service) produce(ctx context.Context, r protocol.SignedRoute) (retErr error) {
 	ctx, end := telemetry.Start(ctx, "node", "produce")
 	defer func() { end(telemetry.Result(retErr)) }()
+	// Gateway synchronization can install a new parent and change the roster.
+	s.mu.Lock()
+	auth := s.node.RouteAuthority()
+	s.mu.Unlock()
+	var prepare sync.WaitGroup
 	var offers []consensus.Offer
-	for idx := range auth.Operators {
-		if idx > 0 {
-			circuit := p2p.AuctionCircuit{
-				Host: s.host, Gateways: s.gateways, Target: idx, Route: r,
-			}
-			offers = append(offers, consensus.Offer{Index: idx, Direct: circuit})
+	for idx := range auth.Sequencers {
+		circuit := p2p.AuctionCircuit{
+			Host: s.host, Gateways: s.gateways, Target: idx, Route: r,
 		}
+		prepare.Go(func() { circuit.PrepareBids(ctx) })
+		offers = append(offers, consensus.Offer{Index: idx, Direct: &circuit})
 	}
+	prepare.Wait()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.node.Head() != auth.Head {
+		return errors.New("auction parent changed during route discovery")
+	}
 	defer s.l1Offer.Store(nil)
 	s.node.OnPublicAuction = func(a protocol.PublicAuction) { s.offerAuction(a, r) }
 	height := s.node.Head().H + 1
@@ -478,7 +519,7 @@ func (s *service) openRole(ctx context.Context, cfg MemberConfig, dir string, im
 	var err error
 	if cfg.Role == ObserverRole || cfg.Role == GatewayRole {
 		if cfg.Public {
-			s.pool, err = txpool.New(s.node.InstalledView, common.Address{})
+			s.pool, err = txpool.NewConfigured(s.node.InstalledView, nil, cfg.TxPool)
 		}
 		return err
 	}
@@ -492,6 +533,22 @@ func (s *service) openRole(ctx context.Context, cfg MemberConfig, dir string, im
 		}
 		return nil
 	}
-	s.pool, err = txpool.New(s.node.InstalledView, s.signer.Address())
+	s.index = *cfg.OperatorIndex
+	s.prices = consensus.DefaultPoolBidPrices()
+	if cfg.Sequencer.Bid != nil {
+		s.prices = *cfg.Sequencer.Bid
+	}
+	s.updates = cfg.Sequencer.BidUpdatesGwei
+	if uint64(len(s.updates)) >= rolesigner.MaxProposalChecksPerMember {
+		return errors.New("too many bid updates")
+	}
+	var prior uint64
+	for _, amount := range s.updates {
+		if amount <= prior || s.prices.Mode != "fixed" || s.prices.MaxBidGwei != 0 && amount > s.prices.MaxBidGwei {
+			return errors.New("bid updates require increasing fixed amounts within the local maximum")
+		}
+		prior = amount
+	}
+	s.pool, err = txpool.NewConfigured(s.node.InstalledView, cfg.OperatorIndex, cfg.TxPool)
 	return err
 }

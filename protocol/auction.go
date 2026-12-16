@@ -24,22 +24,21 @@ type Open struct {
 }
 
 type Input struct {
-	Coinbase common.Address
-	Random   common.Hash
-	BidGwei  uint64
+	BidGwei uint64
 	// Each element is an EIP-2718 signed transaction in canonical binary form.
-	Transactions [][]byte              `ssz-max:"1024,1048576"`
+	Transactions [][]byte              `ssz-max:"65536,1048576"`
 	KeyReveals   []KeyRevealCommitment `ssz-max:"16"`
 }
 
 // CandidateDelivery carries canonical candidate bytes and detached PoP material.
 // Only OriginalInput is described by the winning Bid.
 type CandidateDelivery struct {
-	OriginalInput      []byte             `ssz-max:"1048576"`
+	OriginalInput      []byte             `ssz-max:"8388608"`
 	KeyRevealWitnesses []KeyRevealSidecar `ssz-max:"16"`
 }
 
-const MaxCandidateBytes = 1 << 20
+const MaxCandidateBytes = 8 << 20
+const MaxCandidateTransactions = 65536
 const MaxCandidateDeliveryBytes = MaxCandidateBytes + 2*4 + MaxKeyRevealsPerCandidate*(4+MaxKeyRevealSidecarBytes)
 
 // DecodeCandidateDelivery authenticates the original bytes before opening the
@@ -85,7 +84,7 @@ type Record struct {
 	Open               Open
 	Winner             SignedBid
 	Selection          Selection
-	OriginalInput      []byte `ssz-max:"1048576"`
+	OriginalInput      []byte `ssz-max:"8388608"`
 	Body               ResultBody
 	Header             ResultHeader
 	Signature          NativeSignature    `ssz-max:"65536"`
@@ -191,7 +190,7 @@ func (o *Open) AuctionID() (common.Hash, error) {
 	return domainID("METIS_AUCTION_ID", append(buf, build[:]...)), nil
 }
 
-const MaxRecordBytes = 2 << 20
+const MaxRecordBytes = 12 << 20
 
 func DecodeRecord(data []byte) (*Record, error) {
 	if len(data) > MaxRecordBytes {

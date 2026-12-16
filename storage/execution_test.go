@@ -2,6 +2,7 @@ package storage
 
 import (
 	"bytes"
+	"errors"
 	"math/big"
 	"testing"
 
@@ -46,14 +47,54 @@ func TestPublishedReceiptInputs(t *testing.T) {
 	if got, err := store.Receipt(tx.Hash(), 0); got != nil || err != nil {
 		t.Fatalf("unpublished receipt: %+v, %v", got, err)
 	}
-	if got, err := store.Receipt(tx.Hash(), 1); got != nil || err == nil || err.Error() != "indexed receipt unavailable" {
-		t.Fatalf("missing indexed receipt: %+v, %v", got, err)
+	if got, err := store.Receipt(missing, 1); got != nil || err != nil {
+		t.Fatalf("unknown receipt: %+v, %v", got, err)
 	}
-	rawdb.WriteReceipts(db, block.Hash(), 1, receipts)
-	if got, err := store.Receipt(tx.Hash(), 1); got != nil || err == nil || err.Error() != "historical DA price unavailable" {
-		t.Fatalf("missing DA price: %+v, %v", got, err)
+	key := feePriceKey(block.Hash())
+	for _, tc := range []struct {
+		name        string
+		hasReceipts bool
+		price       []byte
+		want        historyError
+		message     string
+	}{
+		{"missing receipt", false, nil, ErrIndexedReceiptUnavailable, "indexed receipt unavailable"},
+		{"missing price", true, nil, ErrDAPriceUnavailable, "historical DA price unavailable"},
+		{"invalid price", true, []byte{7}, ErrDAPriceUnavailable, "historical DA price unavailable"},
+		{"zero price", true, make([]byte, 8), "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.hasReceipts {
+				rawdb.WriteReceipts(db, block.Hash(), 1, receipts)
+			} else {
+				rawdb.DeleteReceipts(db, block.Hash(), 1)
+			}
+			var err error
+			if tc.price == nil {
+				err = cl.Delete(key)
+			} else {
+				err = cl.Put(key, tc.price)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := store.Receipt(tx.Hash(), 1)
+			if tc.want == "" {
+				if err != nil || got == nil || got.DAGasPrice != 0 {
+					t.Fatalf("valid zero price: %+v, %v", got, err)
+				}
+				return
+			}
+			code, ok := errors.AsType[interface {
+				error
+				ErrorCode() int
+			}](err)
+			if got != nil || !errors.Is(err, tc.want) || err.Error() != tc.message || !ok || code.ErrorCode() != -32001 {
+				t.Fatalf("receipt unavailable: %+v, %v", got, err)
+			}
+		})
 	}
-	if err := cl.Put(feePriceKey(block.Hash()), []byte{0, 0, 0, 0, 0, 0, 0, 7}); err != nil {
+	if err := cl.Put(key, []byte{0, 0, 0, 0, 0, 0, 0, 7}); err != nil {
 		t.Fatal(err)
 	}
 	got, err := store.Receipt(tx.Hash(), 1)
@@ -69,7 +110,7 @@ func TestPublishedReceiptInputs(t *testing.T) {
 	if got, err := store.Receipt(first.Hash(), 1); err != nil || got == nil || got.TxIndex != 0 || got.FirstLogIndex != 0 || got.GasUsed != params.TxGas {
 		t.Fatalf("first receipt without suffix: %+v, %v", got, err)
 	}
-	if _, err := store.Receipt(tx.Hash(), 1); err == nil || err.Error() != "indexed receipt unavailable" {
+	if _, err := store.Receipt(tx.Hash(), 1); !errors.Is(err, ErrIndexedReceiptUnavailable) || err.Error() != "indexed receipt unavailable" {
 		t.Fatalf("missing second receipt: %v", err)
 	}
 	if got, _ := store.RawReceiptsAndTransactions(block.Header()); got != nil {
@@ -110,5 +151,25 @@ func TestPublishedExecutionRequests(t *testing.T) {
 	}
 	if ok, err := cl.Has(feePriceKey(block.Hash())); err != nil || ok {
 		t.Fatal("unexpected DA price for empty block", err)
+	}
+}
+
+func TestStoredExecutionEnvironment(t *testing.T) {
+	db := rawdb.NewMemoryDatabase()
+	defer func() { _ = db.Close() }()
+	store := NewExecution(db, db)
+	for _, mix := range []common.Hash{{}, {1}, {31: 1}, common.BytesToHash(bytes.Repeat([]byte{0xff}, 32))} {
+		block := types.NewBlockWithHeader(&types.Header{Number: big.NewInt(1), MixDigest: mix})
+		rawdb.WriteBlock(db, block)
+		rawdb.WriteCanonicalHash(db, block.Hash(), 1)
+		header, err := store.CanonicalHeaderByHash(block.Hash(), 1)
+		body := store.CanonicalBlock(1)
+		if mix == (common.Hash{}) {
+			if err != nil || header == nil || body == nil || body.Hash() != block.Hash() {
+				t.Fatalf("valid stored block unavailable: %v", err)
+			}
+		} else if header != nil || !errors.Is(err, ErrHeaderUnavailable) || body != nil {
+			t.Fatalf("accepted stored execution data with mix digest %x", mix)
+		}
 	}
 }

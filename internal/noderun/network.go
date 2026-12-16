@@ -48,6 +48,9 @@ func (wallClock) WaitUntil(ctx context.Context, at uint64) error {
 }
 
 type service struct {
+	role                   Role
+	prices                 consensus.PoolBidPrices
+	updates                []uint64
 	signatureMaintenance   sync.Mutex
 	lastSignatureDiskDelta int64
 	lastSignerDiskDelta    int64
@@ -104,29 +107,52 @@ type service struct {
 }
 
 func (s *service) install(ctx context.Context, b storage.SignedReplay, matches func(protocol.ResultHeader) bool) error {
+	return s.installReceived(ctx, b, matches, p2p.PublicationArrival{})
+}
+
+func (s *service) installReceived(ctx context.Context, b storage.SignedReplay, matches func(protocol.ResultHeader) bool, arrival p2p.PublicationArrival) error {
 	before := s.node.Head().H
 	observed, err := s.active.Observed(before + 1)
 	if err != nil {
 		return err
 	}
-	signed, err := s.node.ReplaySigned(ctx, b, matches, s.signer, observed)
+	var first time.Time
+	var retain func(protocol.SignedHeader) error
+	if !arrival.Received.IsZero() && s.headers != nil {
+		retain = func(h protocol.SignedHeader) error {
+			var err error
+			first, err = s.retainLiveHeader(h, arrival.FirstReceipt)
+			return err
+		}
+	}
+	signed, err := s.node.ReplaySigned(ctx, b, matches, s.signer, observed, retain)
 	if errors.Is(err, metisnode.ErrInvalidSignedReplay) {
 		return p2p.ErrInvalidBundle
-	}
-	if err == nil {
-		if signed.Header.Height > before {
-			s.signalHistory()
-			select {
-			case s.headers <- signed:
-			default:
-			}
-		}
-		s.active.Installed(s.node.Head().H)
 	}
 	if err == nil || errors.Is(err, consensus.ErrSafetyHalt) {
 		s.host.Update(s.node.RouteAuthority())
 	}
-	return err
+	if err != nil {
+		return err
+	}
+	s.active.Installed(s.node.Head().H)
+	if signed.Header.Height > before {
+		s.signalHistory()
+	}
+	// History may already have installed this height before the publication.
+	if retain != nil && signed.Header.Height == s.node.Head().H {
+		if err := s.checkLiveHeader(signed, first); err != nil {
+			if errors.Is(err, consensus.ErrReceiptTime) {
+				return nil
+			}
+			return err
+		}
+		select {
+		case s.headers <- signed:
+		default:
+		}
+	}
+	return nil
 }
 
 func (s *service) verifyValidator(id peer.ID, route protocol.SignedRoute) error {
@@ -167,23 +193,23 @@ func (s *service) handlers(ctx context.Context, gateway bool) {
 			})
 		}
 		s.host.ServeRecovery(s.recoverDecision)
-		s.host.ServePublication(ctx, func(ctx context.Context, p peer.ID, msg *p2p.ReplayPublication) error {
+		s.host.ServePublication(ctx, s.mesh, func(ctx context.Context, p peer.ID, msg *p2p.ReplayPublication, arrival p2p.PublicationArrival) error {
 			s.mu.Lock()
 			defer s.mu.Unlock()
 			if err := s.verifyValidator(p, msg.Route); err != nil {
 				return err
 			}
-			return s.install(ctx, msg.Replay, nil)
+			return s.installReceived(ctx, msg.Replay, nil, arrival)
 		})
 	} else if s.observer {
 		return
-	} else if s.index == 0 {
+	} else if s.role == ValidatorRole {
 		s.active.Serve(s.host)
 		if s.l1Archive != nil {
 			s.host.ServeL1Witness(ctx, s.offeredWitness)
 		}
 	} else {
-		s.host.ServeBids(ctx, s.receiveOpen)
+		s.host.ServeBids(ctx, s.receiveOpen, s.sendBidUpdates)
 		s.host.ServeSelections(ctx, func(ctx context.Context, id peer.ID, route protocol.SignedRoute, packet *p2p.SelectionPacket) (<-chan []byte, error) {
 			input, err := s.receiveSelection(ctx, id, route, packet)
 			if err != nil {
@@ -194,6 +220,40 @@ func (s *service) handlers(ctx context.Context, gateway bool) {
 			return out, nil
 		})
 	}
+}
+
+// Dedicated gateways pull from their configured peers without a public mesh.
+func (s *service) startGatewayHistory(ctx context.Context, seeds []string) error {
+	if len(seeds) == 0 {
+		return nil
+	}
+	peers, err := peerAddresses(seeds)
+	if err != nil {
+		return err
+	}
+	s.workers.Go(func() {
+		tick := time.NewTicker(time.Second)
+		defer tick.Stop()
+		for ctx.Err() == nil {
+			for _, source := range peers {
+				attempt, cancel := context.WithTimeout(ctx, p2p.ArchiveLookupTimeout)
+				err := s.host.Connect(attempt, source)
+				cancel()
+				if err != nil {
+					continue
+				}
+				if err := s.synchronize(ctx, source, false); errors.Is(err, consensus.ErrSafetyHalt) {
+					return
+				}
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-tick.C:
+			}
+		}
+	})
+	return nil
 }
 
 func (s *service) synchronize(ctx context.Context, g peer.AddrInfo, validator bool) (retErr error) {
@@ -248,7 +308,7 @@ func (s *service) historyPublication(ctx context.Context, height uint64) (p2p.Re
 	if err != nil {
 		return p2p.ReplayPublication{}, err
 	}
-	route, err := consensus.SignPeerRecord(ctx, s.signer, s.node.RouteAuthority().Instance, 0, []byte(s.host.ID()), wallClock{}.Now())
+	route, err := consensus.SignPeerRecord(ctx, s.signer, s.node.RouteAuthority().Instance, protocol.ValidatorRoute(), []byte(s.host.ID()), wallClock{}.Now())
 	return p2p.ReplayPublication{Route: route, Replay: replay}, err
 }
 
@@ -275,6 +335,7 @@ func (s *service) receiveOpen(ctx context.Context, id peer.ID, route protocol.Si
 		s.mu.Unlock()
 		return protocol.SignedBid{}, err
 	}
+	s.metrics.ObserveOpen(o.Open)
 	if (wallClock{}).Now() > o.Open.BidDeadline {
 		s.mu.Unlock()
 		return protocol.SignedBid{}, errors.New("bid window elapsed")
@@ -302,9 +363,42 @@ func (s *service) receiveOpen(ctx context.Context, id peer.ID, route protocol.Si
 		return protocol.SignedBid{}, err
 	}
 	ctx, end := telemetry.Start(ctx, "auction", "bid")
-	bid, err := s.node.BuildPoolBid(ctx, wallClock{}, s.signer, s.pool, o.Open, o.Signature, s.index, consensus.PoolBidPrices{EmptyGwei: 1, FundedGwei: 2})
-	end(telemetry.Result(err))
+	bid, err := s.node.BuildPoolBid(ctx, wallClock{}, s.signer, s.pool, o.Open, o.Signature, s.index, s.prices)
+	if err != nil && (errors.Is(ctx.Err(), context.DeadlineExceeded) || (wallClock{}).Now() > o.Open.BidDeadline) {
+		end("timeout")
+		telemetry.Log(ctx, slog.LevelWarn, "bid build timeout", "height", o.Open.Height, "attempt", o.Open.Attempt)
+	} else {
+		end(telemetry.Result(err))
+	}
 	return bid, err
+}
+
+func (s *service) sendBidUpdates(ctx context.Context, validator peer.ID, open protocol.SignedOpen, prior protocol.SignedBid) {
+	if len(s.updates) == 0 {
+		return
+	}
+	ctx, cancel := context.WithDeadline(ctx, (wallClock{}).EndOfSecond(open.Open.BidDeadline))
+	defer cancel()
+	for _, amount := range s.updates {
+		if amount <= prior.Bid.Amount {
+			continue
+		}
+		route := s.roleRoute.Load()
+		if route == nil || ctx.Err() != nil {
+			return
+		}
+		s.mu.Lock()
+		bid, err := s.node.RaisePoolBid(ctx, wallClock{}, s.signer, open, prior, amount, s.prices)
+		s.mu.Unlock()
+		if err == nil {
+			err = s.host.SendBidUpdate(ctx, s.gateways, validator, *route, bid)
+		}
+		if err != nil {
+			telemetry.Log(ctx, slog.LevelWarn, "bid update stopped", "height", open.Open.Height, "attempt", open.Open.Attempt, "result", telemetry.Result(err))
+			return
+		}
+		prior = bid
+	}
 }
 
 func (s *service) ensureOpenWitness(ctx context.Context, id peer.ID, o *protocol.SignedOpen, parent l1source.Anchor, parentRoot common.Hash) error {
@@ -365,6 +459,9 @@ func (s *service) receiveSelection(ctx context.Context, id peer.ID, route protoc
 	if s.metrics != nil {
 		if errors.Is(err, consensus.ErrSupersededDelivery) {
 			s.metrics.Recovery.WithLabelValues("stale_worker_rejected").Inc()
+		}
+		if err == nil {
+			s.metrics.ObserveOpen(selection.Record.Open)
 		}
 		if err == nil && selection.Record.Recovery.RecoveryRound != 0 {
 			s.metrics.Recovery.WithLabelValues("notice_delivered").Inc()

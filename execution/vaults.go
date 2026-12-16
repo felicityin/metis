@@ -11,8 +11,9 @@ import (
 // VaultFlow records gross amounts in wei over one canonical execution block.
 type VaultFlow struct {
 	Opening, Closing, Fees, Tips, Penalties, RolePayments, ExternalIn, Withdrawals, RewardDeposits big.Int
+	DAFeeWei, BridgeFees, KeyRevealFees, KeyRevealTips                                             big.Int
 }
-type VaultFlows struct{ Treasury, DAVault VaultFlow }
+type VaultFlows struct{ Treasury, OperationsVault VaultFlow }
 
 func (f *VaultFlow) quantities() map[string]*hexutil.Big {
 	return map[string]*hexutil.Big{
@@ -25,6 +26,10 @@ func (f *VaultFlow) quantities() map[string]*hexutil.Big {
 		"ExternalIn":     (*hexutil.Big)(&f.ExternalIn),
 		"Withdrawals":    (*hexutil.Big)(&f.Withdrawals),
 		"RewardDeposits": (*hexutil.Big)(&f.RewardDeposits),
+		"DAFeeWei":       (*hexutil.Big)(&f.DAFeeWei),
+		"BridgeFees":     (*hexutil.Big)(&f.BridgeFees),
+		"KeyRevealFees":  (*hexutil.Big)(&f.KeyRevealFees),
+		"KeyRevealTips":  (*hexutil.Big)(&f.KeyRevealTips),
 	}
 }
 

@@ -271,20 +271,28 @@ func TestPublicAuctionConflict(t *testing.T) {
 			defer func() { _ = validator.Close() }()
 			n := installed(t, t.TempDir(), img)
 			defer func() { _ = n.Close() }()
+			if _, err := validator.SignOpen(t.Context(), &r.Open, nil); err != nil {
+				t.Fatal(err)
+			}
+			for _, pending := range []bool{true, false} {
+				if err := validator.SetBidIntakePending(r.Open, pending); err != nil {
+					t.Fatal(err)
+				}
+			}
 			draft := *r
 			draft.Signature = nil
-			materials, err := protocol.MarshalSSZ(&draft)
+			materials, err := protocol.MarshalSSZ(&rolesigner.SelectionMaterials{Record: draft})
 			if err != nil {
 				t.Fatal(err)
 			}
 			clock := testClock(r.Selection.SignedTime)
-			if _, err = validator.SignSelection(t.Context(), &r.Open, &r.Selection, materials, &clock); err != nil {
+			if _, _, err = validator.SignSelection(t.Context(), &r.Open, &r.Selection, materials, &clock); err != nil {
 				t.Fatal(err)
 			}
 			if _, err := validator.SignNotice(t.Context(), &first.Recovery.Notice.Notice); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := n.ReplaySigned(t.Context(), storage.SignedReplay{Record: raw}, nil, validator, nil); err == nil || n.Head() != r.Open.Parent {
+			if _, err := n.ReplaySigned(t.Context(), storage.SignedReplay{Record: raw}, nil, validator, nil, nil); err == nil || n.Head() != r.Open.Parent {
 				t.Fatal("result ignored validator's durable higher round", err)
 			}
 		})
@@ -298,7 +306,7 @@ func TestPublicAuctionConflict(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := n.ReplaySigned(t.Context(), storage.SignedReplay{Record: raw}, nil, validator, nil); !errors.Is(err, consensus.ErrSafetyHalt) || n.Head() != r.Open.Parent {
+			if _, err := n.ReplaySigned(t.Context(), storage.SignedReplay{Record: raw}, nil, validator, nil, nil); !errors.Is(err, consensus.ErrSafetyHalt) || n.Head() != r.Open.Parent {
 				t.Fatal("Result ignored a conflicting signed Open", err)
 			}
 			original, err := protocol.MarshalSSZ(&other.Open)
@@ -383,7 +391,7 @@ func TestPublicAuctionConflict(t *testing.T) {
 			if err := n.InstallSignatureRange(t.Context(), profile, testRangeVerifier{j}, &proof, load); err == nil || err.Error() != "pending observed auction" {
 				t.Fatal("proof import failed to check the retained Notice", err)
 			}
-			if _, err := n.ReplaySigned(t.Context(), storage.SignedReplay{Record: raw}, nil, nil, nil); !errors.Is(err, consensus.ErrSafetyHalt) || n.Head() != r.Open.Parent {
+			if _, err := n.ReplaySigned(t.Context(), storage.SignedReplay{Record: raw}, nil, nil, nil, nil); !errors.Is(err, consensus.ErrSafetyHalt) || n.Head() != r.Open.Parent {
 				t.Fatal("signed import lost a verified Notice across restart", err)
 			}
 		})
@@ -424,13 +432,13 @@ func TestPublicAuctionConflict(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if _, err := n.ReplaySigned(t.Context(), storage.SignedReplay{Record: bad}, nil, signer, observed); err == nil || errors.Is(err, consensus.ErrSafetyHalt) {
+				if _, err := n.ReplaySigned(t.Context(), storage.SignedReplay{Record: bad}, nil, signer, observed, nil); err == nil || errors.Is(err, consensus.ErrSafetyHalt) {
 					t.Fatal("unauthenticated result accepted as conflict", err)
 				}
 				if got, err := n.VerifyAuctionWitness(t.Context(), raw, witness, nil, &selected); err != nil || got != source.Head() {
 					t.Fatal("result disagreed with original Selection", err)
 				}
-				if _, err := n.ReplaySigned(t.Context(), storage.SignedReplay{Record: raw}, nil, signer, observed); !errors.Is(err, consensus.ErrSafetyHalt) {
+				if _, err := n.ReplaySigned(t.Context(), storage.SignedReplay{Record: raw}, nil, signer, observed, nil); !errors.Is(err, consensus.ErrSafetyHalt) {
 					t.Fatal("result ignored prior signed authorization", err)
 				}
 				if err := n.Close(); err != nil {
@@ -484,10 +492,10 @@ func TestLosingBidDoesNotChangePublication(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		f.block(consensus.Offer{Index: 2, Signer: f.other, Input: protocol.Input{BidGwei: amount}}, consensus.Offer{Index: 1, Signer: f.seq, Input: protocol.Input{BidGwei: 3}})
+		f.block(consensus.Offer{Index: 1, Signer: f.other, Input: protocol.Input{BidGwei: amount}}, consensus.Offer{Index: 0, Signer: f.seq, Input: protocol.Input{BidGwei: 3}})
 		raw := f.steps[0].Record
 		r, err := protocol.DecodeRecord(raw)
-		if err != nil || r.Winner.Bid.SequencerIndex != 1 || len(snapshot) == 0 {
+		if err != nil || r.Winner.Bid.SequencerIndex != 0 || len(snapshot) == 0 {
 			t.Fatal("missing selected winner", err)
 		}
 		digest, err := protocol.SigningDigest(protocol.SelectionSigning, &r.Selection)

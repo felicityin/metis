@@ -79,8 +79,8 @@
     "segmentCodecIDs": {"none": 0, "zstd": 1},
     "maxEncodedBytes": 16777216,
     "maxExpandedBytes": 16777216,
-    "maxExpandedSegmentBytes": 4194304,
-    "maxRecordBytes": 2097152,
+    "maxExpandedSegmentBytes": 16777216,
+    "maxRecordBytes": 12582912,
     "maxBlobs": 133
   },
   "proverTask": {
@@ -110,7 +110,7 @@
     "method": "get-replay-records",
     "requestSSZ": ["height:uint64", "parentBlockID:Bytes32", "blockID:Bytes32", "recordHash:Bytes32"],
     "response": "HistoryManifest, kind 3, part 0; retrieve by history-chunk",
-    "maxRecordBytes": 2097152,
+    "maxRecordBytes": 12582912,
     "chunkBytes": 65536
   },
   "signatureSidecar": {
@@ -131,6 +131,7 @@
     ],
     "decisionWindow": {"unit": "consensus seconds", "noticeLead": 1, "recoveryStart": "strictly after original Selection.RevealDeadline + noticeLead", "deadline": "DecisionWindowStart + Open.RevealWindow", "arithmetic": "checked uint64"},
     "daPriceSource": "authenticated parent L1Anchor and parent native DA parameters",
+    "keyRevealFees": "derive CL actions in native replay and apply the authenticated Escrow balance and storage transition in State replay; see state/key-reveal.json; no fee or tip fields in the unsigned input, dictionary or AuthList",
     "keyRevealFaultLocator": "required for predicate 3, absent from all other predicates",
     "candidateReveals": "List[KeyRevealCommitment,16], fixed 74-byte elements, shared with 0x72",
     "decisionEvidenceSelectors": {"none": 0, "keyRevealFaultLocator": 1},

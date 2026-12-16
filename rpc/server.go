@@ -30,6 +30,8 @@ type Pool interface {
 
 // InstalledView provides the installed history selected for one RPC request.
 type InstalledView interface {
+	EstimateContext() execution.NormalContext
+	ExecutionParameters() protocol.ExecutionParameters
 	SettlementView() (protocol.SettlementView, error)
 	ExecutionChain() execution.Chain
 	NewLogMatcher() filtermaps.MatcherBackend

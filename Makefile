@@ -58,7 +58,7 @@ lint-contracts:
 test: test-js test-bridge-browser integration-check test-go test-rust test-contracts
 
 test-go: contracts-build
-	bash tools/executor/kms.sh go test -timeout=20m ./...
+	bash tools/executor/kms.sh go test -timeout=45m ./...
 
 test-rust:
 	cargo test --workspace --locked
@@ -99,7 +99,7 @@ check-blob-solidity: contracts-build
 	forge test --match-contract BatchManifestTest --root contracts
 
 check-replay: contracts-build check-blob-go check-blob-rust
-	bash tools/replay/reward-state.sh
+	go test -count=1 ./tools/replay
 	bash tools/replay/archive.sh normal
 	bash tools/replay/archive.sh consensus
 	bash tools/replay/archive.sh source
@@ -108,6 +108,7 @@ check-replay: contracts-build check-blob-go check-blob-rust
 	bash tools/replay/archive.sh funds
 	go test -count=1 ./rpc -run '^TestArchivedWitnessRPC$$'
 	bash tools/replay/queue.sh
+	bash tools/replay/minbond.sh
 
 metis-key-build:
 	go build -o build/metis-key ./cmd/metis-key

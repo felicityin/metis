@@ -49,7 +49,6 @@ type Signer struct {
 	mu                    sync.Mutex
 	db                    ethdb.KeyValueStore
 	backend               signing.Key
-	coinbase              common.Address
 	pendingRemote         bool
 	publicKey             protocol.SigningKey
 	OnSigningStage        func(protocol.SigningPurpose, string)
@@ -57,7 +56,7 @@ type Signer struct {
 	SigningGuard func() error
 }
 
-func Open(dir string, backend signing.Key, key protocol.SigningKey, coinbase common.Address, source FinalizedSource) (*Signer, error) {
+func Open(dir string, backend signing.Key, key protocol.SigningKey, source FinalizedSource) (*Signer, error) {
 	if source == nil {
 		return nil, errors.New("independent finalized source required")
 	}
@@ -76,7 +75,7 @@ func Open(dir string, backend signing.Key, key protocol.SigningKey, coinbase com
 		}
 		return nil, ErrSigningResponseUnknown
 	}
-	s := &Signer{db: db, backend: backend, coinbase: coinbase, publicKey: key.Clone(), source: source}
+	s := &Signer{db: db, backend: backend, publicKey: key.Clone(), source: source}
 	if err := s.loadRetirement(); err != nil {
 		_ = db.Close()
 		return nil, err
@@ -93,7 +92,18 @@ type deadline struct {
 }
 
 func (s *Signer) SignOpen(ctx context.Context, o *protocol.Open, plan []byte) (protocol.NativeSignature, error) {
-	sig, _, err := seal(ctx, s, o.Instance, o.ProtocolProfile, o.Parent.BlockID, o.Height, protocol.OpenSigning, o, plan, nil, nil, o.Attempt)
+	sig, _, err := seal(ctx, s, o.Instance, o.ProtocolProfile, o.Parent.BlockID, o.Height, protocol.OpenSigning, o, plan, nil, func(_ storage.SigningSlot, _ []byte) ([]byte, error) {
+		// Under the same lock as reservation, only replay the Open of an
+		// existing height-wide duty, even for callers outside the coordinator.
+		duty, err := s.AuctionDuty(o.Height, o.Attempt)
+		if err != nil {
+			return nil, err
+		}
+		if duty.Open != nil && *duty.Open != *o {
+			return nil, storage.ErrConflictingSigningIntent
+		}
+		return plan, nil
+	}, o.Attempt)
 	return sig, err
 }
 
@@ -102,9 +112,165 @@ func (s *Signer) SignBid(ctx context.Context, o *protocol.Open, b *protocol.Bid,
 	return sig, err
 }
 
-func (s *Signer) SignSelection(ctx context.Context, o *protocol.Open, selected *protocol.Selection, materials []byte, clock Clock) (protocol.NativeSignature, error) {
-	sig, _, err := seal(ctx, s, o.Instance, o.ProtocolProfile, o.Parent.BlockID, o.Height, protocol.SelectionSigning, selected, materials, &deadline{clock, o.SelectionDeadline}, nil)
-	return sig, err
+// SelectionMaterials retains local tie observations outside the signed Selection.
+type SelectionMaterials struct {
+	Record    protocol.Record
+	ScoreTie  bool
+	AmountTie bool
+}
+
+// DecodeSelectionMaterials binds the private journal record to the signing preimage.
+func DecodeSelectionMaterials(body, raw []byte) (*SelectionMaterials, error) {
+	if len(raw) > protocol.MaxRecordBytes {
+		return nil, errors.New("oversized Selection materials")
+	}
+	var m SelectionMaterials
+	if err := protocol.UnmarshalSSZ(&m, raw); err != nil {
+		return nil, err
+	}
+	exact, err := protocol.MarshalSSZ(&m)
+	if err != nil || !bytes.Equal(raw, exact) {
+		return nil, errors.New("noncanonical Selection materials")
+	}
+	preimage, err := protocol.MarshalSSZ(&m.Record.Selection)
+	if err != nil || !bytes.Equal(body, preimage) {
+		return nil, storage.ErrConflictingSigningIntent
+	}
+	r := &m.Record
+	auction, err := r.Open.AuctionID()
+	if err != nil {
+		return nil, err
+	}
+	bid, err := r.Winner.Bid.BidID()
+	if err != nil {
+		return nil, err
+	}
+	if auction != r.Selection.AuctionID || auction != r.Winner.Bid.AuctionID || bid != r.Selection.WinningBid ||
+		r.Selection.SignedTime < r.Open.BidDeadline || r.Selection.SignedTime > r.Open.SelectionDeadline {
+		return nil, errors.New("invalid Selection identity or time")
+	}
+	if _, err := protocol.DecisionDeadline(r.Open, r.Selection, r.Selection.SignedTime); err != nil {
+		return nil, err
+	}
+	return &m, nil
+}
+
+// AuctionDuty holds the authenticated local state needed before resolving
+// an Open's external dependencies. An unsealed Open may lack a response.
+type AuctionDuty struct {
+	Open              *protocol.Open
+	Selection         *SelectionMaterials
+	Materials         []byte
+	readyForSelection bool
+}
+
+// AuctionDuty checks the active slot before preparing or replaying an Open.
+// SignOpen repeats the check under the same lock as the signing reservation.
+func (s *Signer) AuctionDuty(height, attempt uint64) (AuctionDuty, error) {
+	var duty AuctionDuty
+	active, err := s.ActiveAttempt(height, protocol.FirstAttempt)
+	if err != nil {
+		return duty, err
+	}
+	if active != attempt || attempt < protocol.FirstAttempt {
+		return duty, storage.ErrConflictingSigningIntent
+	}
+	body, raw, err := s.Intent(height, protocol.SelectionSigning)
+	if err != nil {
+		return duty, err
+	}
+	open, signed, err := s.readOpen(height, attempt)
+	if err != nil {
+		return duty, err
+	}
+	duty.Open = open
+	if body == nil {
+		complete, err := storage.CheckUnsignedOpen(s.db, height, attempt, open)
+		duty.readyForSelection = signed && complete
+		return duty, err
+	}
+	selected, err := DecodeSelectionMaterials(body, raw)
+	if err != nil {
+		return duty, errors.Join(storage.ErrConflictingSigningIntent, err)
+	}
+	if open == nil || *open != selected.Record.Open {
+		return duty, storage.ErrConflictingSigningIntent
+	}
+	if !signed {
+		return duty, storage.ErrInvalidStoredSignature
+	}
+	duty.Selection, duty.Materials = selected, raw
+	return duty, nil
+}
+
+// Verify the stored request even before a signature exists. The plan hash
+// participates in this digest and must not drive a lookup until it matches.
+func (s *Signer) readOpen(height, attempt uint64) (*protocol.Open, bool, error) {
+	slot := storage.NewSigningSlot(protocol.OpenSigning, height, attempt)
+	request, body, _, err := slot.ReadIntentWithID(s.db)
+	if err != nil || body == nil {
+		return nil, false, err
+	}
+	sig, err := slot.ReadSignature(s.db)
+	if err != nil {
+		return nil, false, err
+	}
+	var o protocol.Open
+	if protocol.UnmarshalSSZ(&o, body) != nil || o.Height != height || o.Attempt != attempt {
+		return nil, false, storage.ErrConflictingSigningIntent
+	}
+	digest, err := protocol.SigningDigest(protocol.OpenSigning, &o)
+	if err != nil || request != signingRequestID(s.publicKey.ID(protocol.NetworkInstanceID(o.Instance)), digest) {
+		return nil, false, storage.ErrConflictingSigningIntent
+	}
+	if sig != nil {
+		if err := protocol.SignaturePolicyFor(o.ProtocolProfile).VerifyDigest(digest, *sig, s.publicKey); err != nil {
+			return nil, false, errors.Join(storage.ErrInvalidStoredSignature, err)
+		}
+	}
+	return &o, sig != nil, nil
+}
+
+func (s *Signer) SignSelection(ctx context.Context, o *protocol.Open, selected *protocol.Selection, materials []byte, clock Clock) (protocol.NativeSignature, bool, error) {
+	return seal(ctx, s, o.Instance, o.ProtocolProfile, o.Parent.BlockID, o.Height, protocol.SelectionSigning, selected, materials, &deadline{clock, o.SelectionDeadline}, func(slot storage.SigningSlot, body []byte) ([]byte, error) {
+		duty, err := s.AuctionDuty(o.Height, o.Attempt)
+		if err != nil {
+			return nil, err
+		}
+		if duty.Open == nil || *duty.Open != *o || o.ValidatorKeyID != s.publicKey.ID(protocol.NetworkInstanceID(o.Instance)) {
+			return nil, storage.ErrConflictingSigningIntent
+		}
+		// A clock rollback may delay an unsigned retry, but must never
+		// hide a signature already stored for the same Selection.
+		if clock.Now() < selected.SignedTime {
+			signed, err := slot.HasSignature(s.db)
+			if err != nil {
+				return nil, err
+			}
+			if !signed {
+				return nil, errors.New("selection signing time has not arrived")
+			}
+		}
+		// A reserved Selection owns this height. Its frozen material takes
+		// precedence over later receipt loss or caller-supplied sidecars.
+		if duty.Selection != nil {
+			if duty.Selection.Record.Selection != *selected {
+				return nil, storage.ErrConflictingSigningIntent
+			}
+			return duty.Materials, nil
+		}
+		if !duty.readyForSelection {
+			return nil, errors.New("selection requires a signed Open and completed bid intake")
+		}
+		m, err := DecodeSelectionMaterials(body, materials)
+		if err != nil {
+			return nil, err
+		}
+		if m.Record.Open != *o {
+			return nil, storage.ErrConflictingSigningIntent
+		}
+		return materials, nil
+	})
 }
 
 // ResultMaterials are private journal data used to resume the exact Result request.
@@ -192,7 +358,10 @@ func seal[T protocol.Open | protocol.Bid | protocol.Selection | protocol.ResultH
 		return sig, false, err
 	}
 	if stored != nil {
-		return *stored, false, policy.VerifyDigest(d, *stored, s.publicKey)
+		if err := policy.VerifyDigest(d, *stored, s.publicKey); err != nil {
+			return nil, false, errors.Join(storage.ErrInvalidStoredSignature, err)
+		}
+		return *stored, false, nil
 	}
 	signed, err := s.signConsensusDigest(ctx, policy, d, slot, requestID, cutoff, h, p, fresh)
 	if err != nil {
@@ -226,6 +395,9 @@ func (s *Signer) persistResponse(policy protocol.SignaturePolicy, digest protoco
 	}
 	return s.clearRemoteSigning(slot, signed, nil)
 }
+
+// ErrSelectionUnresolved means a prior intent may have produced a signature.
+var ErrSelectionUnresolved = errors.New(protocol.SelectionSigning.String() + " signing deadline passed")
 
 // ErrSigningResponseUnknown leaves the sealed duty and its pending request intact.
 var ErrSigningResponseUnknown = errors.New("remote signing response unresolved; operator signing stopped")
@@ -353,6 +525,9 @@ func (s *Signer) expireIntent(ctx context.Context, h uint64, p protocol.SigningP
 		}
 		return s.advanceAttempt(h, attempt, true)
 	}
+	if p == protocol.SelectionSigning {
+		return ErrSelectionUnresolved
+	}
 	return fmt.Errorf("%s signing deadline passed", p.String())
 }
 
@@ -360,8 +535,6 @@ func (s *Signer) expireIntent(ctx context.Context, h uint64, p protocol.SigningP
 func (s *Signer) Intent(h uint64, p protocol.SigningPurpose, scope ...uint64) ([]byte, []byte, error) {
 	return storage.NewSigningSlot(p, h, scope...).ReadIntent(s.db)
 }
-
-func (s *Signer) Address() common.Address { return s.coinbase }
 
 func (s *Signer) PublicKey() []byte { return bytes.Clone(s.publicKey.PublicKey) }
 func (s *Signer) Key() protocol.SigningKey {
@@ -380,6 +553,20 @@ func (s *Signer) CloseAttempt(height, attempt uint64) error {
 	if err := s.guardHeight(height); err != nil {
 		return err
 	}
+	active, err := storage.ActiveAttempt(s.db, height, protocol.FirstAttempt)
+	if err != nil {
+		return err
+	}
+	if active != attempt {
+		return errors.New("closing inactive attempt")
+	}
+	body, _, err := s.Intent(height, protocol.SelectionSigning)
+	if err != nil {
+		return err
+	}
+	if body != nil {
+		return errors.New("selection intent prevents closing attempt")
+	}
 	return s.advanceAttempt(height, attempt, false)
 }
 
@@ -395,39 +582,140 @@ func (s *Signer) advanceAttempt(height, attempt uint64, discardUnsignedSelection
 
 var ErrAttemptClosed = errors.New("attempt closed without selection")
 
-// Charge each member before dispatch, including rejected and interrupted checks.
-func (s *Signer) ReserveProposal(o protocol.Open, index uint64) (bool, error) {
+var ErrProposalLimit = errors.New("bid proposal budget exhausted")
+
+// SetBidIntakePending serializes the collection boundary with receipt writes.
+func (s *Signer) SetBidIntakePending(o protocol.Open, pending bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.guardHeight(o.Height); err != nil {
-		return false, err
+		return err
 	}
-	used, err := storage.ProposalCount(s.db, o.Height, o.Attempt, index)
-	if err != nil || used >= MaxProposalChecksPerMember {
-		return false, err
+	return storage.SetBidIntakePending(s.db, o, pending)
+}
+
+// RecordBid charges one distinct, admitted packet. The intake owns deduplication
+// and the receipt sequence across all routes, retries and validation workers.
+func (s *Signer) RecordBid(o protocol.Open, sequence, at uint64, entry protocol.SignedBid, provider string) error {
+	return s.RecordBids(o, sequence, []storage.BidReceipt{{At: at, Bid: entry, Peer: []byte(provider)}})
+}
+
+// RecordBids persists one contiguous group of distinct originals. The number
+// of peers completing together does not determine the number of disk syncs.
+func (s *Signer) RecordBids(o protocol.Open, sequence uint64, receipts []storage.BidReceipt) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.guardHeight(o.Height); err != nil {
+		return err
 	}
-	if err := storage.StoreProposalCount(s.db, o.Height, o.Attempt, index, used+1); err != nil {
-		return false, err
+	j, err := storage.ReadBidJournal(s.db, o)
+	if err != nil {
+		return err
 	}
-	return true, nil
+	if j.Total != sequence {
+		return fmt.Errorf("bid sequence mismatch: expected %d, got %d", j.Total, sequence)
+	}
+	if j.Total > maxBidReceipts || uint64(len(receipts)) > maxBidReceipts-j.Total {
+		return ErrProposalLimit
+	}
+	counts := make(map[uint64]uint64)
+	for _, r := range receipts {
+		if r.At < o.OpenTime || r.At > o.BidDeadline {
+			return errors.New("bid receipt outside attempt")
+		}
+		index := r.Bid.Bid.SequencerIndex
+		used, ok := counts[index]
+		if !ok {
+			var err error
+			used, err = storage.ProposalCount(s.db, o.Height, o.Attempt, index)
+			if err != nil {
+				return err
+			}
+		}
+		if used >= MaxProposalChecksPerMember {
+			return ErrProposalLimit
+		}
+		counts[index] = used + 1
+	}
+	return storage.StoreBidReceipts(s.db, o.Height, o.Attempt, j, counts, receipts)
+}
+
+// BidProvider is only a routing hint. The current route must still be verified.
+func (s *Signer) BidProvider(o protocol.Open, winner protocol.SignedBid) (string, error) {
+	rows, err := storage.BidReceipts(s.db, o.Height, o.Attempt)
+	if err != nil {
+		return "", err
+	}
+	for _, r := range rows {
+		if r.Bid.Bid == winner.Bid && r.Bid.Descriptor == winner.Descriptor && bytes.Equal(r.Bid.Signature, winner.Signature) {
+			return string(r.Peer), nil
+		}
+	}
+	return "", nil
+}
+
+// MaxProposalChecksPerMember includes the initial bid and all distinct updates in one attempt.
+const MaxProposalChecksPerMember uint64 = 4
+const maxBidReceipts = protocol.MaxSequencers * MaxProposalChecksPerMember
+
+// BidReceiptKey compares the complete original, including an invalid signature.
+type BidReceiptKey struct {
+	bid        protocol.Bid
+	descriptor protocol.ObjectDescriptor
+	signature  string
+}
+
+func ReceiptKey(b protocol.SignedBid) BidReceiptKey {
+	return BidReceiptKey{b.Bid, b.Descriptor, string(b.Signature)}
 }
 
 func (s *Signer) BidReceipts(o protocol.Open) ([]protocol.SignedBid, error) {
-	receipts, err := storage.BidReceipts(s.db, o.Height, o.Attempt)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	j, err := storage.ReadBidJournal(s.db, o)
 	if err != nil {
 		return nil, err
 	}
-	entries := make([]protocol.SignedBid, 0, len(receipts))
-	for _, receipt := range receipts {
-		if receipt.At < o.OpenTime || receipt.At > o.BidDeadline {
+	rows, err := storage.BidReceipts(s.db, o.Height, o.Attempt)
+	if err != nil {
+		return nil, err
+	}
+	counts, err := storage.ProposalCounts(s.db, o.Height, o.Attempt)
+	if err != nil {
+		return nil, err
+	}
+	if j.Total > maxBidReceipts || j.Total != uint64(len(rows)) {
+		return nil, fmt.Errorf("bid journal total mismatch: expected %d, got %d", j.Total, len(rows))
+	}
+	seen := make(map[BidReceiptKey]bool, len(rows))
+	entries := make([]protocol.SignedBid, 0, len(rows))
+	used := make(map[uint64]uint64)
+	for _, row := range rows {
+		if row.At < o.OpenTime || row.At > o.BidDeadline {
 			return nil, errors.New("bid receipt outside attempt")
 		}
-		entries = append(entries, receipt.Bid)
+		if row.Bid.Bid.AuctionID != j.AuctionID {
+			return nil, errors.New("bid receipt auction mismatch")
+		}
+		key := ReceiptKey(row.Bid)
+		if seen[key] {
+			return nil, errors.New("duplicate bid receipt")
+		}
+		seen[key] = true
+		used[row.Bid.Bid.SequencerIndex]++
+		entries = append(entries, row.Bid)
+	}
+	for index, n := range counts {
+		if n == 0 || n > MaxProposalChecksPerMember || n != used[index] {
+			return nil, fmt.Errorf("bid budget mismatch for member %d: expected %d, got %d", index, used[index], n)
+		}
+		delete(used, index)
+	}
+	if len(used) != 0 {
+		return nil, errors.New("missing bid proposal budget")
 	}
 	return entries, nil
 }
-
-const MaxProposalChecksPerMember uint64 = 256
 
 func (s *Signer) CheckInstalledDecision(r *protocol.Record) error {
 	s.mu.Lock()
@@ -450,34 +738,51 @@ func (s *Signer) checkReplayDecision(r *protocol.ReplayRecord, rows ethdb.Batch)
 	if active > r.Open.Attempt {
 		return decisionConflict{errors.New("installed result belongs to a locally closed attempt")}
 	}
-	if err := matchIntent(s, h, protocol.OpenSigning, &r.Open, r.Open.Attempt); err != nil {
+	if _, _, err := matchIntent(s, h, protocol.OpenSigning, &r.Open, r.Open.Attempt); err != nil {
 		return err
 	}
-	if err := matchIntent(s, h, protocol.SelectionSigning, &r.Selection); err != nil {
+	if _, _, err := matchIntent(s, h, protocol.SelectionSigning, &r.Selection); err != nil {
 		return err
 	}
-	if err := matchIntent(s, h, protocol.ResultSigning, &r.Header); err != nil {
+	header, materials, err := matchIntent(s, h, protocol.ResultSigning, &r.Header)
+	if err != nil {
 		return err
 	}
-	if err := s.checkReplayAuthorization(r); err != nil {
+	// Replay records omit KeyReveal witnesses. A local Result binds both
+	// the authorized window and the required witness prefix in every round.
+	var sealed *ResultMaterials
+	if header != nil {
+		sealed, err = DecodeResultMaterials(header, materials)
+		if err != nil {
+			return err
+		}
+		frozen, err := sealed.Record.ReplayInputs()
+		if err != nil {
+			return errors.Join(storage.ErrConflictingSigningIntent, err)
+		}
+		if !frozen.EqualInputs(r) {
+			return errors.Join(storage.ErrConflictingSigningIntent, errors.New("frozen Result differs from installed replay inputs"))
+		}
+	}
+	if err := s.checkReplayAuthorization(r, sealed); err != nil {
 		return err
 	}
 	return s.checkRetiredMaterials(r, rows)
 }
 
-func matchIntent[T any](s *Signer, h uint64, p protocol.SigningPurpose, object *T, scope ...uint64) error {
-	saved, _, err := s.Intent(h, p, scope...)
+func matchIntent[T any](s *Signer, h uint64, p protocol.SigningPurpose, object *T, scope ...uint64) ([]byte, []byte, error) {
+	saved, materials, err := s.Intent(h, p, scope...)
 	if err != nil || saved == nil {
-		return err
+		return nil, nil, err
 	}
 	actual, err := protocol.MarshalSSZ(object)
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
 	if !bytes.Equal(saved, actual) {
-		return decisionConflict{fmt.Errorf("installed history conflicts with %s intent at height %d", p.String(), h)}
+		return nil, nil, decisionConflict{fmt.Errorf("installed history conflicts with %s intent at height %d", p.String(), h)}
 	}
-	return nil
+	return saved, materials, nil
 }
 
 func (s *Signer) CheckHistory(head protocol.Head, blockID func(uint64) (common.Hash, error), record func(uint64) (protocol.ReplayRecord, error), verify func(SigningRetirement) error) (result error) {
@@ -560,7 +865,7 @@ func (s *Signer) CheckResultAuthorization(r *protocol.Record, isValidator bool, 
 	if isValidator {
 		err = s.checkReplayDecision(&replay, nil)
 	} else {
-		err = s.checkReplayAuthorization(&replay)
+		err = s.checkReplayAuthorization(&replay, nil)
 	}
 	if _, conflict := errors.AsType[decisionConflict](err); !conflict {
 		return err

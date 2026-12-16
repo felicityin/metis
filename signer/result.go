@@ -4,12 +4,38 @@ import (
 	"bytes"
 	"errors"
 	"math"
+	"slices"
 
 	"github.com/ethereum/go-ethereum/common"
 
 	"github.com/metisl2/metis/protocol"
 	"github.com/metisl2/metis/storage"
 )
+
+// DecodeResultMaterials binds the frozen Result to its signing preimage
+// before any replay that may depend on external state.
+func DecodeResultMaterials(header, raw []byte) (*ResultMaterials, error) {
+	var saved ResultMaterials
+	if err := protocol.UnmarshalSSZ(&saved, raw); err != nil {
+		return nil, errors.Join(storage.ErrConflictingSigningIntent, err)
+	}
+	preimage, err := protocol.MarshalSSZ(&saved.Record.Header)
+	if err != nil || !bytes.Equal(preimage, header) {
+		return nil, errors.Join(storage.ErrConflictingSigningIntent, errors.New("signing intent differs from materials"), err)
+	}
+	if err := validateResultBody(&saved.Record); err != nil {
+		return nil, errors.Join(storage.ErrConflictingSigningIntent, err)
+	}
+	replay, err := saved.Record.ReplayInputs()
+	if err != nil {
+		return nil, errors.Join(storage.ErrConflictingSigningIntent, err)
+	}
+	policy := protocol.SignaturePolicyFor(replay.Open.ProtocolProfile)
+	if err := replay.VerifyKeyRevealWitnesses(policy, protocol.NetworkInstanceID(replay.Open.Instance), saved.Record.KeyRevealWitnesses); err != nil {
+		return nil, errors.Join(storage.ErrConflictingSigningIntent, err)
+	}
+	return &saved, nil
+}
 
 // These checks run under the same journal lock as the signing-slot reservation.
 func (s *Signer) prepareResult(slot storage.SigningSlot, header []byte, r *protocol.Record, expectedRound uint64) ([]byte, error) {
@@ -18,20 +44,28 @@ func (s *Signer) prepareResult(slot storage.SigningSlot, header []byte, r *proto
 		return nil, err
 	}
 	if savedHeader != nil {
-		var sealed ResultMaterials
-		if err := protocol.UnmarshalSSZ(&sealed, saved); err != nil {
-			return nil, err
-		}
-		sealedRecord, err := protocol.MarshalSSZ(&sealed.Record)
+		sealed, err := DecodeResultMaterials(savedHeader, saved)
 		if err != nil {
 			return nil, err
 		}
-		request, err := protocol.MarshalSSZ(r)
-		if err != nil {
-			return nil, err
-		}
-		if !bytes.Equal(header, savedHeader) || !bytes.Equal(request, sealedRecord) || sealed.Recovery.RecoveryRound != expectedRound {
+		frozen := &sealed.Record
+		// A retry must also match the detached materials omitted by ReplayInputs.
+		if !bytes.Equal(header, savedHeader) || sealed.Recovery.RecoveryRound != expectedRound ||
+			!bytes.Equal(r.Signature, frozen.Signature) || !bytes.Equal(r.Winner.Signature, frozen.Winner.Signature) ||
+			!slices.EqualFunc(r.SignerKeys, frozen.SignerKeys, protocol.SigningKey.Equal) ||
+			!slices.EqualFunc(r.KeyRevealWitnesses, frozen.KeyRevealWitnesses, protocol.KeyRevealSidecar.Equal) {
 			return nil, storage.ErrConflictingSigningIntent
+		}
+		replay, err := r.ReplayInputs()
+		if err != nil {
+			return nil, err
+		}
+		prior, err := frozen.ReplayInputs()
+		if err != nil || !prior.EqualInputs(&replay) {
+			return nil, storage.ErrConflictingSigningIntent
+		}
+		if err := s.checkReplayAuthorization(&replay, sealed); err != nil {
+			return nil, err
 		}
 		return saved, nil
 	}
@@ -39,14 +73,8 @@ func (s *Signer) prepareResult(slot storage.SigningSlot, header []byte, r *proto
 	if err := validateResultBody(r); err != nil {
 		return nil, err
 	}
-	height := r.Header.Height
-	selected, err := s.completedSelection(height)
-	if err != nil {
+	if err := s.checkResultSelection(r); err != nil {
 		return nil, err
-	}
-	if selected.Open != r.Open || selected.Selection != r.Selection || selected.Winner.Bid != r.Winner.Bid ||
-		selected.Winner.Descriptor != r.Winner.Descriptor || !bytes.Equal(selected.Winner.Signature, r.Winner.Signature) {
-		return nil, errors.New("result differs from durable Selection or winner")
 	}
 	recovery, err := s.resultRecovery(r, expectedRound)
 	if err != nil {
@@ -56,15 +84,14 @@ func (s *Signer) prepareResult(slot storage.SigningSlot, header []byte, r *proto
 	if err != nil {
 		return nil, err
 	}
-	if _, input, err := storage.ReceivedDelivery(s.db, height, recovery.RecoveryRound); err != nil {
-		return nil, err
-	} else if input == nil {
-		return nil, errors.New("missing durable delivery judgment")
-	}
-	if err := s.checkDelivery(&replay, r.KeyRevealWitnesses); err != nil {
+	if _, err := replay.CheckKeyRevealWitnessCount(len(r.KeyRevealWitnesses)); err != nil {
 		return nil, err
 	}
-	return protocol.MarshalSSZ(&ResultMaterials{Recovery: recovery, Record: *r})
+	local := &ResultMaterials{Recovery: recovery, Record: *r}
+	if err := s.checkDelivery(&replay, local); err != nil {
+		return nil, err
+	}
+	return protocol.MarshalSSZ(local)
 }
 
 func validateResultBody(r *protocol.Record) error {
@@ -85,13 +112,11 @@ func validateResultBody(r *protocol.Record) error {
 		return err
 	}
 	predicate := r.Body.Predicate
-	registeredFault := predicate == protocol.InvalidCandidateSSZPredicate ||
-		predicate == protocol.InvalidExecutionHashPredicate || predicate == protocol.InvalidKeyRevealPredicate
 	if r.Body.OpenRoot != openRoot || r.Body.SelectionRoot != selection || r.Body.Payload != common.Hash(r.Winner.Bid.Payload) ||
 		h.ExecutionHash != r.Body.ExecutionHash || h.Time <= o.Parent.Time ||
 		h.Kind == uint8(protocol.Normal) && (predicate != 0 || h.Time < o.ExecutionTime) ||
 		h.Kind == uint8(protocol.NoReveal) && predicate != 0 ||
-		h.Kind == uint8(protocol.InvalidPayload) && !registeredFault ||
+		h.Kind == uint8(protocol.InvalidPayload) && !r.Body.InvalidPayloadPredicate() ||
 		h.Kind < uint8(protocol.Normal) || h.Kind > uint8(protocol.InvalidPayload) {
 		return errors.New("result differs from committed auction, kind or time")
 	}
@@ -129,9 +154,21 @@ func (s *Signer) resultRecovery(r *protocol.Record, expectedRound uint64) (proto
 	return recovery, nil
 }
 
+func (s *Signer) checkResultSelection(r *protocol.Record) error {
+	selected, err := s.completedSelection(r.Header.Height)
+	if err != nil {
+		return err
+	}
+	if selected.Open != r.Open || selected.Selection != r.Selection || selected.Winner.Bid != r.Winner.Bid ||
+		selected.Winner.Descriptor != r.Winner.Descriptor || !bytes.Equal(selected.Winner.Signature, r.Winner.Signature) {
+		return errors.Join(storage.ErrConflictingSigningIntent, errors.New("result differs from durable Selection or winner"))
+	}
+	return nil
+}
+
 func (s *Signer) completedSelection(height uint64) (*protocol.Record, error) {
 	slot := storage.NewSigningSlot(protocol.SelectionSigning, height)
-	body, materials, err := slot.ReadIntent(s.db)
+	request, body, materials, err := slot.ReadIntentWithID(s.db)
 	if err != nil {
 		return nil, err
 	}
@@ -140,34 +177,26 @@ func (s *Signer) completedSelection(height uint64) (*protocol.Record, error) {
 		return nil, err
 	}
 	if body == nil || signed == nil {
-		return nil, errors.New("missing completed Selection signing duty")
+		return nil, storage.ErrConflictingSigningIntent
 	}
-	r, err := protocol.DecodeRecord(materials)
+	selected, err := DecodeSelectionMaterials(body, materials)
+	if err != nil {
+		return nil, errors.Join(storage.ErrConflictingSigningIntent, err)
+	}
+	r := &selected.Record
+	open, ok, err := s.readOpen(height, r.Open.Attempt)
 	if err != nil {
 		return nil, err
 	}
-	exact, err := protocol.MarshalSSZ(&r.Selection)
-	if err != nil {
-		return nil, err
+	if !ok || *open != r.Open || open.ValidatorKeyID != s.publicKey.ID(protocol.NetworkInstanceID(open.Instance)) {
+		return nil, storage.ErrConflictingSigningIntent
 	}
-	if !bytes.Equal(body, exact) || r.Open.Height != height ||
-		r.Open.ValidatorKeyID != s.publicKey.ID(protocol.NetworkInstanceID(r.Open.Instance)) {
-		return nil, errors.New("invalid completed Selection signing duty")
+	digest, err := protocol.SigningDigest(protocol.SelectionSigning, &r.Selection)
+	if err != nil || request != signingRequestID(open.ValidatorKeyID, digest) {
+		return nil, storage.ErrConflictingSigningIntent
 	}
-	auction, err := r.Open.AuctionID()
-	if err != nil {
-		return nil, err
-	}
-	bid, err := r.Winner.Bid.BidID()
-	if err != nil {
-		return nil, err
-	}
-	if auction != r.Selection.AuctionID || auction != r.Winner.Bid.AuctionID || bid != r.Selection.WinningBid ||
-		r.Selection.SignedTime < r.Open.BidDeadline || r.Selection.SignedTime > r.Open.SelectionDeadline {
-		return nil, errors.New("invalid Selection identity or time")
-	}
-	if _, err := protocol.DecisionDeadline(r.Open, r.Selection, r.Selection.SignedTime); err != nil {
-		return nil, err
+	if err := protocol.SignaturePolicyFor(open.ProtocolProfile).VerifyDigest(digest, *signed, s.publicKey); err != nil {
+		return nil, errors.Join(storage.ErrInvalidStoredSignature, err)
 	}
 	return r, nil
 }
@@ -238,24 +267,63 @@ func checkNoticeBinding(r *protocol.Record, n *protocol.RecoveryNotice) error {
 	return nil
 }
 
+var errIncompleteNotice = errors.New("recovery signing responsibility is incomplete")
+
+// An unsigned Notice can normally be resumed. A sealed Result already
+// depends on its exact completed signing duty, even with a cached authorization.
+func (s *Signer) checkSealedNotice(height uint64, recovery protocol.DeliveryRecovery) error {
+	if recovery.Notice == nil {
+		return nil
+	}
+	notice, err := s.completedNotice(height, recovery.RecoveryRound)
+	if errors.Is(err, errIncompleteNotice) {
+		return errors.Join(storage.ErrConflictingSigningIntent, err)
+	}
+	if err != nil {
+		return err
+	}
+	if notice.Notice != recovery.Notice.Notice || !bytes.Equal(notice.OriginalHeightValidatorSignature, recovery.Notice.OriginalHeightValidatorSignature) {
+		return storage.ErrConflictingSigningIntent
+	}
+	return nil
+}
+
+// NoticeIntent reads the exact reserved preimage, including unsigned duties.
+// Only an absent slot permits the caller to stop scanning recovery rounds.
+func (s *Signer) NoticeIntent(height, round uint64) (*protocol.RecoveryNotice, error) {
+	raw, _, err := s.Intent(height, protocol.NoticeSigning, round)
+	if err != nil || raw == nil {
+		return nil, err
+	}
+	var notice protocol.RecoveryNotice
+	if err := protocol.UnmarshalSSZ(&notice, raw); err != nil {
+		return nil, errors.Join(storage.ErrConflictingSigningIntent, err)
+	}
+	if uint64(notice.H) != height || notice.RecoveryRound != round {
+		return nil, errors.Join(storage.ErrConflictingSigningIntent, errors.New("stored Notice differs from signing slot"))
+	}
+	return &notice, nil
+}
+
 func (s *Signer) completedNotice(h, round uint64) (*protocol.SignedRecoveryNotice, error) {
-	slot := storage.NewSigningSlot(protocol.NoticeSigning, h, round)
-	raw, _, err := slot.ReadIntent(s.db)
+	notice, err := s.NoticeIntent(h, round)
 	if err != nil {
 		return nil, err
 	}
-	sig, err := slot.ReadSignature(s.db)
+	sig, err := storage.NewSigningSlot(protocol.NoticeSigning, h, round).ReadSignature(s.db)
 	if err != nil {
 		return nil, err
 	}
-	if raw == nil || sig == nil {
-		return nil, errors.New("recovery signing responsibility is incomplete")
+	if notice == nil || sig == nil {
+		return nil, errIncompleteNotice
 	}
-	n := &protocol.SignedRecoveryNotice{OriginalHeightValidatorSignature: *sig}
-	if err := protocol.UnmarshalSSZ(&n.Notice, raw); err != nil {
-		return nil, err
+	// A matching copy in Result materials is not proof of a valid signature.
+	// Callers separately bind this Notice to the original Open and Selection.
+	policy := protocol.SignaturePolicyFor(common.Hash(notice.SourceProtocolProfileID))
+	if err := protocol.VerifySignature(policy, protocol.NoticeSigning, notice, *sig, s.publicKey); err != nil {
+		return nil, errors.Join(storage.ErrConflictingSigningIntent, err)
 	}
-	return n, nil
+	return &protocol.SignedRecoveryNotice{Notice: *notice, OriginalHeightValidatorSignature: *sig}, nil
 }
 
 func (s *Signer) CheckRecoveryHistory(height, round uint64) error {
@@ -272,43 +340,74 @@ func (s *Signer) checkRecoveryHistory(height, round uint64) error {
 		if obs.Round < round {
 			return errors.New("recovery intent conflicts with prior delivery judgment")
 		}
-		break
 	}
 	return nil
 }
 
 type decisionConflict struct{ error }
 
-func (s *Signer) checkReplayAuthorization(r *protocol.ReplayRecord) error {
+func (decisionConflict) Unwrap() error { return storage.ErrConflictingSigningIntent }
+
+// A local sealed Result requires its exact window and receipt, including
+// round zero. Imported decisions without a local duty may lack a receipt.
+func (s *Signer) checkReplayAuthorization(r *protocol.ReplayRecord, sealed *ResultMaterials) error {
 	h := r.Open.Height
 	round, err := storage.LatestNoticeRound(s.db, h)
 	if err != nil {
 		return err
 	}
-	if round > 0 {
-		notice, err := s.completedNotice(h, round)
+	var notice *protocol.SignedRecoveryNotice
+	if sealed != nil {
+		if err := s.checkResultSelection(&sealed.Record); err != nil {
+			return err
+		}
+		required := &sealed.Recovery
+		if required.RecoveryRound != round || required.WindowStart(r.Selection) != r.Body.DecisionWindowStart {
+			return storage.ErrConflictingSigningIntent
+		}
+		if err := s.checkSealedNotice(h, *required); err != nil {
+			return err
+		}
+		notice = required.Notice
+	} else if round > 0 {
+		notice, err = s.completedNotice(h, round)
 		if err != nil {
 			return err
 		}
+	}
+	if notice != nil {
 		if want, err := protocol.NewRecoveryNotice(r.Open, r.Selection, round, notice.Notice.NoticeTime); err != nil || notice.Notice != want ||
 			!protocol.CompatibleDecisionWindow(r.Open, notice.Notice.WindowStart, r.Body.DecisionWindowStart) {
 			return decisionConflict{errors.New("installed result conflicts with durable Notice")}
 		}
 	}
-	return s.checkDelivery(r, nil)
+	return s.checkDelivery(r, sealed)
 }
 
 // A durable receipt closes its round. Inspect local judgments independently of
 // how many authorization windows preceded the imported Result.
-func (s *Signer) checkDelivery(r *protocol.ReplayRecord, witnesses []protocol.KeyRevealSidecar) error {
+func (s *Signer) checkDelivery(r *protocol.ReplayRecord, local *ResultMaterials) error {
+	var required *protocol.DeliveryRecovery
+	if local != nil {
+		required = &local.Recovery
+	}
+	found := false
 	for obs, err := range storage.DeliveryHistory(s.db, r.Open.Height) {
 		if err != nil {
 			return err
 		}
-		start, err := s.deliveryWindowStart(r, obs.Round)
+		if required != nil && obs.Round != required.RecoveryRound {
+			return decisionConflict{errors.New("unexpected delivery round")}
+		}
+		recovery, err := s.deliveryRecovery(r, obs.Round, required)
 		if err != nil {
 			return err
 		}
+		if required != nil && required.Notice != nil && required.Notice.Notice != recovery.Notice.Notice {
+			return decisionConflict{errors.New("delivery differs from reserved Notice")}
+		}
+		found = true
+		start := recovery.WindowStart(r.Selection)
 		end, err := protocol.DecisionDeadline(r.Open, r.Selection, start)
 		if err != nil {
 			return err
@@ -319,54 +418,85 @@ func (s *Signer) checkDelivery(r *protocol.ReplayRecord, witnesses []protocol.Ke
 			return decisionConflict{errors.New("result conflicts with durable delivery judgment")}
 		}
 		if len(obs.Input) == 0 && len(r.OriginalInput) == 0 {
-			continue
+			err = obs.CheckAbsence(s.db, r, recovery, end)
+		} else {
+			err = checkDeliveredCandidate(r, obs.Input, local)
 		}
-		if err := checkDeliveredCandidate(r, obs.Input, witnesses); err != nil {
+		if err != nil {
 			return err
 		}
+	}
+	if required != nil && !found {
+		return decisionConflict{errors.New("missing durable delivery judgment")}
 	}
 	return nil
 }
 
-func (s *Signer) deliveryWindowStart(r *protocol.ReplayRecord, round uint64) (uint64, error) {
+func (s *Signer) deliveryRecovery(r *protocol.ReplayRecord, round uint64, required *protocol.DeliveryRecovery) (protocol.DeliveryRecovery, error) {
 	if round == 0 {
-		return r.Selection.SignedTime, nil
+		return protocol.DeliveryRecovery{}, nil
 	}
 	auth, err := storage.ReadAuthorization(s.db, r.Open.Height, round)
 	if err != nil {
-		return 0, err
+		return protocol.DeliveryRecovery{}, err
 	}
 	if auth != nil {
-		if auth.Open.Open != r.Open || auth.Selected.Selection != r.Selection {
-			return 0, decisionConflict{errors.New("delivery judgment belongs to a different Selection")}
+		if auth.Open.Open != r.Open || auth.Selected.Selection != r.Selection || auth.Recovery.RecoveryRound != round {
+			return protocol.DeliveryRecovery{}, decisionConflict{errors.New("delivery judgment belongs to a different Selection")}
 		}
-		return auth.Recovery.WindowStart(r.Selection), nil
+		return auth.Recovery, nil
+	}
+	// Both fresh and sealed signing have already read the completed Notice
+	// under this lock. Import still needs to resolve the local duty.
+	if required != nil {
+		return *required, nil
 	}
 	notice, err := s.completedNotice(r.Open.Height, round)
 	if err != nil {
-		return 0, err
+		return protocol.DeliveryRecovery{}, err
 	}
-	return notice.Notice.WindowStart, nil
+	return protocol.DeliveryRecovery{RecoveryRound: round, Notice: notice}, nil
 }
 
-func checkDeliveredCandidate(r *protocol.ReplayRecord, observed []byte, witnesses []protocol.KeyRevealSidecar) error {
+func checkDeliveredCandidate(r *protocol.ReplayRecord, observed []byte, local *ResultMaterials) error {
 	if len(observed) == 0 {
 		return decisionConflict{errors.New("result conflicts with empty delivery judgment")}
 	}
 	delivery, err := protocol.DecodeCandidateDelivery(observed, r.Winner.Descriptor)
 	if err != nil {
-		return err
+		return errors.Join(storage.ErrConflictingSigningIntent, err)
 	}
 	if !bytes.Equal(delivery.OriginalInput, r.OriginalInput) {
 		return decisionConflict{errors.New("result differs from durable delivered Candidate")}
 	}
-	// The Result may omit witnesses after the established fault locator.
+	if local == nil {
+		return nil
+	}
+	witnesses := local.Record.KeyRevealWitnesses
+	// Only faults before or during KeyReveal authentication can shorten
+	// the witness list retained by the Result.
+	if len(witnesses) < len(delivery.KeyRevealWitnesses) {
+		switch r.Body.Predicate {
+		case protocol.InvalidCandidateSSZPredicate, protocol.InvalidTransactionCountPredicate:
+			// These decisions precede witness processing.
+		case protocol.InvalidKeyRevealPredicate:
+			var input protocol.Input
+			if err := protocol.UnmarshalSSZ(&input, r.OriginalInput); err != nil {
+				return errors.Join(storage.ErrConflictingSigningIntent, err)
+			}
+			if len(delivery.KeyRevealWitnesses) > len(input.KeyReveals) {
+				return decisionConflict{errors.New("delivery witnesses exceed committed reveals")}
+			}
+		default:
+			return decisionConflict{errors.New("unexpected durable delivery witness")}
+		}
+	}
 	if len(witnesses) > len(delivery.KeyRevealWitnesses) {
 		return decisionConflict{errors.New("missing durable delivery witness")}
 	}
 	for i, supplied := range witnesses {
 		saved := delivery.KeyRevealWitnesses[i]
-		if saved.Reveal != supplied.Reveal || !bytes.Equal(saved.PublicKey, supplied.PublicKey) || !bytes.Equal(saved.Proof, supplied.Proof) {
+		if !saved.Equal(supplied) {
 			return decisionConflict{errors.New("result differs from durable delivery witness")}
 		}
 	}

@@ -91,10 +91,10 @@ DA Tool is a standalone Go process that can reside at the same address as the Fu
 | L1Settlement Owner | Two-stage ownership transfer; manage two authorization sets separately. No root modification or bypass of verification is allowed. |
 | Protocol Upgrade Authority | Protected version activation, Verifier routing and emergency deactivation; not obtained due to business Owner identity |
 | History Registry / Accepted Finality Certification Submitter | Anybody can submit strictly valid historical fact certifications; T17F provides the certification and interface, while T21 is responsible for the actual operation of HistoryRegistry registration, accounts/budgets, alerts, and recovery (§10.4); no new Metis Accepted is created. |
-| L2 DA Owner / Executor | Each independently manages the operation pool and bridge ETH claims in accordance with the main specifications; L1 permissions are not automatically granted. |
+| L2 OperationsVault Owner / Executor | Each independently manages the operation pool and bridge ETH claims in accordance with the main specifications; L1 permissions are not automatically granted. |
 | Executor Service (Under Chain) | Independent request/obtain the original Accepted Finality output and authentication history; proactive preparation of M→E Proof data with on-chain authentication as needed, ordinary transactions for E→M; no formal DA/Settlement permissions |
 
-Funding and DA Meter are governed by main specifications §3.7–3.11, §4.9: Billing is independent of actual compression, publishing costs, and Batch retries; cost of off-chain proving is not automatically included in DA fees; errors or repeated Publications do not incur additional user fees. DA is independent of M→E Vault, and bridge capital cannot be used for operations.
+Funding and DA Meter are governed by main specifications §3.7–3.11, §4.9: Billing is independent of actual compression, publishing costs, and Batch retries; cost of off-chain proving is not automatically included in DA fees; errors or repeated Publications do not incur additional user fees. DA and M→E service fees are priced independently and share L2OperationsVault, and bridge capital cannot be used for operations.
 ## 3. Canonical Replay Record
 
 ### 3.1 Encoding and Closures
@@ -111,7 +111,7 @@ The verifier checks ResultHeader against the ResultBody SSZ root, binds Open and
 
 | Branch | Required recoverable data | Forbidden |
 |---|---|---|
-| NORMAL | Selected Candidate: Input/Reveal, Transaction Order and Original Text, coinbase, prevRandao Original 32 bytes, and committed KeyReveal entries where present | Posterior re-generation of prevRandao, replaced with new quotes/Plan, fictional transactions |
+| NORMAL | Selected Candidate: Input/Reveal, Transaction Order and Original Text, and committed KeyReveal entries where present | Separate Coinbase or PREVRANDAO inputs, substituted quotes or Plan, fictional transactions |
 | NO_REVEAL | Open and Selection preimages, signed DecisionWindowStart and result time, empty OriginalInput, and historical jail parameters | Treating the lack of Witness/IO/shutdown as a penaltyable ruling |
 | INVALID_PAYLOAD | Valid Open/Selection, attributable objective predicate ID, bounded evidence and any required original invalid bytes | Use local exception or unauthenticated limit exceeded to claim illegality |
 
@@ -156,7 +156,7 @@ struct SegmentHeader {
 
 Zstandard + NONE is a candidate implementation baseline (Go/Rust versions, windowing, acceptable frame subset, dictionary disabled, compression level and maximum decompression limit are pending confirmation). The compressed output does not need to be unique; the decoded result must be unique. There are no cross-Segment dictionaries or states. NONE requires the declared length to match the actual length. If Zstd cannot meet the real Guest proofing budget, a lighter algorithm should be selected before activation, and the corresponding profile should be registered. The Host decompression results cannot replace Guest validation.
 
-The development Segment header is 22 bytes. It encodes the codec (LE16), Record count (LE32), expanded length (LE64), and encoded length (LE64) in that order. The expanded body contains exactly that many records, each as LE32(byte length) followed by its canonical bytes. Each record is limited to 2 MiB. The maximum expansion size for Segment is 4 MiB, while both the Batch encoding and expansion have a limit of 16 MiB. Codec 0 carries the raw record stream. Codec 1 carries exactly one Zstd frame with no dictionary. When compression is enabled, the Builder selects Zstd only if it is smaller than the raw stream. The recovery end checks boundary, tail padding, ordered KZG commitment, true parent tail, and ReplayCommitment within the batch. [Recovery Acceptance](../../plans/m5.md#replay-da-release-and-independent-recovery)
+The development Segment header is 22 bytes. It encodes the codec (LE16), Record count (LE32), expanded length (LE64), and encoded length (LE64) in that order. The expanded body contains exactly that many records, each as LE32(byte length) followed by its canonical bytes. Each signed or unsigned record is limited to 12 MiB. The maximum expansion size for Segment is 16 MiB, while both the Batch encoding and expansion have a limit of 16 MiB. Codec 0 carries the raw record stream. Codec 1 carries exactly one Zstd frame with no dictionary. When compression is enabled, the Builder selects Zstd only if it is smaller than the raw stream. The recovery end checks boundary, tail padding, ordered KZG commitment, true parent tail, and ReplayCommitment within the batch. [Recovery Acceptance](../../plans/m5.md#replay-da-release-and-independent-recovery)
 
 Both byte budgets charge the four-byte segment stream extent and the complete uncompressed [public-key dictionary](proven-replay.md#publication-and-proof-inputs). The encoded budget also charges each segment header and encoded body. The expanded budget adds each segment's uncompressed record stream, including each four-byte record length. The receiver checks the remaining budget before decompressing each segment. Signed records and proof resources have independent retention and admission requirements.
 
@@ -270,7 +270,7 @@ Under the assumption of the random oracle, any scalar point has at most ⌈2⁵�
 
 ### 6.2 DA Guest Output
 
-Public network instance, Settlement instance/Profile, Source STF/Codec identity, BatchID, range and parent ID, ReplayCommitment. DA Guest does not accept the Host decompression result as a trusted input, and does not omit the unused byte verification. The complete logic flow can be processed in a streaming manner, segmented based on the continuous execution status verified by zkVM; boundary truncation or repeated consumption are not allowed.
+Public network instance, Settlement instance/Profile, Source STF/Codec identity, BatchID, range and parent ID, ReplayCommitment. DA Guest does not accept the Host decompression result as a trusted input, and does not omit the unused byte verification. The DA Guest may stream the input in segments. The proof must establish continuous execution across segment boundaries and show that every input byte is consumed exactly once.
 ## 7. DA Tool and Publication Protocol
 
 ### 7.1 Go Services

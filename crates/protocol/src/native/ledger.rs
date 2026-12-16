@@ -6,9 +6,12 @@ use ssz_derive::{Decode, Encode};
 
 pub(super) const REQUEST: u16 = 18;
 const PAYMENT: u16 = 19;
+const MATURITY_LIMIT: usize = 16;
 const HEAP: u16 = 20;
 pub(super) const RESERVED: u8 = 3;
 pub(super) const PENDING_KEY: u8 = 5;
+pub(super) const CANCELLED: u8 = 6;
+pub(super) const EXPIRED: u8 = 7;
 #[derive(Clone, TreeHash, Encode, Decode)]
 pub(super) struct Record {
     pub id: Root,
@@ -20,10 +23,25 @@ pub(super) struct Record {
     pub accepted_height: u64,
     pub accepted_time: u64,
     pub queue_position: u64,
+    pub pending_since_h: u64,
+    pub expires_at_h: u64,
     pub kind: u8,
     pub status: u8,
     pub applicant: [u8; 20],
     pub recipient: [u8; 20],
+}
+impl Record {
+    fn validate_principal(&self) -> Result<()> {
+        ensure!(
+            matches!(
+                self.kind,
+                crate::hub::kind::WITHDRAW_PRINCIPAL | crate::hub::kind::WITHDRAW_BID_BALANCE
+            ) && self.amount > 0
+                && self.recipient != [0; 20],
+            "invalid queued principal"
+        );
+        Ok(())
+    }
 }
 #[derive(Ord, PartialOrd, Eq, PartialEq, Copy, Clone, TreeHash, Encode, Decode)]
 struct Maturity {
@@ -32,19 +50,34 @@ struct Maturity {
 }
 impl NativeParent<'_> {
     pub(super) fn item<T: Decode + TreeHash>(&self, ns: u16, index: u64) -> Result<T> {
+        self.read_value(ns, &index.to_le_bytes())?
+            .context("missing native ledger item")
+    }
+    pub(super) fn read_value<T: Decode + TreeHash>(
+        &self,
+        ns: u16,
+        key: &[u8],
+    ) -> Result<Option<T>> {
         self.frontier
-            .read(path(self.network, ns, &index.to_le_bytes()), ns, |raw| {
+            .read(path(self.network, ns, key), ns, |raw| {
                 let v = T::from_ssz_bytes(raw).map_err(|_| "invalid native ledger SSZ")?;
                 let root = v.tree_hash_root().0;
                 Ok((v, root))
             })
-            .map_err(anyhow::Error::msg)?
-            .context("missing native ledger item")
+            .map_err(anyhow::Error::msg)
     }
     pub(super) fn store<T: Encode + TreeHash>(&mut self, ns: u16, index: u64, v: &T) -> Result<()> {
+        self.store_value(ns, &index.to_le_bytes(), v)
+    }
+    pub(super) fn store_value<T: Encode + TreeHash>(
+        &mut self,
+        ns: u16,
+        key: &[u8],
+        v: &T,
+    ) -> Result<()> {
         self.frontier
             .store(
-                path(self.network, ns, &index.to_le_bytes()),
+                path(self.network, ns, key),
                 ns,
                 v.tree_hash_root().0,
                 v.as_ssz_bytes(),
@@ -60,6 +93,7 @@ impl NativeParent<'_> {
         self.store(REQUEST, r.sequence, r)
     }
     pub(super) fn enqueue(&mut self, r: &mut Record, e: u64) -> Result<()> {
+        r.validate_principal()?;
         let tail = self.config.ledger.queue.tail;
         self.store(PAYMENT, tail, &r.sequence)?;
         self.config.ledger.queue.tail = tail.checked_add(1).context("payment queue exhausted")?;
@@ -87,7 +121,7 @@ impl NativeParent<'_> {
         self.store(HEAP, i, &item)
     }
     pub(super) fn mature(&mut self, time: u64, e: u64) -> Result<()> {
-        for _ in 0..16 {
+        for _ in 0..MATURITY_LIMIT {
             let n = self.config.ledger.heap;
             if n == 0 {
                 break;
@@ -132,7 +166,9 @@ impl NativeParent<'_> {
     }
     pub(super) fn payments(&mut self, e: u64) -> Result<Vec<Withdrawal>> {
         let mut out = Vec::new();
-        while out.len() < 16 && self.config.ledger.queue.head < self.config.ledger.queue.tail {
+        while out.len() < PAYMENT_LIMIT
+            && self.config.ledger.queue.head < self.config.ledger.queue.tail
+        {
             let head = self.config.ledger.queue.head;
             let seq = self.item::<u64>(PAYMENT, head)?;
             let mut r = self.item::<Record>(REQUEST, seq)?;
@@ -145,6 +181,7 @@ impl NativeParent<'_> {
                     && r.queue_position == head,
                 "invalid parent payment"
             );
+            r.validate_principal()?;
             let index = self.config.ledger.queue.index;
             out.push(Withdrawal {
                 index,
@@ -152,36 +189,23 @@ impl NativeParent<'_> {
                 address: r.recipient.into(),
                 amount: r.amount,
             });
-            if r.kind == crate::hub::kind::WITHDRAW_PRINCIPAL {
-                let m = self
-                    .members
-                    .get_mut(usize::try_from(
-                        r.entity.checked_sub(1).context("zero entity")?,
-                    )?)
-                    .context("unknown payment entity")?;
-                m.bond.pending = m
-                    .bond
-                    .pending
-                    .checked_sub(r.amount)
-                    .context("pending principal")?;
-                m.qualify(self.config.minimum);
-                self.config.custody.unpaid = self
-                    .config
-                    .custody
-                    .unpaid
-                    .checked_sub(r.amount)
-                    .context("unpaid principal")?;
-            } else {
-                let (ns, key) = r.reward_key();
-                let (total, reserved) = self.reward(ns, &key)?;
-                let amount = U256::from(r.amount);
-                self.set_reward(
-                    ns,
-                    &key,
-                    total.checked_sub(amount).context("reward total")?,
-                    reserved.checked_sub(amount).context("reserved payment")?,
-                )?;
-            }
+            self.historical.remove(&r.entity);
+            let m = self
+                .members
+                .get_mut(&r.entity)
+                .context("unknown payment entity")?;
+            m.bond.pending = m
+                .bond
+                .pending
+                .checked_sub(r.amount)
+                .context("pending principal")?;
+            m.discipline.exited = m.fully_exited();
+            self.config.custody.unpaid = self
+                .config
+                .custody
+                .unpaid
+                .checked_sub(r.amount)
+                .context("unpaid principal")?;
             r.status = 4;
             self.save_request(&r)?;
             self.delete(PAYMENT, head)?;
@@ -190,52 +214,5 @@ impl NativeParent<'_> {
                 index.checked_add(1).context("withdrawal index overflow")?;
         }
         Ok(out)
-    }
-    pub(super) fn reward(&self, ns: u16, key: &[u8]) -> Result<(U256, U256)> {
-        Ok(self
-            .frontier
-            .read(path(self.network, ns, key), ns, |data| {
-                let raw: &[u8; 64] = data.try_into().map_err(|_| "invalid reward size")?;
-                let total = U256::from_le_slice(&raw[..32]);
-                let reserved = U256::from_le_slice(&raw[32..]);
-                if reserved > total {
-                    return Err("invalid reward reservation");
-                }
-                Ok((
-                    (total, reserved),
-                    container(&[total.to_le_bytes(), reserved.to_le_bytes()]),
-                ))
-            })
-            .map_err(anyhow::Error::msg)?
-            .unwrap_or_default())
-    }
-    pub(super) fn set_reward(
-        &mut self,
-        ns: u16,
-        key: &[u8],
-        total: U256,
-        reserved: U256,
-    ) -> Result<()> {
-        let fields = [total.to_le_bytes(), reserved.to_le_bytes()];
-        self.frontier
-            .store(
-                path(self.network, ns, key),
-                ns,
-                container(&fields),
-                fields.concat(),
-            )
-            .map_err(anyhow::Error::msg)
-    }
-}
-impl Record {
-    pub(super) fn reward_key(&self) -> (u16, Vec<u8>) {
-        if self.kind == crate::hub::kind::CLAIM_BID {
-            (namespace::VALIDATOR_BID, self.applicant.to_vec())
-        } else {
-            (
-                namespace::SEQUENCER_REWARD,
-                [&self.entity.to_le_bytes()[..], &self.applicant].concat(),
-            )
-        }
     }
 }

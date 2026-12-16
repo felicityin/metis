@@ -72,7 +72,7 @@ func TestAcceptedAbovePrimary(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = n.Close() })
-		pool, err := txpool.New(n.InstalledView, common.Address{})
+		pool, err := txpool.New(n.InstalledView, nil)
 		if err != nil {
 			t.Fatal(err)
 		}

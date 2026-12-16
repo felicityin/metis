@@ -44,6 +44,31 @@ node tools/deployment/l1.mjs broadcast build/deployment/settlement --account met
 
 When a separate business owner grants the DA roles, the plan lists each destination and exact calldata in `ownerActions`. After the deployment transactions have mined, execute these calls through that owner's governance mechanism, then run `export`. Export checks every configured grant, the implementation and both owners together at the recorded authorization block. A pending ownership transfer blocks export. The settlement stage verifies HistoryRegistry, the proof verifier bindings, the settlement implementation and transparent proxy, the accepted-finality verifier and their governance.
 
+### Check the settlement export
+
+After all deployment transactions and required owner actions have succeeded, read the saved broadcast using the original stage directory and L1 RPC.
+
+```sh
+stage=build/deployment/settlement
+node tools/deployment/l1.mjs export "$stage"
+jq '{genesisHash, authorizationBlock, settlement: .contracts.Settlement}' "$stage/addresses.json"
+jq '.genesisBindings.SettlementProfile' "$stage/plan.json"
+```
+
+The exporter writes `addresses.json`. If submission stopped partway through, [resume the original journal](#export-and-recovery). For the [DA route](da-settlement.md#prepare-the-publication-inputs), check the following fields against the same approved deployment.
+
+| Route fields | Source |
+| --- | --- |
+| `genesisHash`, `network` | Corresponding fields in `addresses.json`. |
+| `address`, `proxyCodeHash`, `fromBlock` | `contracts.Settlement` in `addresses.json`. Use its `address`, `codeHash` and decimal string `blockNumber`. |
+| `implementation`, `implementationCodeHash` | `contracts.SettlementImplementation.address` and `.codeHash` in the same record. |
+| `registry`, `registryCodeHash` | `contracts.HistoryRegistry.address` and `.codeHash` for registration history. |
+| `instance`, `settlementProfile` | `genesisBindings.SettlementInstance` and `genesisBindings.SettlementProfile` in `plan.json`. |
+| `outboxDomain`, `successorOutboxDomain`, `outboxActivationE` | The matching `plan.json` config fields derived from the approved Genesis. Preserve the activation height as an integer. |
+| `execution`, `beacon` | Operator-supplied EL and CL endpoints for this Ethereum network. |
+
+The [local DA deployment](../../tools/da/deploy-local.mjs) shows how the scenario assembles its route. Use the approved Profile and addresses for your deployment.
+
 ## Proof configuration
 
 After deployment the proof configuration changes through `upgradeAndCall` on the proxy admin, with the implementation in place. `SetProofConfig.s.sol` checks a new configuration against the deployed Settlement and prints that call. It broadcasts nothing; the upgrade owner sends the call.
@@ -123,3 +148,13 @@ node tools/deployment/l1.mjs export build/deployment/bridge \
 For local acceptance, `bash tools/deployment/check.sh` exercises the deployment and exporter on Anvil. The existing DA and bridge scenarios call the same Foundry stages and additionally prepare their funded accounts, development proof verifiers, tokens and scenario-specific METIS backing. Their existing `route.json` and `bridge.json` remain the inputs to the DA tools and Executor.
 
 To recover an interrupted local deployment, rerun the same local entry point with its original work directory and scenario. It reuses the approved Genesis and resumes the saved Foundry journal. Local account funding and METIS backing are transactions in that journal. A completed journal can regenerate the route files without sending funds again.
+
+## Register a standard ERC20
+
+1. Select the L1 underlying, both network identities and approved adapters. Read the actual underlying code hash and precision. Derive the AssetID from the L1 network identity, standard ERC20 type and underlying address. On a migrated chain, register the approved earlier historical versions in order.
+2. For a first standard listing, identify the release that installed the current L2 Registry. Compare the runtime code hash at `L2AssetAdapterRegistry` with the approved deployment record. Use a clean checkout of that release with its pinned Foundry, compiler and dependencies. Run `make contracts-build` with the default profile and `node --test tools/bridge/standard-token.test.mjs` there. The tool reads `contracts/out/BridgedERC20.sol/BridgedERC20.json` relative to its own checkout. The test checks the release vector. Before spending gas, verify that the artifact’s `bytecode.object` (creation code, excluding the `0x` prefix) is embedded in the installed Registry runtime returned by `eth_getCode`. Stop on any mismatch.
+
+   In that same checkout, use `standardTokenDeployment(assetId, underlying, name, symbol, decimals)` from [the deployment tool](../../tools/bridge/standard-token.mjs). It returns the factory, calldata and predicted L2 address. Any funded L2 account may submit that calldata to the factory with zero value. An existing deployment at the predicted address can be reused. Check its code, immutable underlying, precision and display metadata. The first accepted address permanently identifies the standard representation.
+3. Prepare the same complete `ERC20Mapping` for both Registry owners. Review the L1 precision against the L2 constructor parameters and simulate `register(mapping)` on both chains from their respective owners before signing. Each owner submits its local transaction. Compare the returned `route(assetId, version).commitment` from both registries and read `standardRepresentation(assetId)` on L2. Record the deployment address and both registration receipts.
+4. For deposits, have the L2 Dispatcher owner call `prepareAsset`, then the L1 Hub owner call `enableAssetSending` with the specific Accepted-finalized opening. For withdrawals, have the L1 Dispatcher owner prepare, then the L2 Outbox owner enable with the applied L1Origin and historical proxy/storage openings. See the [two-direction DUSD rehearsal](../../tools/bridge/asset-step.mjs).
+5. For a later ordinary version, reuse the bound L2 address, submit the revised descriptor and repeat preparation and activation. Verify the replacement withdrawal route is enabled before closing the old one. Keep original envelopes and historical proofs for in-flight delivery and refunds. Each approved historical representation must retain its own eligible redemption path.

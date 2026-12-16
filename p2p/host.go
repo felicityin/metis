@@ -3,9 +3,11 @@ package p2p
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"iter"
 	"log/slog"
 	"os"
 	"slices"
@@ -21,12 +23,16 @@ import (
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 	libprotocol "github.com/libp2p/go-libp2p/core/protocol"
+	rcmgr "github.com/libp2p/go-libp2p/p2p/host/resource-manager"
 	"github.com/libp2p/go-libp2p/p2p/muxer/yamux"
 	"github.com/libp2p/go-libp2p/p2p/protocol/circuitv2/client"
 	"github.com/libp2p/go-libp2p/p2p/protocol/circuitv2/relay"
 	"github.com/libp2p/go-libp2p/p2p/security/noise"
 	quic "github.com/libp2p/go-libp2p/p2p/transport/quic"
+	"github.com/libp2p/go-libp2p/p2p/transport/tcp"
 	ma "github.com/multiformats/go-multiaddr"
+	mafmt "github.com/multiformats/go-multiaddr-fmt"
+	manet "github.com/multiformats/go-multiaddr/net"
 
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/internal/telemetry"
@@ -49,6 +55,34 @@ func Decode[T any](raw []byte, value *T) error {
 
 type coreGate map[peer.ID][]ma.Multiaddr
 
+var coreGatewayEndpoint = mafmt.And(mafmt.IP, mafmt.Or(
+	mafmt.Base(ma.P_TCP),
+	mafmt.And(mafmt.Base(ma.P_UDP), mafmt.Base(ma.P_QUIC_V1)),
+))
+
+func newCoreGate(gateways []peer.AddrInfo) (coreGate, error) {
+	gate := make(coreGate)
+	for _, g := range gateways {
+		if err := g.ID.Validate(); err != nil || len(g.Addrs) == 0 {
+			return nil, fmt.Errorf("missing gateway identity or endpoint for %s", g.ID)
+		}
+		for _, addr := range g.Addrs {
+			if !coreGatewayEndpoint.Matches(addr) || manet.IsIPUnspecified(addr) || addr[1].Value() == "0" {
+				return nil, fmt.Errorf("gateway %s needs a fixed IP and nonzero QUIC or TCP port: %s", g.ID, addr)
+			}
+			gate[g.ID] = append(gate[g.ID], addr)
+		}
+	}
+	if len(gate) != 2 {
+		return nil, errors.New("two distinct gateways required")
+	}
+	return gate, nil
+}
+
+func (g coreGate) direct(p peer.ID, addr ma.Multiaddr) bool {
+	return slices.ContainsFunc(g[p], addr.Equal)
+}
+
 func (g coreGate) circuit(a ma.Multiaddr) bool {
 	prefix, via := ma.SplitLast(a)
 	if via == nil || via.Protocol().Code != ma.P_CIRCUIT {
@@ -59,17 +93,17 @@ func (g coreGate) circuit(a ma.Multiaddr) bool {
 		return false
 	}
 	p, err := peer.Decode(id.Value())
-	return err == nil && slices.ContainsFunc(g[p], func(known ma.Multiaddr) bool { return known.Equal(base) })
+	return err == nil && g.direct(p, base)
 }
 func (g coreGate) InterceptPeerDial(peer.ID) bool { return true }
 func (g coreGate) InterceptAddrDial(p peer.ID, a ma.Multiaddr) bool {
-	return g.circuit(a) || slices.ContainsFunc(g[p], func(known ma.Multiaddr) bool { return known.Equal(a) })
+	return g.circuit(a) || g.direct(p, a)
 }
 func (g coreGate) InterceptAccept(c network.ConnMultiaddrs) bool {
 	return g.circuit(c.RemoteMultiaddr())
 }
 func (g coreGate) InterceptSecured(d network.Direction, p peer.ID, c network.ConnMultiaddrs) bool {
-	return g.circuit(c.RemoteMultiaddr()) || d == network.DirOutbound && g.InterceptAddrDial(p, c.RemoteMultiaddr())
+	return g.circuit(c.RemoteMultiaddr()) || d == network.DirOutbound && g.direct(p, c.RemoteMultiaddr())
 }
 func (g coreGate) InterceptUpgraded(c network.Conn) (bool, control.DisconnectReason) {
 	return g.InterceptSecured(c.Stat().Direction, c.RemotePeer(), c), 0
@@ -90,43 +124,75 @@ type Host struct {
 	lock      sync.RWMutex
 	authority consensus.RouteAuthority
 	routes    map[peer.ID]protocol.SignedRoute
+	providers map[protocol.RouteIdentity]map[peer.ID]struct{}
 	relay     *relay.Relay
 }
 
 func New(key crypto.PrivKey, authority consensus.RouteAuthority, listen ma.Multiaddr, gateways []peer.AddrInfo) (*Host, error) {
-	return newHost(key, authority, listen, gateways, listen != nil)
+	return NewHost(key, authority, listen, nil, gateways, listen != nil)
 }
 
 func NewPublic(key crypto.PrivKey, authority consensus.RouteAuthority, listen ma.Multiaddr, announced ...ma.Multiaddr) (*Host, error) {
-	return newHost(key, authority, listen, nil, false, announced...)
+	return NewHost(key, authority, listen, nil, nil, false, announced...)
 }
-func newHost(key crypto.PrivKey, authority consensus.RouteAuthority, listen ma.Multiaddr, gateways []peer.AddrInfo, gateway bool, announced ...ma.Multiaddr) (*Host, error) {
-	h := &Host{instance: authority.Instance, consensusGenesis: authority.ConsensusGenesis, executionGenesis: authority.ExecutionGenesis, authority: authority, routes: make(map[peer.ID]protocol.SignedRoute)}
-	opts := []libp2p.Option{libp2p.Identity(key), libp2p.NoTransports, libp2p.Transport(quic.NewTransport), libp2p.Security(noise.ID, noise.New), libp2p.Muxer(yamux.ID, yamux.DefaultTransport), libp2p.DisableIdentifyAddressDiscovery(), libp2p.DisableMetrics()}
+
+// NewHost opens the configured listeners. Hidden cores have no local listener.
+func NewHost(key crypto.PrivKey, authority consensus.RouteAuthority, listen, tcpListen ma.Multiaddr, gateways []peer.AddrInfo, gateway bool, announced ...ma.Multiaddr) (*Host, error) {
+	if listen != nil && len(gateways) > 0 {
+		return nil, errors.New("hidden core gateway allowlist cannot be combined with a public listener")
+	}
+	h := &Host{instance: authority.Instance, consensusGenesis: authority.ConsensusGenesis, executionGenesis: authority.ExecutionGenesis, authority: authority, routes: make(map[peer.ID]protocol.SignedRoute), providers: make(map[protocol.RouteIdentity]map[peer.ID]struct{})}
+	opts := []libp2p.Option{libp2p.Identity(key), libp2p.NoTransports, libp2p.Transport(quic.NewTransport), libp2p.Transport(tcp.NewTCPTransport), libp2p.Security(noise.ID, noise.New), libp2p.Muxer(yamux.ID, yamux.DefaultTransport), libp2p.DisableIdentifyAddressDiscovery(), libp2p.DisableMetrics()}
 	if listen == nil {
-		h.gate = make(coreGate)
-		for _, g := range gateways {
-			h.gate[g.ID] = g.Addrs
+		if tcpListen != nil || len(announced) != 0 || gateway {
+			return nil, errors.New("hidden core cannot listen, announce or relay")
 		}
-		if len(h.gate) != 2 {
-			return nil, errors.New("two distinct gateways required")
+		gate, err := newCoreGate(gateways)
+		if err != nil {
+			return nil, err
 		}
+		h.gate = gate
 		opts = append(opts, libp2p.NoListenAddrs, libp2p.EnableRelay(), libp2p.ForceReachabilityPrivate(), libp2p.ConnectionGater(h.gate), libp2p.AddrsFactory(func([]ma.Multiaddr) []ma.Multiaddr { return nil }))
 	} else {
-		opts = append(opts, libp2p.ListenAddrs(listen), libp2p.DisableRelay(), libp2p.ForceReachabilityPublic())
+		listeners := []ma.Multiaddr{listen}
+		if tcpListen != nil {
+			listeners = append(listeners, tcpListen)
+		}
+		opts = append(opts, libp2p.ListenAddrs(listeners...), libp2p.DisableRelay(), libp2p.ForceReachabilityPublic())
 	}
 	if len(announced) > 0 {
-		opts = append(opts, libp2p.AddrsFactory(func([]ma.Multiaddr) []ma.Multiaddr { return announced }))
+		opts = append(opts, libp2p.AddrsFactory(func(local []ma.Multiaddr) []ma.Multiaddr {
+			return publicAddresses(local, announced)
+		}))
 	}
-	var err error
+	// A compressed Recover response can reserve nearly 24 MiB for wire and
+	// decoded data. High-priority reservations use at most 80% of each scope.
+	const streamMemory = 32 << 20
+	limits := rcmgr.DefaultLimits
+	libp2p.SetDefaultServiceLimits(&limits)
+	limits.StreamBaseLimit.Memory = streamMemory
+	perPeer := limits.ProtocolPeerBaseLimit
+	perPeer.Memory = streamMemory
+	for _, m := range []method{Recover, Publish, deliveryStream} {
+		limits.AddProtocolPeerLimit(h.IDFor(m), perPeer, limits.ProtocolPeerLimitIncrease)
+	}
+	manager, err := rcmgr.NewResourceManager(rcmgr.NewFixedLimiter(limits.AutoScale()))
+	if err != nil {
+		return nil, err
+	}
+	opts = append(opts, libp2p.ResourceManager(manager))
 	h.Host, err = libp2p.New(opts...)
 	if err != nil {
 		return nil, err
 	}
 	if gateway {
 		res := relay.DefaultResources()
-		res.Limit.Data = 2 * historyLimit
-		res.MaxReservationsPerIP = 16 // local development peers share loopback
+		// The relay quota covers cumulative circuit traffic across streams.
+		const circuitDataBytes = 64 << 20
+		res.Limit.Data = circuitDataBytes
+		res.MaxReservations = maxRegisteredRoutes
+		res.MaxCircuits = maxRegisteredRoutes
+		res.MaxReservationsPerIP = maxRegisteredRoutes // development roles share loopback
 		h.relay, err = relay.New(h.Host, relay.WithACL(h), relay.WithResources(res))
 		if err != nil {
 			_ = h.Host.Close()
@@ -137,6 +203,31 @@ func newHost(key crypto.PrivKey, authority consensus.RouteAuthority, listen ma.M
 	}
 	return h, nil
 }
+
+// Apply public address overrides only to transports with a bound listener.
+func publicAddresses(local, announced []ma.Multiaddr) []ma.Multiaddr {
+	var out []ma.Multiaddr
+	for _, proto := range []int{ma.P_QUIC_V1, ma.P_TCP} {
+		matches := func(a ma.Multiaddr) bool {
+			_, err := a.ValueForProtocol(proto)
+			return err == nil
+		}
+		if !slices.ContainsFunc(local, matches) {
+			continue
+		}
+		addrs := local
+		if slices.ContainsFunc(announced, matches) {
+			addrs = announced
+		}
+		for _, addr := range addrs {
+			if matches(addr) {
+				out = append(out, addr)
+			}
+		}
+	}
+	return out
+}
+
 func (h *Host) Close() error {
 	h.lock.Lock()
 	h.closing = true
@@ -154,24 +245,33 @@ func (h *Host) Close() error {
 	}
 	return h.Host.Close()
 }
-func (h *Host) active(p peer.ID) (uint64, bool) {
+func (h *Host) active(p peer.ID) (protocol.RouteIdentity, bool) {
 	r, ok := h.routes[p]
-	return r.Record.Index, ok && h.authority.AllowsRegisteredRoute(&r.Record, routeTime())
+	return r.Record.Identity(), ok && h.authority.AllowsRegisteredRoute(&r.Record, routeTime())
 }
 func (h *Host) Update(a consensus.RouteAuthority) {
 	h.lock.Lock()
 	h.authority = a
-	var stale []peer.ID
-	for id := range h.routes {
-		if _, ok := h.active(id); !ok {
-			delete(h.routes, id)
-			stale = append(stale, id)
+	stale := h.pruneRoutes("", routeTime())
+	h.lock.Unlock()
+	for _, c := range stale {
+		_ = c.Close()
+	}
+}
+
+// Under the route lock, release expired or revoked entries before admission.
+// Fresh registration can reuse its authenticated connection.
+func (h *Host) pruneRoutes(renewing peer.ID, now uint64) []network.Conn {
+	var stale []network.Conn
+	for id, r := range h.routes {
+		if !h.authority.AllowsRegisteredRoute(&r.Record, now) {
+			h.removeRoute(id, r.Record.Identity())
+			if id != renewing {
+				stale = append(stale, h.Network().ConnsToPeer(id)...)
+			}
 		}
 	}
-	h.lock.Unlock()
-	for _, id := range stale {
-		_ = h.Network().ClosePeer(id)
-	}
+	return stale
 }
 func (h *Host) AllowReserve(p peer.ID, _ ma.Multiaddr) bool {
 	h.lock.RLock()
@@ -184,10 +284,10 @@ func (h *Host) AllowConnect(p peer.ID, _ ma.Multiaddr, d peer.ID) bool {
 	defer h.lock.RUnlock()
 	a, ok := h.active(p)
 	b, other := h.active(d)
-	return ok && other && ((a == 0) != (b == 0))
+	return ok && other && a.Role != b.Role
 }
 func (h *Host) IDFor(m method) libprotocol.ID {
-	return libprotocol.ID(fmt.Sprintf("/metis/%x/%x/%x/dev/1/%s", h.instance[:], h.consensusGenesis[:], h.executionGenesis[:], m.name))
+	return libprotocol.ID(fmt.Sprintf("/metis/%x/%x/%x/dev/2/%s", h.instance[:], h.consensusGenesis[:], h.executionGenesis[:], m.name))
 }
 func (h *Host) Handle(m method, fn func(peer.ID, []byte) ([]byte, error)) {
 	h.handle(context.Background(), m, func(_ context.Context, id peer.ID, raw []byte) ([]byte, error) { return fn(id, raw) })
@@ -229,7 +329,13 @@ func (h *Host) handleStream(parent context.Context, m method, allowPeer func(pee
 		if release != nil {
 			defer release()
 		}
-		if err = s.SetDeadline(time.Now().Add(10 * time.Second)); err == nil {
+		deadline := time.Now().Add(10 * time.Second)
+		if err = s.SetDeadline(deadline); err == nil && m == BidUpdate {
+			if cutoff, ok := ctx.Deadline(); ok && cutoff.Before(deadline) {
+				err = s.SetReadDeadline(cutoff)
+			}
+		}
+		if err == nil {
 			err = fn(ctx, s)
 		}
 		if err != nil {
@@ -246,9 +352,9 @@ func (h *Host) handleStream(parent context.Context, m method, allowPeer func(pee
 	})
 }
 func (h *Host) Call(ctx context.Context, to peer.ID, m method, body []byte) ([]byte, error) {
-	return h.Exchange(ctx, to, m, body, nil)
+	return h.exchange(ctx, to, m, body, nil)
 }
-func (h *Host) Exchange(ctx context.Context, to peer.ID, m method, body []byte, receive func(func() ([]byte, error)) error) (reply []byte, retErr error) {
+func (h *Host) exchange(ctx context.Context, to peer.ID, m method, body []byte, receive func(*bufio.Reader, network.StreamScope) error) (reply []byte, retErr error) {
 	ctx, finish := h.request(ctx, m, "outbound")
 	defer func() {
 		res := telemetry.Result(retErr)
@@ -288,16 +394,10 @@ func (h *Host) Exchange(ctx context.Context, to peer.ID, m method, body []byte, 
 	var resp []byte
 	if m == TransactionsByHash {
 		resp, err = readTransactions(r, s.Scope())
+	} else if receive != nil {
+		err = receive(r, s.Scope())
 	} else {
-		read, readErr := readObject(r, responseFrame, m.responseLimit, m.compressResponse, s.Scope())
-		if readErr != nil {
-			return nil, readErr
-		}
-		if receive != nil {
-			err = receive(read.decode)
-		} else {
-			resp, err = read.decode()
-		}
+		resp, err = readScopedFrame(r, responseFrame, m.responseLimit, m.compressResponse, s.Scope())
 	}
 	if err != nil {
 		_ = s.Reset()
@@ -328,31 +428,105 @@ func (h *Host) reserve(ctx context.Context, g peer.AddrInfo, r protocol.SignedRo
 	}
 	return err
 }
-func (h *Host) Resolve(ctx context.Context, g peer.AddrInfo, index uint64) (peer.ID, error) {
+
+const routesPerRole = 2
+const maxRegisteredRoutes = routesPerRole * (protocol.MaxSequencers + 1)
+
+type roleRoutes struct {
+	Routes []protocol.SignedRoute `ssz-max:"2"`
+}
+
+func (h *Host) lookupCandidates(ctx context.Context, g peer.AddrInfo, index protocol.RouteIdentity) ([]protocol.SignedRoute, error) {
 	raw, err := protocol.MarshalSSZ(&index)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	data, err := h.Call(ctx, g.ID, lookup, raw)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-	var route protocol.SignedRoute
-	if err = Decode(data, &route); err != nil {
-		return "", err
+	var list roleRoutes
+	if err := Decode(data, &list); err != nil {
+		return nil, err
 	}
-	p, err := peer.IDFromBytes(route.Record.Peer)
+	h.lock.RLock()
+	defer h.lock.RUnlock()
+	for _, r := range list.Routes {
+		if _, err := peer.IDFromBytes(r.Record.Peer); err != nil {
+			return nil, err
+		}
+		if r.Record.Identity() != index {
+			return nil, errors.New("wrong target role")
+		}
+		if err := h.authority.VerifyRoute(r, r.Record.Peer, routeTime()); err != nil {
+			return nil, err
+		}
+	}
+	return list.Routes, nil
+}
+
+func (h *Host) Resolve(ctx context.Context, g peer.AddrInfo, index protocol.RouteIdentity) (peer.ID, error) {
+	routes, err := h.lookupCandidates(ctx, g, index)
 	if err != nil {
 		return "", err
 	}
-	h.lock.Lock()
-	if err = h.authority.VerifyRoute(route, []byte(p), routeTime()); err == nil && route.Record.Index == index {
-		h.routes[p] = route
-	} else {
-		h.lock.Unlock()
-		return "", errors.New("unverified target route")
+	return h.connectCandidates(ctx, g, routes, "")
+}
+
+func (h *Host) connectCandidates(ctx context.Context, g peer.AddrInfo, routes []protocol.SignedRoute, required peer.ID) (peer.ID, error) {
+	last := errors.New("no reachable target route")
+	for attempt := range h.candidateAttempts(ctx, g, routes, required) {
+		if attempt.err == nil {
+			return attempt.id, nil
+		}
+		last = attempt.err
 	}
-	h.lock.Unlock()
+	return "", last
+}
+
+type candidateAttempt struct {
+	ctx   context.Context
+	id    peer.ID
+	route protocol.RolePeerRecord
+	err   error
+}
+
+// Keep the per-candidate budget alive through the caller's exchange.
+func (h *Host) candidateAttempts(ctx context.Context, g peer.AddrInfo, routes []protocol.SignedRoute, required peer.ID) iter.Seq[candidateAttempt] {
+	return func(yield func(candidateAttempt) bool) {
+		for i, r := range routes {
+			p := peer.ID(r.Record.Peer)
+			if ctx.Err() != nil {
+				return
+			}
+			if required != "" && required != p {
+				continue
+			}
+			h.lock.Lock()
+			active := h.authority.AllowsRegisteredRoute(&r.Record, routeTime())
+			if active {
+				h.routes[p] = r
+			}
+			h.lock.Unlock()
+			if !active {
+				continue
+			}
+			attempt := ctx
+			cancel := func() {}
+			if deadline, ok := ctx.Deadline(); ok && required == "" && i+1 < len(routes) {
+				attempt, cancel = context.WithTimeout(ctx, time.Until(deadline)/time.Duration(len(routes)-i))
+			}
+			id, err := h.dialCircuit(attempt, g, p)
+			more := yield(candidateAttempt{attempt, id, r.Record, err})
+			cancel()
+			if !more {
+				return
+			}
+		}
+	}
+}
+
+func (h *Host) dialCircuit(ctx context.Context, g peer.AddrInfo, p peer.ID) (peer.ID, error) {
 	addrs, err := peer.AddrInfoToP2pAddrs(&g)
 	if err != nil {
 		return "", err
@@ -380,19 +554,47 @@ func (h *Host) registerRoute(p peer.ID, data []byte) ([]byte, error) {
 		return nil, err
 	}
 	h.lock.Lock()
-	defer h.lock.Unlock()
-	if err := h.authority.VerifyRoute(r, []byte(p), routeTime()); err != nil {
+	now := routeTime()
+	if err := h.authority.VerifyRoute(r, []byte(p), now); err != nil {
+		h.lock.Unlock()
 		return nil, err
 	}
-	if _, exists := h.routes[p]; !exists && len(h.routes) >= 32 {
+	stale := h.pruneRoutes(p, now)
+	defer func() {
+		h.lock.Unlock()
+		for _, c := range stale {
+			_ = c.Close()
+		}
+	}()
+	role := r.Record.Identity()
+	peers := h.providers[role]
+	_, sameRole := peers[p]
+	old, renewing := h.routes[p]
+	if !sameRole && len(peers) >= routesPerRole || !renewing && len(h.routes) >= maxRegisteredRoutes {
 		return nil, errors.New("route limit")
 	}
+	if renewing && !sameRole {
+		h.removeRoute(p, old.Record.Identity())
+	}
+	if peers == nil {
+		peers = make(map[peer.ID]struct{})
+		h.providers[role] = peers
+	}
+	peers[p] = struct{}{}
 	h.routes[p] = r
 	return nil, nil
 }
 
+func (h *Host) removeRoute(id peer.ID, role protocol.RouteIdentity) {
+	delete(h.routes, id)
+	delete(h.providers[role], id)
+	if len(h.providers[role]) == 0 {
+		delete(h.providers, role)
+	}
+}
+
 func (h *Host) lookupRoute(p peer.ID, data []byte) ([]byte, error) {
-	var index uint64
+	var index protocol.RouteIdentity
 	if err := Decode(data, &index); err != nil {
 		return nil, err
 	}
@@ -401,12 +603,22 @@ func (h *Host) lookupRoute(p peer.ID, data []byte) ([]byte, error) {
 	if _, ok := h.active(p); !ok {
 		return nil, errors.New("route lookup unauthorized")
 	}
-	for id, r := range h.routes {
-		if i, ok := h.active(id); ok && i == index {
-			return protocol.MarshalSSZ(&r)
+	var list roleRoutes
+	for id := range h.providers[index] {
+		if _, ok := h.active(id); ok && h.Network().Connectedness(id) == network.Connected {
+			list.Routes = append(list.Routes, h.routes[id])
 		}
 	}
-	return nil, errors.New("route unavailable")
+	if len(list.Routes) == 0 {
+		return nil, errors.New("route unavailable")
+	}
+	slices.SortFunc(list.Routes, func(a, b protocol.SignedRoute) int {
+		if a.Record.Issued != b.Record.Issued {
+			return cmp.Compare(b.Record.Issued, a.Record.Issued)
+		}
+		return bytes.Compare(a.Record.Peer, b.Record.Peer)
+	})
+	return protocol.MarshalSSZ(&list)
 }
 
 func (h *Host) serve(ctx context.Context, s network.Stream, m method, fn func(context.Context, peer.ID, []byte) ([]byte, error)) error {
@@ -441,11 +653,9 @@ func (h *Host) allowsStream(s network.Stream, m method, allowPeer func(peer.ID) 
 		return false
 	}
 	if keyRevealMethod(m) && h.gate != nil {
-		return slices.ContainsFunc(h.gate[s.Conn().RemotePeer()], func(addr ma.Multiaddr) bool {
-			return addr.Equal(s.Conn().RemoteMultiaddr())
-		})
+		return h.gate.direct(s.Conn().RemotePeer(), s.Conn().RemoteMultiaddr())
 	}
-	if (m == Open || m == deliveryStream || m == l1Witness) && (h.gate == nil || !h.gate.circuit(s.Conn().RemoteMultiaddr())) {
+	if (m == Open || m == BidUpdate || m == deliveryStream || m == l1Witness) && (h.gate == nil || !h.gate.circuit(s.Conn().RemoteMultiaddr())) {
 		return false
 	}
 	if h.gate != nil && (m == AnnounceTransactions || m == TransactionInventory || m == TransactionsByHash || m == SubmitTransaction) && h.gate[s.Conn().RemotePeer()] == nil {

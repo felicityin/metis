@@ -102,10 +102,10 @@ func TestReplayNormalInheritFromArchiveParent(t *testing.T) {
 		}
 		prior := n.Head()
 		clock = testClock(max(clock.Now(), prior.Time+1))
-		offer := consensus.Offer{Index: 1, Signer: s1, Input: protocol.Input{BidGwei: 1}}
+		offer := consensus.Offer{Index: 0, Signer: s1, Input: protocol.Input{BidGwei: 1}}
 		if step.kind == protocol.NoReveal {
-			clock = testClock(max(clock.Now(), n.native.Members[2].JailUntil))
-			offer.Index, offer.Signer = 2, s2
+			clock = testClock(max(clock.Now(), n.native.Members[1].JailUntil))
+			offer.Index, offer.Signer = 1, s2
 			offer.Deliver = func(ctx context.Context, sel protocol.SignedSelection, d protocol.DeliveryRecovery) (consensus.Delivery, error) {
 				deadline := sel.Selection.RevealDeadline
 				if d.Notice != nil {
@@ -175,7 +175,7 @@ func TestReplayNormalInheritFromArchiveParent(t *testing.T) {
 	history := n.History()
 	cursor := history.GenesisArchiveCursor()
 	for _, input := range inputs {
-		next, err := history.AdvanceArchiveCursor(ctx, cursor, input.record, input.bundle)
+		next, _, err := history.AdvanceArchiveCursor(ctx, cursor, input.record, input.bundle)
 		if err != nil {
 			t.Fatalf("Genesis replay at H%d: %v", input.parent.Head.H, err)
 		}
@@ -191,14 +191,14 @@ func TestReplayNormalInheritFromArchiveParent(t *testing.T) {
 		if cut == 4 {
 			retry := inputs[cut]
 			retry.bundle.Source = nil
-			after, err := history.AdvanceArchiveCursor(ctx, cursor, retry.record, retry.bundle)
+			after, _, err := history.AdvanceArchiveCursor(ctx, cursor, retry.record, retry.bundle)
 			if err == nil {
 				t.Fatal("H4→H5 UPDATE accepted without successor History")
 			}
 			checkCursor(after, cursor)
 		}
 		for _, input := range inputs[cut:] {
-			next, err := history.AdvanceArchiveCursor(ctx, cursor, input.record, input.bundle)
+			next, _, err := history.AdvanceArchiveCursor(ctx, cursor, input.record, input.bundle)
 			if err != nil {
 				t.Fatalf("replay from H%d at H%d: %v", cut, input.parent.Head.H, err)
 			}

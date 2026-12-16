@@ -24,7 +24,7 @@ func (h *Host) ServeL1Witness(ctx context.Context, witness func(common.Hash) ([]
 		if err := Decode(raw, &req); err != nil {
 			return nil, err
 		}
-		if req.Route.Record.Index == 0 {
+		if req.Route.Record.Role != protocol.SequencerRole {
 			return nil, errors.New("L1 witness requires a sequencer route")
 		}
 		h.lock.RLock()
@@ -65,9 +65,10 @@ func (h *Host) FetchL1Witness(ctx context.Context, gateways []peer.AddrInfo, val
 		if h.Network().Connectedness(g.ID) != network.Connected {
 			continue
 		}
-		p, err := h.Resolve(ctx, g, 0)
-		if err == nil && p != validator {
-			err = errors.New("L1 witness route differs from Open validator")
+		routes, err := h.lookupCandidates(ctx, g, protocol.ValidatorRoute())
+		var p peer.ID
+		if err == nil {
+			p, err = h.connectCandidates(ctx, g, routes, validator)
 		}
 		if err == nil {
 			var raw []byte

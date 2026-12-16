@@ -4,17 +4,26 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 
 	"github.com/ethereum/go-ethereum/common"
 
 	"github.com/metisl2/metis/consensus"
+	"github.com/metisl2/metis/internal/telemetry"
 	"github.com/metisl2/metis/protocol"
 	rolesigner "github.com/metisl2/metis/signer"
 	"github.com/metisl2/metis/storage"
 )
 
 func (n *Node) open(start, attempt uint64) (protocol.Open, error) {
-	return consensus.Open(n.head, n.native.ValidatorKey, n.image, n.CurrentHeader(), n.source.parentRoot, start, attempt)
+	parent := n.CurrentHeader()
+	if parent == nil {
+		return protocol.Open{}, errors.New("execution parent unavailable")
+	}
+	if err := n.native.Execution.Validate(parent.GasLimit); err != nil {
+		return protocol.Open{}, err
+	}
+	return consensus.Open(n.head, n.native.ValidatorKey, n.image, parent, n.source.parentRoot, start, attempt, n.native.Execution.MaxCandidateBytes)
 }
 
 func (n *Node) Produce(ctx context.Context, clock consensus.Clock, validator, sequencer *rolesigner.Signer, input protocol.Input, witnesses ...protocol.KeyRevealSidecar) ([]byte, error) {
@@ -26,7 +35,7 @@ func (n *Node) Produce(ctx context.Context, clock consensus.Clock, validator, se
 	}
 	return nil, errors.New("unknown sequencer signer")
 }
-func (n *Node) ProduceAuction(ctx context.Context, clock consensus.Clock, validator *rolesigner.Signer, offers []consensus.Offer) ([]byte, error) {
+func (n *Node) ProduceAuction(ctx context.Context, clock consensus.Clock, validator *rolesigner.Signer, offers []consensus.Offer) (raw []byte, err error) {
 	if n.halted {
 		return nil, consensus.ErrSafetyHalt
 	}
@@ -35,6 +44,16 @@ func (n *Node) ProduceAuction(ctx context.Context, clock consensus.Clock, valida
 	}
 	validator.Coordinator().Lock()
 	defer validator.Coordinator().Unlock()
+	defer func() {
+		if errors.Is(err, storage.ErrConflictingSigningIntent) || errors.Is(err, storage.ErrInvalidStoredSignature) ||
+			errors.Is(err, consensus.ErrBidIntakeUnresolved) || errors.Is(err, consensus.ErrSelectionRecovery) ||
+			errors.Is(err, rolesigner.ErrSelectionUnresolved) || errors.Is(err, rolesigner.ErrSigningResponseUnknown) {
+			// Preserve the journal and stop live duties without manufacturing
+			// conflicting history evidence.
+			n.markHalted()
+			raw, err = nil, errors.Join(consensus.ErrSafetyHalt, err)
+		}
+	}()
 	if validator.Key().Record(protocol.NetworkInstanceID(n.profile.Instance)) != n.native.ValidatorKey {
 		return nil, errors.New("wrong validator")
 	}
@@ -106,8 +125,17 @@ func (n *Node) RecoverResult(ctx context.Context, s *rolesigner.Signer) ([]byte,
 		if err != nil {
 			return nil, err
 		}
+		if body == nil {
+			sealed, _, err := s.Intent(latest.Open.Open.Height, protocol.ResultSigning)
+			if err != nil {
+				return nil, err
+			}
+			if sealed == nil {
+				return nil, errors.New("signer has not reconciled the verified recovery Notice")
+			}
+		}
 		if !bytes.Equal(body, want) {
-			return nil, errors.New("signer has not reconciled the verified recovery Notice")
+			return nil, errors.Join(storage.ErrConflictingSigningIntent, errors.New("stored intent differs from verified recovery Notice"))
 		}
 	}
 	return n.round().RecoverResult(ctx, s)
@@ -180,14 +208,77 @@ func (n *Node) BuildPoolBid(ctx context.Context, clock consensus.Clock, s *roles
 	return a.BuildPoolBid(ctx, clock, s, p, o, sig, index, prices)
 }
 
+// RaisePoolBid explicitly reprices the prior signed candidate using the
+// same transaction and reveal bytes. Duplicate Open delivery uses BuildPoolBid.
+func (n *Node) RaisePoolBid(ctx context.Context, clock consensus.Clock, s *rolesigner.Signer, o protocol.SignedOpen, prior protocol.SignedBid, amount uint64, prices consensus.PoolBidPrices) (protocol.SignedBid, error) {
+	var zero protocol.SignedBid
+	if err := n.VerifyOpenEnvelope(&o); err != nil {
+		return zero, err
+	}
+	if err := n.CheckSigningHistory(s); err != nil {
+		return zero, err
+	}
+	a := n.auction()
+	id, err := o.Open.AuctionID()
+	if err != nil {
+		return zero, err
+	}
+	if err = a.ValidateEntry(&o.Open, id, prior); err != nil {
+		return zero, err
+	}
+	if amount <= prior.Bid.Amount {
+		return zero, errors.New("bid update must increase amount")
+	}
+	if prices.Mode != "fixed" {
+		return zero, errors.New("bid updates require fixed pricing")
+	}
+	index := prior.Bid.SequencerIndex
+	limit := prices.BidLimitGwei(n.native, index)
+	if amount > limit {
+		telemetry.Log(ctx, slog.LevelInfo, "bid update exceeds local limit", "height", o.Open.Height, "attempt", o.Open.Attempt, "bid_balance_gwei", n.native.Members[index].BidBalanceGwei, "bid_reserve_gwei", prices.BidReserveGwei, "bid_limit_gwei", limit, "requested_gwei", amount, "bid_gwei", prior.Bid.Amount)
+		return zero, errors.New("bid update exceeds local limit")
+	}
+	for quote, err := range s.BidIntentQuotes(o.Open.Height, o.Open.Attempt) {
+		if err != nil {
+			return zero, err
+		}
+		if quote > prior.Bid.Amount {
+			return zero, errors.New("superseded bid")
+		}
+	}
+	body, raw, err := s.Intent(o.Open.Height, protocol.BidSigning, o.Open.Attempt, prior.Bid.Amount)
+	if err != nil {
+		return zero, err
+	}
+	var saved protocol.Bid
+	if protocol.UnmarshalSSZ(&saved, body) != nil || saved != prior.Bid {
+		return zero, errors.New("missing prior bid intent")
+	}
+	delivery, err := protocol.DecodeCandidateDelivery(raw, prior.Descriptor)
+	if err != nil {
+		return zero, err
+	}
+	var input protocol.Input
+	if err = protocol.UnmarshalSSZ(&input, delivery.OriginalInput); err != nil {
+		return zero, err
+	}
+	input.BidGwei = amount
+	r := protocol.AuctionRecord{Open: o.Open, OpenSignature: o.Signature}
+	if err = a.SignBid(ctx, clock, s, &r, index, input, delivery.KeyRevealWitnesses...); err != nil {
+		return zero, err
+	}
+	telemetry.Log(ctx, slog.LevelInfo, "signed bid update", "height", o.Open.Height, "attempt", o.Open.Attempt, "bid_balance_gwei", n.native.Members[index].BidBalanceGwei, "bid_reserve_gwei", prices.BidReserveGwei, "bid_limit_gwei", limit, "bid_gwei", r.Winner.Bid.Amount)
+	return r.Winner, nil
+}
+
 func (n *Node) SelectedInput(s *rolesigner.Signer, r *protocol.AuctionRecord, plan []byte, index uint64) ([]byte, error) {
 	if err := n.requireActivePublicKeys(); err != nil {
 		return nil, err
 	}
 	return n.auction().SelectedInput(s, r, plan, index)
 }
-func (n *Node) Transactions(pool consensus.TransactionSource, o protocol.Open, beneficiary common.Address) ([][]byte, error) {
-	return n.auction().Transactions(pool, o, beneficiary)
+func (n *Node) Transactions(pool consensus.TransactionSource, o protocol.Open, index uint64) ([][]byte, error) {
+	return n.auction().Transactions(pool, o, index)
 }
 
 // VerifyOpenEnvelope checks the signed auction context before fetching its witness.
@@ -196,7 +287,7 @@ func (n *Node) VerifyOpenEnvelope(o *protocol.SignedOpen) error {
 		return consensus.ErrSafetyHalt
 	}
 	round := n.round()
-	if err := round.ValidateOpenEnvelope(o.Open); err != nil {
+	if _, err := round.ValidateOpenEnvelope(o.Open); err != nil {
 		return err
 	}
 	return round.VerifyOpen(o)

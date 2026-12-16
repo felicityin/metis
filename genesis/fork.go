@@ -40,6 +40,8 @@ var hubSlots = []hubSlot{
 	{"_owner", "0", "t_address", 0}, {"_pendingOwner", "1", "t_address", 0}, {"instance", "2", "t_bytes32", 0},
 	{"exported", "3", "t_uint64", 0}, {"allocated", "3", "t_uint64", 8}, {"queue", "4", "t_mapping(t_uint64,t_bytes_storage)", 0},
 	{"appliedRelease", "5", "t_uint256", 0}, {"layoutID", "6", "t_bytes32", 0},
+	{"creationAuthorized", "7", "t_mapping(t_address,t_bool)", 0},
+	{"keyRevealDAFee", "8", "t_uint256", 0},
 }
 var releaseNames = [3]string{"HubInitial", "HubIntermediate", "L2RequestHub"}
 
@@ -55,14 +57,34 @@ func loadForks(artifacts string, heights [2]uint64) (execution.HubForks, error) 
 		}
 		var artifact struct {
 			DeployedBytecode struct{ Object hexutil.Bytes }
-			StorageLayout    struct{ Storage []hubSlot }
+			StorageLayout    struct {
+				Storage []hubSlot
+				Types   map[string]struct {
+					Key, Value string
+					Members    []hubSlot
+				}
+			}
 		}
 		if err = json.Unmarshal(data, &artifact); err != nil {
 			return f, err
 		}
 		hash := crypto.Keccak256Hash(artifact.DeployedBytecode.Object)
-		if !slices.Equal(artifact.StorageLayout.Storage, hubSlots) || hash != development.HubCodeHashes[stage] {
+		layout := artifact.StorageLayout
+		if len(layout.Storage) != len(hubSlots)+2 || !slices.Equal(layout.Storage[:len(hubSlots)], hubSlots) || hash != development.HubCodeHashes[stage] {
 			return f, fmt.Errorf("unapproved %s code or layout", name)
+		}
+		for j, expected := range []struct {
+			label, slot string
+			fields      []hubSlot
+		}{
+			{"sequencers", "9", []hubSlot{{"owner", "0", "t_address", 0}, {"exiting", "0", "t_bool", 20}, {"lastRequest", "0", "t_uint64", 21}}},
+			{"pendingOwners", "10", []hubSlot{{"nominee", "0", "t_address", 0}, {"nomination", "0", "t_uint64", 20}}},
+		} {
+			slot := layout.Storage[len(hubSlots)+j]
+			mapping := layout.Types[slot.Type]
+			if slot.Label != expected.label || slot.Slot != expected.slot || slot.Offset != 0 || mapping.Key != "t_uint64" || !slices.Equal(layout.Types[mapping.Value].Members, expected.fields) {
+				return f, fmt.Errorf("unapproved %s code or layout", name)
+			}
 		}
 		f.Releases[stage] = execution.HubRelease{Code: artifact.DeployedBytecode.Object, Hash: hash}
 	}

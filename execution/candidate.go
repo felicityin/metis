@@ -4,7 +4,6 @@ package execution
 import (
 	"bytes"
 	"context"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"math/big"
@@ -19,17 +18,37 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/types/bal"
 	"github.com/ethereum/go-ethereum/core/vm"
-	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/holiman/uint256"
 
+	"github.com/metisl2/metis/internal/abimethod"
 	"github.com/metisl2/metis/protocol"
+	native "github.com/metisl2/metis/state"
 )
 
+var (
+	executionCheckpointSelector = abimethod.Selector("executionCheckpoint()")
+	dequeueSelector             = abimethod.Selector("dequeue()")
+	resolveDepositSelector      = abimethod.Selector("resolve(uint64,address,address,uint64,bool)")
+	setOriginSelector           = abimethod.Selector("setOrigin((uint64,uint64,bytes32,bytes32,bytes32,bytes32))")
+)
+
+// A zero difficulty selects geth's post-Merge opcode even when the mix digest is zero.
+func validateBlockEnvironment(h *types.Header) error {
+	if h.MixDigest != (common.Hash{}) || h.Difficulty == nil || h.Difficulty.Sign() != 0 {
+		return errors.New("expected zero mix digest and difficulty for Metis execution")
+	}
+	return nil
+}
+
 // NormalHeader freezes the block environment before candidate execution.
-func NormalHeader(config *params.ChainConfig, parent *types.Header, parentHeight protocol.ConsensusHeight, parentID common.Hash, timestamp uint64, random common.Hash, beneficiary common.Address) (*types.Header, error) {
-	if !parent.Number.IsUint64() || timestamp <= parent.Time {
+func NormalHeader(config *params.ChainConfig, parent *types.Header, parentHeight protocol.ConsensusHeight, parentID common.Hash, timestamp uint64, beneficiary common.Address, policy protocol.ExecutionParameters) (*types.Header, error) {
+	if parent.MixDigest != (common.Hash{}) || !parent.Number.IsUint64() || timestamp <= parent.Time {
 		return nil, errors.New("invalid execution parent or candidate time")
+	}
+	limit, err := policy.NextGasLimit(parent.GasLimit)
+	if err != nil {
+		return nil, err
 	}
 	heights, err := (protocol.Heights{H: parentHeight, E: protocol.ExecutionHeight(parent.Number.Uint64())}).Next(protocol.Normal)
 	if err != nil {
@@ -43,15 +62,22 @@ func NormalHeader(config *params.ChainConfig, parent *types.Header, parentHeight
 	excess := eip4844.CalcExcessBlobGas(config, parent, timestamp)
 	return &types.Header{
 		ParentHash: parent.Hash(), ParentBeaconRoot: &parentID, Coinbase: beneficiary,
-		Number: number, SlotNumber: &slot, Time: timestamp, MixDigest: random,
-		Difficulty: new(big.Int), UncleHash: types.EmptyUncleHash, GasLimit: parent.GasLimit,
+		Number: number, SlotNumber: &slot, Time: timestamp, MixDigest: common.Hash{},
+		Difficulty: new(big.Int), UncleHash: types.EmptyUncleHash, GasLimit: limit,
 		BaseFee: eip1559.CalcBaseFee(config, parent), ExcessBlobGas: &excess, BlobGasUsed: new(uint64),
 	}, nil
 }
 
+// BlockSizeError is returned only with a fully reconstructed proposal.
+type BlockSizeError struct{ Excess uint64 }
+
+func (e *BlockSizeError) Error() string {
+	return fmt.Sprintf("execution block exceeds RLP budget by %d bytes", e.Excess)
+}
+
 type Fees struct {
-	Treasury, DAVault common.Address
-	Price             *uint256.Int
+	Treasury, OperationsVault common.Address
+	Price                     *uint256.Int
 }
 
 // MeterDA counts fixed envelope units and variable bytes independently of fees and signature.
@@ -77,16 +103,18 @@ func MeterDA(tx *types.Transaction) (uint64, error) {
 
 // NormalContext carries the parent-derived inputs for one NORMAL candidate.
 type NormalContext struct {
-	TraceSystemCall  func(SystemCall)
-	Forks            HubForks
-	PenaltyGwei      uint64
-	ExecutionGenesis uint64
-	Withdrawals      types.Withdrawals
+	AfterTransactions func(types.Transactions, types.Receipts) error
+	TraceSystemCall   func(SystemCall)
+	Forks             HubForks
+	PenaltyGwei       uint64
+	ExecutionGenesis  uint64
+	Withdrawals       types.Withdrawals
 	Fees
 	Hub, Escrow, Origin common.Address
 	Outbox              common.Address
 	protocol.OutboxSchedule
-	Consume            func([]protocol.HubRequest) ([]protocol.DepositResolution, error)
+	Consume            func([]protocol.HubRequest) (native.EndBlockResolution, error)
+	EscrowCodeHash     common.Hash
 	KeyReveals         []protocol.KeyRevealCommitment
 	KeyRevealWitnesses []protocol.KeyRevealSidecar
 	OriginStorageRoot  common.Hash
@@ -94,20 +122,24 @@ type NormalContext struct {
 }
 
 type Candidate struct {
-	traceSystemCall    func(SystemCall)
-	KeyRevealWitnesses []protocol.KeyRevealSidecar
-	OriginStorageRoot  common.Hash
-	ExecutionRequests  [][]byte
-	Outbox             protocol.OutboxCheckpoint
-	Block              *types.Block
-	Witness            *stateless.Witness
-	State              *state.StateDB
-	Header             *types.Header
-	Receipts           types.Receipts
-	Accesses           *bal.ConstructionBlockAccessList
+	Rewards                native.Rewards
+	ExecutionGas, StateGas uint64
+	traceSystemCall        func(SystemCall)
+	KeyRevealWitnesses     []protocol.KeyRevealSidecar
+	OriginStorageRoot      common.Hash
+	ExecutionRequests      [][]byte
+	Outbox                 protocol.OutboxCheckpoint
+	Block                  *types.Block
+	Witness                *stateless.Witness
+	State                  *state.StateDB
+	Header                 *types.Header
+	Receipts               types.Receipts
+	Accesses               *bal.ConstructionBlockAccessList
 }
 
 // ExecuteNormal executes the EL side of a NORMAL candidate and its ordered system operations.
+// For witness collection, pass a newly opened parent state. geth can satisfy
+// reads from previously cached accounts without recording their trie paths.
 func ExecuteNormal(ctx context.Context, chain core.ChainContext, parent *types.Header, parentState *state.StateDB, header *types.Header, txs types.Transactions, frozen NormalContext, collectWitness bool) (result *Candidate, err error) {
 	if header.ParentHash != parent.Hash() {
 		return nil, errors.New("candidate references different execution parent")
@@ -166,6 +198,9 @@ func ExecuteNormal(ctx context.Context, chain core.ChainContext, parent *types.H
 	}
 	candidate.OriginStorageRoot = db.GetStorageRoot(frozen.Origin)
 	candidate.setReceiptBlockHash()
+	if size := candidate.Block.Size(); size > params.MaxBlockSize {
+		return candidate, &BlockSizeError{Excess: size - params.MaxBlockSize}
+	}
 	return candidate, nil
 }
 
@@ -189,6 +224,11 @@ func (candidate *Candidate) executeBlockBody(evm *vm.EVM, txs types.Transactions
 	accesses := candidate.Accesses
 	if err := candidate.applyTransactions(evm, txs, frozen.Fees); err != nil {
 		return nil, nil, err
+	}
+	if frozen.AfterTransactions != nil {
+		if err := frozen.AfterTransactions(txs, candidate.Receipts); err != nil {
+			return nil, nil, err
+		}
 	}
 	post := uint32(len(txs) + 1) // #nosec G115 -- transaction count bounded by block gas limit.
 	withdrawals := frozen.Withdrawals
@@ -222,7 +262,7 @@ func (candidate *Candidate) exportOutbox(evm *vm.EVM, frozen NormalContext, post
 		return nil
 	}
 
-	raw, _, err := candidate.systemCall(evm, frozen.Outbox, crypto.Keccak256([]byte("executionCheckpoint()"))[:4], post)
+	raw, _, err := candidate.systemCall(evm, frozen.Outbox, executionCheckpointSelector[:], post)
 	if err != nil {
 		return fmt.Errorf("export Outbox checkpoint: %w", err)
 	}
@@ -249,7 +289,7 @@ func (candidate *Candidate) setReceiptBlockHash() {
 type systemCaller func(*vm.EVM, common.Address, []byte, uint32) ([]byte, vm.GasBudget, error)
 
 func (candidate *Candidate) endBlock(evm *vm.EVM, frozen NormalContext, post uint32, expectedDelta *big.Int, call systemCaller) error {
-	prefix, _, err := call(evm, frozen.Hub, crypto.Keccak256([]byte("dequeue()"))[:4], post)
+	prefix, _, err := call(evm, frozen.Hub, dequeueSelector[:], post)
 	if err != nil {
 		return fmt.Errorf("export Hub prefix: %w", err)
 	}
@@ -258,19 +298,34 @@ func (candidate *Candidate) endBlock(evm *vm.EVM, frozen NormalContext, post uin
 		return err
 	}
 	if frozen.Consume == nil {
-		if len(requests) > 0 {
-			return errors.New("missing native Hub consumer")
-		}
-		return nil
+		return errors.New("missing native Hub consumer")
 	}
 	outcomes, err := frozen.Consume(requests)
 	if err != nil {
 		return err
 	}
-	for _, resolution := range outcomes {
+	exported, _, err := ReadHubCursors(candidate.State, frozen.Hub)
+	if err != nil {
+		return err
+	}
+	if exported != outcomes.ConsumedSequence {
+		return errors.New("inconsistent Hub export and native consumption")
+	}
+	if err := candidate.payRewards(evm, outcomes.Rewards, post, expectedDelta); err != nil {
+		return err
+	}
+	for _, resolution := range outcomes.Deposits {
 		if err := candidate.resolveDeposit(evm, frozen.Escrow, resolution.Request, resolution.Accepted, post, expectedDelta, call); err != nil {
 			return err
 		}
+	}
+	for _, resolution := range outcomes.KeyRevealFees {
+		if err := candidate.resolveKeyRevealFee(evm, frozen, resolution, post, call); err != nil {
+			return fmt.Errorf("resolve key reveal fee %d: %w", resolution.Sequence, err)
+		}
+	}
+	if err := candidate.syncSequencers(evm, frozen.Hub, outcomes.Identities, post, call); err != nil {
+		return err
 	}
 	if len(requests) > 0 {
 		candidate.ExecutionRequests = [][]byte{append([]byte{protocol.HubRequestType}, prefix...)}
@@ -296,35 +351,10 @@ func (candidate *Candidate) systemCall(evm *vm.EVM, addr common.Address, data []
 	return output, remaining, err
 }
 
-func (candidate *Candidate) resolveDeposit(evm *vm.EVM, escrow common.Address, r protocol.HubRequest, accepted bool, post uint32, delta *big.Int, call systemCaller) error {
-	var data [4 + 5*32]byte
-	copy(data[:4], crypto.Keccak256([]byte("resolve(uint64,address,address,uint64,bool)")))
-	binary.BigEndian.PutUint64(data[28:36], r.Sequence)
-	copy(data[48:68], r.Applicant[:])
-	copy(data[80:100], r.Recipient[:])
-	binary.BigEndian.PutUint64(data[124:132], r.GweiAmount)
-	if accepted {
-		data[163] = 1
-	}
-	if _, _, err := call(evm, escrow, data[:], post); err != nil {
-		return err
-	}
-	if accepted {
-		candidate.State.Prepare(evm.GetRules(), params.SystemAddress, candidate.Header.Coinbase, &escrow, nil, nil)
-		wei := new(uint256.Int).Mul(uint256.NewInt(r.GweiAmount), uint256.NewInt(params.GWei))
-		if candidate.State.GetBalance(escrow).Lt(wei) {
-			return errors.New("insufficient escrow backing")
-		}
-		candidate.State.SubBalance(escrow, wei, tracing.BalanceChangeTransfer)
-		candidate.Accesses.Merge(candidate.State.Finalise(evm.GetRules()))
-		delta.Sub(delta, wei.ToBig())
-	}
-	return nil
-}
-
 func (candidate *Candidate) checkSupply(parentState *state.StateDB, expected *big.Int) error {
-	// Every changed balance is represented in the Amsterdam access list. This
-	// execution delta must equal the native penalty released at BeginBlock.
+	// The canonical Amsterdam BAL groups all changes per address. Compare each
+	// terminal balance once against the parent, including deleted accounts.
+	// Expected EL balance change is penalties + principal payments + rewards - deposits.
 	delta := new(big.Int)
 	for _, account := range *candidate.Block.AccessList() {
 		if len(account.BalanceChanges) == 0 {
@@ -350,6 +380,7 @@ func (candidate *Candidate) applyTransactions(evm *vm.EVM, txs types.Transaction
 			return err
 		}
 	}
+	candidate.ExecutionGas, candidate.StateGas = pool.CumulativeExecution(), pool.CumulativeState()
 	candidate.Header.GasUsed = pool.Used()
 	return nil
 }
@@ -371,7 +402,7 @@ func (candidate *Candidate) applyTransaction(evm *vm.EVM, signer types.Signer, t
 		return nil, &TransactionError{index, errors.New("insufficient DA balance")}
 	}
 	db.SubBalance(msg.From, charge, tracing.BalanceChangeTransfer)
-	db.AddBalance(fees.DAVault, charge, tracing.BalanceChangeTransfer)
+	db.AddBalance(fees.OperationsVault, charge, tracing.BalanceChangeTransfer)
 	result, err := core.ApplyMessage(evm, msg, pool)
 	if err != nil {
 		return nil, &TransactionError{index, err}
@@ -388,8 +419,7 @@ func (candidate *Candidate) applyOrigin(evm *vm.EVM, frozen NormalContext) (vm.G
 	if frozen.ParentProjection == nil {
 		return vm.GasBudget{}, nil
 	}
-	setter := crypto.Keccak256([]byte("setOrigin((uint64,uint64,bytes32,bytes32,bytes32,bytes32))"))[:4]
-	_, gas, err := candidate.systemCall(evm, frozen.Origin, append(setter, frozen.ParentProjection...), 0)
+	_, gas, err := candidate.systemCall(evm, frozen.Origin, append(setOriginSelector[:], frozen.ParentProjection...), 0)
 	if err != nil {
 		return gas, fmt.Errorf("apply parent L1Origin: %w", err)
 	}
@@ -405,10 +435,30 @@ func BeginNormal(ctx context.Context, chain core.ChainContext, parent, h *types.
 	if _, err := candidate.applyOrigin(evm, frozen); err != nil {
 		return nil, err
 	}
-	return candidate, nil
+	// Authenticate the fixed runtime independently of whether this block resolves a fee.
+	rules := evm.GetRules()
+	db.SetTxContext(common.Hash{}, 0, 0)
+	db.Prepare(rules, params.SystemAddress, h.Coinbase, &frozen.Escrow, nil, nil)
+	if db.GetCodeHash(frozen.Escrow) != frozen.EscrowCodeHash {
+		return nil, errors.New("unapproved deposit escrow runtime")
+	}
+	candidate.Accesses.Merge(db.Finalise(rules))
+	return candidate, db.Error()
 }
 
 func beforeOrigin(ctx context.Context, chain core.ChainContext, parent, h *types.Header, db *state.StateDB, evm *vm.EVM, frozen NormalContext) (*Candidate, error) {
+	// EIP-8246 preserves even a newly created, self-destructed account's
+	// remaining balance at finalisation. Only zero-balance accounts disappear.
+	// This profile therefore has no native burn. Never infer it from the BAL.
+	if !evm.GetRules().IsAmsterdam {
+		return nil, errors.New("unsupported native burn rules")
+	}
+	if err := validateBlockEnvironment(h); err != nil {
+		return nil, err
+	}
+	if parent.MixDigest != (common.Hash{}) {
+		return nil, errors.New("nonzero Metis parent mix digest")
+	}
 	// Verify the mirror installed by the last NORMAL (or Genesis) against the parent account.
 	if db.GetStorageRoot(frozen.Origin) != frozen.OriginStorageRoot {
 		return nil, errors.New("L1Origin differs from authenticated parent mirror")

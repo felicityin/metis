@@ -66,6 +66,17 @@ func InitNetwork(root string, base int, public bool) error {
 		}
 	}
 	var topology networkTopology
+	for i, name := range coreMembers[:2] {
+		dir := filepath.Join(root, name)
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			return err
+		}
+		id, err := noderun.EnsurePeerIdentity(dir)
+		if err != nil {
+			return err
+		}
+		topology.gateways = append(topology.gateways, fmt.Sprintf("/ip4/127.0.0.1/udp/%d/quic-v1/p2p/%s", base+i, id))
+	}
 	for i, name := range members {
 		if err := topology.initMember(filepath.Join(root, name), name, i, base, public); err != nil {
 			return err
@@ -74,12 +85,12 @@ func InitNetwork(root string, base int, public bool) error {
 	return nil
 }
 
-func developmentOperator(dir string, index byte) error {
+func developmentOperator(dir string, fixtureSeed byte) error {
 	path := filepath.Join(dir, noderun.OperatorConfigFile)
 	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	op, err := crypto.ToECDSA(common.LeftPadBytes([]byte{index}, 32))
+	op, err := crypto.ToECDSA(common.LeftPadBytes([]byte{fixtureSeed}, 32))
 	if err != nil {
 		return err
 	}
@@ -87,7 +98,7 @@ func developmentOperator(dir string, index byte) error {
 	if err != nil {
 		return err
 	}
-	cfg := noderun.OperatorConfig{Algorithm: protocol.MLDSA65Algorithm, PublicKey: native.PublicKey().Bytes(), Coinbase: crypto.PubkeyToAddress(op.PublicKey), KeyFile: "operator.key", PasswordFile: "operator.password"}
+	cfg := noderun.OperatorConfig{Algorithm: protocol.MLDSA65Algorithm, PublicKey: native.PublicKey().Bytes(), KeyFile: "operator.key", PasswordFile: "operator.password"}
 	passwordPath := filepath.Join(dir, cfg.PasswordFile)
 	password, err := signing.ReadPasswordFile(passwordPath)
 	if errors.Is(err, os.ErrNotExist) {
@@ -142,13 +153,11 @@ func (t *networkTopology) initMember(dir, name string, i, base int, public bool)
 	c.RPC.IPCDisable = true
 	switch {
 	case i < 2:
+		c.Role = noderun.GatewayRole
 		c.Listen = fmt.Sprintf("/ip4/127.0.0.1/udp/%d/quic-v1", base+i)
-		if c.Public {
-			c.Seeds = t.gateways
-		}
-		t.gateways = append(t.gateways, c.Listen+"/p2p/"+id.String())
+		c.Seeds = []string{t.gateways[1-i]}
 	case i >= len(coreMembers):
-		c.Observer = true
+		c.Role = noderun.ObserverRole
 		c.History.Mode = noderun.HistoryArchive
 		c.Seeds = t.gateways
 		c.Listen = "/ip4/127.0.0.1/udp/0/quic-v1"
@@ -160,11 +169,21 @@ func (t *networkTopology) initMember(dir, name string, i, base int, public bool)
 		}
 	default:
 		c.Gateways = t.gateways
-		c.Index = uint64(i - 2) // #nosec G115 -- core nodes follow both gateways
-		// The published fresh-genesis manifest uses these development-only operators.
-		if err := developmentOperator(dir, byte(i-1)); err != nil {
+		// Fixture key seeds are independent of the permanent index.
+		var fixtureSeed byte
+		switch name {
+		case "validator":
+			c.Role, fixtureSeed = noderun.ValidatorRole, 1
+		case "sequencer-a":
+			c.Role, c.Index, fixtureSeed = noderun.SequencerRole, new(uint64(0)), 2
+		case "sequencer-b":
+			c.Role, c.Index, fixtureSeed = noderun.SequencerRole, new(uint64(1)), 3
+		default:
+			return fmt.Errorf("unknown development operator %q", name)
+		}
+		if err := developmentOperator(dir, fixtureSeed); err != nil {
 			return err
-		} // #nosec G115 -- index of one of the three core nodes
+		}
 	}
 	raw, err := json.MarshalIndent(c, "", "  ")
 	if err != nil {

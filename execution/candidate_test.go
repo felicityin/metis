@@ -21,6 +21,8 @@ import (
 	"github.com/metisl2/metis/execution"
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/testgenesis"
+	"github.com/metisl2/metis/protocol"
+	cl "github.com/metisl2/metis/state"
 )
 
 func TestCandidateTransactions(t *testing.T) {
@@ -38,11 +40,19 @@ func TestCandidateTransactions(t *testing.T) {
 	sender := crypto.PubkeyToAddress(key.PublicKey)
 	addr := crypto.CreateAddress(sender, 1)
 	coinbase := common.HexToAddress("0x1234")
-	random := common.HexToHash("0xdecaf")
+
 	parentID := img.Commitments.GenesisBlockID
-	h, err := execution.NormalHeader(bc.Config(), parent, 7, parentID, parent.Time+1, random, coinbase)
+	native, err := img.BidState()
 	if err != nil {
 		t.Fatal(err)
+	}
+	h, err := execution.NormalHeader(bc.Config(), parent, 7, parentID, parent.Time+1, coinbase, native.Execution)
+	if err != nil {
+		t.Fatal(err)
+	}
+	block := core.NewEVMBlockContext(h, bc, &h.Coinbase)
+	if block.Random == nil || *block.Random != (common.Hash{}) || !bc.Config().Rules(h.Number, block.Random != nil, h.Time).IsMerge {
+		t.Fatal("expected post-Merge zero PREVRANDAO")
 	}
 	if *h.ParentBeaconRoot != parentID || h.ParentHash != img.Commitments.ExecutionBlockHash {
 		t.Fatal("parent identities")
@@ -53,7 +63,13 @@ func TestCandidateTransactions(t *testing.T) {
 		runtime = append(runtime, byte(op), byte(vm.PUSH1), byte(slot), byte(vm.SSTORE))
 	}
 	frozen := img.FrozenExecution()
-	for i, address := range []common.Address{frozen.Treasury, frozen.DAVault} {
+	if _, err := execution.ExecuteNormal(t.Context(), bc, parent, db, h, nil, frozen, false); err == nil || err.Error() != "missing native Hub consumer" {
+		t.Fatalf("missing callback: %v", err)
+	}
+	frozen.Consume = func([]protocol.HubRequest) (cl.EndBlockResolution, error) {
+		return cl.EndBlockResolution{Rewards: cl.Rewards{Coinbase: h.Coinbase}}, nil
+	}
+	for i, address := range []common.Address{frozen.Treasury, frozen.OperationsVault} {
 		runtime = append(runtime, byte(vm.PUSH20))
 		runtime = append(runtime, address[:]...)
 		runtime = append(runtime, byte(vm.BALANCE), byte(vm.PUSH1), byte(5+i), byte(vm.SSTORE))
@@ -75,6 +91,64 @@ func TestCandidateTransactions(t *testing.T) {
 	run := func(txs types.Transactions) (*execution.Candidate, error) {
 		return execution.ExecuteNormal(t.Context(), bc, parent, db, h, txs, frozen, true)
 	}
+	t.Run("Amsterdam selfdestruct to self preserves creation value", func(t *testing.T) {
+		created := crypto.CreateAddress(sender, 0)
+		candidate, err := run(types.Transactions{sign(0, nil, common.FromHex("0x30ff"), 17)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if candidate.Receipts[0].Status != types.ReceiptStatusSuccessful || candidate.State.GetBalance(created).Uint64() != 17 ||
+			candidate.State.GetNonce(created) != 0 || len(candidate.State.GetCode(created)) != 0 {
+			t.Fatal("EIP-8246 retained balance or deletion mismatch")
+		}
+	})
+	t.Run("Amsterdam selfdestruct in deployed code and creation rollback", func(t *testing.T) {
+		factory := crypto.CreateAddress(sender, 0)
+		// Return ADDRESS SELFDESTRUCT as runtime, then invoke it in a later transaction.
+		deploy := sign(0, nil, common.FromHex("0x6130ff5f526002601ef3"), 19)
+		existing, err := run(types.Transactions{deploy, sign(1, &factory, nil, 0)})
+		if err != nil || existing.Receipts[1].Status != types.ReceiptStatusSuccessful || existing.State.GetBalance(factory).Uint64() != 19 || !bytes.Equal(existing.State.GetCode(factory), common.FromHex("0x30ff")) {
+			t.Fatal("pre-existing balance or code changed", err)
+		}
+
+		// CREATE a child with 19 wei and the same selfdestructing constructor.
+		// Send another 7 wei to that child before transaction finalization.
+		child := crypto.CreateAddress(factory, 1)
+		constructor := common.FromHex("0x6130ff5f526002601e6013f05f525f5f5f5f60075f515af1")
+		for _, revert := range []bool{false, true} {
+			code := constructor
+			status, want := uint64(types.ReceiptStatusSuccessful), uint64(26)
+			if revert {
+				code = append(bytes.Clone(code), byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.REVERT))
+				status, want = types.ReceiptStatusFailed, 0
+			}
+			result, err := run(types.Transactions{sign(0, nil, code, 26)})
+			if err != nil || result.Receipts[0].Status != status || result.State.GetBalance(child).Uint64() != want || result.State.GetNonce(child) != 0 {
+				t.Fatal("post-destruction payment or reverted balance", revert, err)
+			}
+		}
+	})
+	t.Run("atomic identity synchronization", func(t *testing.T) {
+		invalid := frozen
+		invalid.Consume = func([]protocol.HubRequest) (cl.EndBlockResolution, error) {
+			return cl.EndBlockResolution{Rewards: cl.Rewards{Coinbase: coinbase, PaidFixedRewardGwei: 3}, Identities: []cl.IdentityUpdate{{Index: 1}, {Index: 0}}}, nil
+		}
+		candidate, err := execution.ExecuteNormal(t.Context(), bc, parent, db, h, nil, invalid, false)
+		inspection := db.Copy()
+		if candidate != nil || !errors.Is(err, vm.ErrExecutionReverted) || !inspection.GetBalance(coinbase).IsZero() {
+			t.Fatal("identity failure retained payment", err)
+		}
+		if member, _, err := execution.ReadHubIdentity(inspection, frozen.Hub, 1); err != nil || member.Owner == (common.Address{}) {
+			t.Fatal("identity failure retained partial deletion", err)
+		}
+	})
+	for _, mix := range []common.Hash{{0: 1}, {31: 1}, common.BytesToHash(bytes.Repeat([]byte{255}, 32))} {
+		bad := types.CopyHeader(h)
+		bad.MixDigest = mix
+		if _, err := execution.ExecuteNormal(t.Context(), bc, parent, db, bad, txs, frozen, true); err == nil {
+			t.Fatalf("accepted nonzero mix %s", mix)
+		}
+	}
 	c, err := run(txs)
 	if err != nil {
 		t.Fatal(err)
@@ -82,7 +156,7 @@ func TestCandidateTransactions(t *testing.T) {
 	if !bytes.Equal(c.State.GetCode(addr), runtime) || c.State.GetBalance(receiver).Uint64() != 17 || !c.State.GetBalance(addr).IsZero() {
 		t.Fatal("candidate code/value")
 	}
-	for i, want := range []common.Hash{common.BigToHash(big.NewInt(1)), common.BigToHash(big.NewInt(8)), common.BigToHash(new(big.Int).SetUint64(h.Time)), random, common.BytesToHash(coinbase.Bytes())} {
+	for i, want := range []common.Hash{common.BigToHash(big.NewInt(1)), common.BigToHash(big.NewInt(8)), common.BigToHash(new(big.Int).SetUint64(h.Time)), {}, common.BytesToHash(coinbase.Bytes())} {
 		if got := c.State.GetState(addr, common.BigToHash(big.NewInt(int64(i)))); got != want {
 			t.Fatalf("slot %d: %s want %s", i, got, want)
 		}
@@ -136,7 +210,7 @@ func TestCandidateTransactions(t *testing.T) {
 	}
 	base := new(big.Int).Mul(new(big.Int).SetUint64(gas), h.BaseFee)
 	da := units * fees.Price.Uint64()
-	if c.State.GetBalance(fees.Treasury).ToBig().Cmp(base) != 0 || c.State.GetBalance(fees.DAVault).Uint64() != da || c.State.GetBalance(coinbase).Uint64() != gas*3 {
+	if c.State.GetBalance(fees.Treasury).ToBig().Cmp(base) != 0 || c.State.GetBalance(fees.OperationsVault).Uint64() != da || c.State.GetBalance(coinbase).Uint64() != gas*3 {
 		t.Fatal("fee settlement")
 	}
 	initial := db.GetBalance(sender).ToBig()
@@ -153,7 +227,48 @@ func TestCandidateTransactions(t *testing.T) {
 	}
 }
 
-func candidateChain(t *testing.T, img *genesis.Image) *core.BlockChain {
+func BenchmarkNormalWithoutKeyRequests(b *testing.B) {
+	img := testgenesis.Approved(b)
+	chain := candidateChain(b, img)
+	parent := chain.CurrentHeader()
+	db, err := chain.StateAt(parent.Root, parent.Number, parent.Time)
+	if err != nil {
+		b.Fatal(err)
+	}
+	native, err := img.BidState()
+	if err != nil {
+		b.Fatal(err)
+	}
+	header, err := execution.NormalHeader(chain.Config(), parent, 0, img.Commitments.GenesisBlockID, parent.Time+1, common.Address{19: 0x42}, native.Execution)
+	if err != nil {
+		b.Fatal(err)
+	}
+	key, err := crypto.ToECDSA(common.Hash{31: 3}.Bytes())
+	if err != nil {
+		b.Fatal(err)
+	}
+	recipient := common.Address{19: 0x43}
+	tx, err := types.SignNewTx(key, types.LatestSigner(chain.Config()), &types.DynamicFeeTx{
+		ChainID: chain.Config().ChainID, GasFeeCap: big.NewInt(2 * params.GWei), GasTipCap: big.NewInt(1),
+		Gas: params.TxGas, To: &recipient, Value: big.NewInt(1),
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	frozen := img.FrozenExecution()
+	frozen.Consume = func([]protocol.HubRequest) (cl.EndBlockResolution, error) {
+		return cl.EndBlockResolution{Rewards: cl.Rewards{Coinbase: header.Coinbase}}, nil
+	}
+	txs := types.Transactions{tx}
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err = execution.ExecuteNormal(b.Context(), chain, parent, db, header, txs, frozen, true); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func candidateChain(t testing.TB, img *genesis.Image) *core.BlockChain {
 	t.Helper()
 	disk := rawdb.NewMemoryDatabase()
 	t.Cleanup(func() {

@@ -20,18 +20,24 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/ethclient"
 
+	"github.com/metisl2/metis/internal/abimethod"
 	"github.com/metisl2/metis/internal/signing"
 
 	"github.com/metisl2/metis/execution"
 	"github.com/metisl2/metis/executor/scheduler"
 	"github.com/metisl2/metis/executor/signer"
 	"github.com/metisl2/metis/executor/txmanager"
-	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/protocol"
 	"github.com/metisl2/metis/protocol/bridge"
 
 	metisrpc "github.com/metisl2/metis/rpc"
+)
+
+var (
+	outcomesSelector       = abimethod.Selector("outcomes(bytes32)")
+	originIdentitySelector = abimethod.Selector("identity((uint64,uint64,bytes32,bytes32,bytes32,bytes32))")
+	deliveryPausedSelector = abimethod.Selector("deliveryPaused()")
 )
 
 const purpose = "execute"
@@ -87,8 +93,8 @@ func (w *worker) readPermit() (scheduler.Permission, error) {
 	return p, nil
 }
 
-func (w *worker) readWord(ctx context.Context, addr common.Address, signature string, args []byte, block common.Hash) (common.Hash, error) {
-	data := append(crypto.Keccak256([]byte(signature))[:4:4], args...)
+func (w *worker) readWord(ctx context.Context, addr common.Address, selector [4]byte, args []byte, block common.Hash) (common.Hash, error) {
+	data := append(selector[:], args...)
 	raw, err := w.client.CallContractAtHash(ctx, ethereum.CallMsg{To: &addr, Data: data}, block)
 	if err != nil {
 		return common.Hash{}, err
@@ -100,6 +106,7 @@ func (w *worker) readWord(ctx context.Context, addr common.Address, signature st
 }
 
 var errWaiting = errors.New("message is waiting")
+var errTerminal = fmt.Errorf("%w: message already terminal", errWaiting)
 var errNoExecutableTarget = fmt.Errorf("%w: target code unavailable", errWaiting)
 
 func (w *worker) authorize(ctx context.Context, view txmanager.View, intent txmanager.Intent, tx *types.Transaction) error {
@@ -148,12 +155,21 @@ func (w *worker) spendingQuote(ctx context.Context, view txmanager.View, intent 
 	if p.MaxMessages != 0 && uint64(len(messages)) > p.MaxMessages || p.MaxCalldataBytes != 0 && uint64(len(tx.Data())) > p.MaxCalldataBytes {
 		return nil, fmt.Errorf("%w: message or calldata budget exceeded", errWaiting)
 	}
+	var pending []scheduler.Message
 	for _, msg := range messages {
-		if err = w.messageReady(ctx, view, msg); err != nil {
+		err := w.messageReady(ctx, view, msg)
+		if errors.Is(err, errTerminal) {
+			continue
+		}
+		if err != nil {
 			return nil, err
 		}
+		pending = append(pending, msg)
 	}
-	if err = w.checkReserves(ctx, view, messages); err != nil {
+	if len(pending) == 0 {
+		return nil, errTerminal
+	}
+	if err = w.checkReserves(ctx, view, pending); err != nil {
 		return nil, err
 	}
 	return w.checkBudget(ctx, head, p, tx)
@@ -216,25 +232,21 @@ func (w *worker) deployment(ctx context.Context, block common.Hash) error {
 	if len(code) == 0 || crypto.Keccak256Hash(code) != w.cfg.DispatcherCodeHash {
 		return errors.New("unexpected L2 dispatcher deployment")
 	}
-	op, err := w.readWord(ctx, genesis.ExecutorRegistryAddress(), "executor()", nil, block)
-	if err != nil {
-		return err
-	}
-	if op != common.BytesToHash(w.cfg.Domain.Sender.Bytes()) {
-		return errors.New("working account is not the active operator")
-	}
 	return nil
 }
 func (w *worker) messageReady(ctx context.Context, view txmanager.View, msg scheduler.Message) error {
 	block := view.Block.Hash()
-	outcome, err := w.readWord(ctx, w.cfg.Dispatcher, "outcomes(bytes32)", msg.ID[:], block)
+	outcome, err := w.readWord(ctx, w.cfg.Dispatcher, outcomesSelector, msg.ID[:], block)
 	if err != nil {
 		return err
 	}
 	if outcome != (common.Hash{}) {
-		return fmt.Errorf("%w: outcome %s", errWaiting, outcome.Big())
+		if _, err := scheduler.MessageOutcome(msg.MessageType, outcome.Big()); err != nil {
+			return err
+		}
+		return errTerminal
 	}
-	paused, err := w.readWord(ctx, w.cfg.Dispatcher, "deliveryPaused()", nil, block)
+	paused, err := w.readWord(ctx, w.cfg.Dispatcher, deliveryPausedSelector, nil, block)
 	if err != nil {
 		return err
 	}
@@ -561,7 +573,7 @@ func (w *worker) receipt(ctx context.Context, manager *txmanager.Manager, n uint
 	}
 	result.Outcomes = make(map[common.Hash]*big.Int)
 	for _, id := range rec.Intent.Messages {
-		value, err := w.readWord(ctx, w.cfg.Dispatcher, "outcomes(bytes32)", id[:], r.BlockHash)
+		value, err := w.readWord(ctx, w.cfg.Dispatcher, outcomesSelector, id[:], r.BlockHash)
 		if err != nil {
 			return receiptReport{}, err
 		}
@@ -609,7 +621,11 @@ func (w *worker) executionEvents(result *receiptReport) (map[common.Hash]*big.In
 }
 
 func (w *worker) allocateEarned(result *receiptReport, executed map[common.Hash]*big.Int) error {
-	parts, err := w.includedMessages(result.Record)
+	included, err := includedTransaction(result.Record)
+	if err != nil {
+		return err
+	}
+	parts, err := w.executionSegments(included)
 	if err != nil {
 		return err
 	}
@@ -645,38 +661,34 @@ func (w *worker) allocateEarned(result *receiptReport, executed map[common.Hash]
 	return nil
 }
 
-type receiptSegment struct {
+type executionSegment struct {
 	domain    common.Hash
 	envelopes [][]byte
 }
 
-func (w *worker) includedMessages(record txmanager.Record) ([]receiptSegment, error) {
-	included, err := includedTransaction(record)
-	if err != nil {
-		return nil, err
-	}
-	if w.batchMethod.Sig == scheduler.ExecuteMessagesSignature && bytes.HasPrefix(included.Data(), w.batchMethod.ID) {
-		batch, err := scheduler.BatchInputs(w.batchMethod, included.Data())
+func (w *worker) executionSegments(tx *types.Transaction) ([]executionSegment, error) {
+	if w.batchMethod.Sig == scheduler.ExecuteMessagesSignature && bytes.HasPrefix(tx.Data(), w.batchMethod.ID) {
+		batch, err := scheduler.BatchInputs(w.batchMethod, tx.Data())
 		if err != nil {
 			return nil, err
 		}
-		parts := make([]receiptSegment, len(batch.Ranges))
+		parts := make([]executionSegment, len(batch.Ranges))
 		for i, r := range batch.Ranges {
 			if int64(r.RootIndex) >= int64(len(batch.Roots)) {
-				return nil, errors.New("invalid included root index")
+				return nil, errors.New("invalid execution root index")
 			}
-			parts[i] = receiptSegment{batch.Roots[r.RootIndex].Identity.SourceDomain, r.Envelopes}
+			parts[i] = executionSegment{batch.Roots[r.RootIndex].Identity.SourceDomain, r.Envelopes}
 		}
 		return parts, nil
 	}
 	method := w.method
-	if w.rangeMethod.Sig == scheduler.ExecuteRangeSignature && bytes.HasPrefix(included.Data(), w.rangeMethod.ID) {
+	if w.rangeMethod.Sig == scheduler.ExecuteRangeSignature && bytes.HasPrefix(tx.Data(), w.rangeMethod.ID) {
 		method = w.rangeMethod
 	}
-	if len(included.Data()) < 4 || !bytes.Equal(method.ID, included.Data()[:4]) {
-		return nil, errors.New("unknown included execution selector")
+	if len(tx.Data()) < 4 || !bytes.Equal(method.ID, tx.Data()[:4]) {
+		return nil, errors.New("unknown execution selector")
 	}
-	args, err := method.Inputs.Unpack(included.Data()[4:])
+	args, err := method.Inputs.Unpack(tx.Data()[4:])
 	if err != nil {
 		return nil, err
 	}
@@ -687,10 +699,10 @@ func (w *worker) includedMessages(record txmanager.Record) ([]receiptSegment, er
 	case scheduler.ExecuteRangeSignature:
 		raws = args[2].([][]byte)
 	default:
-		return nil, errors.New("included unexpected dispatcher method")
+		return nil, errors.New("unexpected dispatcher method")
 	}
 	root := abi.ConvertType(args[0], new(bridge.RootIdentity)).(*bridge.RootIdentity)
-	return []receiptSegment{{root.SourceDomain, raws}}, nil
+	return []executionSegment{{root.SourceDomain, raws}}, nil
 }
 
 func includedTransaction(record txmanager.Record) (*types.Transaction, error) {

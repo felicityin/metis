@@ -19,6 +19,14 @@ type ResultBody struct {
 	Evidence                                        DecisionEvidence
 }
 
+func (b *ResultBody) InvalidPayloadPredicate() bool {
+	switch b.Predicate {
+	case InvalidCandidateSSZPredicate, InvalidExecutionHashPredicate, InvalidKeyRevealPredicate, InvalidTransactionCountPredicate, InvalidExecutionBlockSizePredicate:
+		return true
+	}
+	return false
+}
+
 func (b *ResultBody) KeyRevealFault() (*KeyRevealFaultLocator, error) {
 	switch data := b.Evidence.Data.(type) {
 	case KeyRevealFaultLocator:
@@ -31,6 +39,18 @@ func (b *ResultBody) KeyRevealFault() (*KeyRevealFaultLocator, error) {
 		}
 	}
 	return nil, ErrKeyRevealFaultLocator
+}
+
+// Equal compares fields without validating the decision. Unknown evidence
+// types never compare equal.
+func (b ResultBody) Equal(other ResultBody) bool {
+	// Interface equality only compares payloads when their types match.
+	switch b.Evidence.Data.(type) {
+	case nil, dynssz.None, KeyRevealFaultLocator:
+		return b == other
+	default:
+		return false
+	}
 }
 
 type resultBodyFields ResultBody

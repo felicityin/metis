@@ -7,13 +7,22 @@ All node types support [node logs, metrics and traces](node-observability.md).
 `make core-devnet-up` starts the Validator, two Sequencers, and two dedicated Relays. Each process keeps its own identity and database under `build/core-devnet`. First startup reuses authenticated Fulu evidence, generates a local network instance ID, and starts live auctions from that instance's Genesis. Restarts reuse the same network directory. Once the Validator's H reaches 4, export as shown below, using a path that does not already exist. A normal empty candidate bids 1 Gwei, and a candidate with pending transactions bids 2 Gwei. Signing and charging are subject to economic eligibility in the parent state.
 
 ```sh
+make core-devnet-up
 node tools/devnet/network.mjs status
+```
+
+Wait for the Validator, both Sequencers and both Relays to report heads. If a member reports `starting or unavailable`, check its startup before using it for an export. Keep the network running for the [transaction example](#send-a-local-transaction).
+
+### Exercise member restarts and export history
+
+```sh
 node tools/devnet/network.mjs stop relay-a
 node tools/devnet/network.mjs restart sequencer-b
 node tools/devnet/network.mjs start relay-a
 node tools/devnet/network.mjs export validator --height 4 --output build/auction-export
-make core-devnet-down
 ```
+
+### Send a local transaction
 
 By default, the two Sequencers serve local JSON-RPC on ports 24713 and 24714. Submit the signed EIP-2718 transaction bytes to the receiving node. Fee estimation accepts the sender and encoded transaction, which may have an empty signature. The response includes the pinned parent block, native height, DA fee, gas estimate, and balance budget. Standard JSON receipt responses include the four historical fee fields. The transfer below uses a funded development account on a freshly created default devnet.
 
@@ -27,38 +36,176 @@ tx=$(cast rpc --rpc-url "$rpc" eth_sendRawTransaction "$raw" | jq -r .)
 cast receipt --rpc-url "$rpc" "$tx"
 ```
 
+Check the receipt's transaction hash and status. A successful execution has status 1. When finished with the local network, run `make core-devnet-down`.
+
 The devnet script initializes the network directory with `build/metis-devnet init`. It starts a single member with `build/metis-devnet run --dir` and `--network` specifying the member directory and network materials respectively. Use `export --network DIR` to select the same network materials when exporting. The default is `source` under the devnet root.
 
 To create a separate devnet, pass a new `--dir` at startup. To run it alongside an existing devnet, select an unused port range with `--base-port` on first startup. Use the same directory to check status, export, restart, or stop.
+
+### Package a replay test vector
+
+From the repository root, pack the exported directory with the output file outside that directory. For the export above, run
+
+```sh
+bash tools/replay/pack.sh build/auction-export build/auction-history.tar.gz
+```
+
+The script preserves paths relative to the export root and writes USTAR without extended attributes, AppleDouble files or `.DS_Store`. After placing a fixture under `spec/testvectors/`, run `go test -count=1 ./tools/replay` to check all `.tar.gz` files recursively. Run `make check-replay` for the metadata check and replay suite.
+
+## Execution limits and Sequencer pricing
+
+Use a fresh directory for this development profile. Stop the previous devnet, keep its data separate, rebuild with `make devnet-fixture-build`, then start with `node tools/devnet/network.mjs start --dir build/execution-devnet`. Recreate snapshots from that network. Every member needs the same new Genesis commitments, including native namespace 29. Old development histories and snapshots lack that leaf.
+
+The following fragment shows the local defaults for a Sequencer's `network.json`. Restart the member after changing the file. For fixed pricing set `mode` to `fixed`. Amounts are whole Gwei. A zero local maximum leaves the protocol maximum in force. An empty block has no ordinary transactions, even when it contains KeyReveals.
+
+```json
+{
+  "sequencer": {
+    "bid": {
+      "mode": "adaptive",
+      "base_bid_gwei": 0,
+      "share_bps": 7000,
+      "min_profit_gwei": 0,
+      "max_bid_gwei": 0,
+      "bid_reserve_gwei": 0,
+      "fixed": { "empty_gwei": 0, "funded_gwei": 2 }
+    }
+  },
+  "TxPool": {
+    "AccountSlots": 16,
+    "AccountQueue": 64,
+    "PriceBump": 10,
+    "GlobalSlots": 16384,
+    "GlobalQueue": 4096
+  }
+}
+```
+
+The `Role` field identifies the Validator or Sequencer. Omit the index for the Validator. Sequencer indices start at zero. A registered Sequencer can bid zero at MinBond if otherwise eligible. Fixed and adaptive pricing both subtract the optional `bid_reserve_gwei` from the parent BidBalance, flooring at zero, then apply MaxBid and the local maximum. Omitting the reserve is equivalent to setting it to zero. The reserve only limits new local bids. It leaves Owner withdrawals and historical validation unchanged. Bond affects eligibility and score only. The adaptive mode shares realized priority fees and counts a fully payable fixed reward only toward the profit floor. Check [local diagnostics](node-observability.md#execution-and-bid-diagnostics) before increasing traffic. Pool sizes are local settings. Governance never resizes them or tops up BidBalance.
+
+For an explicit fixed-price raise, set `sequencer.bid.fixed.empty_gwei` and `funded_gwei` to 10 and add `"bid_updates_gwei": [12]` alongside `bid` in `sequencer`. The first response carries 10 Gwei. The Sequencer rebuilds the same transaction set for 12 Gwei and sends the complete signed candidate commitment over `bid-update`. Use up to 3 strictly increasing positive amounts within the local cap. An acknowledgment confirms durable receipt. On restart the signer resumes the highest saved intent for that Open, even if the reserve increased.
+
+For example, with 100 Gwei in BidBalance, a 30 Gwei reserve and a 200 Gwei maximum, set the initial fixed price to 10 and `bid_updates_gwei` to `[50, 70, 90]`. The Sequencer can sign 50 and 70. It stops before signing 90 and keeps the 70 Gwei candidate available for delivery.
+
+### Increase the execution budget
+
+**Accepted increases are irreversible.** First check `metis_getNativeConfig` at the intended consensus height. The Hub Owner can prepare a Family 5 call with the SDK. Supply a configured viem public client and the deployed Hub address for this network.
+
+```ts
+import { encodeExecutionUpdate, encodeSetParameters, getExecutionConfig } from "@metisl2/sdk/execution";
+
+const current = await getExecutionConfig(client);
+const data = encodeSetParameters(...encodeExecutionUpdate({
+  targetGasLimit: 90_000_000n,
+  maxTransactions: 8192n,
+  maxCandidateBytes: 2_097_152n,
+}, current));
+```
+
+Omit any unchanged field. Send the encoded call to L2RequestHub only after checking capacity and proof readiness. Read the queued sequence from the transaction and check `metis_getRequest` by sequence after native consumption. Earlier requests in the same block can change the outcome. A successful transaction alone only confirms submission. Recheck `metis_getNativeConfig` at the acceptance height. Starting from 60,000,000, expect current gas 60,000,000 and next gas 60,058,592. Count and byte limits apply to the next Open. Only NORMAL advances actual gas.
 
 ## Rustack-backed Go Tests
 
 With Docker running, `make test-go` starts an isolated Rustack container for the Go suite and removes it on exit. Use `bash tools/executor/kms.sh` for the focused KMS checks, or `bash tools/executor/kms.sh go test -count=1 ./internal/noderun -run '^TestKMSOperatorNormalReplay$'` to run the operator refusal and replay test alone. Build the Solidity artifacts with `make contracts-build` before running the focused suite.
 
+## Sequencer funding and governance
+
+Use the permanent Sequencer index, including explicit `0` for the first member. Query `metis_getSequencer` and verify the Owner. The SDK’s `getMemberAdmission` reads `sequencers(index)`, `pendingOwners(index)` and `exported()` at one installed execution block. Wait while `lastRequest > exported`. The Owner and nominee share this slot across action types. Use `prepareMemberRequest` with `nominateOwner` and a zero nominee to cancel a nomination, or specify a new address to replace it. Acceptance requires the latest nomination sequence. Exiting members may only withdraw.
+
+Choose one action per member and wait for export before submitting the next. The Owner sends a positive whole-Gwei value to `topUp(uint64)` for Bond or `topUpBid(uint64)` for BidBalance. Use the Treasury Owner account for the separate, nonrefundable pool operation. It spends Treasury funds and sends no caller value.
+
+```sh
+cast send --rpc-url "$execution_rpc" --account "$owner_account" --value "${amount_gwei}gwei" "$hub" 'topUp(uint64)' "$index"
+cast send --rpc-url "$execution_rpc" --account "$owner_account" --value "${amount_gwei}gwei" "$hub" 'topUpBid(uint64)' "$index"
+cast send --rpc-url "$execution_rpc" --account "$treasury_owner_account" "$treasury" 'fundRewardPool(uint64)' "$amount_gwei"
+```
+
+In `metis_getRequest`, check `phase` first. A queued item has null CL status. A consumed member deposit with `Status = 0x1` and `depositStatus = 0x4` has already returned in full to the original payer. Treasury funding moves from Pending to Accepted. Successful NORMAL blocks also pay the funded fixed reward and actual winning bid directly to the parent beneficiaries.
+
+Check `getSequencerPolicy` for the current withdrawal delay. `prepareMemberRequest` takes `withdrawPrincipal` for Bond or `withdrawBidBalance` for bid funds, a whole-Gwei amount and a nonzero recipient. Both reserve funds at consumption and wait for maturity and FIFO payment. Confirm payment at the recipient’s address. The first member appears as `validatorIndex: "0x0"` on its execution withdrawal.
+
+The Hub Owner can pause permission, restore an eligible member or request irreversible removal of an underbonded member. Review the Owner, active Bond and shortfall. Removal frees a slot and preserves the member’s principal rights. Previews can change before consumption.
+
+Use `getSequencerPolicy` to read both groups and the installed roster. The fixed limit of 64 applies to registered members. Verify both `remainingSlots` and `indexSpaceExhausted` before creation. Use `preparePolicyUpdate` with the Hub Owner account. If MinBond increases, the SDK checks for a recoverable member at the pinned height, counting members in temporary Jail. Consensus checks the final roster again at consumption.
+
+For group 2 submit all five values in order, MinBond, MaxBid, Slash, MaxBond in Gwei and boost in basis points (0–2,000). Group 3 uses FixedReward in Gwei, JailSeconds, withdrawal delay in seconds and two zero words. A 2,000 basis-point boost is 20%. Equal maximum bids favor larger capped Bonds and can concentrate wins. Compare the SDK’s exact bigint scores before rounding for display. With MinBond 1,000 and MaxBid 200, consider indices 0, 2, 17 and 64 with Bonds 1,000, 3,000, 5,000 and 10,000 and bids 100, 98, 95 and 90 Gwei respectively. The winner pays the original bid.
+
+| MaxBond (Gwei) | Boost (bps) | Winner | Validator receives (Gwei) |
+| ---: | ---: | ---: | ---: |
+| 10,000 | 2,000 | 64 | 90 |
+| 20,000 | 2,000 | 2 | 98 |
+| 10,000 | 0 | 0 | 100 |
+
 ## Validator and Sequencer Signing Keys
 
-Each core member sets `Algorithm` to `1` and reads its ML-DSA-65 public key from `PublicKey` in `operator.json`. Encode the 1,952-byte key as 0x-prefixed hex. For a local key, set `KeyFile` to the Metis Keystore V1 file and `PasswordFile` to its password file. Relative paths resolve against the member directory. Set `Coinbase` to the execution address used in new bids. For AWS KMS, use `KMSKeyARN` with an immutable `ML_DSA_65` key ARN in place of the two file fields. The node uses the AWS SDK credential chain and compares the backend public key with the configured value before opening the journal. An unresolved KMS signing response stops operator signing. Preserve the journal for recovery.
+Each core member sets `Algorithm` to `1` and reads its ML-DSA-65 public key from `PublicKey` in `operator.json`. Encode the 1,952-byte key as 0x-prefixed hex. For a local key, set `KeyFile` to the Metis Keystore V1 file and `PasswordFile` to its password file. Relative paths resolve against the member directory. Remove `Coinbase` from operator.json. The Owner uses `configurePayout` to set the Sequencer’s RewardBeneficiary. For AWS KMS, use `KMSKeyARN` with an immutable `ML_DSA_65` key ARN in place of the two file fields. The node uses the AWS SDK credential chain and compares the backend public key with the configured value before opening the journal. An unresolved KMS signing response stops operator signing. Preserve the journal for recovery.
 
-Devnet initialization creates `operator.key` and `operator.password` for each fixture operator. The fixture keys are public development inputs. Existing member configurations are preserved on restart. Use a new devnet directory for V1 fixtures if the old directory contains pre-V1 key files.
+Devnet initialization creates `operator.key` and `operator.password` for each fixture operator. The fixture keys are public development inputs. Existing member configurations are preserved on restart. Start a new devnet directory for the KeyReveal fee Profile so both chains initialize the new escrow and pending-request state at Genesis.
 
-For a rotation, generate the encrypted successor key and read its consensus KeyID using the network instance from the approved manifest. Submit its consensus KeyID through the role owner's EVM account. The example rotates an existing Sequencer. Set the shell variables to your network instance, contract address, role index, RPC endpoints, password file, and funded Foundry account.
+For a rotation, generate the encrypted successor key and read its consensus KeyID using the network instance from the approved manifest. The request must pay the Hub’s current fixed DA fee and the chosen Tip in Wei. Read `keyRevealDAFee()` before signing. Set the shell variables for your network instance, Hub and Escrow addresses, role index, RPC endpoints, password file, and funded Foundry account.
 
 ```sh
 make metis-key-build
 build/metis-key generate --algorithm ml-dsa-65 --key-file successor.key --password-file "$password_file"
 build/metis-key native public --instance "$instance" --key-file successor.key --password-file "$password_file" > successor.json
-cast send --rpc-url "$execution_rpc" --account "$owner_account" "$hub" 'setSequencerKey(uint64,bytes32)' "$index" "$(jq -r .KeyID successor.json)"
+key_id=$(jq -er .KeyID successor.json)
+tip_wei=37
+fee_wei=$(cast call --rpc-url "$execution_rpc" "$hub" 'keyRevealDAFee()(uint256)' | awk '{print $1}')
+payment_wei=$(node -p 'String(BigInt(process.argv[1]) + BigInt(process.argv[2]))' "$fee_wei" "$tip_wei")
+# Set refund to the address that should receive any Tip refund.
+receipt=$(cast send --json --rpc-url "$execution_rpc" --account "$owner_account" --gas-limit 2000000 --value "$payment_wei" "$hub" 'setSequencerKey(uint64,bytes32,address,uint256)' "$index" "$key_id" "$refund" "$tip_wei")
 ```
 
-Read the queued sequence from the transaction receipt. Once a NORMAL height consumes it, check that the pending KeyID matches the generated value. Set `reveal_rpc` to a Full, Archive or Sequencer endpoint. Use the decimal sequence for the offline CLI and the hex quantity for JSON-RPC.
+Use `cast call --block "$execution_height"` for a historical fee. If the Hub Owner updates the fee before inclusion, a transaction using the previous fee may revert. Read the current getter and sign again. `eth_estimateGas` uses the selected execution state. `metis_estimateTransactionFees` also estimates the ordinary transaction DA fee.
+
+Read the queued sequence and paid DA fee from the Hub’s `KeyRevealFeeSubmitted` log. The successful submission credits the Vault immediately. At the receipt block, `metis_getFeeVaults` reports this payment in `Flows.OperationsVault.KeyRevealFees` and ordinary transaction DA in `Flows.OperationsVault.DAFeeWei`. Once a NORMAL height consumes the request, check that the pending KeyID matches the generated value. Set `reveal_rpc` to a Full, Archive or Sequencer endpoint. Use the decimal sequence for the offline CLI and the hex quantity for JSON-RPC.
+
+At the selected block, check `OperationsVault`, `OperationsVaultBalanceWei`, `OperationsVaultOwner` and `OperationsVaultPendingOwner`. Use `Flows.OperationsVault.BridgeFees` for M→E payments. Match each Outbox `BridgeFeeCollected` to the corresponding `MessageAppended` in the same receipt. Check the balance equation in [§4.9](../design/protocol/accounting.md#49-da-and-me-operating-fund-withdrawals) using hexadecimal Wei quantities.
 
 ```sh
-cast rpc --rpc-url "$reveal_rpc" metis_getRequest "$(cast to-hex "$sequence")" | jq -e --arg id "$(jq -r .KeyID successor.json)" '.pendingKeyId == $id'
+fee_submitted_topic=$(cast keccak 'KeyRevealFeeSubmitted(uint64,address,address,uint256,uint256)')
+fee_log=$(printf '%s\n' "$receipt" | jq -ec --arg hub "$hub" --arg topic "$fee_submitted_topic" '.logs[] | select((.address | ascii_downcase) == ($hub | ascii_downcase) and .topics[0] == $topic)')
+sequence_word=$(printf '%s\n' "$fee_log" | jq -er '.topics[1]')
+paid_fee_wei=$(cast to-dec "$(printf '%s\n' "$fee_log" | jq -er '.data[0:66]')")
+sequence=$(cast to-dec "$sequence_word")
+sequence_hex=$(cast to-hex "$sequence")
+cast rpc --rpc-url "$reveal_rpc" metis_getRequest "$sequence_hex" | jq -e --arg id "$key_id" '.pendingKeyId == $id and .keyRevealFee.status == "0x2"'
 sidecar=$(build/metis-key native reveal --instance "$instance" --key-file successor.key --password-file "$password_file" --sequence "$sequence" --hub "$hub")
 cast rpc --rpc-url "$reveal_rpc" metis_submitKeyPreimage "$sidecar"
 ```
 
-A successful RPC response means the receiving node verified the SSZ Sidecar and persisted its public key. Connected nodes announce its KeyID and exact PoP commitment and fetch missing Sidecars through the configured peers and Gateways. A request stays `PendingKey` until its reveal is included in a NORMAL result. Check the installed request and role at a subsequent height. Correct any rejected submission and resend it. Resubmit if every node holding the reveal loses its in-memory queue before inclusion. Funded creation and Validator appointment use the same reveal command after their respective EVM requests. [Two-stage key activation](../design/protocol/governance.md#two-stage-key-activation)
+A successful RPC response means the receiving node verified the SSZ Sidecar and persisted its public key. Connected nodes announce its KeyID and exact PoP commitment and fetch missing Sidecars through the configured peers and Gateways. Check `pendingSinceH` and `expiresAtH` in `metis_getRequest`. A reveal can install only before `expiresAtH`. If consensus-only heights reach the deadline, `awaitingExpiryCleanup` is true until a NORMAL installs the Expired status (`0x7`). Check the installed request and role at a subsequent height. Correct and resend any rejected Sidecar submission. Resubmit if every node holding the reveal loses its in-memory queue before inclusion. Funded creation and Validator appointment use the same reveal command after their respective EVM requests. All three request types share 16 `PendingKey` slots. The Hub holds up to 128 requests awaiting export. At that limit, transactions that enqueue requests revert until a NORMAL exports the next prefix. A request rejected at the PendingKey limit makes the Tip and any creation Bond refundable. The Vault retains the DA fee. [Two-stage key activation](../design/protocol/governance.md#two-stage-key-activation)
+
+For funded creation, the Hub Owner grants the intended applicant a one-time authorization. The applicant submits to the Hub and pays the whole-Gwei bond plus the fixed Hub fee and chosen Wei tip. Check `metis_getNativeConfig` for `minBondGwei` and subtract the length of `registeredSequencerIndices` from the fixed limit of 64. Both admission and activation check available capacity and the minimum Bond. Admission reserves no slot. A failed activation after a valid reveal makes the Bond refundable and pays the reveal Tip to Coinbase. The Vault retains the DA fee. Set `applicant_account` to the applicant's funded Foundry account and supply the refund and reward beneficiary addresses.
+
+```sh
+cast send --rpc-url "$execution_rpc" --account "$hub_owner_account" "$hub" 'authorizeSequencerCreation(address)' "$applicant"
+cast rpc --rpc-url "$execution_rpc" metis_getKeyRevealAdmission "$applicant" | jq -e '.creationAuthorized'
+fee_wei=$(cast call --rpc-url "$execution_rpc" "$hub" 'keyRevealDAFee()(uint256)' | awk '{print $1}')
+payment_wei=$(node -p 'String(BigInt(process.argv[1]) + BigInt(process.argv[2]))' "$fee_wei" "$tip_wei")
+creation_value=$(node -p 'String(BigInt(process.argv[1]) + BigInt(process.argv[2]) * 1000000000n)' "$payment_wei" "$bond_gwei")
+cast send --rpc-url "$execution_rpc" --account "$applicant_account" --gas-limit 2000000 --value "$creation_value" "$hub" 'createSequencer(address,address,bytes32,uint64,uint256)' "$refund" "$beneficiary" "$key_id" "$bond_gwei" "$tip_wei"
+```
+
+When a submission reverts, decode the returned data with the ABI from the compiled Hub or Escrow artifact. The Hub reports `InvalidKeyRevealFeePayment(uint256,uint256,uint256)` with the supplied Wei, current DA fee and requested Tip for rotation or appointment. `InvalidCreationFeePayment(uint256,uint256,uint256)` reports the portion supplied above the bond, the current DA fee and the requested tip. Read the Hub fee again when the current fee differs from the price used to construct the payment.
+
+For Validator appointment, the Hub Owner submits `appointValidator(address,bytes32,address,uint256)` with the beneficiary, KeyID, nonzero refund address and Tip. Use the freshly calculated `payment_wei`.
+
+Anyone can increase the Tip or claim a refundable Tip. The record’s fixed address receives the entire Tip refund, including any sponsored amount. Before increasing a Tip, check the fee at the installed CommonHead. The `metis_getCommonHead` response includes the hex quantity `height` for full-width height arithmetic. For a PendingReveal fee, check the request at that same height and increase only while the next height is below `expiresAtH`. The SDK's `prepareCheckedKeyRevealTipIncrease` performs that precheck. The installed state can change before the transaction executes.
+
+```sh
+cast rpc --rpc-url "$reveal_rpc" metis_getKeyRevealFee "$sequence_hex"
+cast send --rpc-url "$execution_rpc" --account "$payer_account" --value "$extra_tip_wei" "$escrow" 'increaseKeyRevealTip(uint64)' "$sequence"
+```
+
+Rejection, a beneficiary-only Validator update, expiry and automatic rotation cancellation make the Tip refundable. The Vault retains the DA fee paid on submission. To abandon a request, withhold its Reveal and wait for expiry. Successful ownership acceptance or Exit automatically cancels a still-pending rotation. A rejected or expired creation can also have a refundable Bond via `claimRefund(uint64)`. Fee status codes are `0x1` PendingAdmission, `0x2` PendingReveal, `0x3` Settled, `0x4` Refundable, and `0x5` Refunded. `refundableWei` reports the amount assigned to the fixed refund recipient.
+
+```sh
+cast rpc --rpc-url "$reveal_rpc" metis_getRequest "$sequence_hex" | jq -e '.keyRevealFee.status == "0x4"'
+cast send --rpc-url "$execution_rpc" --account "$payer_account" "$escrow" 'claimKeyRevealFeeRefund(uint64)' "$sequence"
+```
+
+The TypeScript SDK exports `getKeyRevealDAFee`, `getKeyRevealFee`, `getKeyRequestStatus`, `getKeyRevealAdmission`, `getPendingSequencerRotation` and transaction builders from `@metisl2/sdk/key-reveal`. Use the SDK’s `keyRevealFeeSubmitted` ABI to decode the paid DA fee from the Hub receipt. `getKeyRevealFee` reads the Escrow Tip record. Pass an execution block number to `getKeyRevealDAFee` to read that Hub price. The native RPC readers report the CommonHead they used and accept a consensus height so their results can be compared at one installed height.
 
 Once the installed state binds the successor, resolve any outstanding signing duties and stop the outgoing member. Set `Algorithm`, `PublicKey` and the key source in `operator.json` to the successor values. For a new key, create the journal directory with `mkdir -m 700 "$member_dir/signer-successor"`, where `member_dir` is the node data directory, and set `"SignerJournal":"signer-successor"`. If the successor key was used previously, select its original journal. Restart with the same node data directory and keep the outgoing journal, which defaults to `signer`. Keep the selected journal path for future restarts with the same key. A journal already bound to a different key or network rejects startup. [Signing node recovery](full-and-archive.md#restarting-a-retired-signer)
 
@@ -88,6 +235,12 @@ Use `metis-node status --datadir DATA` to inspect retention coverage and waiting
 Validator and Sequencer members default to `archive`. To cap the number of stored state Witnesses, stop the member, merge `{"Mode":"full","Witness":1024}` into `History` in its `network.json`, and restart it. Omit `Witness` to use 1,024 heights. Set it to zero to disable automatic eviction. Keep `CLState` and `State` omitted or zero. Signing recovery uses complete CL/EL state and the signer journal, and the node rejects positive state windows for a signing member.
 
 Check `metis_witness_pruned_through_height` on the member's metrics endpoint. The local `/committed/<height>` endpoint still serves retained signed history after the corresponding state Witness has aged out of `/archive/<height>`. Use an Archive with coverage of the height for historical Witness queries. The separate finalized signature-retirement settings continue to govern original signatures and signer duties.
+
+## Contract execution environment
+
+On Metis, `block.prevrandao` always returns zero and provides no entropy. Never use it to generate randomness or detect the Merge. Hashing this constant adds no entropy. Check branches that assume a nonzero value before porting a contract.
+
+For NORMAL blocks, `block.coinbase`, RPC `miner`, address warming and execution tips use the same parent RewardBeneficiary. Several Sequencers can share this address. Use the signed SequencerIndex and its authorized key to identify the producer. Historical calls use the selected header. A candidate estimate uses the configured member index and the current installed parent. A future winner can differ. Crediting fees does not invoke recipient code, but an explicit CALL can.
 
 ## Public RPC
 

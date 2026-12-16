@@ -9,6 +9,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -75,6 +76,7 @@ type History struct {
 type installedView = History
 
 type nodeRuntime struct {
+	metrics             *telemetry.Node
 	keyReveals          map[protocol.KeyRevealCommitment]QueuedKeyReveal // protected by coordinator
 	keyRevealCounts     map[uint64]int
 	preferredKeyReveals map[uint64]protocol.KeyRevealCommitment
@@ -120,6 +122,16 @@ func (n *Node) publishInstalledView() {
 	if n.runtime != nil {
 		view := History{installedState: n.installedState, installedBackend: n.installedBackend, sourceStatus: n.SourceStatus(), halted: n.halted}
 		previous := n.runtime.published.Swap(&view)
+		if n.runtime.metrics != nil && (previous == nil || previous.head != view.head) {
+			var jailUntil []uint64
+			for _, index := range view.native.Registered {
+				member := view.native.Members[index]
+				if member.Recoverable(view.native.MinBond) {
+					jailUntil = append(jailUntil, member.JailUntil)
+				}
+			}
+			n.runtime.metrics.ObserveRoster(view.head, len(view.native.Registered), jailUntil)
+		}
 		if n.OnExecutionHead != nil && previous != nil && view.head.E > previous.head.E {
 			n.OnExecutionHead(view.head.E)
 		}
@@ -160,7 +172,7 @@ func (n *History) GetHeader(hash common.Hash, e uint64) *types.Header {
 	if e < n.image.Execution.Number || e > n.head.E {
 		return nil
 	}
-	return rawdb.ReadHeader(n.el, hash, e)
+	return storage.ReadExecutionHeader(n.el, hash, e)
 }
 func (n *History) GetHeaderByNumber(e uint64) *types.Header {
 	if e < n.image.Execution.Number || e > n.head.E {
@@ -234,7 +246,7 @@ func loadNodeState(ctx context.Context, image *genesis.Image, cl *pebble.Databas
 	}
 	n := &Node{
 		installedBackend: backend,
-		runtime:          new(nodeRuntime), frozen: frozen, verified: make(map[common.Hash]l1source.Anchor),
+		runtime:          &nodeRuntime{metrics: telemetry.From(ctx)}, frozen: frozen, verified: make(map[common.Hash]l1source.Anchor),
 	}
 	n.settlement = settlementBackend{new(atomic.Pointer[protocol.SettlementView]), n.persistSettlementConflict}
 	n.source = sourceState{image.Anchor(), n.profile.AnchorRoot, n.profile.AnchorRoot}
@@ -301,7 +313,11 @@ func (n *Node) restore(ctx context.Context) error {
 	if root := n.durablePathRoot(); root != n.head.ExecutionRoot {
 		return fmt.Errorf("durable Path state %s differs from common head %s at H%d/E%d", root, n.head.ExecutionRoot, n.head.H, n.head.E)
 	}
-	return nil
+	db, err := n.openExecutionState(n.head.ExecutionRoot)
+	if err != nil {
+		return err
+	}
+	return execution.AuditHub(db, n.frozenExecution(), n.native, n.head.H)
 }
 
 func (n *Node) restorePending(ctx context.Context) error {
@@ -371,7 +387,7 @@ func (n *Node) importRecord(ctx context.Context, data []byte, r *protocol.Record
 		return n.checkInstalledRecord(data, r)
 	}
 	if n.observed != nil && r.Header != n.observed.Header {
-		return n.ObserveNextHeader(protocol.SignedHeader{Header: r.Header, Signature: r.Signature})
+		return n.ObserveNextHeader(protocol.SignedHeader{Header: r.Header, Signature: r.Signature}, nil)
 	}
 	ctx, end := telemetry.Start(ctx, "sync", "install")
 	defer func() { end(telemetry.Result(retErr)) }()
@@ -438,6 +454,9 @@ func (n *Node) importRecord(ctx context.Context, data []byte, r *protocol.Record
 	}
 	if err = n.publish(next, plan, &replay, r); err != nil {
 		return err
+	}
+	if metrics := telemetry.From(ctx); metrics != nil && r.Header.Kind == uint8(protocol.Normal) {
+		metrics.BidSpent.WithLabelValues(strconv.FormatUint(r.Winner.Bid.SequencerIndex, 10)).Add(float64(r.Winner.Bid.Amount))
 	}
 	telemetry.From(ctx).InstalledHead(ctx, &r.Header, next.head.E, n.source.parentRoot != previousPublication)
 	return nil
@@ -530,7 +549,7 @@ func (n *Node) commitExecutionState(c *execution.Candidate) error {
 }
 
 func (n *Node) checkInstalled(h protocol.Head) error {
-	b := rawdb.ReadHeader(n.el, h.ExecutionHash, h.E)
+	b := storage.ReadExecutionHeader(n.el, h.ExecutionHash, h.E)
 	if b == nil || b.Root != h.ExecutionRoot {
 		return errors.New("missing installed execution header")
 	}
@@ -580,7 +599,7 @@ func (n *Node) archiveVaultFlows(rows ethdb.KeyValueWriter, c *execution.Candida
 	if err != nil {
 		return err
 	}
-	flows, err := chainview.ComputeVaultFlows(before, after, c.Block, c.Receipts, n.daPrice(), n.native.Custody.PendingPenaltyGwei)
+	flows, err := chainview.ComputeVaultFlows(n.image, before, after, c.Block, c.Receipts, n.daPrice(), n.native.Custody.PendingPenaltyGwei, c.Rewards, c.ExecutionRequests)
 	if err != nil {
 		return err
 	}
@@ -613,6 +632,20 @@ func (n *Node) archiveTransition(next transition, plan common.Hash, replay *prot
 			return err
 		}
 		if err := storage.ArchiveExecution(rows, c.Block, c.ExecutionRequests, n.daPrice()); err != nil {
+			return err
+		}
+	} else if next.candidate != nil {
+		// Keep the verified penalty opening in the same batch as its Witness.
+		// It never enters the canonical execution database.
+		opening, err := consensus.NewCandidateOpening(next.candidate)
+		if err != nil {
+			return err
+		}
+		raw, err := rlp.EncodeToBytes(opening)
+		if err != nil {
+			return err
+		}
+		if err := rows.Put(storage.CandidateKey(next.head.H), raw); err != nil {
 			return err
 		}
 	}
@@ -722,7 +755,7 @@ func (n *Node) PruneWitnesses(from, to uint64) error {
 	return storage.PruneWitnesses(n.cl, from, to, nil)
 }
 
-func (n *Node) Export(h uint64) (record, witness []byte, err error) {
+func (n *History) Export(h uint64) (record, witness []byte, err error) {
 	if h == 0 || h > n.head.H {
 		return nil, nil, errors.New("height outside installed history")
 	}
@@ -799,6 +832,7 @@ func (n *History) ReplayLedger(ctx context.Context, target protocol.Head) (proto
 
 func copyNativeRoles(native state.BidState) state.BidState {
 	native.Members = maps.Clone(native.Members)
+	native.Registered = append([]uint64{}, native.Registered...)
 	return native
 }
 

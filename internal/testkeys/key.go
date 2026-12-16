@@ -15,7 +15,7 @@ import (
 )
 
 // Profile is the default development profile used by isolated signer tests.
-var Profile = common.HexToHash("0x8f3052043db1d1c75777c570449e88d7ec751c2a57aac003976857d612749613")
+var Profile = common.HexToHash("0x3d2a7d06e95639b0ede6e1bf0e62bdd6eeecd8063684992ca942d19b83640b04")
 
 type Key struct{ Private *ecdsa.PrivateKey }
 
@@ -43,7 +43,7 @@ func (k Key) SignDigest(ctx context.Context, d common.Hash) (protocol.NativeSign
 
 func Open(dir string, key *ecdsa.PrivateKey, source signer.FinalizedSource) (*signer.Signer, error) {
 	fixture := Key{key}
-	return signer.Open(dir, fixture.Backend(), fixture.PublicKey(), fixture.Address(), source)
+	return signer.Open(dir, fixture.Backend(), fixture.PublicKey(), source)
 }
 
 // Sign returns the encoded native signature for fixtures that submit raw PoP

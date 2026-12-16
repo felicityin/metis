@@ -2,6 +2,16 @@
 
 Start with the behavior under audit. Each chapter identifies implementation entry points and milestone acceptance records. Cite the owning specification in this checkout by section number or acceptance ID. See the [shared vectors](../../spec/testvectors) for machine inputs and independent expectations. See the [Development Plan](../plans.md) for current delivery scope, the [Release Plan](../release.md) for target-network approval, and the [Cutover Plan](../legacy-cutover.md) for the formal legacy cutover.
 
+## Which source answers the question?
+
+| Question | Where to look |
+| --- | --- |
+| What behavior is required at this height? | Read the owning chapter and the applicable Activated Profile. Apply the [specification hierarchy](protocol/architecture.md#02-specification-level-and-conflict-priority) and [implementation boundaries](protocol/architecture.md#04-implementation-and-document-boundaries). |
+| What data should an implementation consume? | Use the applicable [schemas and inputs](../../spec/) and compare outputs against [shared vectors](../../spec/testvectors). |
+| What does the node or contract actually do? | Follow the chapter's implementation links from the input through validation and the state transition to the observable result. Report discrepancies against the applicable rule. |
+| What has been verified? | Follow the [milestone evidence](../plans.md#development-stages) for the tested Profile, inputs and limitations. Check [release](../release.md#release-gates) and [cutover](../legacy-cutover.md#before-the-formal-cutover) approvals separately. |
+| How do I operate the system? | Choose a [scenario](../../README.md#running-and-operating-metis) or find a [development check](../development.md#verification-strategy). |
+
 ## Cross-Component Audit Paths
 
 | Observable Result and Questions to Trace | Specifications and Evidence |

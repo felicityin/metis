@@ -4,12 +4,16 @@
 
 Run `make metis-node-build`. For a fresh network, distribute `build/metis-node` and the complete approved network directory to each operator. Include `execution.l2state` and any scheduled Hub runtime files. For a legacy migration, also distribute the matching `contracts/out/` and select it with `--artifacts`. Point `--network` at the approved network directory on first startup. For a legacy migration, first install the verified migration Genesis offline. The node checks the Genesis materials and local databases on restart. [Genesis package contents](genesis-and-l1.md)
 
+Set `SOURCE` to the approved directory above. For each node choose its own data directory, listener and admin port. The examples below run the Archive and Full processes in separate terminals.
+
 Start each Archive node in its own data directory. Set `LISTEN` to the local QUIC listen multiaddr and `ANNOUNCE` to a QUIC multiaddr that other nodes can dial. Set `SEED` to a public node address on the same network, including `/p2p/<PeerID>`. Pass `--seed` more than once to provide multiple addresses. To join an existing loopback devnet, first start a public node on the Gateway's host, using the Gateway's loopback address as its seed. Give other machines the public node's reachable advertised address.
 
 ```sh
 build/metis-node run --history.mode archive --datadir data/archive --network "$SOURCE" \
   --listen "$LISTEN" --announce "$ANNOUNCE" --seed "$SEED"
 ```
+
+For TCP fallback, add `--tcp-listen /ip4/0.0.0.0/tcp/24900` and, behind NAT, `--tcp-announce /dns4/node.example/tcp/24900`. The JSON fields are `TCPListen` and `TCPAnnounce`. Pass both reachable multiaddresses with the same PeerID in repeated `--seed` values. In a core member’s `Gateways` list, use the fixed IP and port for each transport so the authenticated connection matches its address allowlist. Configure two distinct Gateway identities. Keep listener and announcement fields empty on Validator and Sequencer members. A public node advertises only transports it could bind. A dedicated Gateway’s `Seeds` list can include its partner Gateway for history recovery across a Validator rotation.
 
 You can also put the startup options in JSON. For example, save the following as `archive.json`, replace the Genesis path and listen address, and run `build/metis-node run --config archive.json`.
 
@@ -24,7 +28,7 @@ You can also put the startup options in JSON. For example, save the following as
 
 Fields supplied by defaults or the CLI are optional. Explicit CLI flags override JSON. Each of `--seed` and `--archive-peer` replaces the entire corresponding list. JSON accepts `Seeds`, `Archives`, `AdminPort`, and nested `History` and `RPC` objects. Unknown fields and type errors are rejected. Peer lists and optional history windows accept `null` for unset values. Genesis and artifact paths resolve against the command's working directory. On first startup, the node writes `network.json` and a private `peer.key` into its data directory. Restart with `metis-node run --datadir data/archive` to reuse the saved configuration, PeerID, and databases. You can also repeat the same startup configuration. To change settings, edit the saved configuration before restarting. Keep the key with the data directory, including when using a persistent Docker volume. If a previously configured node cannot load its key, restore the original key before restarting.
 
-Once each Archive is running, read its PeerID with `metis-node status --datadir DATA` and add both PeerIDs to the Full configuration. The DHT resolves each identity to its actual address. The admin endpoint binds to loopback. Set a separate `--admin-port` for each node running on the same host. Use a second terminal to query status or prune.
+Once each Archive is running, read its PeerID with `metis-node status --datadir DATA` and set `ARCHIVE_A` and `ARCHIVE_B` to their respective PeerIDs for the Full configuration. The DHT resolves each identity to its actual address. The admin endpoint binds to loopback. Set a separate `--admin-port` for each node running on the same host. Use a second terminal to query status.
 
 ```sh
 build/metis-node run --history.mode full --datadir data/full --network "$SOURCE" \
@@ -32,14 +36,27 @@ build/metis-node run --history.mode full --datadir data/full --network "$SOURCE"
   --archive-peer "$ARCHIVE_A" --archive-peer "$ARCHIVE_B"
 ```
 
+### Check the running node
+
+Set `NODE_DIR` to the running node's data directory, for example `data/archive`. In a second terminal, use the saved admin port and the PeerID reported by that node.
+
 ```sh
-build/metis-node status --datadir data/full
-build/metis-node history prune-witnesses --datadir data/full --from 2 --to 4
+build/metis-node status --datadir "$NODE_DIR" | jq '{PeerID, Head, L1Source, Ranges}'
+peer=$(build/metis-node status --datadir "$NODE_DIR" | jq -er '.PeerID')
+port=$(jq -er '.AdminPort' "$NODE_DIR/network.json")
+NODE_ADMIN="http://127.0.0.1:$port/node/$peer"
+curl -fsS "$NODE_ADMIN/ready"
 ```
+
+A successful readiness response returns the process ID. Check synchronization separately. Compare `Head.H` and `Head.BlockID` with the expected history at the same consensus height. A consensus-only result can advance `Head.H` without advancing `Head.E`. Use this `NODE_ADMIN` for the [DA Builder](da-settlement.md#start-the-builder) on the same host.
 
 See [Node logs, metrics and traces](node-observability.md) for the metric dictionary, startup flags and diagnostic queries.
 
 The local `GET /status` endpoint returns the PeerID, installed `Head`, sync status, configured `Retention.Mode`, and actual history `Ranges`. `FirstRecord` is the first locally installed replay input and is zero when the range is empty. A node recovered from finalized DA serves unsigned inputs for those heights. A signed source serves retained Records even after it prunes their state Witnesses. The syncing node authenticates the L1 source and replays once from its installed parent state. For recovered heights it checks the signed decision window start in the final Record or authenticated replay input. Use an Archive with the required coverage to retrieve an old state Witness. `CLStateFrom` reports the state boundary, and `WitnessPrunedThrough` reports the consecutive pruned Witness prefix. Manual Witness pruning can also leave gaps above that prefix. `L1Source` reports the published and applied source roots, Beacon slot, execution block number, and timestamp. `GET /metrics` reports H/S/E, source time, sync status, background stream and byte budgets, and cumulative rejections. `Head.H` and `Head.E` are the last successfully installed native and execution heights. `checking_source` indicates that source checks are in progress. `syncing` means local replay has advanced, and `waiting_header` means a responding source supplied no height that can be installed next. For `waiting_source`, check seed nodes, advertised addresses, and reachability. For `blocked_history`, check `Source` and `Reason` and inspect the signed Record and required L1 source proof at the next height on that peer. `safety_halt` indicates that consensus recorded an authenticated conflict. `Source` identifies the history source tried during synchronization. The last Common Head is still available after restart, with an empty source. Pruning requires exactly two independent archives. Once both replays succeed, the command returns the range and the Common Head at its end.
+
+### Replay Witness budget
+
+Set `ReplayWitnessBytes` in the node configuration to limit the full length in bytes of a staged replay Witness. Zero selects 128 MiB for Full or 256 MiB for Archive. A Witness over 8 MiB travels separately in authenticated segments. If a valid index exceeds this local budget, provide sufficient memory and disk, raise the budget and restart to resume synchronization. A local refusal has no effect on consensus or penalties.
 
 ## JSON-RPC endpoints
 
@@ -112,6 +129,8 @@ The node accepts records starting at the height after the anchor. If installatio
 
 Nodes store execution state in a Path MPT. Rebuild old-format data directories from authenticated history. A Full node can also import an authenticated dual-root snapshot into a new directory.
 
+For execution penalties 2 and 5, `GET /archive/{height}` serves the isolated candidate header and execution requests while the signed record and Witness are retained. Rotating CL/EL state leaves this material available. Witness pruning removes the candidate opening at the same height.
+
 By default, a Full node retains Witness data for the latest 1,024 consensus heights, and state and proofs for the latest 2,048 consensus heights and 1,024 execution heights. FilterMaps indexes roughly 65,536 execution blocks, and transaction hashes are indexed for the entire history by default. Nodes retain raw execution data locally. Log queries outside index coverage scan receipts. Archive and signing nodes retain their complete installed Witness and state history by default.
 
 Use `metis-node run --history.mode full|archive` to select a retention policy. The default is `full`. The `archive` mode retains local Witness and state data. Changing an existing node to archive mode preserves its current coverage and stops further Witness and state pruning. Recover earlier pruned data from authenticated history. Configure Gateway, Validator and Sequencer retention in their member launch files. [Gateway retention](devnet.md#gateway-retention) · [Signing member retention](devnet.md#signing-member-retention)
@@ -119,6 +138,14 @@ Use `metis-node run --history.mode full|archive` to select a retention policy. T
 On first startup, set `--history.witness`, `--history.cl-state`, `--history.state`, `--history.logs`, `--history.logs.disable`, and `--history.transactions` as needed. For an existing node, edit `History` in `network.json` and restart. Set the mode in `History.Mode`. The corresponding configuration fields are `Witness`, `CLState`, `State`, `Logs`, `DisableLogs`, and `Transactions`. A zero Witness window disables automatic pruning. Set both state windows to zero to retain all state. A zero log or transaction index window indexes all local history for that index.
 
 Configure [node settlement synchronization](da-settlement.md#settlement-observation) on the Full node and both Archive nodes. Set the approved route, two independent L1 CL/EL reference pairs and `History.FinalityEvidence` pointing to the raw registration and Accepted evidence. On the Full node, pin both independent Archives with `--archive-peer`. Run `metis-node status --datadir data/full` to see current coverage and any blocker. [Retention and Reclamation Rules](../../node/state_rotation.go)
+
+Manual Witness pruning is a separate maintenance operation. Only run it for an interval you intend to remove locally. The node checks both recovery archives. This example selects heights 2 through 4 inclusive. Inspect coverage before and after with `status`.
+
+```sh
+build/metis-node status --datadir data/full
+build/metis-node history prune-witnesses --datadir data/full --from 2 --to 4
+build/metis-node status --datadir data/full
+```
 
 After deploying to independent hosts, record the on-site results in [Cross-Host Recovery Acceptance](../release.md#cross-host-recovery).
 

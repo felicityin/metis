@@ -7,17 +7,19 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/vm/runtime"
-	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/rlp"
 	"github.com/ethereum/go-ethereum/trie"
 
 	"github.com/metisl2/metis/execution"
 	"github.com/metisl2/metis/genesis"
+	"github.com/metisl2/metis/internal/abimethod"
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/l1source/checkpoint"
 	"github.com/metisl2/metis/protocol"
 	"github.com/metisl2/metis/state"
 )
+
+var latestOriginSelector = abimethod.Selector("latest()")
 
 func (s *Base) Authenticate(image *genesis.Image, accepted checkpoint.VerifiedAccepted, chain execution.Chain, header func(common.Hash, uint64) *types.Header) (*VerifiedState, error) {
 	h := accepted.Head
@@ -49,12 +51,18 @@ func (s *Base) Authenticate(image *genesis.Image, accepted checkpoint.VerifiedAc
 	if err != nil {
 		return nil, err
 	}
+	if err = execution.AuditHub(db, image.FrozenExecution(), &native, h.H); err != nil {
+		return nil, err
+	}
 	block := header(h.ExecutionHash, h.E)
 	if block == nil || block.Root != h.ExecutionRoot {
 		return nil, errors.New("snapshot execution header unavailable")
 	}
+	if err := native.Execution.Validate(block.GasLimit); err != nil {
+		return nil, err
+	}
 	origin := image.FrozenExecution().Origin
-	projection, _, err := runtime.Call(origin, crypto.Keccak256([]byte("latest()"))[:4], &runtime.Config{ChainConfig: chain.Config(), State: db.Copy(), Time: block.Time, BlockNumber: block.Number})
+	projection, _, err := runtime.Call(origin, latestOriginSelector[:], &runtime.Config{ChainConfig: chain.Config(), State: db.Copy(), Time: block.Time, BlockNumber: block.Number})
 	if err != nil {
 		return nil, err
 	}
@@ -101,7 +109,7 @@ func (s *Snapshot) ExecutionBody(h protocol.Head, genesisHeight uint64) (*types.
 	}
 	hash := h.ExecutionHash
 	for i, header := range s.Headers {
-		if header == nil || header.Number == nil || !header.Number.IsUint64() || header.Number.Uint64() != h.E-uint64(i) || header.Hash() != hash || (i == 0 && header.Root != h.ExecutionRoot) {
+		if header == nil || header.MixDigest != (common.Hash{}) || header.Number == nil || !header.Number.IsUint64() || header.Number.Uint64() != h.E-uint64(i) || header.Hash() != hash || (i == 0 && header.Root != h.ExecutionRoot) {
 			return nil, errors.New("snapshot execution ancestor mismatch")
 		}
 		hash = header.ParentHash

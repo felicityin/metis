@@ -2,6 +2,14 @@
 # Accept on both sides of the scheduled Ethereum fork on the same deployment.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
+bridge=false
+if [[ ${1:-} =~ ^(bridge|asset|eth|metis|browser-refunds)$ ]]; then
+  bridge=true
+  if ! command -v aws >/dev/null; then
+    echo "Install the AWS CLI (aws) for local bridge delivery before running $1." >&2
+    exit 1
+  fi
+fi
 mkdir -p build
 work=$(mktemp -d build/settlement.XXXXXX)
 if [[ ${1:-} == browser-refunds ]]; then
@@ -32,10 +40,17 @@ fi
 (umask 077; openssl rand -hex 32 > "$work/jwt")
 METIS_REFERENCE_STATE_SCHEME=hash METIS_REFERENCE_GCMODE=archive METIS_L1_DATA="$work" bash tools/l1/up.sh
 bash tools/l1/capture.sh "$work"
-if [[ ${1:-} =~ ^(bridge|asset|eth|metis)$ ]]; then
+if [[ $bridge == true ]]; then
   bash tools/bridge/deploy.sh "$work" "$1"
   bash tools/bridge/lifecycle.sh "$work" "$1"
   exit
+fi
+if [[ ${1:-} == maximum-recovery ]]; then
+  # Bind the deployment to the full set of auction signers and their funded
+  # balances before registering the Genesis anchor on the isolated L1.
+  gzip -dc spec/testvectors/requests/TestMaximumRecoveryRecords.json.gz |
+    jq -e '.Manifest | select((.Sequencers | length) == 64)' > "$work/source/manifest.json"
+  go run ./cmd/metis-node genesis generate --network "$work/source" > "$work/source/commitments.json"
 fi
 node tools/da/deploy-local.mjs "$work"
 mkdir "$work/history"
@@ -69,7 +84,10 @@ if [[ ${1:-} == capacity ]]; then
 
   exit
 fi
-METIS_L1_SOURCES="$PWD/$work/sources.json" METIS_GENESIS_SOURCE_DIR="$PWD/$work/source" METIS_MIXED_HISTORY="$PWD/$work/history" go test -count=1 -run '^TestMixedHistory$' ./node
+# The snapshot gate needs user fees on both sides of its authenticated anchor.
+fee_fixture=0
+if [[ ${1:-} == snapshot ]]; then fee_fixture=1; fi
+METIS_MIXED_FEE_FIXTURE="$fee_fixture" METIS_L1_SOURCES="$PWD/$work/sources.json" METIS_GENESIS_SOURCE_DIR="$PWD/$work/source" METIS_MIXED_HISTORY="$PWD/$work/history" go test -count=1 -run '^TestMixedHistory$' ./node
 go run ./cmd/metis-node replay signed --network "$work/source" --datadir "$work/producer" --records "$work/history" --through 5 > "$work/head.json"
 bash tools/da/settlement-ranges.sh "$work" "${1:-}"
 case ${1:-} in

@@ -100,7 +100,7 @@ func (s *service) replayArchive(ctx context.Context, id peer.ID, cur metisnode.A
 			return cur, err
 		}
 
-		cur, err = view.AdvanceArchiveCursor(ctx, cur, r, bundle)
+		cur, _, err = view.AdvanceArchiveCursor(ctx, cur, r, bundle)
 		if err != nil {
 			return cur, fmt.Errorf("archive replay at height %d: %w", height, err)
 		}
@@ -352,11 +352,10 @@ func (s *service) replayProvenArchiveHeight(ctx context.Context, id peer.ID, cur
 	if err != nil {
 		return cur, nil, err
 	}
-	equal, err := local.EqualInputs(r)
-	if err != nil || !equal {
+	if !local.EqualInputs(r) {
 		return cur, nil, errors.New("archive canonical replay differs from installed evidence")
 	}
-	next, err := view.AdvanceProvenArchiveCursor(ctx, cur, r, b)
+	next, _, err := view.AdvanceProvenArchiveCursor(ctx, cur, r, b)
 	if err != nil {
 		return cur, nil, err
 	}

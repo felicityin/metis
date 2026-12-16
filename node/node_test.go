@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ecdsa"
-	"crypto/rand"
+
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -21,9 +21,12 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/ethdb/pebble"
+	"github.com/ethereum/go-ethereum/params"
 	"github.com/ethereum/go-ethereum/rlp"
+	gethrpc "github.com/ethereum/go-ethereum/rpc"
 	"github.com/ethereum/go-ethereum/trie"
 
+	"github.com/metisl2/metis/chainview"
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/jsonfile"
@@ -31,9 +34,11 @@ import (
 	"github.com/metisl2/metis/internal/testkeys"
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/protocol"
+	metisrpc "github.com/metisl2/metis/rpc"
 	rolesigner "github.com/metisl2/metis/signer"
-	"github.com/metisl2/metis/state"
+
 	"github.com/metisl2/metis/storage"
+	"github.com/metisl2/metis/txpool"
 )
 
 type testClock uint64
@@ -140,7 +145,8 @@ func TestRotatedValidatorReference(t *testing.T) {
 
 func workload(t *testing.T, n *Node) protocol.Input {
 	t.Helper()
-	input := protocol.Input{Coinbase: common.HexToAddress("0x10001"), BidGwei: n.native.MaxBid}
+	recipient := common.HexToAddress("0x10001")
+	input := protocol.Input{BidGwei: n.native.MaxBid}
 	if n.head.H != 0 {
 		return input
 	}
@@ -156,7 +162,7 @@ func workload(t *testing.T, n *Node) protocol.Input {
 		to    *common.Address
 		value int64
 		data  []byte
-	}{{&input.Coinbase, 13, nil}, {nil, 0, init}, {&target, 0, nil}, {&target, 29, []byte{1}}} {
+	}{{&recipient, 13, nil}, {nil, 0, init}, {&target, 0, nil}, {&target, 29, []byte{1}}} {
 		signed, err := types.SignNewTx(key, types.LatestSigner(n.config), &types.DynamicFeeTx{ChainID: n.config.ChainID, Nonce: uint64(nonce), GasTipCap: big.NewInt(3), GasFeeCap: big.NewInt(2_000_000_000), Gas: 5_000_000, To: tx.to, Value: big.NewInt(tx.value), Data: tx.data})
 		if err != nil {
 			t.Fatal(err)
@@ -210,9 +216,6 @@ func TestIndependentHistory(t *testing.T) {
 	}
 	for h := uint64(1); h <= 100; h++ {
 		input := workload(t, producer)
-		if export != "" && os.Getenv("METIS_REBUILD_GENESIS_FIXTURES") != "1" {
-			_, _ = rand.Read(input.Random[:])
-		}
 		data, err := producer.Produce(t.Context(), &clock, validator, sequencer, input)
 		if err != nil {
 			t.Fatalf("produce %d: %v", h, err)
@@ -376,19 +379,18 @@ func TestIndependentHistory(t *testing.T) {
 // The single-bid history charges 200 Gwei and awards 1 Gwei while the pool lasts.
 func checkNormalFunds(t *testing.T, n *Node, h uint64) {
 	t.Helper()
-	claim, found, err := n.native.Tree.Get(state.RewardKey{Kind: state.ValidatorBidClaimable, Beneficiary: n.native.Validator})
-	if err != nil || !found || claim.Total.Uint64() != h*200 || n.native.Members[1].ActiveGwei+claim.Total.Uint64() != 21000 {
+	m := n.native.Members[0]
+	if m.ActiveGwei != 21000 || m.BidBalanceGwei != 20000-h*200 || n.native.Custody.RewardPoolGwei != 32-min(h, uint64(32)) {
 		t.Fatalf("native funds at %d", h)
 	}
-	member := n.native.Members[1]
-	earned, ok, err := n.native.Tree.Get(state.RewardKey{Kind: state.SequencerRewardClaimable, Index: 1, Beneficiary: member.Beneficiary})
-	if err != nil || !ok || earned.Total.Uint64() != min(h, uint64(32)) || n.native.Custody.RewardPoolGwei+earned.Total.Uint64() != 32 {
-		t.Fatalf("reward pool boundary at %d", h)
+	db, err := n.openExecutionState(n.head.ExecutionRoot)
+	if err != nil || db.GetBalance(common.Address(n.native.Validator)).CmpUint64(h*200*params.GWei) != 0 {
+		t.Fatalf("validator payment H%d: %v", h, err)
 	}
 }
 
 // Inspect the durable state before OpenNode gets a chance to finish the WAL.
-func inspectInstall(t *testing.T, img *genesis.Image, dir, stage string, height uint64) ([]byte, protocol.Head) {
+func inspectInstall(t *testing.T, img *genesis.Image, dir, stage string, height uint64, fees *feeHistory) ([]byte, protocol.Head) {
 	t.Helper()
 	cl, err := pebble.New(filepath.Join(dir, "genesis", "cl"), 16, 16, "", true)
 	if err != nil {
@@ -499,11 +501,19 @@ func inspectInstall(t *testing.T, img *genesis.Image, dir, stage string, height 
 		if durable != want {
 			t.Fatalf("%s: durable state %s, want %s", stage, durable, want)
 		}
-		for _, prefix := range []string{"metis/da-price/", "metis/requests/"} {
-			key := append([]byte(prefix), next.ExecutionHash[:]...)
+		for _, key := range [][]byte{archivedDAPriceKey(next.ExecutionHash), append([]byte("metis/requests/"), next.ExecutionHash[:]...)} {
 			if got, err := cl.Has(key); err != nil || got != clReady {
-				t.Fatalf("%s: CL %s present %v: %v", stage, prefix, got, err)
+				t.Fatalf("%s: CL key %q present %v: %v", stage, key, got, err)
 			}
+		}
+		if found, err := cl.Has(storage.VaultFlowKey(next.ExecutionHash)); err != nil || found != clReady {
+			t.Fatalf("%s: vault flow present %v: %v", stage, found, err)
+		}
+		if clReady && fees != nil {
+			if fees.hash != next.ExecutionHash {
+				t.Fatal("inspected a different execution block from the fee baseline")
+			}
+			fees.assertIndexes(t, cl)
 		}
 		for name, present := range map[string]bool{
 			"body":        rawdb.HasBody(el, next.ExecutionHash, next.E),
@@ -545,12 +555,27 @@ func TestInterruptedCommit(t *testing.T) {
 			}
 		}
 		sequencer.OnSigningStage = func(p protocol.SigningPurpose, stage string) {
-			if p == protocol.BidSigning && stage == "signature" && target == "bid" {
+			if p == protocol.BidSigning && stage == "signature" && (target == "bid" || target == "bid-intake") {
 				os.Exit(crashExit)
 			}
 		}
 		clock := testClock(n.head.Time)
-		data, err := n.Produce(t.Context(), &clock, validator, sequencer, workload(t, n))
+		input := workload(t, n)
+		if target == "bid" {
+			// Crash the Sequencer after sealing its Bid, before the Validator
+			// starts intake. The same Open can still receive the stored bytes.
+			a := n.auction()
+			o, sig, err := a.SignOpen(t.Context(), &clock, validator, protocol.FirstAttempt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := protocol.AuctionRecord{Open: o, OpenSignature: sig}
+			if err := a.SignBid(t.Context(), &clock, sequencer, &r, 0, input); err != nil {
+				t.Fatal(err)
+			}
+			t.Fatal("Bid signature crash point not reached")
+		}
+		data, err := n.Produce(t.Context(), &clock, validator, sequencer, input)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -571,9 +596,54 @@ func TestInterruptedCommit(t *testing.T) {
 			} else if err == nil || err.Error() != "execution block outside published history" || requests != nil || n.GetHeaderByHash(hash) != nil {
 				t.Fatal("unpublished execution visible at " + stage)
 			}
+			switch stage {
+			case "execution", "consensus", "published":
+				txHash := crypto.Keccak256Hash(input.Transactions[0])
+				tx, blockHash, e, _ := rawdb.ReadCanonicalTransaction(n.el, txHash)
+				if tx == nil || blockHash != hash || e != r.Open.Parent.E+1 || !rawdb.HasReceipts(n.el, hash, e) {
+					t.Fatal("hook did not reach the indexed EL transaction and receipts")
+				}
+				view := n.InstalledView()
+				pinned := func() *chainview.View { return view }
+				pool, err := txpool.New(pinned, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				server, err := metisrpc.NewServer(pinned, pool, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				client := gethrpc.DialInProc(server)
+				var blockReceipts []*metisrpc.FeeReceipt
+				var txReceipt *metisrpc.FeeReceipt
+				blockErr := client.CallContext(t.Context(), &blockReceipts, "eth_getBlockReceipts", gethrpc.BlockNumberOrHashWithHash(hash, true))
+				txErr := client.CallContext(t.Context(), &txReceipt, "eth_getTransactionReceipt", txHash)
+				client.Close()
+				server.Stop()
+				if err := pool.Close(); err != nil {
+					t.Fatal(err)
+				}
+				if blockErr != nil || txErr != nil {
+					t.Fatalf("%s receipt RPC errors: %v, %v", stage, blockErr, txErr)
+				}
+				header := rawdb.ReadHeader(n.el, hash, e)
+				if header == nil {
+					t.Fatal("hook did not reach the installed EL block")
+				}
+				flows, flowErr := view.VaultFlows(header)
+				if stage == "published" {
+					if len(blockReceipts) != len(input.Transactions) || blockReceipts[0] == nil || blockReceipts[0].TransactionHash != txHash ||
+						txReceipt == nil || txReceipt.TransactionHash != txHash || txReceipt.BlockHash != hash ||
+						txReceipt.DAFee == nil || txReceipt.DAFee.ToInt().Sign() <= 0 || flows == nil || flowErr != nil || flows.OperationsVault.DAFeeWei.Sign() <= 0 {
+						t.Fatalf("published fee history inaccessible: %v", flowErr)
+					}
+				} else if blockReceipts != nil || txReceipt != nil || flows != nil || flowErr == nil || flowErr.Error() != "unpublished execution block" {
+					t.Fatalf("%s exposed unpublished receipt or vault flow", stage)
+				}
+			}
 			os.Exit(crashExit)
 		}
-		if _, err = n.ReplaySigned(t.Context(), storage.SignedReplay{Record: data}, nil, nil, nil); err != nil {
+		if _, err = n.ReplaySigned(t.Context(), storage.SignedReplay{Record: data}, nil, nil, nil, nil); err != nil {
 			t.Fatal(err)
 		}
 		t.Fatal("crash point not reached")
@@ -612,6 +682,8 @@ func TestInterruptedCommit(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantHead := baseline.Head()
+	fees := captureFeeHistory(t, baseline, baseline.CurrentHeader())
+	fees.assertTxLookup(t, baseline, true)
 	// A signed CL record alone cannot publish a partially installed EL.
 	for _, tc := range []struct {
 		name   string
@@ -653,7 +725,7 @@ func TestInterruptedCommit(t *testing.T) {
 			}
 		})
 	}
-	for _, stage := range []string{"opened", "bid", "selected", "intent", "signed", "signature", "prepare", "trie", "execution", "consensus", "published"} {
+	for _, stage := range []string{"opened", "bid", "bid-intake", "selected", "intent", "signed", "signature", "prepare", "trie", "execution", "consensus", "published"} {
 		t.Run(stage, func(t *testing.T) {
 			t.Parallel()
 			dir := t.TempDir()
@@ -667,9 +739,11 @@ func TestInterruptedCommit(t *testing.T) {
 			if !errors.As(err, &exit) || exit.ExitCode() != crashExit {
 				t.Fatalf("crash %v: %s", err, output)
 			}
+			installationStage := false
 			switch stage {
 			case "prepare", "trie", "execution", "consensus", "published":
-				raw, head := inspectInstall(t, img, dir, stage, 1)
+				installationStage = true
+				raw, head := inspectInstall(t, img, dir, stage, 1, &fees)
 				if !bytes.Equal(raw, want) || head != wantHead {
 					t.Fatal("different durable result")
 				}
@@ -692,7 +766,17 @@ func TestInterruptedCommit(t *testing.T) {
 					t.Error(err)
 				}
 			}()
-			if n.head.H == 0 {
+			if installationStage {
+				if n.Head() != wantHead {
+					t.Fatal("OpenNode did not restore the installed result before signer recovery")
+				}
+				if pending, err := storage.PendingRecord(n.cl); err != nil || pending != nil {
+					t.Fatal("OpenNode did not clear the WAL before reimport", err)
+				}
+			} else {
+				if n.head.H != 0 {
+					t.Fatal("signing interruption unexpectedly installed a result")
+				}
 				s := validatorSigner(t, filepath.Join(dir, "validator"), 1)
 				defer func() {
 					if err := s.Close(); err != nil {
@@ -707,7 +791,7 @@ func TestInterruptedCommit(t *testing.T) {
 					}
 				}
 				var sealed []byte
-				if stage == "opened" || stage == "bid" || stage == "selected" {
+				if stage == "opened" || stage == "bid" || stage == "bid-intake" || stage == "selected" {
 					seq := sequencerSigner(t, filepath.Join(dir, "sequencer"), 2)
 					defer func() {
 						if err := seq.Close(); err != nil {
@@ -720,7 +804,7 @@ func TestInterruptedCommit(t *testing.T) {
 						resumed += testClock(consensus.BidWindowSeconds)
 						input = protocol.Input{}
 					}
-					if stage == "bid" {
+					if stage == "bid" || stage == "bid-intake" {
 						input.Transactions = nil
 						seq.OnSigningStage = func(p protocol.SigningPurpose, event string) {
 							if p == protocol.BidSigning && event == "signed" {
@@ -731,6 +815,20 @@ func TestInterruptedCommit(t *testing.T) {
 					sealed, err = n.Produce(t.Context(), &resumed, s, seq, input)
 				} else {
 					sealed, err = n.RecoverResult(t.Context(), s)
+				}
+				if stage == "bid-intake" {
+					// Both roles crashed during collection. A durable Sequencer
+					// response cannot establish a complete Validator receipt set.
+					if !errors.Is(err, rolesigner.ErrAttemptClosed) || len(sealed) != 0 || n.Halted() || n.Head().H != 0 {
+						t.Fatal("interrupted intake did not close safely", err)
+					}
+					if attempt, err := s.ActiveAttempt(1, protocol.FirstAttempt); err != nil || attempt != 2 {
+						t.Fatal("wrong successor attempt", attempt, err)
+					}
+					if body, _, err := s.Intent(1, protocol.SelectionSigning); err != nil || body != nil {
+						t.Fatal("reserved Selection from interrupted intake", err)
+					}
+					return
 				}
 				if err != nil || !bytes.Equal(sealed, want) {
 					t.Fatalf("recovered different signed result: %v", err)
@@ -763,10 +861,14 @@ func TestInterruptedCommit(t *testing.T) {
 				t.Fatal("wrong common head after recovery")
 			}
 			checkNormalFunds(t, n, 1)
+			fees.assertBlock(t, n)
+			fees.assertTxLookup(t, n, true)
 			if err = n.Import(t.Context(), want); err != nil {
 				t.Fatal(err)
 			}
 			checkNormalFunds(t, n, 1)
+			fees.assertBlock(t, n)
+			fees.assertTxLookup(t, n, true)
 			if pending, err := n.cl.Has([]byte(storage.PendingRecordKey)); err != nil || pending {
 				t.Fatal("WAL not cleared", err)
 			}
@@ -923,11 +1025,36 @@ func TestBlockHashWitness(t *testing.T) {
 		if result, err := replica.VerifyWitness(t.Context(), record, original); err != nil || result != n.Head() {
 			t.Fatalf("complete witness at %d: %v", h, err)
 		}
-		archive, err := n.ExportArchive(h)
+		archive, err := n.ExportArchive(t.Context(), h)
 		if err != nil {
 			t.Fatal(err)
 		}
 		history.steps = append(history.steps, requestStep{Record: record, Witness: original, Header: archive.Header, AccessList: archive.BAL, Withdrawals: types.Withdrawals{}})
+		if h == 2 {
+			// No transaction reads Genesis here. Recommit the complete header chain
+			// so only the ancestor's nonzero mix invalidates the witness headers.
+			var bad consensus.Witness
+			if err := rlp.DecodeBytes(original, &bad); err != nil {
+				t.Fatal(err)
+			}
+			ancestor := replica.GetHeaderByNumber(0)
+			ancestor.MixDigest[0] = 1
+			tip := bad.EL.Headers[0]
+			tip.ParentHash = ancestor.Hash()
+			bad.EL.Headers = []*types.Header{tip, ancestor}
+			bad.Parent.ExecutionHash = tip.Hash()
+			raw, err := rlp.EncodeToBytes(&bad)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r, err := protocol.DecodeRecord(record)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := replica.replayWitness(t.Context(), r, raw, bad.Parent, replica.source, replica.frozen, replica.source.parent); err == nil || err.Error() != "witness header chain mismatch" {
+				t.Fatalf("nonzero mix on unused ancestor: %v", err)
+			}
+		}
 		if h == 3 {
 			st, err := elstate.New(n.head.ExecutionRoot, n.db)
 			if err != nil {
@@ -970,6 +1097,9 @@ func (f *signerFixture) Confirm(ctx context.Context, a l1source.Anchor) error {
 
 var signerFixtures sync.Map
 
+func fixtureAddress(s *rolesigner.Signer) common.Address {
+	return crypto.PubkeyToAddress(fixtureFor(s).key.PublicKey)
+}
 func fixtureFor(s *rolesigner.Signer) *signerFixture {
 	value, _ := signerFixtures.Load(s)
 	return value.(*signerFixture)

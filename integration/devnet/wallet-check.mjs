@@ -40,10 +40,10 @@ const participants = [
 ];
 const json = (file) => JSON.parse(readFileSync(file, "utf8"));
 const { ChainID, LiquidRecipient } = json("spec/genesis/manifest.json");
-const { L2ETH: token, L2DAFeeVault: vault } = json("genesis/profile.json").SystemAddresses;
+const { L2ETH: token, L2OperationsVault: vault } = json("genesis/profile.json").SystemAddresses;
 const runtime = json("contracts/out/L2ETH.sol/L2ETH.json").deployedBytecode.object;
 const account = privateKeyToAccount(toHex(3, { size: 32 }));
-assert.equal(account.address, LiquidRecipient);
+assert.equal(account.address.toLowerCase(), LiquidRecipient.toLowerCase());
 
 // Reconstruct the EIP-7928 RLP from the public JSON fields with viem.
 function encodeAccessList(accounts) {
@@ -97,7 +97,8 @@ async function run() {
   const traceConfig = { tracer: "callTracer", tracerConfig: { withLog: true } };
   assert.equal(await client.getChainId(), chain.id);
   const nativeHead = await client.request({ method: "metis_getCommonHead" });
-  assert.deepEqual(nativeHead, (await api(root, "full", "/committed/" + nativeHead.H)).Head);
+  const installedHead = (await api(root, "full", "/committed/" + nativeHead.H)).Head;
+  assert.deepEqual(nativeHead, { ...installedHead, height: toHex(installedHead.H) });
   const signed = await client.request({
     method: "metis_getSignedRecord",
     params: [toHex(nativeHead.H)],

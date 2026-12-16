@@ -14,8 +14,10 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core/rawdb"
+	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/rpc"
+	"github.com/holiman/uint256"
 
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/da"
@@ -39,17 +41,17 @@ func TestNativeRoleKeyViews(t *testing.T) {
 	base := &installedBase{Head: protocol.Head{H: 1}, Native: installed}
 	v := &History{installedBackend: &installedBackend{image: img}}
 	round := consensus.Round{Image: img, Native: &installed}
-	check := func(t *testing.T, keys map[uint64]protocol.KeyRecord) {
+	check := func(t *testing.T, keys map[protocol.RouteIdentity]protocol.KeyRecord) {
 		t.Helper()
-		for index, key := range map[uint64]protocol.KeyRecord{0: installed.ValidatorKey, 1: installed.Members[1].Key} {
+		for index, key := range map[protocol.RouteIdentity]protocol.KeyRecord{protocol.ValidatorRoute(): installed.ValidatorKey, protocol.SequencerRoute(0): installed.Members[0].Key} {
 			if keys[index] != key {
-				t.Fatalf("role %d key differs from the installed state", index)
+				t.Fatalf("role %v key differs from the installed state", index)
 			}
 			changed := keys[index]
 			changed.KeyID[0] ^= 1
 			keys[index] = changed
 			if keys[index] == key {
-				t.Fatalf("role %d test key did not change", index)
+				t.Fatalf("role %v test key did not change", index)
 			}
 		}
 	}
@@ -59,12 +61,17 @@ func TestNativeRoleKeyViews(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		check(t, map[uint64]protocol.KeyRecord{0: native.ValidatorKey, 1: native.Members[1].Key})
+		check(t, map[protocol.RouteIdentity]protocol.KeyRecord{protocol.ValidatorRoute(): native.ValidatorKey, protocol.SequencerRoute(0): native.Members[0].Key})
 	}
 	checkNative(protocol.Head{})
 	v.base = base
 	checkNative(base.Head)
-	check(t, round.RouteAuthority(false).Operators)
+	authority := round.RouteAuthority(false)
+	check(t, map[protocol.RouteIdentity]protocol.KeyRecord{protocol.ValidatorRoute(): authority.Validator, protocol.SequencerRoute(0): authority.Sequencers[0]})
+	delete(authority.Sequencers, 0)
+	if round.RouteAuthority(false).Sequencers[0] != installed.Members[0].Key {
+		t.Fatal("route mutation changed parent binding")
+	}
 }
 
 func TestSnapshotPublicKeyOpenings(t *testing.T) {
@@ -76,9 +83,11 @@ func TestSnapshotPublicKeyOpenings(t *testing.T) {
 	validator := validatorSigner(t, t.TempDir(), 7)
 	t.Cleanup(func() { _ = validator.Close() })
 	f.normal(f.tx(3, crypto.PubkeyToAddress(admin.PublicKey), 30000000, ""),
-		f.tx(4, f.n.frozen.Hub, 0, "appointValidator", f.other.Address(), f.keyID(validator.PublicKey())))
+		f.tx(4, f.n.frozen.Hub, 0, "appointValidator", fixtureAddress(f.other), f.keyID(validator.PublicKey())))
 	var snapshot chainsnapshot.Snapshot
-	snapshot.CaptureNative(*f.replica.native)
+	if err := snapshot.CaptureNative(*f.replica.native); err != nil {
+		t.Fatal(err)
+	}
 	refs, err := snapshot.RegisteredKeys()
 	if err != nil {
 		t.Fatal(err)
@@ -123,6 +132,74 @@ func TestSnapshotPublicKeyOpenings(t *testing.T) {
 	}
 }
 
+func TestSnapshotExecutionTargetWithoutOutbox(t *testing.T) {
+	img := testgenesis.Approved(t)
+	f := newRequestNodes(t, img)
+	f.normal()
+	dir := t.TempDir()
+	n := installed(t, dir, img)
+	if err := n.Import(t.Context(), f.steps[0].Record); err != nil {
+		t.Fatal(err)
+	}
+	signed, err := n.Records().SignedHeaderAt(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n.frozen.Outbox != (common.Address{}) || n.CurrentHeader().GasLimit != 60_000_000 {
+		t.Fatal("expected 60M without Outbox")
+	}
+	if err := n.Close(); err != nil {
+		t.Fatal(err)
+	}
+	restarted, err := OpenNode(dir, img)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = restarted.Close() }()
+	for _, target := range []uint64{30_000_000, 90_000_000} {
+		// Recommit both sides so the only inconsistency is G > T.
+		native := *f.n.native
+		native.Execution.TargetGasLimit = target
+		if err := native.RestoreCommitments(); err != nil {
+			t.Fatal(err)
+		}
+		saved := durableSnapshot{Base: chainsnapshot.Base{Header: signed.Header}}
+		if err := saved.Base.CaptureNative(native); err != nil {
+			t.Fatal(err)
+		}
+		head := f.n.Head()
+		head.ConsensusRoot = common.Hash(native.Tree.Root())
+		saved.Base.Header.ConsensusRoot = head.ConsensusRoot
+		root, err := protocol.HashTreeRoot(&saved.Base.Header)
+		if err != nil {
+			t.Fatal(err)
+		}
+		head.BlockID = common.Hash(protocol.DeriveBlockID(protocol.HeaderRoot(root), protocol.BlockIDDomain(f.n.profile.BlockDomain)))
+		encoded, err := json.Marshal(saved)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var restored durableSnapshot
+		if err := json.Unmarshal(encoded, &restored); err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range []struct {
+			node    *Node
+			base    durableSnapshot
+			install bool
+		}{{f.n, saved, true}, {restarted, restored, false}} {
+			got, err := tc.node.authenticateSnapshot(&tc.base.Base, tc.base.Trust, checkpoint.VerifiedAccepted{Head: head}, tc.install)
+			if target < 60_000_000 {
+				if err == nil || err.Error() != "invalid execution parameters or parent gas limit" {
+					t.Fatalf("invalid target, install=%t: %v", tc.install, err)
+				}
+			} else if err != nil || got.Head != head || got.Native.Execution.TargetGasLimit != target {
+				t.Fatalf("mid-ramp restore, install=%t: %v", tc.install, err)
+			}
+		}
+	}
+}
+
 // The gate supplies two independently installed nodes. recovered obtained the
 // official record bytes from Ethereum DA and replayed them from Genesis.
 func TestFinalizedSnapshot(t *testing.T) {
@@ -155,13 +232,63 @@ func TestFinalizedSnapshot(t *testing.T) {
 	if base == nil || n.head.H != 2 {
 		t.Fatal("expected H2 snapshot")
 	}
-	checkView := func() {
+	checkAnchorFees := func(t *testing.T, n *Node, client *rpc.Client) {
 		t.Helper()
+		ctx := t.Context()
+		hash, e := base.Head.ExecutionHash, base.Head.E
+		header := n.GetHeader(hash, e)
+		body := rawdb.ReadBody(n.el, hash, e)
+		if header == nil || body == nil || len(body.Transactions) == 0 ||
+			header.TxHash == types.EmptyTxsHash || header.ReceiptHash == types.EmptyReceiptsHash {
+			t.Fatal("fee snapshot fixture requires a transaction-bearing anchor")
+		}
+		if rawdb.HasReceipts(n.el, hash, e) {
+			t.Fatal("snapshot supplied historical anchor receipts")
+		}
+		for _, key := range [][]byte{archivedDAPriceKey(hash), storage.VaultFlowKey(hash)} {
+			if present, err := n.cl.Has(key); err != nil || present {
+				t.Fatalf("snapshot contains unexpected anchor key %q: present %v, %v", key, present, err)
+			}
+		}
+		if _, err := storage.NewExecution(n.el, n.cl).BlockDAPrice(hash); !errors.Is(err, storage.ErrDAPriceUnavailable) {
+			t.Fatal("snapshot historical DA price did not return unavailable", err)
+		}
+		if flows, err := n.InstalledView().VaultFlows(header); err == nil || flows != nil {
+			t.Fatalf("snapshot served unavailable vault flows: %+v, %v", flows, err)
+		}
+		for _, tx := range body.Transactions {
+			if rawdb.ReadTxLookupEntry(n.el, tx.Hash()) != nil {
+				t.Fatalf("snapshot populated an anchor lookup for %s", tx.Hash())
+			}
+			var receipt json.RawMessage
+			if err := client.CallContext(ctx, &receipt, "eth_getTransactionReceipt", tx.Hash()); err != nil || string(receipt) != "null" {
+				t.Fatalf("snapshot anchor transaction %s: %s, %v", tx.Hash(), receipt, err)
+			}
+		}
+		var receipts json.RawMessage
+		err := client.CallContext(ctx, &receipts, "eth_getBlockReceipts", hash)
+		code, ok := errors.AsType[rpc.Error](err)
+		if !ok || code.ErrorCode() != -32001 || err.Error() != storage.ErrReceiptsUnavailable.Error() {
+			t.Fatalf("snapshot nonempty anchor E%d: %s, %v", e, receipts, err)
+		}
+		// The same authenticated window includes the empty Genesis header.
+		empty := n.GetHeaderByNumber(img.Execution.Number)
+		if empty == nil || empty.TxHash != types.EmptyTxsHash || empty.ReceiptHash != types.EmptyReceiptsHash {
+			t.Fatal("snapshot fixture requires an empty Genesis execution header")
+		}
+		if err := client.CallContext(ctx, &receipts, "eth_getBlockReceipts", empty.Hash()); err != nil || string(receipts) != "[]" {
+			t.Fatalf("snapshot empty historical header: %s, %v", receipts, err)
+		}
+		t.Logf("snapshot anchor H%d/E%d %s: %d transactions, no local receipt, DA price, or vault flow rows", base.Head.H, e, hash, len(body.Transactions))
+	}
+	checkView := func(t *testing.T, n *Node) {
+		t.Helper()
+		ctx := t.Context()
 		v, err := n.SettlementView()
 		if err != nil || v.Safe != nil || v.FinalizedID != base.Trust.AcceptedID || v.Finalized == nil || *v.Finalized != base.Head || *v.ExecutionAnchor(false) != base.Head {
 			t.Fatalf("incorrect snapshot finality %+v %v", v, err)
 		}
-		pool, err := txpool.New(n.InstalledView, common.Address{})
+		pool, err := txpool.New(n.InstalledView, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -190,9 +317,9 @@ func TestFinalizedSnapshot(t *testing.T) {
 		if err = client.CallContext(ctx, &head, "metis_getCommonHead", hexutil.Uint64(2)); err != nil || head != base.Head {
 			t.Fatal("RPC anchor mismatch", err)
 		}
-
+		checkAnchorFees(t, n, client)
 	}
-	checkView()
+	checkView(t, n)
 	if first := n.HistoryRanges().FirstRecord; first != 0 {
 		t.Fatalf("snapshot reported signed records before replay: %d", first)
 	}
@@ -228,6 +355,7 @@ func TestFinalizedSnapshot(t *testing.T) {
 			}
 		}
 	}
+	var feeBlocks []feeHistory
 	for h := n.head.H + 1; h <= ref.head.H; h++ {
 		b, err := os.ReadFile(filepath.Join(work, "history", fmt.Sprintf("%d.ssz", h)))
 		if err != nil {
@@ -241,6 +369,7 @@ func TestFinalizedSnapshot(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		priorE := n.head.E
 		if _, err = n.ReplayBundle(ctx, storage.ReplayBundle{Record: b, Witness: w, Source: source}, nil, nil); err != nil {
 			t.Fatal(h, err)
 		}
@@ -252,8 +381,16 @@ func TestFinalizedSnapshot(t *testing.T) {
 			t.Fatalf("head H%d differs: %v", h, err)
 		}
 		if n.head.E > base.Head.E {
-			if n.CurrentHeader().GasUsed != ref.GetHeader(want.ExecutionHash, want.E).GasUsed || !bytes.Equal(rawdb.ReadReceiptsRLP(n.el, want.ExecutionHash, want.E), rawdb.ReadReceiptsRLP(ref.el, want.ExecutionHash, want.E)) {
+			header := ref.GetHeader(want.ExecutionHash, want.E)
+			if n.CurrentHeader().GasUsed != header.GasUsed || !bytes.Equal(rawdb.ReadReceiptsRLP(n.el, want.ExecutionHash, want.E), rawdb.ReadReceiptsRLP(ref.el, want.ExecutionHash, want.E)) {
 				t.Fatal("execution receipts differ")
+			}
+			if n.head.E > priorE && header.TxHash != types.EmptyTxsHash {
+				fees := captureFeeHistory(t, ref, header)
+				fees.assertTxLookup(t, ref, true)
+				fees.assertBlock(t, n)
+				fees.assertTxLookup(t, n, true)
+				feeBlocks = append(feeBlocks, fees)
 			}
 		}
 		t.Logf("H%d E%d BlockID %s CL %s EL %s", h, want.E, want.BlockID, want.ConsensusRoot, want.ExecutionRoot)
@@ -268,7 +405,32 @@ func TestFinalizedSnapshot(t *testing.T) {
 	if n.head != ref.head {
 		t.Fatal("cold start differs")
 	}
-	checkView()
+	if len(feeBlocks) == 0 {
+		t.Fatal("settlement snapshot fixture needs a fee-bearing post-anchor execution block")
+	}
+	for _, fees := range feeBlocks {
+		fees.assertBlock(t, n)
+		fees.assertTxLookup(t, n, true)
+	}
+	checkView(t, n)
+	t.Run("finalized_unsigned_continuation", func(t *testing.T) {
+		recovered, err := OpenNode(filepath.Join(run, "da-recovered"), img)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = recovered.Close() }()
+		if recovered.Head() != ref.Head() || recovered.Records().FirstRecord() != base.Head.H+1 {
+			t.Fatal("DA recovery did not continue from the authenticated snapshot")
+		}
+		if first, err := recovered.Records().FirstSignedRecord(); err != nil || first != 0 {
+			t.Fatal("expected snapshot continuation from unsigned DA", first, err)
+		}
+		for _, fees := range feeBlocks {
+			fees.assertBlock(t, recovered)
+			fees.assertTxLookup(t, recovered, true)
+		}
+		checkView(t, recovered)
+	})
 	raw, err := os.ReadFile(filepath.Join(run, "snapshot.json"))
 	if err != nil {
 		t.Fatal(err)
@@ -388,6 +550,7 @@ func TestFinalizedSnapshot(t *testing.T) {
 			if after.head != base.Head {
 				t.Fatal("wrong restart head")
 			}
+			checkView(t, after)
 		})
 	}
 }
@@ -409,7 +572,9 @@ func TestSnapshotSourceContinuation(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := chainsnapshot.Base{Header: signed.Header}
-	s.CaptureNative(*archive.native)
+	if err := s.CaptureNative(*archive.native); err != nil {
+		t.Fatal(err)
+	}
 	if err := collectSnapshotSources(&s, archive.History(), h.H); err != nil {
 		t.Fatal(err)
 	}
@@ -449,6 +614,58 @@ func TestSnapshotSourceContinuation(t *testing.T) {
 	s.Sources = nil
 	if _, err := archive.authenticateSnapshot(&s, chainsnapshot.Trust{}, checkpoint.VerifiedAccepted{Head: h}, false); err == nil || !strings.Contains(err.Error(), "consensus root") {
 		t.Fatal("accepted missing published source", err)
+	}
+}
+
+func TestKeyRevealFeeAtNormalSnapshot(t *testing.T) {
+	t.Parallel()
+	f := newRequestNodes(t, testgenesis.Approved(t))
+	ownerKey, err := crypto.ToECDSA(common.Hash{31: 4}.Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	applicant := fixtureAddress(f.other)
+	f.normal(f.tx(3, crypto.PubkeyToAddress(ownerKey.PublicKey), 40_000_000, ""),
+		f.tx(4, f.n.frozen.Hub, 0, "authorizeSequencerCreation", applicant))
+
+	n := f.replica
+	head := n.Head()
+	signed, err := n.Records().SignedHeaderAt(head.H)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap := chainsnapshot.Base{Header: signed.Header}
+	if err := snap.CaptureNative(*n.native); err != nil {
+		t.Fatal(err)
+	}
+	if err := collectSnapshotSources(&snap, n.History(), head.H); err != nil {
+		t.Fatal(err)
+	}
+	base, err := n.authenticateSnapshot(&snap, chainsnapshot.Trust{}, checkpoint.VerifiedAccepted{Head: head}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n.useBase(base)
+	n.historyBase = base
+	n.publishInstalledView()
+	if _, err := n.InstalledView().InstalledHeadAt(head.H - 1); err == nil {
+		t.Fatal("snapshot must hide pre-anchor history")
+	}
+	client := f.rpcClient()
+	getter, err := f.hub.Pack("keyRevealDAFee")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fee hexutil.Bytes
+	if err := client.CallContext(t.Context(), &fee, "eth_call", map[string]any{
+		"to": f.n.frozen.Hub, "input": hexutil.Bytes(getter),
+	}, "latest"); err != nil || len(fee) != 32 || !new(uint256.Int).SetBytes(fee).Eq(uint256.MustFromBig(f.keyRevealCharge())) {
+		t.Fatalf("wrong Hub fee at snapshot: %x, %v", fee, err)
+	}
+	var admission metisrpc.KeyRevealAdmission
+	if err := client.CallContext(t.Context(), &admission, "metis_getKeyRevealAdmission", applicant); err != nil ||
+		admission.Head != head || !admission.CreationAuthorized || admission.PendingCreationSequence != 0 {
+		t.Fatalf("wrong unused creation authorization at snapshot: %+v, %v", admission, err)
 	}
 }
 

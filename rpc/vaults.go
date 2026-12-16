@@ -9,23 +9,29 @@ import (
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/types"
-	"github.com/ethereum/go-ethereum/crypto"
 	gethrpc "github.com/ethereum/go-ethereum/rpc"
 
 	"github.com/metisl2/metis/execution"
 	"github.com/metisl2/metis/genesis"
+	"github.com/metisl2/metis/internal/abimethod"
 	"github.com/metisl2/metis/protocol"
 )
 
+var (
+	ownerMethod        = abimethod.New("owner()")
+	pendingOwnerMethod = abimethod.New("pendingOwner()")
+	latestOriginMethod = abimethod.New("latest()")
+)
+
 type FeeVaults struct {
-	InstalledAt, CommonHead               protocol.Head
-	Safe, Accepted, Finalized             bool
-	Flows                                 *execution.VaultFlows
-	BlockHash                             common.Hash
-	Treasury, DAVault, DARegistry         common.Address
-	TreasuryBalanceWei, DAVaultBalanceWei *hexutil.Big
-	Owner, PendingOwner                   common.Address
-	TreasuryOwner, TreasuryPendingOwner   common.Address
+	InstalledAt, CommonHead                           protocol.Head
+	Safe, Accepted, Finalized                         bool
+	Flows                                             *execution.VaultFlows
+	BlockHash                                         common.Hash
+	Treasury, OperationsVault                         common.Address
+	TreasuryBalanceWei, OperationsVaultBalanceWei     *hexutil.Big
+	OperationsVaultOwner, OperationsVaultPendingOwner common.Address
+	TreasuryOwner, TreasuryPendingOwner               common.Address
 }
 
 // Resolve the tag against the same settlement view used for the vault coverage flags.
@@ -58,8 +64,8 @@ func (a *nativeAPI) GetFeeVaults(ctx context.Context, ref *gethrpc.BlockNumberOr
 	if err != nil {
 		return nil, err
 	}
-	treasury, vault, registry := genesis.FeeVaultAddresses()
-	result := FeeVaults{BlockHash: h.Hash(), Treasury: treasury, DAVault: vault, DARegistry: registry, TreasuryBalanceWei: (*hexutil.Big)(db.GetBalance(treasury).ToBig()), DAVaultBalanceWei: (*hexutil.Big)(db.GetBalance(vault).ToBig())}
+	treasury, vault := genesis.FeeVaultAddresses()
+	result := FeeVaults{BlockHash: h.Hash(), Treasury: treasury, OperationsVault: vault, TreasuryBalanceWei: (*hexutil.Big)(db.GetBalance(treasury).ToBig()), OperationsVaultBalanceWei: (*hexutil.Big)(db.GetBalance(vault).ToBig())}
 	var height uint64
 	if h.Number.Uint64() != chain.GenesisHeight() {
 		if h.SlotNumber == nil {
@@ -82,9 +88,9 @@ func (a *nativeAPI) GetFeeVaults(ctx context.Context, ref *gethrpc.BlockNumberOr
 	result.Accepted = result.Finalized || (view.Accepted != nil && height <= view.Accepted.H && view.Accepted.H <= result.CommonHead.H)
 	for _, field := range []struct {
 		contract common.Address
-		method   string
+		method   abimethod.Method
 		address  *common.Address
-	}{{registry, "owner()", &result.Owner}, {registry, "pendingOwner()", &result.PendingOwner}, {treasury, "owner()", &result.TreasuryOwner}, {treasury, "pendingOwner()", &result.TreasuryPendingOwner}} {
+	}{{vault, ownerMethod, &result.OperationsVaultOwner}, {vault, pendingOwnerMethod, &result.OperationsVaultPendingOwner}, {treasury, ownerMethod, &result.TreasuryOwner}, {treasury, pendingOwnerMethod, &result.TreasuryPendingOwner}} {
 		word, err := registryWord(ctx, chain, h, db, field.contract, field.method)
 		if err != nil {
 			return nil, err
@@ -98,45 +104,15 @@ func (a *nativeAPI) GetFeeVaults(ctx context.Context, ref *gethrpc.BlockNumberOr
 	return &result, err
 }
 
-func registryWord(ctx context.Context, chain execution.Chain, h *types.Header, db *state.StateDB, address common.Address, method string) (common.Hash, error) {
+func registryWord(ctx context.Context, chain execution.Chain, h *types.Header, db *state.StateDB, address common.Address, method abimethod.Method) (common.Hash, error) {
 	value, err := readContract(ctx, chain, h, db, address, method)
 	if err != nil {
 		return common.Hash{}, err
 	}
 	if len(value) != common.HashLength {
-		return common.Hash{}, errors.New("invalid registry result for " + method)
+		return common.Hash{}, errors.New("invalid registry result for " + method.Signature)
 	}
 	return common.BytesToHash(value), nil
-}
-
-type Executor struct {
-	BlockHash                               common.Hash
-	Registry, Owner, PendingOwner, Executor common.Address
-}
-
-// GetExecutor reads the executor authorization at one installed execution block.
-func (a *nativeAPI) GetExecutor(ctx context.Context, ref *gethrpc.BlockNumberOrHash) (*Executor, error) {
-	view, closeView := a.openState()
-	defer closeView()
-	chain := view.ExecutionChain()
-	h, db, err := rpcState(chain, blockOrLatest(ref))
-	if err != nil {
-		return nil, err
-	}
-	result := Executor{BlockHash: h.Hash(), Registry: genesis.ExecutorRegistryAddress()}
-	for _, field := range []struct {
-		method string
-		dst    *common.Address
-	}{
-		{"owner()", &result.Owner}, {"pendingOwner()", &result.PendingOwner}, {"executor()", &result.Executor},
-	} {
-		word, err := registryWord(ctx, chain, h, db, result.Registry, field.method)
-		if err != nil {
-			return nil, err
-		}
-		*field.dst = common.BytesToAddress(word[:])
-	}
-	return &result, nil
 }
 
 // RequestQueue binds the Hub's execution cursors to the native consumption height.
@@ -158,21 +134,19 @@ func (a *nativeAPI) GetRequestQueue(ctx context.Context, height *hexutil.Uint64)
 	if err != nil {
 		return nil, err
 	}
-	result := RequestQueue{Head: head, Hub: genesis.RequestHubAddress(), Consumed: hexutil.Uint64(native.ConsumedSequence)}
-	for _, field := range []struct {
-		method string
-		dst    *hexutil.Uint64
-	}{{"allocated()", &result.Allocated}, {"exported()", &result.Exported}} {
-		word, err := registryWord(ctx, chain, h, db, result.Hub, field.method)
-		if err != nil {
-			return nil, err
-		}
-		*field.dst = hexutil.Uint64(word.Big().Uint64())
+	frozen := node.EstimateContext()
+	allocated, err := execution.OpenRequestQueue(db, frozen, head.H, native.ConsumedSequence)
+	if err != nil {
+		return nil, err
+	}
+	result := RequestQueue{
+		Head: head, Hub: frozen.Hub, Allocated: hexutil.Uint64(allocated),
+		Exported: hexutil.Uint64(native.ConsumedSequence), Consumed: hexutil.Uint64(native.ConsumedSequence),
 	}
 	for _, field := range []struct {
-		method string
+		method abimethod.Method
 		dst    *common.Address
-	}{{"owner()", &result.Owner}, {"pendingOwner()", &result.PendingOwner}} {
+	}{{ownerMethod, &result.Owner}, {pendingOwnerMethod, &result.PendingOwner}} {
 		word, err := registryWord(ctx, chain, h, db, result.Hub, field.method)
 		if err != nil {
 			return nil, err
@@ -182,8 +156,8 @@ func (a *nativeAPI) GetRequestQueue(ctx context.Context, height *hexutil.Uint64)
 	return &result, nil
 }
 
-func readContract(ctx context.Context, chain execution.Chain, h *types.Header, db *state.StateDB, address common.Address, method string) ([]byte, error) {
-	data := hexutil.Bytes(crypto.Keccak256([]byte(method))[:4])
+func readContract(ctx context.Context, chain execution.Chain, h *types.Header, db *state.StateDB, address common.Address, method abimethod.Method) ([]byte, error) {
+	data := hexutil.Bytes(method.ID[:])
 	args := callArgs{To: &address, Input: &data}
 	msg, err := args.message(h, chain.Config().ChainID)
 	if err != nil {
@@ -222,7 +196,7 @@ func (a *nativeAPI) GetAppliedOrigin(ctx context.Context, height *hexutil.Uint64
 	if err != nil {
 		return nil, err
 	}
-	data, err := readContract(ctx, chain, header, db, genesis.OriginAddress(), "latest()")
+	data, err := readContract(ctx, chain, header, db, genesis.OriginAddress(), latestOriginMethod)
 	if err != nil {
 		return nil, err
 	}

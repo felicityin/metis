@@ -22,7 +22,7 @@ const raw = Buffer.from(envelope.slice(2), "hex");
 const topic =
   "/metis/" +
   [instance, genesis.GenesisBlockID, genesis.ExecutionBlockHash].map((x) => x.slice(2)).join("/") +
-  "/dev/1/public/tx/1";
+  "/dev/2/public/tx/1";
 const domain = Buffer.alloc(32);
 domain.write("METIS_GOSSIP_MESSAGE");
 const notice = readVector("recovery_notice.json").valid[0].fields;
@@ -96,6 +96,7 @@ const replayHash = keccak(
 
 // All signed headers remain servable after pruning witnesses at H2 through H15.
 emit({
+  roleRoutesSSZ: "0x" + Buffer.concat([uintLE(4, 4), uintLE(4, 4), route]).toString("hex"),
   historyPage: {
     start: 1,
     count: 16,

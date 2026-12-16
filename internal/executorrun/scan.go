@@ -14,7 +14,6 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core/types"
-	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/ethclient"
 
 	"github.com/metisl2/metis/executor/imt"
@@ -22,9 +21,15 @@ import (
 	"github.com/metisl2/metis/executor/scheduler"
 	"github.com/metisl2/metis/executor/txmanager"
 	"github.com/metisl2/metis/genesis"
+	"github.com/metisl2/metis/internal/abimethod"
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/protocol/bridge"
 	metisrpc "github.com/metisl2/metis/rpc"
+)
+
+var (
+	latestOriginSelector       = abimethod.Selector("latest()")
+	authenticatedRootsSelector = abimethod.Selector("authenticatedRoots(bytes32)")
 )
 
 type originProof struct {
@@ -43,21 +48,21 @@ type candidate struct {
 
 type scanRound struct {
 	*worker
-	index           *indexer.Index
-	queue           *scheduler.Queue
-	manager         *txmanager.Manager
-	view            txmanager.View
-	nonce           uint64
-	pendingMessages []common.Hash
-	streams         map[common.Hash]candidate
-	receipts        map[uint64]receiptReport
-	replace         bool
-	now, retry      time.Time
-	number          uint64
-	originID        common.Hash
-	snapshot        indexer.EthereumSnapshot
-	source          *ethclient.Client
-	image           *genesis.Image
+	index      *indexer.Index
+	queue      *scheduler.Queue
+	manager    *txmanager.Manager
+	view       txmanager.View
+	nonce      uint64
+	pending    txmanager.Record
+	streams    map[common.Hash]candidate
+	receipts   map[uint64]receiptReport
+	replace    bool
+	now, retry time.Time
+	number     uint64
+	originID   common.Hash
+	snapshot   indexer.EthereumSnapshot
+	source     *ethclient.Client
+	image      *genesis.Image
 }
 
 func (w *worker) scan(ctx context.Context, m *txmanager.Manager, view txmanager.View, nonce uint64, frozen error, replace bool, now time.Time) error {
@@ -97,7 +102,7 @@ func (w *worker) scan(ctx context.Context, m *txmanager.Manager, view txmanager.
 		if err != nil && !errors.Is(err, pebble.ErrNotFound) {
 			return err
 		}
-		round.pendingMessages = record.Intent.Messages
+		round.pending = record
 	}
 	jobs, err = round.reconcileDue(ctx, jobs)
 	if err != nil {
@@ -181,11 +186,11 @@ func (round *scanRound) resolveOrigin(ctx context.Context) error {
 		return errors.New("indexed finalized source differs from applied L1Origin")
 	}
 	// Compute the retained projection key through the deployed protocol's identity method.
-	raw, err := w.client.CallContractAtHash(ctx, ethereum.CallMsg{To: new(genesis.OriginAddress()), Data: crypto.Keccak256([]byte("latest()"))[:4]}, view.Block.Hash())
+	raw, err := w.client.CallContractAtHash(ctx, ethereum.CallMsg{To: new(genesis.OriginAddress()), Data: latestOriginSelector[:]}, view.Block.Hash())
 	if err != nil {
 		return err
 	}
-	id, err := w.readWord(ctx, genesis.OriginAddress(), "identity((uint64,uint64,bytes32,bytes32,bytes32,bytes32))", raw, view.Block.Hash())
+	id, err := w.readWord(ctx, genesis.OriginAddress(), originIdentitySelector, raw, view.Block.Hash())
 	if err != nil {
 		return err
 	}
@@ -323,7 +328,7 @@ func (round *scanRound) rootAuthority(ctx context.Context, root bridge.RootIdent
 	if err != nil {
 		return originProof{}, err
 	}
-	cacheCall := append(crypto.Keccak256([]byte("authenticatedRoots(bytes32)"))[:4:4], rootID[:]...)
+	cacheCall := append(authenticatedRootsSelector[:], rootID[:]...)
 	cached, err := w.client.CallContractAtHash(ctx, ethereum.CallMsg{To: &w.cfg.Dispatcher, Data: cacheCall}, view.Block.Hash())
 	if err != nil {
 		return originProof{}, err
@@ -439,7 +444,7 @@ func (round *scanRound) process(ctx context.Context, job candidate) (bool, error
 		return false, errors.New("indexed source nonce mismatch")
 	}
 
-	outcome, err := w.readWord(ctx, w.cfg.Dispatcher, "outcomes(bytes32)", commit.MessageID[:], view.Block.Hash())
+	outcome, err := w.readWord(ctx, w.cfg.Dispatcher, outcomesSelector, commit.MessageID[:], view.Block.Hash())
 	if err != nil {
 		return false, err
 	}
@@ -572,7 +577,12 @@ func (round *scanRound) reconcileDue(ctx context.Context, jobs []candidate) ([]c
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if job.item.TransactionNonce != nil || len(round.pendingMessages) > 0 {
+		// The journal batch owns this nonce. Validate all its positions together
+		// before any stale row can trigger a retry.
+		if n := job.item.TransactionNonce; n != nil && *n == round.nonce && len(round.pending.Intent.Messages) > 1 {
+			continue
+		}
+		if job.item.TransactionNonce != nil || len(round.pending.Intent.Messages) == 1 {
 			done, err := round.reconcileReserved(ctx, &job)
 			if retryableIO(err) && !errors.Is(ctx.Err(), context.Canceled) {
 				if e := round.retryIO(job); e != nil {
@@ -604,7 +614,7 @@ func (round *scanRound) reconcileReserved(ctx context.Context, job *candidate) (
 	}
 	// A prepared submission can predate indexed scheduling. Restore the receipt
 	// association before this row can be assessed as an unsigned message.
-	if job.item.TransactionNonce == nil && slices.Contains(round.pendingMessages, commit.MessageID) {
+	if job.item.TransactionNonce == nil && slices.Contains(round.pending.Intent.Messages, commit.MessageID) {
 		return true, round.queue.Update(domain, job.item, &round.now, &round.nonce, nil)
 	}
 	return round.reconcileMessage(ctx, &job.item, domain, env, commit)

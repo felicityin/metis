@@ -53,7 +53,12 @@ func (v *View) PublicKey(key protocol.KeyRecord) ([]byte, error) {
 
 func (v *View) ExecutionChain() execution.Chain { return v.Chain }
 func (v *View) EstimateOpen(parent *types.Header, root common.Hash, now uint64) (protocol.Open, error) {
-	return consensus.Open(v.head, v.native.ValidatorKey, v.image, parent, root, max(now, v.head.Time), protocol.FirstAttempt)
+	return consensus.Open(v.head, v.native.ValidatorKey, v.image, parent, root, max(now, v.head.Time), protocol.FirstAttempt, v.native.Execution.MaxCandidateBytes)
+}
+
+func (v *View) SequencerBeneficiary(index, openTime uint64) (common.Address, error) {
+	a, err := v.native.SequencerBeneficiary(index, openTime)
+	return common.Address(a), err
 }
 
 func (v *View) EstimateContext() execution.NormalContext {
@@ -75,6 +80,7 @@ func (n *View) ExecutionRequests(block common.Hash) ([][]byte, error) {
 func (n *View) currentNative() state.BidState {
 	native := *n.native
 	native.Members = maps.Clone(native.Members)
+	native.Registered = append([]uint64{}, native.Registered...)
 	return native
 }
 
@@ -91,7 +97,7 @@ func (n *View) NativeStateAt(height uint64) (protocol.Head, state.BidState, erro
 	return head, native, err
 }
 
-// Historical request and reward leaves can lie outside the compact config snapshot.
+// Historical request and retired member leaves can lie outside the compact config snapshot.
 func (n *View) LedgerStateAt(ctx context.Context, height uint64) (protocol.Head, state.BidState, error) {
 	if height == n.head.H {
 		return n.head, n.currentNative(), nil
@@ -102,3 +108,5 @@ func (n *View) LedgerStateAt(ctx context.Context, height uint64) (protocol.Head,
 	}
 	return n.backend.ReplayLedger(ctx, target)
 }
+
+func (v *View) ExecutionParameters() protocol.ExecutionParameters { return v.native.Execution }

@@ -4,6 +4,7 @@ import { execFileSync } from "node:child_process";
 import {
   copyFileSync,
   cpSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
@@ -93,20 +94,60 @@ try {
     .filter((name) => name.endsWith(".json.gz"))
     .map((name) => name.slice(0, -".json.gz".length));
   const openings = join(work, "maximum-record-openings.json");
-  execFileSync("go", ["test", "-count=1", "./node", "-run", "^(" + requests.join("|") + ")$"], {
-    env: {
-      ...env,
-      METIS_REQUEST_HISTORY_EXPORT: join(work, "requests"),
-      METIS_MAX_RECORD_OPENINGS: openings,
+  const blocks = ["full-block-interval", "state-block-interval"];
+  const combined = join(work, "origin-queue-minbond");
+  const minbond = join(work, "minbond-interval");
+  for (const directory of [combined, minbond, ...blocks.map((name) => join(work, name))]) {
+    mkdirSync(directory);
+  }
+  execFileSync(
+    "go",
+    [
+      "test",
+      "-count=1",
+      "./node",
+      "-run",
+      "^(" +
+        [
+          ...requests,
+          "TestFullBlockStateInterval",
+          "TestExecutionBlockSize",
+          "TestExecutionHashArchive",
+        ].join("|") +
+        ")$",
+    ],
+    {
+      env: {
+        ...env,
+        METIS_REQUEST_HISTORY_EXPORT: join(work, "requests"),
+        METIS_MAX_RECORD_OPENINGS: openings,
+        METIS_EXECUTION_VECTOR_EXPORT: work,
+        METIS_FULL_BLOCK_EXPORT: join(work, blocks[0]),
+        METIS_STATE_BLOCK_EXPORT: join(work, blocks[1]),
+        METIS_COMBINED_EXPORT: combined,
+      },
+      stdio: "inherit",
     },
-    stdio: "inherit",
-  });
-  copyFileSync(openings, join(vectors, "da/maximum-record-openings.json"));
+  );
+  // Re-sign only after all underlying request and execution histories exist.
+  execFileSync(
+    "go",
+    ["test", "-count=1", "./node", "-run", "^Test(SignedOpenParentBudget|MinBondIntervals)$"],
+    {
+      env: {
+        ...env,
+        METIS_REQUEST_HISTORY_EXPORT: join(work, "requests"),
+        METIS_EXECUTION_VECTOR_EXPORT: work,
+        METIS_MINBOND_EXPORT: minbond,
+      },
+      stdio: "inherit",
+    },
+  );
   if (rebuild) {
     for (const kind of ["source", "gloas"]) {
-      const archive = join(vectors, kind + "-history.tar.gz");
+      const archive = kind + "-history.tar.gz";
       const history = mkdtempSync(join(work, kind));
-      await extract({ file: archive, cwd: history });
+      await extract({ file: join(vectors, archive), cwd: history });
       copyFileSync(join(work, "manifest.json"), join(history, "manifest.json"));
       for (const [command, file] of [
         ["generate", "commitments.json"],
@@ -116,7 +157,7 @@ try {
           "run",
           "./cmd/metis-node",
           "genesis",
-          command,
+          ...(command === "records" ? ["inspect", command] : [command]),
           "--network",
           history,
         ]);
@@ -134,22 +175,74 @@ try {
         stdio: "inherit",
       });
       await create(
-        { cwd: history, file: archive, portable: true, noMtime: true, gzip: true },
+        { cwd: history, file: join(work, archive), portable: true, noMtime: true, gzip: true },
         readdirSync(history).sort(),
       );
+      outputs.push(archive);
     }
-    execFileSync("go", ["test", "-count=1", "./node", "-run", "^TestSourceUpdateFees$"], {
-      env: {
-        ...env,
-        METIS_SOURCE_FEES_EXPORT: join(root, vectors, "source-update-fees.json.gz"),
+    const sourceFees = "source-update-fees.json.gz";
+    execFileSync(
+      "go",
+      ["test", "-count=1", "./node", "-run", "^Test(SourceUpdateFees|FullOriginQueueAndMinBond)$"],
+      {
+        env: {
+          ...env,
+          METIS_SOURCE_FEES_EXPORT: join(work, sourceFees),
+          METIS_COMBINED_EXPORT: combined,
+          METIS_SOURCE_HISTORY_ARCHIVE: join(work, "source-history.tar.gz"),
+        },
+        stdio: "inherit",
       },
-      stdio: "inherit",
-    });
+    );
+    outputs.push(sourceFees);
+  }
+  const witnessExport = join(work, "witness");
+  for (const name of blocks) {
+    const block = join(work, name);
+    for (const file of freshNetworkFiles(work)) {
+      copyFileSync(join(work, file), join(block, file));
+    }
+    const archive = join(work, name + ".tar.gz");
+    await create(
+      { cwd: block, file: archive, portable: true, noMtime: true, gzip: true },
+      readdirSync(block).sort(),
+    );
+    execFileSync(
+      "go",
+      ["test", "-count=1", "./rpc", "-run", "^TestArchivedWitnessRPC$/^" + name + "$"],
+      {
+        env: {
+          ...env,
+          METIS_WITNESS_FIXTURE_ARCHIVE: archive,
+          METIS_WITNESS_FIXTURE_EXPORT: witnessExport,
+        },
+        stdio: "inherit",
+      },
+    );
   }
   for (const file of generatedGenesisFiles(work)) {
     copyFileSync(join(work, file), join(genesis, file));
   }
-  cpSync(join(work, "requests"), join(vectors, "requests"), { recursive: true });
+  for (const file of [
+    "oversized.json.gz",
+    "oversized-wrong-hash.json.gz",
+    "wrong-hash.json.gz",
+    "stale-open.json.gz",
+  ]) {
+    copyFileSync(join(work, file), join(vectors, "execution-parameters", file));
+  }
+  copyFileSync(openings, join(vectors, "da/maximum-record-openings.json"));
+  for (const name of blocks) {
+    const destination = join(vectors, name);
+    copyFileSync(join(work, name + ".tar.gz"), join(destination, "history.tar.gz"));
+    copyFileSync(join(work, name, "over-budget.hex"), join(destination, "over-budget.hex"));
+    for (const file of ["interval.json", "public.json", "normal.json"]) {
+      copyFileSync(join(witnessExport, name, file), join(destination, file));
+    }
+  }
+  for (const name of ["requests", "origin-queue-minbond", "minbond-interval"]) {
+    cpSync(join(work, name), join(vectors, name), { recursive: true });
+  }
   for (const file of outputs) copyFileSync(join(work, file), join(vectors, file));
 } finally {
   rmSync(work, { recursive: true, force: true });

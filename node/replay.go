@@ -8,6 +8,7 @@ import (
 	"os"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/rlp"
 
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/internal/telemetry"
@@ -60,7 +61,7 @@ var ErrInvalidSignedReplay = errors.New("invalid signed replay record")
 // ReplaySigned installs a record by executing it once against the local parent.
 // A non-nil matches function binds the decoded header to the network request
 // before the record can advance the head or serve as conflict evidence.
-func (n *Node) ReplaySigned(ctx context.Context, b storage.SignedReplay, matches func(protocol.ResultHeader) bool, signer *rolesigner.Signer, observed *protocol.PublicAuction) (protocol.SignedHeader, error) {
+func (n *Node) ReplaySigned(ctx context.Context, b storage.SignedReplay, matches func(protocol.ResultHeader) bool, signer *rolesigner.Signer, observed *protocol.PublicAuction, retainReceipt func(protocol.SignedHeader) error) (protocol.SignedHeader, error) {
 	if n.halted {
 		return protocol.SignedHeader{}, consensus.ErrSafetyHalt
 	}
@@ -73,7 +74,11 @@ func (n *Node) ReplaySigned(ctx context.Context, b storage.SignedReplay, matches
 	}
 	signed := protocol.SignedHeader{Header: r.Header, Signature: r.Signature}
 	if r.Header.Height <= n.head.H {
-		return signed, n.checkInstalledRecord(b.Record, r)
+		err := n.checkInstalledRecord(b.Record, r)
+		if err == nil && retainReceipt != nil && r.Header.Height == n.head.H {
+			err = retainReceipt(signed)
+		}
+		return signed, err
 	}
 	if r.Header.Height != n.head.H+1 {
 		return signed, errors.New("nonconsecutive history")
@@ -83,7 +88,13 @@ func (n *Node) ReplaySigned(ctx context.Context, b storage.SignedReplay, matches
 	}
 	defer func() { n.replaySource = nil }()
 	return signed, n.importRecord(ctx, b.Record, r, func(verified *protocol.Record, _ protocol.Head) error {
-		return n.checkReplayAuction(verified, signer, observed)
+		if err := n.checkReplayAuction(verified, signer, observed); err != nil {
+			return err
+		}
+		if retainReceipt != nil {
+			return retainReceipt(signed)
+		}
+		return nil
 	})
 }
 
@@ -188,7 +199,7 @@ func (n *Node) ExportSignedReplay(h uint64) (storage.SignedReplay, error) {
 	return storage.SignedReplay{Record: record, Source: source}, err
 }
 
-func (n *Node) ExportBundle(h uint64) (storage.ReplayBundle, error) {
+func (n *History) ExportBundle(h uint64) (storage.ReplayBundle, error) {
 	record, witness, err := n.Export(h)
 	if err != nil {
 		return storage.ReplayBundle{}, err
@@ -256,6 +267,7 @@ func (n *Node) ExportReplayPart(h, part uint64) (storage.ReplayBundle, storage.W
 
 // Archive includes the execution material used by independent clients.
 type Archive struct {
+	Candidate *consensus.CandidateOpening `json:",omitempty"`
 	storage.ReplayBundle
 	Header, BAL        []byte
 	Head               protocol.Head
@@ -263,7 +275,11 @@ type Archive struct {
 	KeyRevealWitnesses []byte `json:",omitempty"`
 }
 
-func (n *Node) ExportArchive(h uint64) (Archive, error) {
+// ExportArchive uses only the published CL and EL stores, which survive state rotation.
+func (n *History) ExportArchive(ctx context.Context, h uint64) (Archive, error) {
+	if err := ctx.Err(); err != nil {
+		return Archive{}, err
+	}
 	b, err := n.ExportBundle(h)
 	if err != nil {
 		return Archive{}, err
@@ -285,6 +301,15 @@ func (n *Node) ExportArchive(h uint64) (Archive, error) {
 	}
 	if protocol.CommitResult(r.Header.Kind) == protocol.Normal {
 		a.Header, a.BAL, err = storage.NewExecution(n.el, n.cl).ReplayMaterial(head.ExecutionHash, head.E, n.head.E)
+	} else if r.Body.Predicate == consensus.InvalidExecutionHash || r.Body.Predicate == consensus.InvalidExecutionBlockSize {
+		raw, err := n.cl.Get(storage.CandidateKey(h))
+		if err != nil {
+			return Archive{}, err
+		}
+		a.Candidate = new(consensus.CandidateOpening)
+		if err := rlp.DecodeBytes(raw, a.Candidate); err != nil {
+			return Archive{}, err
+		}
 	}
 	return a, err
 }

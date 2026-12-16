@@ -46,7 +46,7 @@ fn signed_normal_vector() {
         hex::decode(role["Key"].as_str().unwrap().strip_prefix("0x").unwrap()).unwrap()
     };
     let validator = key(&manifest["Validator"]);
-    assert_eq!(record.winner.bid.sequencer_index, 1);
+    assert_eq!(record.winner.bid.sequencer_index, 0);
     for (tag, root, sig, signer) in [
         (
             b"METIS_BLOCK_SIGN".as_slice(),
@@ -172,5 +172,49 @@ fn witness_sections_require_a_complete_four_item_list() {
             WitnessSections::decode(encoded).unwrap_err().to_string(),
             reason
         );
+    }
+}
+
+#[test]
+fn candidate_layout() {
+    for (suffix, count, reveals) in [
+        ("", 0, 0),
+        ("0400000001", 1, 0),
+        ("0800000009000000010203", 2, 0),
+        ("", 0, 1),
+    ] {
+        let mut raw = hex::decode("01000000000000001000000010000000").unwrap();
+        raw.extend(hex::decode(suffix).unwrap());
+        raw[12] = raw.len() as u8;
+        if reveals == 1 {
+            raw.extend(7u64.to_le_bytes());
+            raw.extend(1u16.to_le_bytes());
+            raw.extend([0; 64]);
+        }
+        let input = Input::from_ssz_bytes(&raw).unwrap();
+        assert_eq!(input.bid_gwei, 1);
+        assert_eq!(input.transactions.len(), count);
+        assert_eq!(input.key_reveals.len(), reveals);
+        assert_eq!(input.as_ssz_bytes(), raw);
+    }
+    for bad in [
+        "010000000000000010000000100000",
+        "0100000000000000110000001100000000",
+        "0100000000000000100000000f000000",
+    ] {
+        assert!(Input::from_ssz_bytes(&hex::decode(bad).unwrap()).is_err());
+    }
+}
+
+#[test]
+fn candidate_transaction_limit() {
+    for n in [65536u32, 65537] {
+        let mut raw = hex::decode("010000000000000010000000").unwrap();
+        raw.extend((16 + 5 * n).to_le_bytes());
+        for i in 0..n {
+            raw.extend((4 * n + i).to_le_bytes());
+        }
+        raw.resize(raw.len() + n as usize, 0);
+        assert_eq!(Input::from_ssz_bytes(&raw).is_ok(), n == 65536);
     }
 }

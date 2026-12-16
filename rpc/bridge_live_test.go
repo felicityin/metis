@@ -3,6 +3,7 @@ package rpc_test
 import (
 	"context"
 	"encoding/json"
+	"math/big"
 	"net/http/httptest"
 	"os"
 	"os/exec"
@@ -15,6 +16,7 @@ import (
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/ethclient"
 
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/genesis"
@@ -94,9 +96,11 @@ func runBridgeLiveStep(t *testing.T) {
 	}
 	parent := n.Head()
 	clock := bridgeClock(max(parent.Time+1, uint64(time.Now().Unix())))
-	sequencer := open(2, seq)
+	// The development manifest assigns fixture seed i+2 to sequencer i.
+	const sequencerIndex = 0
+	sequencer := open(sequencerIndex+2, seq)
 
-	pool, err := txpool.New(n.InstalledView, sequencer.Address())
+	pool, err := txpool.New(n.InstalledView, new(uint64(0)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -131,7 +135,7 @@ func runBridgeLiveStep(t *testing.T) {
 			txs = append(txs, tx)
 		}
 	}
-	proposal := consensus.Offer{Index: 1, Signer: sequencer, Input: protocol.Input{BidGwei: 1, Transactions: txs}}
+	proposal := consensus.Offer{Index: sequencerIndex, Signer: sequencer, Input: protocol.Input{BidGwei: 1, Transactions: txs}}
 	if action == "audit" {
 		proposal.Deliver = func(ctx context.Context, selection protocol.SignedSelection, d protocol.DeliveryRecovery) (consensus.Delivery, error) {
 			deadline := selection.Selection.RevealDeadline
@@ -151,7 +155,7 @@ func runBridgeLiveStep(t *testing.T) {
 	if action == "deliver-l2" || action == "asset-deliver-l2" || action == "asset-retirement-delivery" {
 		checkExecutorDelivery(t, work, server.URL)
 	}
-	a, err := n.ExportArchive(n.Head().H)
+	a, err := n.ExportArchive(t.Context(), n.Head().H)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -168,8 +172,38 @@ func runBridgeLiveStep(t *testing.T) {
 			t.Fatal("missing ordinary transactions", err)
 		}
 		if action == "deliver-l2" || action == "asset-deliver-l2" || action == "asset-retirement-delivery" {
-			if len(receipts) != 2 || len(receipts[1].Receipt.Logs) != 0 {
-				t.Fatal("duplicate delivery emitted a second effect")
+			worker := 0
+			if os.Getenv("METIS_BRIDGE_MIXED") == "1" {
+				if len(receipts) != 3 {
+					t.Fatal("expected public delivery, worker batch and duplicate")
+				}
+				public := receipts[2]
+				if action == "asset-deliver-l2" {
+					worker, public = 1, receipts[0]
+				}
+				if public.From == receipts[worker].From || public.TotalNetworkFee.Cmp(public.DAFee) <= 0 {
+					t.Fatal("expected a distinct payer with execution and DA fees")
+				}
+				client, err := ethclient.DialContext(t.Context(), server.URL)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer client.Close()
+				before, err := client.BalanceAtHash(t.Context(), public.From, parent.ExecutionHash)
+				if err != nil {
+					t.Fatal(err)
+				}
+				after, err := client.BalanceAtHash(t.Context(), public.From, a.Head.ExecutionHash)
+				if err != nil || new(big.Int).Sub(before, after).Cmp(public.TotalNetworkFee) != 0 {
+					t.Fatal("public sender balance does not reflect receipt costs", err)
+				}
+			} else if len(receipts) != 2 {
+				t.Fatal("expected original and duplicate delivery")
+			}
+			for _, duplicate := range receipts[worker+1:] {
+				if len(duplicate.Receipt.Logs) != 0 {
+					t.Fatal("duplicate delivery emitted a second effect")
+				}
 			}
 		}
 		for i, priced := range receipts {

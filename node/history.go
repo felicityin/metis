@@ -3,6 +3,7 @@ package node
 import (
 	"bytes"
 	"errors"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 
@@ -172,11 +173,7 @@ func (n *History) verifyRecordRepresentation(prior *protocol.ReplayRecord, r *pr
 	if err != nil {
 		return err
 	}
-	equal, err := prior.EqualInputs(&b)
-	if err != nil {
-		return err
-	}
-	if !equal {
+	if !prior.EqualInputs(&b) {
 		return errors.New("record differs from installed or pending history")
 	}
 	// The canonical objects and responsibilities are identical. Independently
@@ -207,24 +204,7 @@ func (n *History) verifyRecordRepresentation(prior *protocol.ReplayRecord, r *pr
 			return err
 		}
 	}
-	pops, err := b.KeyRevealAuthStatements()
-	if err != nil {
-		return err
-	}
-	if len(r.KeyRevealWitnesses) != len(pops) {
-		return errors.New("signed record contains an incorrect key reveal witness count")
-	}
-	for i, pop := range pops {
-		ref := protocol.KeyRevealCommitment{Sequence: pop.Context.Entity, Algorithm: pop.Algorithm, KeyID: pop.Context.KeyID, PoPCommitment: pop.PoPCommitment}
-		outcome, err := policy.VerifyKeyRevealWitness(network, ref, pop.Context.Digest, &r.KeyRevealWitnesses[i])
-		if err != nil {
-			return err
-		}
-		if outcome != pop.Outcome {
-			return errors.New("key reveal witness differs from committed outcome")
-		}
-	}
-	return nil
+	return b.VerifyKeyRevealWitnesses(policy, network, r.KeyRevealWitnesses)
 }
 
 func (n *Node) haltOnConflict(incoming []byte) error {
@@ -322,14 +302,32 @@ func (n *Node) checkInstalledHeader(h protocol.SignedHeader, opening *protocol.S
 	return n.haltOnConflict(raw)
 }
 
+// FirstLiveReceipt retains the local arrival of a previously authenticated signed
+// preimage. The coordinator serializes it with header authentication and install.
+func (n *Node) FirstLiveReceipt(height uint64, signed []byte, received time.Time) (time.Time, error) {
+	first, err := storage.FirstLiveReceipt(n.cl, height, signed, received)
+	if err == nil && n.afterSync != nil {
+		n.afterSync("live-receipt")
+	}
+	return first, err
+}
+
 // ObserveNextHeader retains the first authenticated result until its height is
 // installed. Two signed results establish equivocation even if neither body is available.
-func (n *Node) ObserveNextHeader(h protocol.SignedHeader) error {
+func (n *Node) ObserveNextHeader(h protocol.SignedHeader, retainReceipt func() error) error {
 	if n.halted {
 		return consensus.ErrSafetyHalt
 	}
 	if err := n.round().AuthenticateNextHeader(h); err != nil {
 		return err
+	}
+	// Keep authenticated local time durable before publishing the independent
+	// observation key. Recovery may see a receipt without a header, never a
+	// new live observation whose original receipt can be replaced.
+	if retainReceipt != nil && h.Header.ParentID == n.head.BlockID && (n.observed == nil || n.observed.Header == h.Header) {
+		if err := retainReceipt(); err != nil {
+			return err
+		}
 	}
 	if n.observed == nil || n.observed.Header != h.Header {
 		raw, err := protocol.MarshalSSZ(&h)

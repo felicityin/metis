@@ -42,6 +42,9 @@ func (h *Host) fetchBundle(ctx context.Context, id peer.ID, height uint64, call 
 	if err != nil {
 		return b, err
 	}
+	if m.Content.Length > replayBundleLimit {
+		return b, errors.Join(ErrInvalidBundle, errors.New("replay bundle exceeds encoded limit"))
+	}
 	raw, err := h.fetchObject(ctx, id, height, 0, replayBundleType, m, false, call)
 	if err != nil {
 		return b, err
@@ -205,12 +208,18 @@ func (h *Host) ServeStatus(head func() protocol.Head) {
 	})
 }
 
-func (h *Host) ServePublication(ctx context.Context, accept func(context.Context, peer.ID, *ReplayPublication) error) {
+func (h *Host) ServePublication(ctx context.Context, mesh *PublicMesh, accept func(context.Context, peer.ID, *ReplayPublication, PublicationArrival) error) {
 	h.handle(ctx, Publish, func(ctx context.Context, p peer.ID, raw []byte) ([]byte, error) {
+		var arrival PublicationArrival
+		if mesh != nil {
+			var done func()
+			arrival, done = mesh.headers.beginPublication()
+			defer done()
+		}
 		var msg ReplayPublication
 		if err := Decode(raw, &msg); err != nil {
 			return nil, err
 		}
-		return nil, accept(ctx, p, &msg)
+		return nil, accept(ctx, p, &msg, arrival)
 	})
 }
