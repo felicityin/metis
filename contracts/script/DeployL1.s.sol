@@ -106,8 +106,8 @@ contract DeployL1 is Script {
     }
 
     /// @dev Proof configuration the settlement is initialized with: the verifier, programs and rollup configuration
-    ///      of its range proof. The development verifier accepts pinned pairs whatever the program keys, so a development
-    ///      deployment only needs nonzero values.
+    ///      of its range proof. The development verifier accepts pinned pairs whatever the program keys, so a
+    ///      development deployment only needs nonzero values.
     function proofConfig(address range) private view returns (ProofConfig memory) {
         if (development) {
             return ProofConfig(

@@ -46,14 +46,6 @@ type batch struct {
 	manifest da.BatchManifest
 }
 
-// batchCommitment commits to ordered Batch IDs as a RangeAccepted event and
-// its Accepted record do. Only that list has the commitment, and the
-// commitment to one Batch is not its ID. There is no commitment to zero
-// Batches.
-func batchCommitment(ids []common.Hash) (common.Hash, bool) {
-	return da.BatchCommitment(ids)
-}
-
 func parseRegistered(log types.Log, r route) (*batch, error) {
 	if len(log.Topics) != 2 || log.Topics[0] != batchRegistered {
 		return nil, errors.New("invalid settlement log topics")

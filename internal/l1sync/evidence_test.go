@@ -72,26 +72,26 @@ func TestBatchCommitmentMatchesSettlementContract(t *testing.T) {
 	one := common.HexToHash("0x5469d76be6d9a0e13088bf492ce06ccb1e5a996df35b4309ceaee9e16f0f23a2")
 	pair := common.HexToHash("0x6cc7b7ece8b5d04cf287c35347a02dffb475abdcd1aea7e4a32ec2e38eef6dc8")
 	three := common.HexToHash("0x4aac8551ee2bd83f6ca4265387cbfb3f604f15d817ecd26c62bb081492d08460")
-	if _, ok := batchCommitment(nil); ok {
+	if _, ok := da.BatchCommitment(nil); ok {
 		t.Fatal("committed to no Batch")
 	}
-	if got, ok := batchCommitment([]common.Hash{a}); !ok || got != one || got == a {
+	if got, ok := da.BatchCommitment([]common.Hash{a}); !ok || got != one || got == a {
 		t.Fatalf("one Batch: %s", got)
 	}
-	if got, _ := batchCommitment([]common.Hash{a, b}); got != pair {
+	if got, _ := da.BatchCommitment([]common.Hash{a, b}); got != pair {
 		t.Fatalf("two Batches: %s", got)
 	}
-	if got, _ := batchCommitment([]common.Hash{a, b, c}); got != three {
+	if got, _ := da.BatchCommitment([]common.Hash{a, b, c}); got != three {
 		t.Fatalf("three Batches: %s", got)
 	}
 	// No commitment stands in a list for the Batches it commits to.
-	if got, _ := batchCommitment([]common.Hash{pair, c}); got == three {
+	if got, _ := da.BatchCommitment([]common.Hash{pair, c}); got == three {
 		t.Fatal("the commitment to two Batches stands for them")
 	}
-	if got, _ := batchCommitment([]common.Hash{three}); got == three {
+	if got, _ := da.BatchCommitment([]common.Hash{three}); got == three {
 		t.Fatal("a commitment commits to itself")
 	}
-	if got, _ := batchCommitment([]common.Hash{b, a}); got == pair {
+	if got, _ := da.BatchCommitment([]common.Hash{b, a}); got == pair {
 		t.Fatal("commitment ignores the Batch order")
 	}
 }
@@ -256,7 +256,7 @@ func TestSettlementOfSeveralBatches(t *testing.T) {
 	a := f.batch(1, 2, 0)
 	// one returns the commitment to a single Batch, which is not its ID.
 	one := func(id common.Hash) common.Hash {
-		commitment, _ := batchCommitment([]common.Hash{id})
+		commitment, _ := da.BatchCommitment([]common.Hash{id})
 		return commitment
 	}
 	first := f.accept(f.anchor(0), f.anchor(2), one(a.id))
@@ -264,7 +264,7 @@ func TestSettlementOfSeveralBatches(t *testing.T) {
 	// A second registration for the same height and blocks as c, earlier on L1.
 	competing := f.batch(5, 5, 1)
 	c, d := f.batch(5, 5, 0), f.batch(6, 8, 0)
-	commitment, _ := batchCommitment([]common.Hash{b.id, c.id, d.id})
+	commitment, _ := da.BatchCommitment([]common.Hash{b.id, c.id, d.id})
 	second := f.accept(f.anchor(2), f.anchor(8), commitment)
 	e := f.batch(9, 9, 0)
 	third := f.accept(f.anchor(8), f.anchor(9), one(e.id))
@@ -313,7 +313,7 @@ func TestSettlementOfSeveralBatches(t *testing.T) {
 				t.Fatalf("Batch %d lost its own publication: %+v", i, got)
 			}
 		}
-		// The following settlement continues from the fold, not from a Batch ID.
+		// The following settlement continues from the commitment, not from a Batch ID.
 		if !slices.Equal(batchIDs(last), []common.Hash{e.id}) || last.Accepted.BatchID != one(e.id) || last.AcceptedID != third.Topics[1] {
 			t.Fatalf("settlement after several Batches: %+v", last)
 		}
@@ -350,7 +350,7 @@ func TestSettlementOfSeveralBatches(t *testing.T) {
 		}
 		// An acceptance of the same Batches in another order names no
 		// contiguous registered history.
-		swapped, _ := batchCommitment([]common.Hash{c.id, b.id, d.id})
+		swapped, _ := da.BatchCommitment([]common.Hash{c.id, b.id, d.id})
 		other := f.accept(f.anchor(2), f.anchor(8), swapped)
 		rejected(t, other, "discontinuous Accepted history", prefix, b.logs(), c.logs(), d.logs(), []types.Log{other, f.named(other, c.id, b.id, d.id)})
 		_, err := f.verify(other, replaced(other, b, c, d))
@@ -361,7 +361,7 @@ func TestSettlementOfSeveralBatches(t *testing.T) {
 		// settled order under another commitment, leaves one out, or names a
 		// competing Manifest that links the same blocks, does not fold to the
 		// commitment of the acceptance.
-		swapped, _ := batchCommitment([]common.Hash{c.id, b.id, d.id})
+		swapped, _ := da.BatchCommitment([]common.Hash{c.id, b.id, d.id})
 		other := f.accept(f.anchor(2), f.anchor(8), swapped)
 		rejected(t, other, "registered Batches differ from the commitment", prefix, b.logs(), c.logs(), d.logs(), []types.Log{other, f.named(other, b.id, c.id, d.id)})
 		rejected(t, second, "discontinuous Accepted history", prefix, b.logs(), c.logs(), d.logs(), []types.Log{second, f.named(second, b.id, d.id)})
@@ -452,7 +452,7 @@ func TestSettlementIsResolvedByName(t *testing.T) {
 		logs = append(logs, settled.logs()...)
 		ids = append(ids, settled.id)
 	}
-	commitment, _ := batchCommitment(ids)
+	commitment, _ := da.BatchCommitment(ids)
 	accept := f.accept(f.anchor(0), f.anchor(heights), commitment)
 	ranges, err := f.resolve(accept, logs, []types.Log{accept, f.named(accept, ids...)})
 	if err != nil {
@@ -470,7 +470,7 @@ func TestSettlementIsResolvedByName(t *testing.T) {
 func TestSettlementStart(t *testing.T) {
 	f := newSettlementFixture(t)
 	commit := func(ids ...common.Hash) common.Hash {
-		commitment, _ := batchCommitment(ids)
+		commitment, _ := da.BatchCommitment(ids)
 		return commitment
 	}
 	a := f.batch(1, 2, 0)

@@ -20,8 +20,8 @@ import {
 
 /// @notice Checks a proof configuration against a deployed settlement and gives the call that sets it. Nothing is
 ///         broadcast: the upgrade owner sends the call.
-/// @dev The configuration is the document the prover prints: the program keys and rollup configuration hash of a `ProofConfig`, and the rollup
-///      configuration the last of them is the hash of. The script
+/// @dev The configuration is the document the prover prints: the program keys and rollup configuration hash of a
+///      `ProofConfig`, and the rollup configuration the last of them is the hash of. The script
 ///      1. hashes the rollup configuration with `rollupConfigHash` and requires the hash of the document;
 ///      2. requires the fields the settlement and its HistoryRegistry hold on L1 to be the ones of the document;
 ///      3. picks `setProgramKeys` when the settlement holds that hash already and `setProofConfig` otherwise;
@@ -191,13 +191,11 @@ contract SetProofConfig is Script {
         a.osakaTime = number(json, ".rollupConfig.authority.osakaTime");
         a.hasAmsterdam = vm.parseJsonBool(json, ".rollupConfig.authority.hasAmsterdam");
         a.amsterdamTime = number(json, ".rollupConfig.authority.amsterdamTime");
-        require(
-            vm.parseJsonKeys(json, ".rollupConfig.authority.blobForks[6]").length == 5
-                && !vm.keyExistsJson(json, ".rollupConfig.authority.blobForks[7]"),
-            "blob forks"
-        );
+        require(!vm.keyExistsJson(json, ".rollupConfig.authority.blobForks[7]"), "blob forks");
         for (uint256 i; i < L1_BLOB_FORKS; ++i) {
             string memory fork = string.concat(".rollupConfig.authority.blobForks[", vm.toString(i), "]");
+            // The five fields read below and no other.
+            require(vm.parseJsonKeys(json, fork).length == 5, "blob fork");
             a.blobForks[i] = L1BlobFork(
                 vm.parseJsonBool(json, string.concat(fork, ".hasTime")),
                 number(json, string.concat(fork, ".time")),

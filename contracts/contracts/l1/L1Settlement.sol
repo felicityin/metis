@@ -100,13 +100,13 @@ contract L1Settlement is Ownable2StepUpgradeable {
     mapping(uint64 => AcceptedRecord) private acceptedRecords;
 
     /// @dev The one proof configuration. It selects which verifier and which aggregation, range, DA and Signature
-    ///      programs can authorize a settlement, so only the protected upgrade path writes here (`onlyUpgradeAuthority`): the
-    ///      Owner cannot set or withdraw it. It is kept in storage, not in the implementation, because Ziren is
-    ///      upgraded more often than the settlement changes and every upgrade gives the programs new keys, and
-    ///      can bring a new verifier:
-    ///      setting it changes neither the implementation's address or code nor `settlementProfile`. There is
-    ///      never a second one: a new configuration replaces it at once, so a configuration that was replaced or
-    ///      withdrawn cannot become accepted again unless the upgrade path sets it again. All zero while withdrawn.
+    ///      programs can authorize a settlement, so only the protected upgrade path writes here
+    ///      (`onlyUpgradeAuthority`): the Owner cannot set or withdraw it. It is kept in storage, not in the
+    ///      implementation, because Ziren is upgraded more often than the settlement changes, and every upgrade
+    ///      gives the programs new keys and can bring a new verifier. Setting it changes neither the
+    ///      implementation's address or code nor `settlementProfile`. There is never a second one: a new
+    ///      configuration replaces it at once, so a configuration that was replaced or withdrawn cannot become
+    ///      accepted again unless the upgrade path sets it again. All zero while withdrawn.
     /// @dev Declared after every other state variable, so the slots proofs and Accepted-record verifiers read
     ///      (`latestAcceptedHeight`, `settlementProfile`, `publishedBitmap`, the Accepted records) keep their
     ///      positions.
@@ -114,8 +114,8 @@ contract L1Settlement is Ownable2StepUpgradeable {
 
     /// @notice Registry of Ethereum finality checkpoints accepted for range proofs.
     HistoryRegistry public immutable historyRegistry;
-    /// @notice Commitment to the proof configuration, with its verifier, the settlement is initialized with. Zero selects
-    ///         the development profile.
+    /// @notice Commitment to the proof configuration, with its verifier, the settlement is initialized with. Zero
+    ///         selects the development profile.
     /// @dev `settlementProfile` commits to it. A configuration set later changes neither.
     bytes32 public immutable settlementProgram;
     /// @notice Initial outbox identity used for present checkpoints. Zero disables present checkpoints.
@@ -140,7 +140,7 @@ contract L1Settlement is Ownable2StepUpgradeable {
     /// @param start First consensus height in the range.
     /// @param end Last consensus height in the range.
     /// @param accepted Identifier of the new Accepted record.
-    /// @param batch The single registered Batch ID, or the `chainDigest` of the Batch IDs.
+    /// @param batch Commitment to the IDs of the settled Batches (`batchCommitment`). It is the ID of no Batch.
     /// @param parent Anchor immediately before the range.
     /// @param post Anchor at the accepted endpoint.
     event RangeAccepted(
@@ -155,11 +155,12 @@ contract L1Settlement is Ownable2StepUpgradeable {
     /// @notice The range, anchor, proof inputs or verifier configuration fail settlement validation.
     error InvalidRange();
     /// @notice Emitted when the proof configuration is set.
-    /// @param config Program keys and rollup configuration hash accepted from now on.
+    /// @param config Verifier, program keys and rollup configuration hash accepted from now on.
     event ProofConfigSet(ProofConfig config);
     /// @notice Emitted when the proof configuration is withdrawn. No range is accepted until one is set.
     event ProofConfigWithdrawn();
-    /// @notice A value of the proof configuration is zero, or program keys are set while it is withdrawn.
+    /// @notice A value of the proof configuration is zero, its verifier has no code, or program keys are set while
+    ///         it is withdrawn.
     error InvalidProofConfig();
 
     /// @notice Set the implementation's proof dependencies and execution Outbox identity schedule.
@@ -216,6 +217,8 @@ contract L1Settlement is Ownable2StepUpgradeable {
             anchor.consensusBlockID == 0 || anchor.consensusStateRoot == 0 || anchor.executionBlockHash == 0
                 || anchor.executionStateRoot == 0
         ) revert InvalidManifest();
+        // Before the production check below calls the verifier: one without code is named as such.
+        _setProofConfig(genesisProofConfig);
         if (settlementProgram != 0) {
             bytes32 schedule = keccak256(abi.encode(keccak256("METIS_SOURCE_PROFILE_SCHEDULE_V1"), profiles));
             if (
@@ -237,7 +240,6 @@ contract L1Settlement is Ownable2StepUpgradeable {
         }
         genesisAnchor = anchor;
         __Ownable_init(owner_);
-        _setProofConfig(genesisProofConfig);
         network = network_;
         settlementInstance = instance_;
         settlementProfile = settlementProfile_;
@@ -470,11 +472,12 @@ contract L1Settlement is Ownable2StepUpgradeable {
         if (!historyRegistry.registered(claim.historyCheckpointID)) revert InvalidRange();
         ProofConfig memory config = _proofConfig;
         if (!isValidProofConfig(config)) revert InvalidRange();
+        // First, so that the loop below is over a list within `MAX_SETTLED_BATCHES`.
+        bytes32 batch = _batchCommitment(claim.batches);
         // An ID of a registered Batch has a nonzero bitmap, so the list names nothing a reader cannot resolve.
         for (uint256 i = 0; i < claim.batches.length; ++i) {
             if (publishedBitmap[claim.batches[i]] == 0) revert InvalidRange();
         }
-        bytes32 batch = _batchCommitment(claim.batches);
         try IZKMVerifier(config.verifier)
             .verifyProof(config.aggregationVkey, _proofPublicValues(config, parent, batch, claim), proof) {}
         catch {

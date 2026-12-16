@@ -30,10 +30,11 @@ struct AcceptedRecord {
 
 /// @dev Public inputs passed to the verifier for contiguous registered Batches extending the current anchor.
 ///      `batch` commits to the ordered Batch IDs with `batchCommitment`, and `replay` to their replay commitments
-///      with `chainDigest`, which for a single Batch is its replay commitment. The proof checks every Blob against the position-bound root its BatchID commits to,
-///      and that `publishedBitmap` covers every position of every Batch in the settlement's storage under the
-///      history checkpoint. `acceptRange` takes the `SettlementClaim` part, commits to its Batch IDs and derives
-///      the rest from its own state. The Ziren proof commits these fields within `SettlementProofValues`.
+///      with `chainDigest`, which for a single Batch is its replay commitment. The proof checks every Blob against
+///      the position-bound root its BatchID commits to, and that `publishedBitmap` covers every position of every
+///      Batch in the settlement's storage under the history checkpoint. `acceptRange` takes the `SettlementClaim`
+///      part, commits to its Batch IDs and derives the rest from its own state. The Ziren proof commits these
+///      fields within `SettlementProofValues`.
 struct SettlementPublicValues {
     bytes32 network;
     bytes32 instance;
@@ -292,8 +293,9 @@ struct SettlementClaim {
     StateAnchor post;
 }
 
-/// @dev Domain of the commitment to the Batch IDs of one settlement, and fold tag of their replay commitments.
+/// @dev Domain of the commitment to the Batch IDs of one settlement (`batchCommitment`).
 bytes32 constant BATCHES_TAG = keccak256("METIS_BATCHES_V2");
+/// @dev Fold tag of the replay commitments of the Batches of one settlement (`chainDigest`).
 bytes32 constant REPLAYS_TAG = keccak256("METIS_REPLAYS_V1");
 
 /// @dev Extend the ordered commitment to the replay commitments by the next Batch's value. The first Batch's

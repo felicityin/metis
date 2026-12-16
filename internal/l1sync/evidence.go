@@ -664,7 +664,7 @@ func (entry publicationRange) settled(r route, start, end uint64, before, after 
 		members[i], ids[i] = b, b.id
 		height, blockID = m.EndHeight+1, m.LastBlockID
 	}
-	if commitment, _ := batchCommitment(ids); commitment != entry.Accept.Topics[2] {
+	if commitment, _ := da.BatchCommitment(ids); commitment != entry.Accept.Topics[2] {
 		return nil, fmt.Errorf("registered Batches differ from the commitment %s accepted at H%d", entry.Accept.Topics[2], end)
 	}
 	return members, nil

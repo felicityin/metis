@@ -1,6 +1,7 @@
 import { beaconPreset } from "../l1/preset.mjs";
 // Pin a native replay result on the isolated development verifier, then submit as the separate Prover.
 import { parseProtocolJSON, stringifyProtocolJSON } from "./protocol-json.mjs";
+import { batchCommitment } from "./batch-commitment.mjs";
 import { blobHashRoot } from "./blob-coverage.mjs";
 import { verifyRangeHistory } from "./range-history.mjs";
 import { saveTask } from "../genesis/registration-task.mjs";
@@ -66,15 +67,8 @@ const registration = load(
 await verifyRangeHistory(work, name, load(name + ".inputs.json").Facts, registration);
 const checkpoint = registration.id;
 const domain = (s) => keccak256(stringToHex(s));
-// The settlement's batchCommitment of the one Batch settled here: the hash of the domain, the number of the IDs
-// and the IDs. It is not the Batch's ID.
-const batch = keccak256(
-  encodeAbiParameters(parseAbiParameters("bytes32,uint256,bytes32"), [
-    domain("METIS_BATCHES_V2"),
-    1n,
-    Prepared.ID,
-  ]),
-);
+// The commitment to the one Batch settled here. It is not the Batch's ID.
+const batch = batchCommitment([Prepared.ID]);
 const values = {
   network: m.networkInstanceId,
   instance: route.instance,

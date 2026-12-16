@@ -4,7 +4,8 @@
 use alloy_primitives::hex;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
 
-/// Bytes of a fixed length, in JSON as lowercase hex after one `0x`.
+/// Bytes of a fixed length, in JSON as hex after one `0x`: written in
+/// lowercase, read in either case.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Hex<const N: usize>(pub [u8; N]);
 
@@ -50,6 +51,7 @@ pub enum BeaconPreset {
     Minimal,
 }
 
+/// The fields of `authority.json` this crate reads.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Authority {
@@ -74,19 +76,20 @@ pub struct Authority {
 #[serde(rename_all = "camelCase")]
 pub struct Chain {
     pub chain_id: u64,
-    pub osaka_time: Option<u64>,
-    pub amsterdam_time: Option<u64>,
     pub cancun_time: Option<u64>,
     pub prague_time: Option<u64>,
+    pub osaka_time: Option<u64>,
     pub bpo1_time: Option<u64>,
     pub bpo2_time: Option<u64>,
     pub bpo3_time: Option<u64>,
     pub bpo4_time: Option<u64>,
     pub bpo5_time: Option<u64>,
+    pub amsterdam_time: Option<u64>,
     #[serde(default)]
     pub blob_schedule: BlobSchedules,
 }
 
+/// The blob schedule of each fork that has one, by the fork's name.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlobSchedules {
     pub cancun: Option<BlobSchedule>,
@@ -98,6 +101,7 @@ pub struct BlobSchedules {
     pub bpo5: Option<BlobSchedule>,
 }
 
+/// Most blobs of a block and the blob base fee update fraction of one fork.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BlobSchedule {
@@ -125,6 +129,7 @@ impl Chain {
     }
 }
 
+/// The Beacon Genesis the light client's signing domain is derived from.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BeaconGenesis {
     #[serde(with = "decimal")]

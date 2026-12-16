@@ -163,8 +163,7 @@ fn gloas_inherit_and_skipped_signature_slots() {
         .unwrap();
     assert!(raw.status.success());
     let v: Value = serde_json::from_slice(&raw.stdout).unwrap();
-    let a: Authority = serde_json::from_value(v["authority"].clone()).unwrap();
-    let a = &a;
+    let a = &serde_json::from_value::<Authority>(v["authority"].clone()).unwrap();
     let mut e = v.clone();
     e["light"] = v["parent"].clone();
     let parent = authenticate(a, &e).unwrap();
