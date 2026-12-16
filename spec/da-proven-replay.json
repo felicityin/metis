@@ -45,7 +45,7 @@
     "maxHeights": "post.consensusHeight - parent.consensusHeight is at most 1024",
     "publicValues": ["network", "instance", "profile", "batch", "replay", "historyCheckpointID", "parent", "post"],
     "proofValues": ["network", "instance", "settlement", "profile", "batch", "replay", "historyCheckpointID", "rollupConfigHash", "rangeVkeyCommitment", "daVkeyCommitment", "signatureVkeyCommitment", "parent", "post"],
-    "proofConfig": ["aggregationVkey", "rangeVkeyCommitment", "daVkeyCommitment", "signatureVkeyCommitment", "rollupConfigHash"],
+    "proofConfig": ["verifier", "aggregationVkey", "rangeVkeyCommitment", "daVkeyCommitment", "signatureVkeyCommitment", "rollupConfigHash"],
     "batchCommitment": "keccak256(keccak256(UTF8(batchTag)) || uint256(n) || id_0 || ... || id_{n-1}) for the n IDs, for one Batch too",
     "batchTag": "METIS_BATCHES_V2",
     "replayFold": "first value, then keccak256(abi.encode(keccak256(UTF8(replayTag)), previous, next))",

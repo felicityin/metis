@@ -66,8 +66,8 @@ contract SettlementProofConfigTest is Test {
 
     PinnedZirenVerifier private zkm = new PinnedZirenVerifier();
 
-    function genesisConfig() private pure returns (ProofConfig memory) {
-        return ProofConfig(AGGREGATION, RANGE, DA, SIGNATURE, ROLLUP);
+    function genesisConfig() private view returns (ProofConfig memory) {
+        return ProofConfig(address(zkm), AGGREGATION, RANGE, DA, SIGNATURE, ROLLUP);
     }
 
     function program(ProofConfig memory c) private view returns (bytes32) {
@@ -123,7 +123,7 @@ contract SettlementProofConfigTest is Test {
         assertEq(keccak256(values), 0x61d0513c90e093246341a279151f3d33e4135df6bd9f7d07b9b2f2c4115778af);
     }
 
-    function testProofConfigValidityAndChildCommitment() public pure {
+    function testProofConfigValidityAndChildCommitment() public view {
         ProofConfig memory c = genesisConfig();
         assertTrue(isValidProofConfig(c));
         assertEq(
@@ -133,9 +133,13 @@ contract SettlementProofConfigTest is Test {
         for (uint256 i; i < values.length; ++i) {
             bytes32 kept = values[i];
             values[i] = 0;
-            assertFalse(isValidProofConfig(ProofConfig(values[0], values[1], values[2], values[3], values[4])));
+            assertFalse(
+                isValidProofConfig(ProofConfig(address(zkm), values[0], values[1], values[2], values[3], values[4]))
+            );
             values[i] = kept;
         }
+        c.verifier = address(0);
+        assertFalse(isValidProofConfig(c));
     }
 
     function slotAddress(address proxy, bytes32 slot) private view returns (address) {
@@ -184,7 +188,7 @@ contract SettlementProofConfigTest is Test {
             history,
             program(genesisConfig())
         );
-        implementation = new L1Settlement(history, address(zkm), 0, 0, 0, program(genesisConfig()));
+        implementation = new L1Settlement(history, 0, 0, 0, program(genesisConfig()));
         address predicted = vm.computeCreateAddress(address(this), vm.getNonce(address(this)));
         bytes memory init = initializer(predicted, genesisConfig());
         registry = L1Settlement(address(new TransparentUpgradeableProxy(address(implementation), UPGRADE_OWNER, init)));
@@ -269,8 +273,9 @@ contract SettlementProofConfigTest is Test {
     ///      rejected from the same transaction on.
     function testSettingConfigurationKeepsImplementationProfileAndRecords() public {
         accept(AGGREGATION, 2, hex"aa");
-        ProofConfig memory next =
-            ProofConfig(keccak256("next aggregation vkey"), keccak256("next range"), DA, SIGNATURE, ROLLUP);
+        ProofConfig memory next = ProofConfig(
+            address(zkm), keccak256("next aggregation vkey"), keccak256("next range"), DA, SIGNATURE, ROLLUP
+        );
         bytes32 published = keccak256("published batch");
         vm.store(address(registry), keccak256(abi.encode(published, uint256(10))), bytes32(uint256(7)));
         bytes memory recordBefore = acceptedRecord(registry, 2);
@@ -360,8 +365,9 @@ contract SettlementProofConfigTest is Test {
         admin.upgradeAndCall(ITransparentUpgradeableProxy(address(registry)), address(implementation), data);
     }
 
-    function nextConfig() private pure returns (ProofConfig memory) {
+    function nextConfig() private view returns (ProofConfig memory) {
         return ProofConfig(
+            address(zkm),
             keccak256("aggregation vkey 2"),
             keccak256("range vkey 2"),
             keccak256("da vkey 2"),
@@ -410,12 +416,61 @@ contract SettlementProofConfigTest is Test {
         assertEq(abi.encode(registry.proofConfig()), abi.encode(nextConfig()));
     }
 
-    /// @dev The call that sets the program keys of a configuration, without its rollup configuration hash.
+    /// @dev The call that sets the verifier and program keys of a configuration, without its rollup configuration
+    ///      hash.
     function programKeys(ProofConfig memory c) private pure returns (bytes memory) {
         return abi.encodeCall(
             L1Settlement.setProgramKeys,
-            (c.aggregationVkey, c.rangeVkeyCommitment, c.daVkeyCommitment, c.signatureVkeyCommitment)
+            (c.verifier, c.aggregationVkey, c.rangeVkeyCommitment, c.daVkeyCommitment, c.signatureVkeyCommitment)
         );
+    }
+
+    /// @dev The verifier is part of the proof configuration, not of the implementation. A new Ziren verifier is
+    ///      set on the upgrade path like new program keys: the implementation's address and code, the profile and
+    ///      the program commitment do not change, and the replaced verifier is no longer asked.
+    function testVerifierIsSetWithTheProofConfiguration() public {
+        assertEq(registry.rangeVerifier(), address(zkm));
+        // A verifier is a contract.
+        for (uint256 i; i < 2; ++i) {
+            ProofConfig memory none = genesisConfig();
+            none.verifier = i == 0 ? address(0) : address(0xdead);
+            vm.expectRevert(L1Settlement.InvalidProofConfig.selector);
+            onUpgradePath(abi.encodeCall(L1Settlement.setProofConfig, (none)));
+            vm.expectRevert(L1Settlement.InvalidProofConfig.selector);
+            onUpgradePath(programKeys(none));
+        }
+        assertEq(abi.encode(registry.proofConfig()), abi.encode(genesisConfig()));
+
+        // A proof the verifier in place accepts.
+        SettlementClaim memory claim = claimAt(1);
+        bytes memory values = registry.proofPublicValues(claim);
+        zkm.pin(AGGREGATION, values, hex"aa");
+        bytes32 codeHash = address(implementation).codehash;
+
+        PinnedZirenVerifier next = new PinnedZirenVerifier();
+        ProofConfig memory config = genesisConfig();
+        config.verifier = address(next);
+        vm.expectEmit(address(registry));
+        emit L1Settlement.ProofConfigSet(config);
+        onUpgradePath(programKeys(config));
+        assertEq(registry.rangeVerifier(), address(next));
+        assertEq(abi.encode(registry.proofConfig()), abi.encode(config));
+        assertEq(slotAddress(address(registry), ERC1967Utils.IMPLEMENTATION_SLOT), address(implementation));
+        assertEq(address(implementation).codehash, codeHash);
+        assertEq(registry.settlementProfile(), profile);
+        assertEq(registry.settlementProgram(), program(genesisConfig()));
+        // The verifier is not among the values the proof commits.
+        assertEq(registry.proofPublicValues(claim), values);
+
+        // What only the replaced verifier accepts no longer settles. What the new one accepts does.
+        reject(claim, hex"aa");
+        next.pin(AGGREGATION, values, hex"aa");
+        registry.acceptRange(claim, hex"aa");
+        assertEq(registry.latestAcceptedHeight(), 1);
+
+        // Withdrawn: no verifier.
+        onUpgradePath(abi.encodeCall(L1Settlement.withdrawProofConfig, ()));
+        assertEq(registry.rangeVerifier(), address(0));
     }
 
     /// @dev A program upgrade cannot change the rollup configuration: `setProgramKeys` takes no hash and keeps the
@@ -423,10 +478,10 @@ contract SettlementProofConfigTest is Test {
     function testProgramKeysKeepRollupConfigHash() public {
         // Only the protected upgrade path, as for the whole configuration.
         vm.expectRevert(L1Settlement.Unauthorized.selector);
-        registry.setProgramKeys(AGGREGATION, RANGE, DA, SIGNATURE);
+        registry.setProgramKeys(address(zkm), AGGREGATION, RANGE, DA, SIGNATURE);
         vm.prank(UPGRADE_OWNER);
         vm.expectRevert(L1Settlement.Unauthorized.selector);
-        registry.setProgramKeys(AGGREGATION, RANGE, DA, SIGNATURE);
+        registry.setProgramKeys(address(zkm), AGGREGATION, RANGE, DA, SIGNATURE);
 
         // Every key nonzero.
         for (uint256 i; i < 4; ++i) {
@@ -463,7 +518,7 @@ contract SettlementProofConfigTest is Test {
         onUpgradePath(abi.encodeCall(L1Settlement.withdrawProofConfig, ()));
         vm.expectRevert(L1Settlement.InvalidProofConfig.selector);
         onUpgradePath(programKeys(nextConfig()));
-        assertEq(abi.encode(registry.proofConfig()), abi.encode(ProofConfig(0, 0, 0, 0, 0)));
+        assertEq(abi.encode(registry.proofConfig()), abi.encode(ProofConfig(address(0), 0, 0, 0, 0, 0)));
         onUpgradePath(abi.encodeCall(L1Settlement.setProofConfig, (nextConfig())));
         assertEq(abi.encode(registry.proofConfig()), abi.encode(nextConfig()));
     }
@@ -478,7 +533,7 @@ contract SettlementProofConfigTest is Test {
         emit L1Settlement.ProofConfigWithdrawn();
         onUpgradePath(abi.encodeCall(L1Settlement.withdrawProofConfig, ()));
         // Withdrawn: all zero, no public values, nothing settles.
-        assertEq(abi.encode(registry.proofConfig()), abi.encode(ProofConfig(0, 0, 0, 0, 0)));
+        assertEq(abi.encode(registry.proofConfig()), abi.encode(ProofConfig(address(0), 0, 0, 0, 0, 0)));
         vm.expectRevert(L1Settlement.InvalidRange.selector);
         registry.proofPublicValues(claim);
         reject(claim, hex"aa");

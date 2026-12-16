@@ -45,10 +45,14 @@ struct SettlementPublicValues {
     StateAnchor post;
 }
 
-/// @dev Programs and configuration of a range proof. `L1Settlement` keeps one, which only its protected upgrade
-///      path sets. It is kept in storage, apart from the settlement profile, because a Ziren upgrade gives the
-///      programs new keys and is more frequent than a change of the settlement.
+/// @dev Verifier, programs and configuration of a range proof. `L1Settlement` keeps one, which only its protected
+///      upgrade path sets. It is kept in storage, apart from the settlement profile, because a Ziren upgrade gives
+///      the programs new keys, and can bring a new verifier, and is more frequent than a change of the settlement.
 struct ProofConfig {
+    /// @dev Ziren verifier `acceptRange` calls with the aggregation key. A contract. It is here and not in the
+    ///      implementation, so that a new verifier is set like new program keys and leaves the implementation's
+    ///      address and code as they are.
+    address verifier;
     /// @dev Ziren key of the aggregation program, whose proof `acceptRange` verifies.
     bytes32 aggregationVkey;
     /// @dev Commitment to the range program key the aggregation program verifies every state proof against.
@@ -70,9 +74,9 @@ struct ProofConfig {
 
 /// @dev Whether every value of a proof configuration is set. A withdrawn configuration reads as an invalid one.
 /// @param c Proof configuration.
-/// @return Whether all five values are nonzero.
+/// @return Whether all six values are nonzero. Whether the verifier has code is for the settlement to check.
 function isValidProofConfig(ProofConfig memory c) pure returns (bool) {
-    return c.aggregationVkey != 0 && c.rangeVkeyCommitment != 0 && c.daVkeyCommitment != 0
+    return c.verifier != address(0) && c.aggregationVkey != 0 && c.rangeVkeyCommitment != 0 && c.daVkeyCommitment != 0
         && c.signatureVkeyCommitment != 0 && c.rollupConfigHash != 0;
 }
 

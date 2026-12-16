@@ -99,10 +99,11 @@ contract L1Settlement is Ownable2StepUpgradeable {
     mapping(address => bool) public authorizedProvers;
     mapping(uint64 => AcceptedRecord) private acceptedRecords;
 
-    /// @dev The one proof configuration. It selects which aggregation, range, DA and Signature programs can
-    ///      authorize a settlement, so only the protected upgrade path writes here (`onlyUpgradeAuthority`): the
+    /// @dev The one proof configuration. It selects which verifier and which aggregation, range, DA and Signature
+    ///      programs can authorize a settlement, so only the protected upgrade path writes here (`onlyUpgradeAuthority`): the
     ///      Owner cannot set or withdraw it. It is kept in storage, not in the implementation, because Ziren is
-    ///      upgraded more often than the settlement changes and every upgrade gives the programs new keys:
+    ///      upgraded more often than the settlement changes and every upgrade gives the programs new keys, and
+    ///      can bring a new verifier:
     ///      setting it changes neither the implementation's address or code nor `settlementProfile`. There is
     ///      never a second one: a new configuration replaces it at once, so a configuration that was replaced or
     ///      withdrawn cannot become accepted again unless the upgrade path sets it again. All zero while withdrawn.
@@ -113,9 +114,7 @@ contract L1Settlement is Ownable2StepUpgradeable {
 
     /// @notice Registry of Ethereum finality checkpoints accepted for range proofs.
     HistoryRegistry public immutable historyRegistry;
-    /// @notice Ziren verifier of the range proof.
-    address public immutable rangeVerifier;
-    /// @notice Commitment to the proof configuration and verifier the settlement is initialized with. Zero selects
+    /// @notice Commitment to the proof configuration, with its verifier, the settlement is initialized with. Zero selects
     ///         the development profile.
     /// @dev `settlementProfile` commits to it. A configuration set later changes neither.
     bytes32 public immutable settlementProgram;
@@ -165,25 +164,19 @@ contract L1Settlement is Ownable2StepUpgradeable {
 
     /// @notice Set the implementation's proof dependencies and execution Outbox identity schedule.
     /// @param history Ethereum history registry.
-    /// @param verifier Range-proof verifier.
     /// @param outboxDomain_ Initial Outbox identity or zero.
     /// @param successor_ Scheduled successor identity or zero.
     /// @param activationE_ Successor activation execution height or zero.
     /// @param program_ Production commitment to the genesis proof configuration and the verifier, or zero for
     ///        development.
-    // The verifier must have code, so it is not the zero address.
-    // forge-lint: disable-next-item(missing-zero-check)
     constructor(
         HistoryRegistry history,
-        address verifier,
         bytes32 outboxDomain_,
         bytes32 successor_,
         uint64 activationE_,
         bytes32 program_
     ) {
-        if (address(history).code.length == 0 || verifier.code.length == 0) {
-            revert InvalidRange();
-        }
+        if (address(history).code.length == 0) revert InvalidRange();
         if (
             (successor_ == 0) != (activationE_ == 0)
                 || (successor_ != 0 && (outboxDomain_ == 0 || successor_ == outboxDomain_))
@@ -192,7 +185,6 @@ contract L1Settlement is Ownable2StepUpgradeable {
         successorOutboxDomain = successor_;
         outboxActivationE = activationE_;
         historyRegistry = history;
-        rangeVerifier = verifier;
         settlementProgram = program_;
         _disableInitializers();
     }
@@ -237,7 +229,7 @@ contract L1Settlement is Ownable2StepUpgradeable {
                             SettlementProgram(
                                 genesisProofConfig.aggregationVkey,
                                 childProgramsCommitment(genesisProofConfig),
-                                IZKMVerifierWithHash(rangeVerifier).VERIFIER_HASH(),
+                                IZKMVerifierWithHash(genesisProofConfig.verifier).VERIFIER_HASH(),
                                 ZIREN_JOURNAL_SCHEMA
                             )
                         )
@@ -330,21 +322,24 @@ contract L1Settlement is Ownable2StepUpgradeable {
     ///      it no longer settles and its range is proven again. The implementation, `settlementProfile`, the
     ///      published Batches and the Accepted records do not change. A new program version alone uses
     ///      `setProgramKeys`, which cannot change the hash.
-    /// @param config Program keys and rollup configuration hash, all nonzero.
+    /// @param config Verifier, program keys and rollup configuration hash, all nonzero. The verifier has code.
     function setProofConfig(ProofConfig calldata config) external onlyUpgradeAuthority {
         _setProofConfig(config);
     }
 
-    /// @notice On the upgrade path, replace the program keys for a new Ziren or program version. The rollup
-    ///         configuration hash stays.
+    /// @notice On the upgrade path, replace the verifier and the program keys for a new Ziren or program version.
+    ///         The rollup configuration hash stays.
     /// @dev A new program version replays under the same network configuration, so it does not pass the hash and
     ///      cannot change it by mistake. Rejected while the configuration is withdrawn, when there is no hash to
     ///      keep. In everything else as `setProofConfig`, and it emits `ProofConfigSet` with the hash it kept.
+    /// @param verifier Ziren verifier of the range proof, a contract. A new program version alone passes the
+    ///        one in place (`rangeVerifier`).
     /// @param aggregationVkey Ziren key of the aggregation program, nonzero.
     /// @param rangeVkeyCommitment Commitment to the range program key, nonzero.
     /// @param daVkeyCommitment Commitment to the DA program key, nonzero.
     /// @param signatureVkeyCommitment Commitment to the Signature program key, nonzero.
     function setProgramKeys(
+        address verifier,
         bytes32 aggregationVkey,
         bytes32 rangeVkeyCommitment,
         bytes32 daVkeyCommitment,
@@ -352,6 +347,7 @@ contract L1Settlement is Ownable2StepUpgradeable {
     ) external onlyUpgradeAuthority {
         _setProofConfig(
             ProofConfig(
+                verifier,
                 aggregationVkey,
                 rangeVkeyCommitment,
                 daVkeyCommitment,
@@ -369,15 +365,21 @@ contract L1Settlement is Ownable2StepUpgradeable {
     }
 
     function _setProofConfig(ProofConfig memory config) private {
-        if (!isValidProofConfig(config)) revert InvalidProofConfig();
+        if (!isValidProofConfig(config) || config.verifier.code.length == 0) revert InvalidProofConfig();
         _proofConfig = config;
         emit ProofConfigSet(config);
     }
 
     /// @notice The proof configuration accepted now.
-    /// @return Program keys and rollup configuration hash. All zero while it is withdrawn.
+    /// @return Verifier, program keys and rollup configuration hash. All zero while it is withdrawn.
     function proofConfig() external view returns (ProofConfig memory) {
         return _proofConfig;
+    }
+
+    /// @notice Ziren verifier of the range proof: that of the proof configuration.
+    /// @return The verifier, or the zero address while the configuration is withdrawn.
+    function rangeVerifier() external view returns (address) {
+        return _proofConfig.verifier;
     }
 
     /// @notice As owner, grant or revoke range submission authority.
@@ -473,7 +475,7 @@ contract L1Settlement is Ownable2StepUpgradeable {
             if (publishedBitmap[claim.batches[i]] == 0) revert InvalidRange();
         }
         bytes32 batch = _batchCommitment(claim.batches);
-        try IZKMVerifier(rangeVerifier)
+        try IZKMVerifier(config.verifier)
             .verifyProof(config.aggregationVkey, _proofPublicValues(config, parent, batch, claim), proof) {}
         catch {
             revert InvalidRange();

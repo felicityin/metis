@@ -18,7 +18,9 @@ import {ProofConfig, childProgramsCommitment, ZIREN_JOURNAL_SCHEMA} from "../con
 contract SettlementProfileTest is Test {
     /// @dev The vector's program is that of its proof configuration and verifier key hash.
     function checkVectorProgram(string memory json, SettlementProgram memory program) private pure {
+        // The verifier's address is not committed: its key hash is.
         ProofConfig memory config = ProofConfig(
+            address(0),
             vm.parseJsonBytes32(json, ".proofConfig.aggregationVkey"),
             vm.parseJsonBytes32(json, ".proofConfig.rangeVkeyCommitment"),
             vm.parseJsonBytes32(json, ".proofConfig.daVkeyCommitment"),
@@ -31,9 +33,14 @@ contract SettlementProfileTest is Test {
         assertEq(program.backendJournalSchema, ZIREN_JOURNAL_SCHEMA);
     }
 
-    function deployedConfig() private pure returns (ProofConfig memory) {
+    function deployedConfig(address range) private pure returns (ProofConfig memory) {
         return ProofConfig(
-            keccak256("aggregation"), keccak256("range"), keccak256("da"), keccak256("signature"), keccak256("rollup")
+            range,
+            keccak256("aggregation"),
+            keccak256("range"),
+            keccak256("da"),
+            keccak256("signature"),
+            keccak256("rollup")
         );
     }
 
@@ -90,8 +97,8 @@ contract SettlementProfileTest is Test {
         assertEq(profile, vm.parseJsonBytes32(json, ".profile"));
 
         // A deployed settlement's program commits to its genesis proof configuration and its verifier.
-        ProofConfig memory config = deployedConfig();
         address range = address(new ProfiledVerifierFixture(0));
+        ProofConfig memory config = deployedConfig(range);
         commitment = deployedProgram(config, range);
         profile = productionSettlementProfile(
             network,
@@ -101,7 +108,7 @@ contract SettlementProfileTest is Test {
             commitment
         );
         bytes32 genesis = vm.parseJsonBytes32(json, ".genesisHash");
-        L1Settlement implementation = new L1Settlement(HistoryRegistry(registry), range, 0, 0, 0, commitment);
+        L1Settlement implementation = new L1Settlement(HistoryRegistry(registry), 0, 0, 0, commitment);
         L1Settlement.GenesisAnchor memory anchor = L1Settlement.GenesisAnchor(network, network, network, network);
         address predicted = vm.computeCreateAddress(address(this), vm.getNonce(address(this)));
         bytes32 instance = settlementInstanceID(block.chainid, genesis, predicted);

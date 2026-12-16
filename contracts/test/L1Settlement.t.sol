@@ -56,9 +56,13 @@ contract L1SettlementTest is Test {
         deploySettlement(0, 0, 0);
     }
 
-    /// @dev Program keys and rollup configuration the test settlements are initialized with.
-    function proofConfig() private pure returns (ProofConfig memory) {
+    /// @dev Verifier of the test settlements' proof configuration.
+    DevelopmentProofFixtures private fixtures = new DevelopmentProofFixtures();
+
+    /// @dev Verifier, program keys and rollup configuration the test settlements are initialized with.
+    function proofConfig() private view returns (ProofConfig memory) {
         return ProofConfig(
+            address(fixtures),
             keccak256("aggregation vkey"),
             keccak256("range vkey"),
             keccak256("da vkey"),
@@ -116,8 +120,7 @@ contract L1SettlementTest is Test {
         L1Settlement.SourceProfileRange[] memory profiles = new L1Settlement.SourceProfileRange[](1);
         profiles[0] = L1Settlement.SourceProfileRange(1, PROFILE);
         HistoryRegistry history = new HistoryRegistry(NETWORK, INSTANCE, PROFILE, type(uint64).max, 32);
-        address verifier = address(new DevelopmentProofFixtures());
-        L1Settlement implementation = new L1Settlement(history, verifier, outboxDomain, successor, activationE, 0);
+        L1Settlement implementation = new L1Settlement(history, outboxDomain, successor, activationE, 0);
         L1Settlement.GenesisAnchor memory anchor = L1Settlement.GenesisAnchor(NETWORK, PROFILE, INSTANCE, PROFILE);
         registry = deployProxy(implementation, UPGRADE_OWNER, initializer(NETWORK, INSTANCE, PROFILE, profiles, anchor));
         registry.setDAPublisher(publisher, true);
@@ -453,7 +456,7 @@ contract L1SettlementTest is Test {
             v.parent.executionStateRoot
         );
         registry = deployProxy(
-            new L1Settlement(history, address(fixture), 0, 0, 0, 0),
+            new L1Settlement(history, 0, 0, 0, 0),
             UPGRADE_OWNER,
             initializer(v.network, v.instance, v.profile, schedule, genesis)
         );
@@ -520,7 +523,7 @@ contract L1SettlementTest is Test {
         HistoryRegistry history = registry.historyRegistry();
         DevelopmentProofFixtures fixture = DevelopmentProofFixtures(address(registry.rangeVerifier()));
         registry = deployProxy(
-            new L1Settlement(history, address(fixture), 0, 0, 0, 0),
+            new L1Settlement(history, 0, 0, 0, 0),
             address(this),
             initializer(ranges[0].m.networkInstanceId, INSTANCE, PROFILE, schedule, g)
         );
@@ -708,7 +711,7 @@ contract L1SettlementTest is Test {
         Range memory pending = rangeFixture();
         pin(pending.v, hex"aa");
 
-        L1Settlement replacement = new L1Settlement(history, address(verifier), 0, 0, 0, 0);
+        L1Settlement replacement = new L1Settlement(history, 0, 0, 0, 0);
         bytes32 slot = bytes32(uint256(keccak256("eip1967.proxy.admin")) - 1);
         ProxyAdmin admin = ProxyAdmin(address(uint160(uint256(vm.load(address(registry), slot)))));
         ITransparentUpgradeableProxy proxy = ITransparentUpgradeableProxy(address(registry));
@@ -988,7 +991,7 @@ contract L1SettlementTest is Test {
     }
 
     function testInitializeRejectsIncompleteProofConfig() public {
-        L1Settlement implementation = new L1Settlement(registry.historyRegistry(), registry.rangeVerifier(), 0, 0, 0, 0);
+        L1Settlement implementation = new L1Settlement(registry.historyRegistry(), 0, 0, 0, 0);
         L1Settlement.SourceProfileRange[] memory profiles = new L1Settlement.SourceProfileRange[](1);
         profiles[0] = L1Settlement.SourceProfileRange(1, PROFILE);
         L1Settlement.GenesisAnchor memory g = L1Settlement.GenesisAnchor(NETWORK, PROFILE, INSTANCE, PROFILE);

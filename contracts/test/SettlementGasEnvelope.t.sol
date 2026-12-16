@@ -55,8 +55,9 @@ contract SettlementGasEnvelopeTest is SignedTransaction {
         _run("amsterdam", false);
     }
 
-    function proofConfig() private pure returns (ProofConfig memory) {
+    function proofConfig() private view returns (ProofConfig memory) {
         return ProofConfig(
+            address(verifier),
             keccak256("aggregation vkey"),
             keccak256("range vkey"),
             keccak256("da vkey"),
@@ -86,9 +87,8 @@ contract SettlementGasEnvelopeTest is SignedTransaction {
         vm.deal(vm.addr(PROVER_KEY), 1 ether);
         HistoryRegistry history = new HistoryRegistry(NETWORK, INSTANCE, PROFILE, type(uint64).max, 32);
         verifier = new DevelopmentProofFixtures();
-        L1Settlement implementation = new L1Settlement(
-            history, address(verifier), INITIAL, scheduled ? NEXT : bytes32(0), scheduled ? ACTIVATION : 0, 0
-        );
+        L1Settlement implementation =
+            new L1Settlement(history, INITIAL, scheduled ? NEXT : bytes32(0), scheduled ? ACTIVATION : 0, 0);
         L1Settlement.SourceProfileRange[] memory profiles = new L1Settlement.SourceProfileRange[](1);
         profiles[0] = L1Settlement.SourceProfileRange(1, PROFILE);
         registry = L1Settlement(

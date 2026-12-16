@@ -20,7 +20,7 @@ import {
 
 /// @notice Checks a proof configuration against a deployed settlement and gives the call that sets it. Nothing is
 ///         broadcast: the upgrade owner sends the call.
-/// @dev The configuration is the document the prover prints: the five values of a `ProofConfig`, and the rollup
+/// @dev The configuration is the document the prover prints: the program keys and rollup configuration hash of a `ProofConfig`, and the rollup
 ///      configuration the last of them is the hash of. The script
 ///      1. hashes the rollup configuration with `rollupConfigHash` and requires the hash of the document;
 ///      2. requires the fields the settlement and its HistoryRegistry hold on L1 to be the ones of the document;
@@ -52,7 +52,12 @@ contract SetProofConfig is Script {
     /// @notice Check the configuration of `METIS_PROOF_CONFIG` against the settlement `METIS_SETTLEMENT` and print
     ///         the call that sets it.
     function run() external {
-        Plan memory p = plan(vm.envString("METIS_PROOF_CONFIG"), L1Settlement(vm.envAddress("METIS_SETTLEMENT")));
+        L1Settlement settlement = L1Settlement(vm.envAddress("METIS_SETTLEMENT"));
+        // The document names no verifier. A new Ziren version gives one in `METIS_RANGE_VERIFIER`, and a new
+        // program version alone keeps the one in place.
+        address verifier = vm.envOr("METIS_RANGE_VERIFIER", settlement.rangeVerifier());
+        Plan memory p = plan(vm.envString("METIS_PROOF_CONFIG"), settlement, verifier);
+        console2.log("verifier", verifier);
         console2.log(
             p.keepsRollupConfigHash
                 ? "setProgramKeys: the rollup configuration hash is kept"
@@ -69,9 +74,12 @@ contract SetProofConfig is Script {
     /// @notice Check a configuration document against a settlement and build the call that sets it.
     /// @param json Configuration document.
     /// @param settlement Settlement proxy.
+    /// @param verifier Ziren verifier the configuration is set with, a contract.
     /// @return p The call, which this function has run as the owner of the proxy admin.
-    function plan(string memory json, L1Settlement settlement) public returns (Plan memory p) {
+    function plan(string memory json, L1Settlement settlement, address verifier) public returns (Plan memory p) {
+        require(verifier.code.length != 0, "verifier without code");
         p.config = ProofConfig(
+            verifier,
             vm.parseJsonBytes32(json, ".proofConfig.aggregationVkey"),
             vm.parseJsonBytes32(json, ".proofConfig.rangeVkeyCommitment"),
             vm.parseJsonBytes32(json, ".proofConfig.daVkeyCommitment"),
@@ -90,6 +98,7 @@ contract SetProofConfig is Script {
             ? abi.encodeCall(
                 L1Settlement.setProgramKeys,
                 (
+                    p.config.verifier,
                     p.config.aggregationVkey,
                     p.config.rangeVkeyCommitment,
                     p.config.daVkeyCommitment,

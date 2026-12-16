@@ -30,6 +30,8 @@ contract SetProofConfigTest is Test {
         bytes32(uint256(0x5555555555555555555555555555555555555555555555555555555555555555));
     uint256 private constant L1_CHAIN = 754157;
     address private constant UPGRADE_OWNER = address(0x2345);
+    bytes32 private constant ERC1967_IMPLEMENTATION =
+        0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc;
 
     string private constant DOCUMENT = "{\"proofConfig\":{"
         "\"aggregationVkey\":\"0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1\","
@@ -68,8 +70,9 @@ contract SetProofConfigTest is Test {
         vm.chainId(L1_CHAIN);
     }
 
-    function documentConfig() private pure returns (ProofConfig memory) {
+    function documentConfig() private view returns (ProofConfig memory) {
         return ProofConfig(
+            address(zkm),
             bytes32(uint256(0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1)),
             bytes32(uint256(0xa2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2)),
             bytes32(uint256(0xa3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3)),
@@ -95,7 +98,7 @@ contract SetProofConfigTest is Test {
         bytes32 profile = productionSettlementProfile(
             NETWORK, keccak256(abi.encode(keccak256("METIS_SOURCE_PROFILE_SCHEDULE_V1"), schedule)), 1, history, program
         );
-        L1Settlement implementation = new L1Settlement(history, address(zkm), OUTBOX, SUCCESSOR, activation, program);
+        L1Settlement implementation = new L1Settlement(history, OUTBOX, SUCCESSOR, activation, program);
         address proxy = vm.computeCreateAddress(address(this), vm.getNonce(address(this)));
         bytes memory init = abi.encodeCall(
             L1Settlement.initialize,
@@ -112,9 +115,10 @@ contract SetProofConfigTest is Test {
         return L1Settlement(address(new TransparentUpgradeableProxy(address(implementation), UPGRADE_OWNER, init)));
     }
 
-    function otherConfig(bytes32 rollup) private pure returns (ProofConfig memory) {
-        return
-            ProofConfig(keccak256("aggregation"), keccak256("range"), keccak256("da"), keccak256("signature"), rollup);
+    function otherConfig(bytes32 rollup) private view returns (ProofConfig memory) {
+        return ProofConfig(
+            address(zkm), keccak256("aggregation"), keccak256("range"), keccak256("da"), keccak256("signature"), rollup
+        );
     }
 
     function selector(bytes memory data) private pure returns (bytes4) {
@@ -124,7 +128,7 @@ contract SetProofConfigTest is Test {
     /// @dev Another rollup configuration hash than the settlement holds: `setProofConfig` with all five values.
     function testPlansProofConfigForAnotherHash() public {
         L1Settlement s = settlement(otherConfig(keccak256("rollup")), 20, 16, 8);
-        SetProofConfig.Plan memory p = script.plan(DOCUMENT, s);
+        SetProofConfig.Plan memory p = script.plan(DOCUMENT, s, address(zkm));
         assertFalse(p.keepsRollupConfigHash);
         assertEq(p.data, abi.encodeCall(L1Settlement.setProofConfig, (documentConfig())));
         assertEq(p.owner, UPGRADE_OWNER);
@@ -137,7 +141,7 @@ contract SetProofConfigTest is Test {
     function testPlansProgramKeysForTheSameHash() public {
         L1Settlement s = settlement(otherConfig(VECTOR_HASH), 20, 16, 8);
         uint256 before = vm.snapshotState();
-        SetProofConfig.Plan memory p = script.plan(DOCUMENT, s);
+        SetProofConfig.Plan memory p = script.plan(DOCUMENT, s, address(zkm));
         assertTrue(p.keepsRollupConfigHash);
         assertEq(selector(p.data), L1Settlement.setProgramKeys.selector);
 
@@ -149,7 +153,7 @@ contract SetProofConfigTest is Test {
         assertEq(abi.encode(s.proofConfig()), abi.encode(documentConfig()));
 
         vm.expectRevert(bytes("proof configuration already set"));
-        script.plan(DOCUMENT, s);
+        script.plan(DOCUMENT, s, address(zkm));
     }
 
     /// @dev A document whose rollup configuration is not the one of its hash.
@@ -163,7 +167,7 @@ contract SetProofConfigTest is Test {
             string memory changed = vm.replace(DOCUMENT, from[i], to[i]);
             assertNotEq(changed, DOCUMENT);
             vm.expectRevert(bytes("rollup configuration hash"));
-            script.plan(changed, s);
+            script.plan(changed, s, address(zkm));
         }
     }
 
@@ -171,26 +175,51 @@ contract SetProofConfigTest is Test {
     function testRejectsConfigurationOfAnotherSettlement() public {
         L1Settlement s = settlement(otherConfig(keccak256("rollup")), 21, 16, 8);
         vm.expectRevert(bytes("Outbox schedule"));
-        script.plan(DOCUMENT, s);
+        script.plan(DOCUMENT, s, address(zkm));
         s = settlement(otherConfig(keccak256("rollup")), 20, 17, 8);
         vm.expectRevert(bytes("Gloas epoch"));
-        script.plan(DOCUMENT, s);
+        script.plan(DOCUMENT, s, address(zkm));
         s = settlement(otherConfig(keccak256("rollup")), 20, 16, 32);
         vm.expectRevert(bytes("Beacon preset"));
-        script.plan(DOCUMENT, s);
+        script.plan(DOCUMENT, s, address(zkm));
 
         s = settlement(otherConfig(keccak256("rollup")), 20, 16, 8);
         vm.mockCall(address(s), abi.encodeCall(s.network, ()), abi.encode(keccak256("other network")));
         vm.expectRevert(bytes("network instance"));
-        script.plan(DOCUMENT, s);
+        script.plan(DOCUMENT, s, address(zkm));
         vm.clearMockedCalls();
         HistoryRegistry history = s.historyRegistry();
         vm.mockCall(address(history), abi.encodeCall(history.network, ()), abi.encode(keccak256("other genesis")));
         vm.expectRevert(bytes("L1 Genesis hash"));
-        script.plan(DOCUMENT, s);
+        script.plan(DOCUMENT, s, address(zkm));
         vm.clearMockedCalls();
         vm.chainId(1);
         vm.expectRevert(bytes("L1 chain ID"));
-        script.plan(DOCUMENT, s);
+        script.plan(DOCUMENT, s, address(zkm));
+    }
+
+    /// @dev A new Ziren version brings a new verifier: the document's keys are set with it, by the same call. A
+    ///      verifier without code is no verifier.
+    function testPlansTheVerifierWithTheKeys() public {
+        L1Settlement s = settlement(otherConfig(VECTOR_HASH), 20, 16, 8);
+        vm.expectRevert(bytes("verifier without code"));
+        script.plan(DOCUMENT, s, address(0xdead));
+
+        PinnedZirenVerifier next = new PinnedZirenVerifier();
+        address implementation = address(uint160(uint256(vm.load(address(s), ERC1967_IMPLEMENTATION))));
+        SetProofConfig.Plan memory p = script.plan(DOCUMENT, s, address(next));
+        assertTrue(p.keepsRollupConfigHash);
+        assertEq(selector(p.data), L1Settlement.setProgramKeys.selector);
+        ProofConfig memory want = documentConfig();
+        want.verifier = address(next);
+        assertEq(abi.encode(s.proofConfig()), abi.encode(want));
+        assertEq(s.rangeVerifier(), address(next));
+        // The implementation stays in place.
+        assertEq(p.implementation, implementation);
+        assertEq(address(uint160(uint256(vm.load(address(s), ERC1967_IMPLEMENTATION)))), implementation);
+
+        // The same keys under the verifier in place are a change too.
+        script.plan(DOCUMENT, s, address(zkm));
+        assertEq(s.rangeVerifier(), address(zkm));
     }
 }
