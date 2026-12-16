@@ -47,6 +47,9 @@ func (wallClock) WaitUntil(ctx context.Context, at uint64) error {
 }
 
 type service struct {
+	routes                 p2p.AuctionRoutes
+	syncer                 syncCoordinator
+	links                  gatewayMaintenance
 	role                   Role
 	prices                 consensus.PoolBidPrices
 	updates                []uint64
@@ -90,7 +93,8 @@ type service struct {
 	workers                sync.WaitGroup
 	events                 chan common.Hash
 	headers                chan protocol.SignedHeader
-	wake                   chan struct{}
+	headerWake             chan struct{}
+	inventoryWake          chan struct{}
 	evidence               publicEvidence
 	mu                     *sync.Mutex
 	node                   *metisnode.Node
@@ -180,7 +184,6 @@ func (s *service) serveArchiveHistory() {
 }
 
 func (s *service) handlers(ctx context.Context, gateway bool) {
-	s.host.ServeStatus(s.commonHead)
 	if gateway || s.observer {
 		s.serveArchiveHistory()
 	}
@@ -230,6 +233,7 @@ func (s *service) startGatewayHistory(ctx context.Context, seeds []string) error
 		return err
 	}
 	s.workers.Go(func() {
+		q := s.schedule()
 		tick := time.NewTicker(time.Second)
 		defer tick.Stop()
 		for ctx.Err() == nil {
@@ -238,9 +242,10 @@ func (s *service) startGatewayHistory(ctx context.Context, seeds []string) error
 				err := s.host.Connect(attempt, source)
 				cancel()
 				if err != nil {
+					delete(q.attempts, source.ID)
 					continue
 				}
-				if err := s.synchronize(ctx, source, false); errors.Is(err, consensus.ErrSafetyHalt) {
+				if err := s.scheduledSync(ctx, source, false, q); errors.Is(err, consensus.ErrSafetyHalt) {
 					return
 				}
 			}
@@ -248,26 +253,66 @@ func (s *service) startGatewayHistory(ctx context.Context, seeds []string) error
 			case <-ctx.Done():
 				return
 			case <-tick.C:
+			case <-s.host.Progress():
+			case <-q.retry():
 			}
 		}
 	})
 	return nil
 }
 
-func (s *service) synchronize(ctx context.Context, g peer.AddrInfo, validator bool) (retErr error) {
+func (s *service) syncTarget(ctx context.Context, g peer.AddrInfo, remote protocol.Head, destination *p2p.PublicationProgress) error {
+	return s.reconcile(ctx, g, remote, destination, false)
+}
+
+func (s *service) reconcile(ctx context.Context, g peer.AddrInfo, remote protocol.Head, destination *p2p.PublicationProgress, urgent bool) (retErr error) {
 	ctx, end := telemetry.Start(ctx, "node", "sync")
 	defer func() {
 		end(telemetry.Result(retErr))
-		if s.metrics != nil && retErr != nil && !errors.Is(retErr, context.Canceled) {
+		if s.metrics != nil && retErr != nil && !errors.Is(retErr, context.Canceled) && !errors.Is(retErr, errSyncing) {
 			s.metrics.Failures.WithLabelValues(syncFailure(retErr, len(s.host.Network().ConnsToPeer(g.ID)) != 0)).Inc()
 		}
 	}()
-	remote, err := s.host.PeerHead(ctx, g.ID)
-	if err != nil {
-		return err
+
+	for {
+		parent := s.commonHead()
+		if parent.H >= remote.H {
+			return s.historyStep(ctx, g, remote, destination)
+		}
+		err := s.pullStep(ctx, g.ID, parent, urgent, func(work context.Context) error {
+			return s.historyStep(work, g, remote, nil)
+		})
+		if err != nil {
+			if errors.Is(err, errSyncing) && s.resumeGap(ctx, g.ID, remote, urgent) {
+				continue
+			}
+			return err
+		}
+		if !urgent && s.commonHead().H < remote.H {
+			if latest, path := s.host.CachedProgress(g.ID); path == "" || latest != remote {
+				return errSyncing
+			}
+		}
+		destination = nil
 	}
+}
+
+// A failed emergency switch can leave the original gap open. Resume
+// under a new token only if the background source still claims it.
+func (s *service) resumeGap(ctx context.Context, id peer.ID, remote protocol.Head, urgent bool) bool {
+	if s.commonHead().H >= remote.H {
+		return true
+	}
+	if urgent || ctx.Err() != nil {
+		return false
+	}
+	latest, path := s.host.CachedProgress(id)
+	return path != "" && latest == remote
+}
+
+func (s *service) historyStep(ctx context.Context, g peer.AddrInfo, remote protocol.Head, destination *p2p.PublicationProgress) error {
 	var publication func(uint64) (p2p.ReplayPublication, error)
-	if validator && s.signer != nil {
+	if destination != nil {
 		publication = func(height uint64) (p2p.ReplayPublication, error) {
 			return s.historyPublication(ctx, height)
 		}
@@ -288,11 +333,20 @@ func (s *service) synchronize(ctx context.Context, g peer.AddrInfo, validator bo
 	return s.host.SyncHistory(ctx, g.ID, remote, s, tryRange, func(ctx context.Context, height uint64, b storage.SignedReplay) error {
 		s.mu.Lock()
 		defer s.mu.Unlock()
+		if err := s.admitStep(ctx, height); err != nil {
+			return err
+		}
 		return s.install(ctx, b, func(header protocol.ResultHeader) bool { return header.Height == height })
-	}, publication)
+	}, destination, publication)
 }
 
 func (s *service) Head() protocol.Head { return s.commonHead() }
+func (s *service) InstalledHeadAt(height uint64) (protocol.Head, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.node.Records().InstalledHeadAt(height)
+}
+
 func (s *service) BlockIDAt(height uint64) (common.Hash, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -310,17 +364,48 @@ func (s *service) historyPublication(ctx context.Context, height uint64) (p2p.Re
 	return p2p.ReplayPublication{Route: route, Replay: replay}, err
 }
 
-func (s *service) receiveOpen(ctx context.Context, id peer.ID, route protocol.SignedRoute, o *protocol.SignedOpen) (protocol.SignedBid, error) {
+// Prefer peers already advertising the parent. A missing announcement
+// must not exclude a configured Gateway from emergency catch-up.
+func (s *service) openSources(height uint64) []peer.AddrInfo {
+	var ready, other []peer.AddrInfo
 	for _, g := range s.gateways {
-		s.mu.Lock()
-		height := s.node.Head().H
-		s.mu.Unlock()
-		if height >= o.Open.Parent.H {
+		if head, path := s.host.CachedProgress(g.ID); path != "" && head.H >= height {
+			ready = append(ready, g)
+		} else {
+			other = append(other, g)
+		}
+	}
+	return append(ready, other...)
+}
+
+func (s *service) catchUpOpen(ctx context.Context, parent protocol.Head) error {
+	end, _ := ctx.Deadline()
+	// Keep the last third for Open verification, building and returning the Bid.
+	cutoff := end.Add(-time.Until(end) / 3)
+	sources := s.openSources(parent.H)
+	for i, g := range sources {
+		left := time.Until(cutoff)
+		if left <= 0 || ctx.Err() != nil {
 			break
 		}
-		// Only fetch public history from a configured gateway. Its latest height
-		// can still be behind the Open, so try the other gateway in that case.
-		if err := s.synchronize(ctx, g, false); errors.Is(err, consensus.ErrSafetyHalt) {
+		attempt, cancel := context.WithTimeout(ctx, left/time.Duration(len(sources)-i))
+		err := s.reconcile(attempt, g, parent, nil, true)
+		cancel()
+		if errors.Is(err, consensus.ErrSafetyHalt) {
+			return err
+		}
+		if s.commonHead().H >= parent.H {
+			return nil
+		}
+	}
+	return p2p.ErrMissingHistory
+}
+
+func (s *service) receiveOpen(ctx context.Context, id peer.ID, route protocol.SignedRoute, o *protocol.SignedOpen) (protocol.SignedBid, error) {
+	ctx, cancel := context.WithDeadline(ctx, (wallClock{}).EndOfSecond(o.Open.BidDeadline))
+	defer cancel()
+	if s.commonHead().H < o.Open.Parent.H {
+		if err := s.catchUpOpen(ctx, o.Open.Parent); err != nil {
 			return protocol.SignedBid{}, err
 		}
 	}
@@ -333,13 +418,20 @@ func (s *service) receiveOpen(ctx context.Context, id peer.ID, route protocol.Si
 		s.mu.Unlock()
 		return protocol.SignedBid{}, err
 	}
+	round, err := o.Open.AuctionID()
+	if err == nil {
+		err = s.host.AcceptOpen(ctx, round, wallClock{}.EndOfSecond(o.Open.BidDeadline))
+	}
+	if err != nil {
+		s.mu.Unlock()
+		return protocol.SignedBid{}, err
+	}
 	s.metrics.ObserveOpen(o.Open)
 	if (wallClock{}).Now() > o.Open.BidDeadline {
 		s.mu.Unlock()
 		return protocol.SignedBid{}, errors.New("bid window elapsed")
 	}
-	ctx, cancel := context.WithDeadline(ctx, (wallClock{}).EndOfSecond(o.Open.BidDeadline))
-	defer cancel()
+
 	parent, parentRoot := s.node.PublishedL1Anchor()
 	if s.l1Archive != nil && o.Open.PublicationPlan != parentRoot {
 		s.mu.Unlock()

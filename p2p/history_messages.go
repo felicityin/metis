@@ -134,7 +134,7 @@ func (q HeaderRangeRequest) EncodePage(node HeaderSource) ([]byte, error) {
 
 func (h *Host) pullHistory(ctx context.Context, id peer.ID, remote protocol.Head, history HistoryHead, tryRange func(uint64) (bool, error), install func(context.Context, uint64, storage.SignedReplay) error) error {
 	local := history.Head()
-	for local.H < remote.H {
+	if local.H < remote.H {
 		advanced, err := tryRange(local.H)
 		if err != nil {
 			return err
@@ -144,13 +144,19 @@ func (h *Host) pullHistory(ctx context.Context, id peer.ID, remote protocol.Head
 			if next.H <= local.H {
 				return errors.New("evidence range made no progress")
 			}
-			local = next
-			continue
+			return nil
 		}
-		b, err := h.FetchSignedReplay(ctx, id, local.H+1)
+		// A concurrent Open or a background import can advance the local
+		// history during evidence lookup. Resume from its verified suffix.
+		if next := history.Head(); next.H > local.H {
+			return nil
+		}
+		b, err := h.sharedReplay(ctx, id, local.H+1)
 		if err != nil {
 			return err
 		}
+		// Install also authenticates overlaps. Never skip a late signed
+		// record merely because another source installed that height.
 		if err = install(ctx, local.H+1, b); err != nil {
 			if errors.Is(err, ErrInvalidBundle) {
 				return err
@@ -162,28 +168,15 @@ func (h *Host) pullHistory(ctx context.Context, id peer.ID, remote protocol.Head
 			return err
 		}
 		next := history.Head()
-		if next.H != local.H+1 {
+		if next.H <= local.H {
 			return errors.New("peer returned wrong height")
 		}
-		local = next
-	}
-	if local.H > remote.H {
-		// A complete proof can extend beyond the peer's earlier status sample.
-		id, err := history.BlockIDAt(remote.H)
-		if err != nil {
-			return err
-		}
-		if id == remote.BlockID {
-			return nil
-		}
-	}
-	if local != remote {
-		return errors.New("advertised head differs from signed history")
+		return nil
 	}
 	return nil
 }
 
-// An unsigned status can prompt an overlap lookup. A conflicting signed
+// An unsigned Head can prompt an overlap lookup. A conflicting signed
 // result at that height can persist a safety halt.
 func (h *Host) checkPeerConflict(ctx context.Context, id peer.ID, height uint64, install func(context.Context, uint64, storage.SignedReplay) error) error {
 	if height > 0 {
@@ -195,17 +188,7 @@ func (h *Host) checkPeerConflict(ctx context.Context, id peer.ID, height uint64,
 			return err
 		}
 	}
-	return errors.New("advertised history differs from common head")
-}
-
-func (h *Host) ServeStatus(head func() protocol.Head) {
-	h.Handle(Status, func(_ peer.ID, raw []byte) ([]byte, error) {
-		if len(raw) != 0 {
-			return nil, errors.New("invalid status request")
-		}
-		current := head()
-		return protocol.MarshalSSZ(&current)
-	})
+	return ErrHeadMismatch
 }
 
 func (h *Host) ServePublication(ctx context.Context, mesh *PublicMesh, accept func(context.Context, peer.ID, *ReplayPublication, PublicationArrival) error) {

@@ -24,6 +24,7 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
 	pb "github.com/libp2p/go-libp2p-pubsub/pb"
+	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 
@@ -105,7 +106,7 @@ func TestPublicHistorySources(t *testing.T) {
 	if err := local.host.Connect(t.Context(), peer.AddrInfo{ID: id, Addrs: source.host.Addrs()}); err != nil {
 		t.Fatal(err)
 	}
-	local.syncSources(t.Context(), []peer.ID{id})
+	local.syncSources(t.Context(), []peer.ID{id}, newSyncSchedule())
 	before := local.node.Head()
 	if before != source.node.Head() || local.evidence.FirstSource != id.String() || local.evidence.FirstSourceThrough != 1 {
 		t.Fatal("Full did not install H1 from the first source")
@@ -134,7 +135,7 @@ func TestPublicHistorySources(t *testing.T) {
 	}
 	check := func() {
 		t.Helper()
-		local.syncSources(t.Context(), []peer.ID{id})
+		local.syncSources(t.Context(), []peer.ID{id}, newSyncSchedule())
 		checkStatus(blockedHistory, before, id)
 	}
 	metrics, err := telemetry.New(t.Context(), telemetry.Config{}, "full", io.Discard)
@@ -143,7 +144,7 @@ func TestPublicHistorySources(t *testing.T) {
 	}
 	local.metrics = metrics
 	source.host.Handle(p2p.HeadersByRange, func(peer.ID, []byte) ([]byte, error) { return []byte{0}, nil })
-	local.syncSources(metrics.Context(t.Context()), []peer.ID{id})
+	local.syncSources(metrics.Context(t.Context()), []peer.ID{id}, newSyncSchedule())
 	if testutil.ToFloat64(metrics.Failures.WithLabelValues("invalid_header")) != 1 || testutil.CollectAndCount(metrics.SyncStage) != 1 {
 		t.Fatal("missing malformed header fetch observation")
 	}
@@ -220,7 +221,7 @@ func TestPublicHistorySources(t *testing.T) {
 	if err := local.host.Connect(t.Context(), peer.AddrInfo{ID: good.host.ID(), Addrs: good.host.Addrs()}); err != nil {
 		t.Fatal(err)
 	}
-	local.syncSources(t.Context(), []peer.ID{id, good.host.ID()})
+	local.syncSources(t.Context(), []peer.ID{id, good.host.ID()}, newSyncSchedule())
 	checkStatus(syncingHistory, good.node.Head(), good.host.ID())
 	if local.evidence.FirstSource != id.String() || local.evidence.FirstSourceThrough != 1 {
 		t.Fatal("fallback at H2 changed the uninterrupted first-source prefix")
@@ -233,7 +234,7 @@ func TestPublicHistorySources(t *testing.T) {
 	if err := local.host.Connect(t.Context(), peer.AddrInfo{ID: fork.host.ID(), Addrs: fork.host.Addrs()}); err != nil {
 		t.Fatal(err)
 	}
-	local.syncSources(t.Context(), []peer.ID{fork.host.ID(), good.host.ID()})
+	local.syncSources(t.Context(), []peer.ID{fork.host.ID(), good.host.ID()}, newSyncSchedule())
 	checkStatus(safetyHalt, good.node.Head(), fork.host.ID())
 
 }
@@ -467,11 +468,13 @@ func TestPublicInventorySources(t *testing.T) {
 	}
 	defer func() { _ = mesh.Routing.Close() }()
 	local.mesh = mesh
+	seq.host.Handle(p2p.TransactionInventory, func(peer.ID, []byte) ([]byte, error) { return nil, nil })
+	seed.host.Handle(p2p.HeadersByRange, seed.headerExchange().ServeRange)
 	remote := peer.AddrInfo{ID: seq.host.ID(), Addrs: seq.host.Addrs()}
 	if err := local.host.Connect(ctx, remote); err != nil {
 		t.Fatal(err)
 	}
-	if err := local.host.Peerstore().AddProtocols(remote.ID, local.host.IDFor(p2p.TransactionInventory)); err != nil {
+	if err := local.host.Peerstore().AddProtocols(remote.ID, p2p.TransactionInventory.ID()); err != nil {
 		t.Fatal(err)
 	}
 	seeds := []peer.AddrInfo{{ID: seed.host.ID(), Addrs: seed.host.Addrs()}}
@@ -491,6 +494,67 @@ func TestPublicInventorySources(t *testing.T) {
 	sources = local.publicSources(ctx, seeds, "", time.Time{})
 	if !slices.Contains(sources, seq.host.ID()) {
 		t.Fatal("connected transaction source absent from inventory recovery")
+	}
+	awaitRemoteHead(t, local.host, seed.host.ID(), seed.commonHead())
+	awaitRemoteHead(t, local.host, remote.ID, seq.commonHead())
+	metrics, err := telemetry.New(ctx, telemetry.Config{}, "gateway", io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer metrics.Close()
+	local.host.SetTelemetry(metrics)
+	q := newSyncSchedule()
+	history := local.historySources(sources)
+	if slices.Contains(history, remote.ID) || !slices.Contains(history, seed.host.ID()) {
+		t.Fatalf("history peers %v", history)
+	}
+	if r := local.syncSources(ctx, history, q); r.State != waitingHeader || r.Source != seed.host.ID() || q.retry() != nil {
+		t.Fatalf("transaction-only peer affected history: %+v", r)
+	}
+	// A configured peer with incomplete Identify is still eligible for a
+	// first request. Explicit refusal suppresses retry on that connection.
+	if err := local.host.Peerstore().RemoveProtocols(remote.ID, p2p.TransactionInventory.ID()); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(local.historySources(sources), remote.ID) {
+		t.Fatal("lost unclassified source")
+	}
+	for range 2 {
+		if r := local.syncSources(ctx, sources, q); r.State != waitingHeader || !q.attempts[remote.ID].noHeaders || q.retry() != nil {
+			t.Fatalf("unsupported source %+v", r)
+		}
+	}
+	// One range per distinct peer, no refresh on unsupported negotiation.
+	families, err := metrics.Registry.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ranges uint64
+	for _, f := range families {
+		if f.GetName() != "metis_p2p_request_duration_seconds" {
+			continue
+		}
+		for _, sample := range f.Metric {
+			if sample.Label[0].GetValue() != "outbound" {
+				continue
+			}
+			switch sample.Label[1].GetValue() {
+			case "history/headers-by-range":
+				ranges += sample.GetHistogram().GetSampleCount()
+			case "status":
+				t.Fatal("unsupported source triggered Status")
+			}
+		}
+	}
+	if ranges != 2 {
+		t.Fatalf("range calls %d", ranges)
+	}
+	seq.host.Handle(p2p.HeadersByRange, seq.headerExchange().ServeRange)
+	if err := local.host.Peerstore().AddProtocols(remote.ID, p2p.HeadersByRange.ID()); err != nil {
+		t.Fatal(err)
+	}
+	if r := local.syncSources(ctx, []peer.ID{remote.ID}, q); r.State != waitingHeader || q.attempts[remote.ID].noHeaders {
+		t.Fatalf("new capability ignored %+v", r)
 	}
 }
 
@@ -720,6 +784,7 @@ func TestGatewayPullsValidatorRotation(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	source.host.Update(source.node.RouteAuthority())
 	source.handlers(ctx, true)
 	source.host.Handle(p2p.HeadersByRange, source.headerExchange().ServeRange)
 	for _, mode := range []string{"public", "dedicated"} {
@@ -898,4 +963,265 @@ func TestDelayedNoticeGossipAfterResult(t *testing.T) {
 			t.Fatal("delayed Notice altered the installed head or reopened active inventory")
 		}
 	}
+}
+
+func TestRangeCatchUpDoesNotTriggerInventoryFanout(t *testing.T) {
+	t.Chdir("../..")
+	ctx := t.Context()
+	local := serviceAtGenesis(t, "spec/genesis", HistoryFull)
+	waitForPathHistory(t, local)
+	local.headerWake = make(chan struct{}, 1)
+	remote := archivedServices(t, "consensus")[0]
+	remote.host.Handle(p2p.HeadersByRange, remote.headerExchange().ServeRange)
+	var tx, auctions atomic.Int32
+	remote.host.Handle(p2p.TransactionInventory, func(peer.ID, []byte) ([]byte, error) {
+		tx.Add(1)
+		return protocol.MarshalSSZ(&p2p.TxInventoryPage{})
+	})
+	remote.host.Handle(p2p.AuctionInventory, func(peer.ID, []byte) ([]byte, error) {
+		auctions.Add(1)
+		return protocol.MarshalSSZ(&p2p.ActiveAuctionInventory{})
+	})
+	id := remote.host.ID()
+	if err := local.host.Connect(ctx, peer.AddrInfo{ID: id, Addrs: remote.host.Addrs()}); err != nil {
+		t.Fatal(err)
+	}
+	ids := []peer.ID{id}
+	q := newSyncSchedule()
+	if r := local.syncSources(ctx, ids, q); r.State != syncingHistory || local.commonHead() != remote.commonHead() || len(local.headerWake) != 1 {
+		t.Fatal("missing range wake", r)
+	}
+	tick := make(chan time.Time, 1)
+	check := func(want int32) {
+		t.Helper()
+		event, cancel := context.WithTimeout(ctx, time.Second)
+		defer cancel()
+		if local.waitDiscovery(event, tick, nil, nil) {
+			local.refreshInventories(ctx, ids, map[peer.ID]common.Hash{}, auctionSubscriber{node: local})
+		}
+		if event.Err() != nil || tx.Load() != want || auctions.Load() != want {
+			t.Fatalf("tx=%d auctions=%d want=%d event=%v", tx.Load(), auctions.Load(), want, event.Err())
+		}
+	}
+	check(0)
+	tick <- time.Now()
+	check(1)
+	local.inventoryWake = make(chan struct{}, 1)
+	raw, err := protocol.MarshalSSZ(&p2p.AuctionRef{Height: local.commonHead().H + 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	subscriber := auctionSubscriber{node: local}
+	if subscriber.validate(ctx, id, &pubsub.Message{Message: &pb.Message{Data: raw}}) != pubsub.ValidationIgnore {
+		t.Fatal("accepted future auction")
+	}
+	check(2)
+}
+
+func TestPublicSecondaryCommitmentAfterPage(t *testing.T) {
+	t.Chdir("../..")
+	ctx := t.Context()
+	nodes := archivedServices(t, "consensus", "consensus")
+	local, source := nodes[0], nodes[1]
+	id := source.host.ID()
+	var pages atomic.Int32
+	serve := source.headerExchange().ServeRange
+	source.host.Handle(p2p.HeadersByRange, func(id peer.ID, raw []byte) ([]byte, error) {
+		pages.Add(1)
+		return serve(id, raw)
+	})
+	if err := local.host.Connect(ctx, peer.AddrInfo{ID: id, Addrs: source.host.Addrs()}); err != nil {
+		t.Fatal(err)
+	}
+	q := newSyncSchedule()
+	if got := local.syncFrom(ctx, id, q); got.State != waitingHeader || pages.Load() != 1 {
+		t.Fatal("initial page", got)
+	}
+	primary := q.attempts[id].target.connection
+	claim := source.node.RouteAuthority()
+	claim.Head.ExecutionRoot[0] ^= 1
+	other := additionalProgressHost(t, local, source, claim)
+	other.SetStreamHandler("/metis/status/1.0.0", func(st network.Stream) { _ = st.Reset() })
+	if got := local.syncFrom(ctx, id, q); got.State != waitingHeader {
+		t.Fatal(got)
+	}
+	timeout := time.After(3 * time.Second)
+	for len(local.host.ProgressPaths(id)) != 1 {
+		select {
+		case <-local.host.Progress():
+		case <-timeout:
+			t.Fatal("unchecked secondary commitment")
+		}
+	}
+	if _, conn := local.host.CachedProgress(id); conn != primary || pages.Load() != 1 || local.node.Halted() {
+		t.Fatal("healthy path or cached page lost")
+	}
+}
+
+func TestPublicReplacementDuringBackoff(t *testing.T) {
+	t.Chdir("../..")
+	ctx := t.Context()
+	nodes := archivedServices(t, "consensus", "consensus")
+	local, source := nodes[0], nodes[1]
+	id := source.host.ID()
+	var calls atomic.Int32
+	source.host.Handle(p2p.HeadersByRange, func(peer.ID, []byte) ([]byte, error) {
+		calls.Add(1)
+		return nil, errors.New("range unavailable")
+	})
+	if err := local.host.Connect(ctx, peer.AddrInfo{ID: id, Addrs: source.host.Addrs()}); err != nil {
+		t.Fatal(err)
+	}
+	q := newSyncSchedule()
+	q.sample = func(time.Duration) time.Duration { return syncRetryMaxInterval }
+	if got := local.syncFrom(ctx, id, q); got.State != blockedHistory || calls.Load() != 1 {
+		t.Fatal("missing initial failure", got)
+	}
+	a := q.attempts[id]
+	replacement := additionalProgressHost(t, local, source, source.node.RouteAuthority())
+	replacement.Handle(p2p.HeadersByRange, func(id peer.ID, raw []byte) ([]byte, error) {
+		calls.Add(1)
+		return source.headerExchange().ServeRange(id, raw)
+	})
+	if got := local.syncFrom(ctx, id, q); got.State != blockedHistory || calls.Load() != 1 || q.attempts[id].next != a.next {
+		t.Fatal("coexisting path disturbed backoff", got)
+	}
+	for _, c := range local.host.Network().ConnsToPeer(id) {
+		if c.ID() == a.target.connection {
+			if err := c.Close(); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if len(local.host.ProgressPaths(id)) != 1 || !time.Now().Before(a.next) {
+		t.Fatal("expected replacement before retry deadline")
+	}
+	if got := local.syncFrom(ctx, id, q); got.State != waitingHeader || calls.Load() != 2 || q.retry() != nil {
+		t.Fatalf("replacement requests=%d result=%v", calls.Load()-1, got)
+	}
+}
+
+func TestPublicPreferredPathMismatchDuringBackoff(t *testing.T) {
+	t.Run("switch connection", func(t *testing.T) { preferredMismatch(t, mismatchScenario{public: true, switchPath: true}) })
+	t.Run("same connection", func(t *testing.T) { preferredMismatch(t, mismatchScenario{public: true}) })
+}
+
+func TestCorePreferredPathMismatchDuringBackoff(t *testing.T) {
+	preferredMismatch(t, mismatchScenario{switchPath: true})
+}
+
+type mismatchScenario struct {
+	public, switchPath bool
+}
+
+func preferredMismatch(t *testing.T, scenario mismatchScenario) {
+	t.Helper()
+	t.Chdir("../..")
+	ctx := t.Context()
+	local := archivedServices(t, "consensus")[0]
+	source := serviceAtGenesis(t, "spec/genesis", "")
+	id := source.host.ID()
+	low := source.node.RouteAuthority()
+	high := low
+	if scenario.switchPath {
+		high = local.node.RouteAuthority()
+		high.Head.H++
+		source.host.Update(high)
+	}
+	if err := local.host.Connect(ctx, peer.AddrInfo{ID: id, Addrs: source.host.Addrs()}); err != nil {
+		t.Fatal(err)
+	}
+	awaitRemoteHead(t, local.host, id, high.Head)
+	other := source.host
+	hosts := []*p2p.Host{source.host}
+	if scenario.switchPath {
+		other = additionalProgressHost(t, local, source, low)
+		hosts = append(hosts, other)
+	}
+	method := p2p.HeadersByRange
+	if !scenario.public {
+		method = p2p.SignedReplayManifest
+	}
+	syncFailed := func(q *syncSchedule) bool {
+		if scenario.public {
+			return local.syncFrom(ctx, id, q).State == blockedHistory
+		}
+		return local.scheduledSync(ctx, peer.AddrInfo{ID: id}, false, q) != nil
+	}
+	var pages atomic.Int32
+	for _, h := range hosts {
+		h.Handle(method, func(peer.ID, []byte) ([]byte, error) {
+			pages.Add(1)
+			return nil, errors.New("range unavailable")
+		})
+	}
+	q := newSyncSchedule()
+	q.sample = func(time.Duration) time.Duration { return syncRetryMaxInterval }
+	if !syncFailed(q) || pages.Load() != 1 {
+		t.Fatal("missing initial failure")
+	}
+	a := q.attempts[id]
+	if scenario.switchPath {
+		for _, c := range local.host.Network().ConnsToPeer(id) {
+			if c.ID() == a.target.connection {
+				if err := c.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		awaitRemoteHead(t, local.host, id, low.Head)
+	}
+	refresh := watchStatusRefresh(other)
+	claim := local.node.RouteAuthority()
+	claim.Head.ExecutionRoot[0] ^= 1
+	other.Update(claim)
+	awaitRemoteHead(t, local.host, id, claim.Head)
+	if !syncFailed(q) || q.attempts[id].next != a.next || pages.Load() != 1 {
+		t.Fatal("preferred path change disturbed range retry")
+	}
+	select {
+	case <-refresh:
+	case <-time.After(time.Until(a.next)):
+		t.Fatal("new preferred commitment received no Status check before range retry")
+	}
+	if local.node.Halted() || local.commonHead().H != 1 {
+		t.Fatal("unverified claim changed installed state")
+	}
+}
+
+func TestHistoricalComparisonCache(t *testing.T) {
+	var a syncAttempt
+	installed := protocol.Head{H: 2}
+	history := protocol.Head{H: 1}
+	path := p2p.ProgressPath{Connection: "secondary", Head: history}
+	reads := 0
+	lookup := func(h uint64) (protocol.Head, error) {
+		reads++
+		if h != history.H {
+			t.Fatalf("unexpected lookup H%d", h)
+		}
+		if reads == 1 {
+			return protocol.Head{}, errors.New("temporarily unavailable")
+		}
+		return history, nil
+	}
+	check := func(wantReads int, want ...p2p.ProgressPath) {
+		t.Helper()
+		got := a.comparePaths([]p2p.ProgressPath{path}, installed, lookup)
+		if reads != wantReads || !slices.Equal(got, want) {
+			t.Fatalf("reads=%d mismatches=%v, want %d and %v", reads, got, wantReads, want)
+		}
+	}
+	check(1)
+	check(2)
+	installed.H++
+	check(2)
+	path.Head.ExecutionRoot[0] ^= 1
+	path.Revision++
+	check(3, path)
+	check(3)
+	path.Revision++
+	check(4, path)
+	path.Connection = "replacement"
+	check(5, path)
 }
