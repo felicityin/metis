@@ -54,7 +54,7 @@ METIS_PROOF_CONFIG="$(cat proof-config.json)" METIS_SETTLEMENT="$SETTLEMENT" \
   forge script script/SetProofConfig.s.sol --rpc-url "$L1_RPC_URL"
 ```
 
-The configuration is set with the verifier in place. For a new Ziren verifier, give its address in `METIS_RANGE_VERIFIER`: the call then sets the verifier together with the keys, and the implementation stays. The script only requires the address to hold code, so review the verifier and its runtime hash as for a deployment.
+The configuration is set with the verifier in place. A withdrawn configuration has none, so setting one again needs `METIS_RANGE_VERIFIER`. For a new Ziren verifier, give its address in `METIS_RANGE_VERIFIER`: the call then sets the verifier together with the keys, and the implementation stays. The script only requires the address to hold code, so review the verifier and its runtime hash as for a deployment.
 
 `proof-config.json` is the document the prover prints for its programs and the network's Genesis files: the program keys and rollup configuration hash of the `ProofConfig`, and the rollup configuration field by field. It names no verifier. The script:
 

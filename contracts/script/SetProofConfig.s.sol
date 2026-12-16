@@ -56,6 +56,8 @@ contract SetProofConfig is Script {
         // The document names no verifier. A new Ziren version gives one in `METIS_RANGE_VERIFIER`, and a new
         // program version alone keeps the one in place.
         address verifier = vm.envOr("METIS_RANGE_VERIFIER", settlement.rangeVerifier());
+        // A withdrawn configuration has no verifier to keep.
+        require(verifier != address(0), "configuration withdrawn: give the verifier in METIS_RANGE_VERIFIER");
         Plan memory p = plan(vm.envString("METIS_PROOF_CONFIG"), settlement, verifier);
         console2.log("verifier", verifier);
         console2.log(

@@ -3,7 +3,11 @@ pragma solidity 0.8.39;
 
 import {Test} from "forge-std/Test.sol";
 import {ProxyAdmin} from "@openzeppelin/contracts/proxy/transparent/ProxyAdmin.sol";
-import {TransparentUpgradeableProxy} from "@openzeppelin/contracts/proxy/transparent/TransparentUpgradeableProxy.sol";
+import {
+    TransparentUpgradeableProxy,
+    ITransparentUpgradeableProxy
+} from "@openzeppelin/contracts/proxy/transparent/TransparentUpgradeableProxy.sol";
+import {ERC1967Utils} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Utils.sol";
 import {HistoryRegistry} from "../contracts/l1/HistoryRegistry.sol";
 import {L1Settlement} from "../contracts/l1/L1Settlement.sol";
 import {
@@ -221,5 +225,31 @@ contract SetProofConfigTest is Test {
         // The same keys under the verifier in place are a change too.
         script.plan(DOCUMENT, s, address(zkm));
         assertEq(s.rangeVerifier(), address(zkm));
+    }
+
+    /// @dev After a withdrawal the settlement holds neither a hash nor a verifier: `setProofConfig` with the
+    ///      verifier given, and `run` names the missing one when none is.
+    function testPlansProofConfigAfterWithdrawal() public {
+        L1Settlement s = settlement(otherConfig(VECTOR_HASH), 20, 16, 8);
+        address admin = address(uint160(uint256(vm.load(address(s), ERC1967Utils.ADMIN_SLOT))));
+        address implementation = address(uint160(uint256(vm.load(address(s), ERC1967Utils.IMPLEMENTATION_SLOT))));
+        vm.prank(UPGRADE_OWNER);
+        ProxyAdmin(admin)
+            .upgradeAndCall(
+                ITransparentUpgradeableProxy(address(s)),
+                implementation,
+                abi.encodeCall(L1Settlement.withdrawProofConfig, ())
+            );
+        assertEq(s.rangeVerifier(), address(0));
+
+        vm.setEnv("METIS_SETTLEMENT", vm.toString(address(s)));
+        vm.setEnv("METIS_PROOF_CONFIG", DOCUMENT);
+        vm.expectRevert(bytes("configuration withdrawn: give the verifier in METIS_RANGE_VERIFIER"));
+        script.run();
+
+        SetProofConfig.Plan memory p = script.plan(DOCUMENT, s, address(zkm));
+        assertFalse(p.keepsRollupConfigHash);
+        assertEq(s.rangeVerifier(), address(zkm));
+        assertEq(s.proofConfig().rollupConfigHash, VECTOR_HASH);
     }
 }
