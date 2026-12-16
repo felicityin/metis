@@ -475,7 +475,10 @@ fn ordered_blob_merkle_root() -> anyhow::Result<()> {
 fn accepted_fulu_range_matches_native_blob_and_solidity_record() -> anyhow::Result<()> {
     use alloy_primitives::B256;
     use alloy_sol_types::SolValue;
-    use metis_da_blob::{manifest::BatchManifest, settlement::SettlementPublicValues};
+    use metis_da_blob::{
+        manifest::BatchManifest,
+        settlement::{SettlementPublicValues, batch_commitment},
+    };
     use metis_protocol::{BlockIDDomain, Hash};
     let vector: serde_json::Value = serde_json::from_str(include_str!(
         "../../../spec/testvectors/da/accepted-range.json"
@@ -486,7 +489,10 @@ fn accepted_fulu_range_matches_native_blob_and_solidity_record() -> anyhow::Resu
     let raw = bytes("publicValues")?;
     let values = SettlementPublicValues::abi_decode_validate(&raw)?;
     assert_eq!(values.abi_encode(), raw);
-    assert_eq!(values.batch, manifest.id());
+    // The public values carry the commitment to the one settled Batch, not
+    // its ID.
+    assert_eq!(manifest.id(), hash("batchID")?);
+    assert_eq!(Some(values.batch), batch_commitment(&[manifest.id()]));
     assert_eq!(values.replay, manifest.replayCommitment);
     let mut blob = [0u8; BLOB_BYTES];
     for (src, word) in bytes("stream")?
@@ -497,7 +503,7 @@ fn accepted_fulu_range_matches_native_blob_and_solidity_record() -> anyhow::Resu
     }
     let hashes: Vec<B256> = serde_json::from_value(vector["blobVersionedHashes"].clone())?;
     let results = manifest.bind_replay(
-        values.batch,
+        manifest.id(),
         values.instance,
         BlockIDDomain(Hash(hash("blockDomain")?.0)),
         (&hashes, &[blob]),

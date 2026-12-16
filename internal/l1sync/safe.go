@@ -224,7 +224,7 @@ func (s *Sync) safeAccepted(ctx context.Context, left *ethclient.Client, header 
 			chosen, chosenID = &record, id
 			break
 		}
-		start, err := s.route.batchStart(ctx, left, at, record.BatchID, height)
+		start, err := s.route.settlementStart(ctx, left, at, id, record.BatchID, height)
 		if err != nil {
 			return nil, common.Hash{}, err
 		}

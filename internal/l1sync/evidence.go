@@ -36,8 +36,8 @@ type SettlementPublication struct {
 	// AcceptedID identifies the Accepted record at Accepted.H.
 	AcceptedID common.Hash
 	// Accepted is the authenticated post-state. Its BatchID is the settlement's
-	// Batch commitment: the Batch's own ID for a single Batch, otherwise the
-	// fold of the ordered Batch IDs. It names no archived Batch in that case.
+	// commitment to the ordered Batch IDs. It names no archived Batch, also
+	// when the settlement has one.
 	Accepted checkpoint.VerifiedAccepted
 	// Batches are the settled Batches in replay order. They are contiguous from
 	// the previous Accepted endpoint to Accepted.H and never empty.
@@ -439,17 +439,15 @@ type registeredBatch struct {
 }
 
 // settledBatches returns the registered Batches one acceptance settled, in
-// the order its BatchesAccepted event names them. An acceptance without that
-// event names one Batch, by the ID it carries as its commitment. The event
-// itself is not authenticated here: verifyPublicationRanges requires the IDs
-// to fold to the commitment of the RangeAccepted event. Several lists fold to
-// one commitment, since the commitment to the first Batches can stand in
-// their place, but only one of them names registered Batches throughout, and
-// the settlement contract accepts no other.
+// the order its BatchesAccepted event names them. The settlement emits the
+// event with every acceptance, and the commitment does not name a Batch, so
+// an acceptance without it cannot be resolved. The event itself is not
+// authenticated here: verifyPublicationRanges requires the IDs to have the
+// commitment of the RangeAccepted event, which only that list has.
 func (logs publicationLogs) settledBatches(r route, accept types.Log, end uint64) ([]registeredBatch, error) {
 	ids := logs.batches[accept.Topics[1]]
 	if len(ids) == 0 {
-		ids = []common.Hash{accept.Topics[2]}
+		return nil, fmt.Errorf("no BatchesAccepted for the range accepted at H%d", end)
 	}
 	members := make([]registeredBatch, 0, len(ids))
 	for _, id := range ids {
@@ -637,9 +635,9 @@ func verifyPublicationRanges(image *genesis.Image, event abi.Event, r route, ran
 // the Batches the acceptance settled, in order. Every registration precedes
 // the acceptance. The first Batch starts at start on the parent anchor's
 // block, each next one starts right after the previous one on its last block,
-// and the last ends at end on the post anchor's block. Their IDs must fold to
-// the event's Batch commitment: the archived list is untrusted, and the fold
-// is the only thing that binds it to what the contract accepted.
+// and the last ends at end on the post anchor's block. Their IDs must have
+// the event's Batch commitment: the archived list is untrusted, and the
+// commitment is the only thing that binds it to what the contract accepted.
 func (entry publicationRange) settled(r route, start, end uint64, before, after publicationAnchor) ([]*batch, error) {
 	if len(entry.Members) == 0 {
 		return nil, fmt.Errorf("no registered Batch for the range accepted at H%d", end)

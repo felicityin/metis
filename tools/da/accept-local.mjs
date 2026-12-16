@@ -66,11 +66,20 @@ const registration = load(
 await verifyRangeHistory(work, name, load(name + ".inputs.json").Facts, registration);
 const checkpoint = registration.id;
 const domain = (s) => keccak256(stringToHex(s));
+// The settlement's batchCommitment of the one Batch settled here: the hash of the domain, the number of the IDs
+// and the IDs. It is not the Batch's ID.
+const batch = keccak256(
+  encodeAbiParameters(parseAbiParameters("bytes32,uint256,bytes32"), [
+    domain("METIS_BATCHES_V2"),
+    1n,
+    Prepared.ID,
+  ]),
+);
 const values = {
   network: m.networkInstanceId,
   instance: route.instance,
   profile: Target.Profile,
-  batch: Prepared.ID,
+  batch,
   replay: m.replayCommitment,
   historyCheckpointID: checkpoint,
   parent: anchor(Parent, ParentOutbox),
@@ -81,7 +90,7 @@ const previous =
     ? await reader.getContractEvents({
         ...settlement,
         eventName: "RangeAccepted",
-        args: { batch: Prepared.ID },
+        args: { batch },
         fromBlock: BigInt(route.fromBlock),
         strict: true,
       })
@@ -94,8 +103,8 @@ const claimType = settlement.abi
   .inputs.find((v) => v.name === "claim");
 const anchorType = claimType.components.find((v) => v.name === "post");
 const claim = {
-  // One Batch: its ID is the commitment the proof's public values carry.
-  batches: [values.batch],
+  // One Batch, by its ID. The proof's public values carry the commitment to the list.
+  batches: [Prepared.ID],
   replay: values.replay,
   historyCheckpointID: checkpoint,
   post: values.post,
@@ -190,7 +199,7 @@ const acceptedID = keccak256(
       domain("METIS_ACCEPTED_V1"),
       values.network,
       values.instance,
-      Prepared.ID,
+      batch,
       values.profile,
       values.post,
     ],

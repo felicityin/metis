@@ -3,6 +3,7 @@ package l1sync
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"slices"
 	"strings"
 	"testing"
@@ -16,6 +17,7 @@ import (
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/jsonfile"
+	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/protocol"
 )
 
@@ -65,25 +67,32 @@ func TestPublicationEvidenceUsesPositionsBeforeAcceptance(t *testing.T) {
 
 func TestBatchCommitmentMatchesSettlementContract(t *testing.T) {
 	a, b, c := crypto.Keccak256Hash([]byte("a")), crypto.Keccak256Hash([]byte("b")), crypto.Keccak256Hash([]byte("c"))
-	// chainDigest(BATCHES_TAG, keccak256("a"), keccak256("b")) in SettlementRange.sol.
-	pair := common.HexToHash("0xb3fcca22893900f3105818da6f3f3bd5d9870650ab79b6370735ea50116663d1")
-	if got := extendBatchCommitment(a, b); got != pair {
-		t.Fatalf("fold differs from the settlement contract: %s", got)
-	}
+	// batchCommitment of keccak256("a"), keccak256("b") and keccak256("c") in
+	// SettlementRange.sol, also pinned in L1Settlement.t.sol.
+	one := common.HexToHash("0x5469d76be6d9a0e13088bf492ce06ccb1e5a996df35b4309ceaee9e16f0f23a2")
+	pair := common.HexToHash("0x6cc7b7ece8b5d04cf287c35347a02dffb475abdcd1aea7e4a32ec2e38eef6dc8")
+	three := common.HexToHash("0x4aac8551ee2bd83f6ca4265387cbfb3f604f15d817ecd26c62bb081492d08460")
 	if _, ok := batchCommitment(nil); ok {
 		t.Fatal("committed to no Batch")
 	}
-	if got, ok := batchCommitment([]common.Hash{a}); !ok || got != a {
-		t.Fatalf("a single Batch does not commit to its own ID: %s", got)
+	if got, ok := batchCommitment([]common.Hash{a}); !ok || got != one || got == a {
+		t.Fatalf("one Batch: %s", got)
 	}
 	if got, _ := batchCommitment([]common.Hash{a, b}); got != pair {
 		t.Fatalf("two Batches: %s", got)
 	}
-	if got, _ := batchCommitment([]common.Hash{a, b, c}); got != extendBatchCommitment(pair, c) {
+	if got, _ := batchCommitment([]common.Hash{a, b, c}); got != three {
 		t.Fatalf("three Batches: %s", got)
 	}
+	// No commitment stands in a list for the Batches it commits to.
+	if got, _ := batchCommitment([]common.Hash{pair, c}); got == three {
+		t.Fatal("the commitment to two Batches stands for them")
+	}
+	if got, _ := batchCommitment([]common.Hash{three}); got == three {
+		t.Fatal("a commitment commits to itself")
+	}
 	if got, _ := batchCommitment([]common.Hash{b, a}); got == pair {
-		t.Fatal("fold ignores the Batch order")
+		t.Fatal("commitment ignores the Batch order")
 	}
 }
 
@@ -245,7 +254,12 @@ func TestSettlementOfSeveralBatches(t *testing.T) {
 	f := newSettlementFixture(t)
 	// One Batch, then three Batches in one settlement, then one Batch again.
 	a := f.batch(1, 2, 0)
-	first := f.accept(f.anchor(0), f.anchor(2), a.id)
+	// one returns the commitment to a single Batch, which is not its ID.
+	one := func(id common.Hash) common.Hash {
+		commitment, _ := batchCommitment([]common.Hash{id})
+		return commitment
+	}
+	first := f.accept(f.anchor(0), f.anchor(2), one(a.id))
 	b := f.batch(3, 4, 0)
 	// A second registration for the same height and blocks as c, earlier on L1.
 	competing := f.batch(5, 5, 1)
@@ -253,9 +267,9 @@ func TestSettlementOfSeveralBatches(t *testing.T) {
 	commitment, _ := batchCommitment([]common.Hash{b.id, c.id, d.id})
 	second := f.accept(f.anchor(2), f.anchor(8), commitment)
 	e := f.batch(9, 9, 0)
-	third := f.accept(f.anchor(8), f.anchor(9), e.id)
-	prefix := slices.Concat(a.logs(), []types.Log{first})
-	suffix := slices.Concat(e.logs(), []types.Log{third})
+	third := f.accept(f.anchor(8), f.anchor(9), one(e.id))
+	prefix := slices.Concat(a.logs(), []types.Log{first, f.named(first, a.id)})
+	suffix := slices.Concat(e.logs(), []types.Log{third, f.named(third, e.id)})
 	accepted := []types.Log{second, f.named(second, b.id, c.id, d.id)}
 	wantRejected := func(t *testing.T, err error, reason string) {
 		t.Helper()
@@ -283,7 +297,7 @@ func TestSettlementOfSeveralBatches(t *testing.T) {
 			t.Fatalf("history with a three-Batch settlement: %d, %v", len(settlements), err)
 		}
 		single, several, last := settlements[0], settlements[1], settlements[2]
-		if !slices.Equal(batchIDs(single), []common.Hash{a.id}) || single.Accepted.BatchID != a.id || single.AcceptedID != first.Topics[1] {
+		if !slices.Equal(batchIDs(single), []common.Hash{a.id}) || single.Accepted.BatchID != one(a.id) || single.AcceptedID != first.Topics[1] {
 			t.Fatalf("single-Batch settlement changed: %+v", single)
 		}
 		if !slices.Equal(batchIDs(several), []common.Hash{b.id, c.id, d.id}) {
@@ -300,7 +314,7 @@ func TestSettlementOfSeveralBatches(t *testing.T) {
 			}
 		}
 		// The following settlement continues from the fold, not from a Batch ID.
-		if !slices.Equal(batchIDs(last), []common.Hash{e.id}) || last.Accepted.BatchID != e.id || last.AcceptedID != third.Topics[1] {
+		if !slices.Equal(batchIDs(last), []common.Hash{e.id}) || last.Accepted.BatchID != one(e.id) || last.AcceptedID != third.Topics[1] {
 			t.Fatalf("settlement after several Batches: %+v", last)
 		}
 		for _, settlement := range settlements {
@@ -356,9 +370,9 @@ func TestSettlementOfSeveralBatches(t *testing.T) {
 		wantRejected(t, err, "registered Batches differ from the commitment")
 	})
 	t.Run("unnamed Batches", func(t *testing.T) {
-		// Without the event an acceptance names one Batch, by its commitment.
+		// The commitment names no Batch, so the event must.
 		_, err := f.resolve(second, prefix, b.logs(), c.logs(), d.logs(), []types.Log{second})
-		wantRejected(t, err, "missing registration for Batch "+commitment.String())
+		wantRejected(t, err, "no BatchesAccepted for the range accepted at H")
 		index := newPublicationLogs()
 		named := f.named(second, b.id, c.id, d.id)
 		if err := index.add([]types.Log{named, named}, f.event, f.r.Address, 1, f.block); err == nil {
@@ -447,5 +461,48 @@ func TestSettlementIsResolvedByName(t *testing.T) {
 	settlements, err := f.verify(accept, ranges)
 	if err != nil || len(settlements) != 1 || !slices.Equal(batchIDs(settlements[0]), ids) {
 		t.Fatalf("settlement of %d named Batches: %v", heights, err)
+	}
+}
+
+// The safe view walks the Accepted records back by the first height of each
+// settlement. The record's commitment names no Batch, so the start comes from
+// the Batches BatchesAccepted names, which must have the commitment.
+func TestSettlementStart(t *testing.T) {
+	f := newSettlementFixture(t)
+	commit := func(ids ...common.Hash) common.Hash {
+		commitment, _ := batchCommitment(ids)
+		return commitment
+	}
+	a := f.batch(1, 2, 0)
+	first := f.accept(f.anchor(0), f.anchor(2), commit(a.id))
+	b, c, d := f.batch(3, 4, 0), f.batch(5, 5, 0), f.batch(6, 8, 0)
+	second := f.accept(f.anchor(2), f.anchor(8), commit(b.id, c.id, d.id))
+	registered := slices.Concat(a.logs(), b.logs(), c.logs(), d.logs())
+	start := func(accept types.Log, commitment common.Hash, end uint64, logs ...types.Log) (uint64, error) {
+		t.Helper()
+		pair := testL1Pair{logs: slices.Concat(registered, logs)}
+		_, el := pair.endpoints(t)
+		return f.r.settlementStart(t.Context(), el, l1Point{Number: f.block + 8}, accept.Topics[1], commitment, end)
+	}
+	if got, err := start(first, commit(a.id), 2, first, f.named(first, a.id)); err != nil || got != 1 {
+		t.Fatalf("settlement of one Batch: %d, %v", got, err)
+	}
+	if got, err := start(second, commit(b.id, c.id, d.id), 8, second, f.named(second, b.id, c.id, d.id)); err != nil || got != 3 {
+		t.Fatalf("settlement of three Batches: %d, %v", got, err)
+	}
+	for name, logs := range map[string][]types.Log{
+		"no BatchesAccepted":     {second},
+		"other Batches":          {second, f.named(second, c.id, d.id)},
+		"Batches in other order": {second, f.named(second, c.id, b.id, d.id)},
+		"commitment as the ID":   {second, f.named(second, commit(b.id, c.id, d.id))},
+		"another acceptance's":   {second, f.named(first, b.id, c.id, d.id)},
+	} {
+		if _, err := start(second, commit(b.id, c.id, d.id), 8, logs...); !errors.Is(err, l1source.ErrReferencePending) {
+			t.Fatalf("%s: %v", name, err)
+		}
+	}
+	// The record's end bounds the Batch: a single Batch ends there.
+	if _, err := start(first, commit(a.id), 3, first, f.named(first, a.id)); !errors.Is(err, l1source.ErrReferencePending) {
+		t.Fatalf("Batch ending elsewhere: %v", err)
 	}
 }

@@ -22,6 +22,7 @@ import {
     StateAnchor,
     AcceptedRecord,
     BATCHES_TAG,
+    batchCommitment,
     REPLAYS_TAG,
     chainDigest,
     acceptedID
@@ -138,8 +139,14 @@ contract L1SettlementTest is Test {
         ids[0] = id;
     }
 
+    /// @dev `batchCommitment` of a list in memory.
+    function commit(bytes32[] memory ids) private pure returns (bytes32) {
+        return keccak256(abi.encodePacked(BATCHES_TAG, ids.length, ids));
+    }
+
+    /// @dev The claim of the one Batch of `r`, whose public values carry the commitment to its ID.
     function claim(Range memory r) private pure returns (SettlementClaim memory) {
-        return SettlementClaim(one(r.v.batch), r.v.replay, r.v.historyCheckpointID, r.v.post);
+        return SettlementClaim(one(batchId(r.m)), r.v.replay, r.v.historyCheckpointID, r.v.post);
     }
 
     function testFirstActiveSettlementWritesOnlyAcceptedRecordAndHead() public {
@@ -296,7 +303,7 @@ contract L1SettlementTest is Test {
             registry.publishDA(r.m, 0, new bytes32[](0));
         }
         r.m.encodedLength = 1;
-        r.v.batch = batchId(r.m);
+        r.v.batch = commit(one(batchId(r.m)));
         vm.prank(publisher);
         registry.publishDA(r.m, 0, new bytes32[](0));
         pin(r.v, hex"aa");
@@ -427,8 +434,8 @@ contract L1SettlementTest is Test {
         bytes memory publicValues = vm.parseJsonBytes(json, ".publicValues");
         SettlementPublicValues memory v = abi.decode(publicValues, (SettlementPublicValues));
         bytes32[] memory hashes = hashFromVector(json, ".opening");
-        assertEq(batchId(manifest), v.batch);
-        assertEq(v.batch, vm.parseJsonBytes32(json, ".batchID"));
+        assertEq(batchId(manifest), vm.parseJsonBytes32(json, ".batchID"));
+        assertEq(v.batch, commit(one(batchId(manifest))));
         assertEq(v.replay, manifest.replayCommitment);
         assertEq(hashes[0], vm.parseJsonBytes32(json, ".blobVersionedHashes[0]"));
         assertEq(blobRoot(hashes), manifest.blobHashesRoot);
@@ -460,10 +467,12 @@ contract L1SettlementTest is Test {
         assertEq(abi.encode(v), publicValues);
         pin(v, hex"01");
         assertEq(
-            registry.proofPublicValues(SettlementClaim(one(v.batch), v.replay, v.historyCheckpointID, v.post)),
+            registry.proofPublicValues(
+                SettlementClaim(one(batchId(manifest)), v.replay, v.historyCheckpointID, v.post)
+            ),
             committed(v)
         );
-        registry.acceptRange(SettlementClaim(one(v.batch), v.replay, v.historyCheckpointID, v.post), hex"01");
+        registry.acceptRange(SettlementClaim(one(batchId(manifest)), v.replay, v.historyCheckpointID, v.post), hex"01");
         (, bytes32 actual) = registry.readAcceptedRecord(v.post.consensusHeight);
         assertEq(actual, expected);
     }
@@ -491,7 +500,7 @@ contract L1SettlementTest is Test {
             r.v.network = r.m.networkInstanceId;
             r.v.instance = INSTANCE;
             r.v.profile = PROFILE;
-            r.v.batch = batchId(r.m);
+            r.v.batch = commit(one(batchId(r.m)));
             r.v.replay = r.m.replayCommitment;
             r.hashes = hashFromVector(json, string.concat(prefix, ".Opening"));
             r.v.historyCheckpointID = PROFILE;
@@ -565,7 +574,7 @@ contract L1SettlementTest is Test {
         r.v.network = NETWORK;
         r.v.instance = INSTANCE;
         r.v.profile = PROFILE;
-        r.v.batch = batchId(r.m);
+        r.v.batch = commit(one(batchId(r.m)));
         r.v.replay = INSTANCE;
         r.v.historyCheckpointID = PROFILE;
         r.v.parent = parent;
@@ -595,7 +604,7 @@ contract L1SettlementTest is Test {
         r.hashes[1] = second;
         r.m.blobHashesRoot = blobRoot(r.hashes);
         r.m.encodedLength = TWO_BLOB_MIN_BYTES;
-        r.v.batch = batchId(r.m);
+        r.v.batch = commit(one(batchId(r.m)));
         (r.hashes[0], r.hashes[1]) = (second, first);
         vm.blobhashes(r.hashes);
         vm.prank(publisher);
@@ -612,7 +621,7 @@ contract L1SettlementTest is Test {
         for (uint256 i; i < 3; ++i) r.hashes[i] = hash;
         r.m.blobHashesRoot = blobRoot(r.hashes);
         r.m.encodedLength = 2 * (TWO_BLOB_MIN_BYTES - 1) + 1;
-        r.v.batch = batchId(r.m);
+        r.v.batch = commit(one(batchId(r.m)));
         registry.setProver(address(this), true);
         vm.mockCall(
             address(registry.historyRegistry()),
@@ -629,11 +638,11 @@ contract L1SettlementTest is Test {
         proof[0] = keccak256(abi.encode(BLOB_LEAF, uint32(0), hash));
         vm.prank(publisher);
         registry.publishDA(r.m, 1, proof);
-        assertEq(registry.publishedBitmap(r.v.batch), 6);
+        assertEq(registry.publishedBitmap(batchId(r.m)), 6);
         proof[0] = keccak256(abi.encode(BLOB_LEAF, uint32(2), hash));
         vm.prank(publisher);
         registry.publishDA(r.m, 0, proof);
-        assertEq(registry.publishedBitmap(r.v.batch), 7);
+        assertEq(registry.publishedBitmap(batchId(r.m)), 7);
         registry.acceptRange(claim(r), hex"aa");
         assertEq(registry.latestAcceptedHeight(), 1);
     }
@@ -659,7 +668,7 @@ contract L1SettlementTest is Test {
         assertEq(logs[1].emitter, address(registry));
         assertEq(logs[1].topics[0], L1Settlement.BatchesAccepted.selector);
         assertEq(logs[1].topics[1], logs[0].topics[1]);
-        assertEq(logs[1].data, abi.encode(one(r.v.batch)));
+        assertEq(logs[1].data, abi.encode(one(batchId(r.m))));
     }
 
     /// @dev The verifier reverts for an invalid proof. Any revert rejects the range and writes nothing.
@@ -712,7 +721,7 @@ contract L1SettlementTest is Test {
         assertEq(abi.encode(retained), abi.encode(original));
         assertEq(retainedID, id);
         assertEq(registry.settlementInstance(), INSTANCE);
-        assertEq(registry.publishedBitmap(first.v.batch), 1);
+        assertEq(registry.publishedBitmap(batchId(first.m)), 1);
         cache.authenticateAcceptedFinality(id, PROFILE, hex"bb");
         assertTrue(cache.isAcceptedFinalized(id));
         registry.acceptRange(claim(pending), hex"aa");
@@ -808,7 +817,7 @@ contract L1SettlementTest is Test {
             32,
             previous.m.blobHashesRoot
         );
-        r.v.batch = batchId(r.m);
+        r.v.batch = commit(one(batchId(r.m)));
         r.v.replay = r.m.replayCommitment;
         vm.blobhashes(r.hashes);
         vm.prank(publisher);
@@ -827,21 +836,21 @@ contract L1SettlementTest is Test {
         rs[1] = nextBatch(rs[0]);
         rs[2] = nextBatch(rs[1]);
 
-        // The public values fold the Batches in order and end at the last Batch.
+        // The public values commit to the Batches in order and end at the last Batch.
         SettlementPublicValues memory v = rs[0].v;
-        bytes32 first = v.batch;
-        v.batch = chainDigest(BATCHES_TAG, chainDigest(BATCHES_TAG, first, rs[1].v.batch), rs[2].v.batch);
+        bytes32 first = batchId(rs[0].m);
+        bytes32[] memory ids = new bytes32[](3);
+        (ids[0], ids[1], ids[2]) = (first, batchId(rs[1].m), batchId(rs[2].m));
+        v.batch = commit(ids);
         v.replay = chainDigest(REPLAYS_TAG, chainDigest(REPLAYS_TAG, rs[0].v.replay, rs[1].v.replay), rs[2].v.replay);
         v.post.consensusHeight = 3;
         v.post.consensusBlockID = rs[2].m.lastBlockId;
         // The claim names the Batches; the contract commits to them in the order given.
-        bytes32[] memory ids = new bytes32[](3);
-        (ids[0], ids[1], ids[2]) = (first, rs[1].v.batch, rs[2].v.batch);
         SettlementClaim memory all = SettlementClaim(ids, v.replay, v.historyCheckpointID, v.post);
         assertEq(registry.proofPublicValues(all), committed(v));
         // A proof of the first Batch's commitment does not settle all three, nor the reverse.
         SettlementPublicValues memory firstOnly = abi.decode(abi.encode(v), (SettlementPublicValues));
-        firstOnly.batch = first;
+        firstOnly.batch = commit(one(first));
         SettlementClaim memory single =
             SettlementClaim(one(first), firstOnly.replay, firstOnly.historyCheckpointID, firstOnly.post);
         pin(firstOnly, hex"aa");
@@ -856,18 +865,29 @@ contract L1SettlementTest is Test {
         SettlementClaim memory other = SettlementClaim(swapped, v.replay, v.historyCheckpointID, v.post);
         vm.expectRevert(L1Settlement.InvalidRange.selector);
         registry.acceptRange(other, hex"bb");
-        // The commitment to the first two Batches in their place folds to the same value, and so does the whole
-        // commitment as one ID. The proof covers these public values, but neither ID is a registered Batch.
+        // The commitment binds the number of the IDs and each of them, so no value stands in the list for the
+        // Batches it commits to: neither the commitment to the first two Batches in their place nor the whole
+        // commitment as one ID commits to the same value. This does not depend on what is registered.
         bytes32[] memory collapsed = new bytes32[](2);
-        (collapsed[0], collapsed[1]) = (chainDigest(BATCHES_TAG, ids[0], ids[1]), ids[2]);
-        other.batches = collapsed;
-        assertEq(registry.proofPublicValues(other), committed(v));
-        vm.expectRevert(L1Settlement.InvalidRange.selector);
-        registry.acceptRange(other, hex"bb");
-        other.batches = one(v.batch);
-        assertEq(registry.proofPublicValues(other), committed(v));
-        vm.expectRevert(L1Settlement.InvalidRange.selector);
-        registry.acceptRange(other, hex"bb");
+        bytes32[] memory firstTwo = new bytes32[](2);
+        (firstTwo[0], firstTwo[1]) = (ids[0], ids[1]);
+        (collapsed[0], collapsed[1]) = (commit(firstTwo), ids[2]);
+        assertTrue(commit(collapsed) != v.batch);
+        assertTrue(commit(one(v.batch)) != v.batch);
+        for (uint256 i; i < 2; ++i) {
+            other.batches = i == 0 ? collapsed : one(v.batch);
+            // Registered or not, the list has other public values, which the proof does not cover.
+            for (uint256 k; k < other.batches.length; ++k) {
+                vm.store(
+                    address(registry),
+                    keccak256(abi.encode(other.batches[k], registry.PUBLISHED_BITMAP_SLOT())),
+                    bytes32(uint256(1))
+                );
+            }
+            assertTrue(keccak256(registry.proofPublicValues(other)) != keccak256(committed(v)));
+            vm.expectRevert(L1Settlement.InvalidRange.selector);
+            registry.acceptRange(other, hex"bb");
+        }
         other.batches = new bytes32[](0);
         vm.expectRevert(L1Settlement.InvalidRange.selector);
         registry.acceptRange(other, hex"bb");
@@ -895,12 +915,13 @@ contract L1SettlementTest is Test {
         vm.expectRevert(L1Settlement.InvalidRange.selector);
         registry.readAcceptedRecord(1);
 
-        // A single Batch keeps its own ID and replay commitment.
+        // A single Batch is committed as a list of one: the record carries the commitment, not the Batch's ID.
         Range memory next = rangeFixture();
         pin(next.v, hex"aa");
         registry.acceptRange(claim(next), hex"aa");
         (stored,) = registry.readAcceptedRecord(4);
-        assertEq(stored.batchID, batchId(next.m));
+        assertEq(stored.batchID, commit(one(batchId(next.m))));
+        assertTrue(stored.batchID != batchId(next.m));
     }
 
     /// @dev The proof reads `publishedBitmap[id]` at `keccak256(abi.encode(id, PUBLISHED_BITMAP_SLOT))`.
@@ -961,9 +982,9 @@ contract L1SettlementTest is Test {
 
     function testPublicationStorageIsWhatTheProofReads() public {
         Range memory r = rangeFixture();
-        bytes32 slot = keccak256(abi.encode(r.v.batch, registry.PUBLISHED_BITMAP_SLOT()));
+        bytes32 slot = keccak256(abi.encode(batchId(r.m), registry.PUBLISHED_BITMAP_SLOT()));
         assertEq(vm.load(address(registry), slot), bytes32(uint256(1)));
-        assertEq(registry.publishedBitmap(r.v.batch), 1);
+        assertEq(registry.publishedBitmap(batchId(r.m)), 1);
     }
 
     function testInitializeRejectsIncompleteProofConfig() public {
@@ -984,7 +1005,35 @@ contract L1SettlementTest is Test {
     function testChainDigestVector() public pure {
         (bytes32 a, bytes32 b) = (keccak256("a"), keccak256("b"));
         // Also pinned in crates/da-blob/src/settlement.rs.
-        assertEq(chainDigest(BATCHES_TAG, a, b), 0xb3fcca22893900f3105818da6f3f3bd5d9870650ab79b6370735ea50116663d1);
         assertEq(chainDigest(REPLAYS_TAG, a, b), 0x56ffcc711787e70fa38f1f9209aeda3b140a085b24ffecfd7fc8e4ab1adabc41);
+    }
+
+    /// @dev `batchCommitment` as the contract computes it, from calldata.
+    function commitment(bytes32[] calldata ids) external pure returns (bytes32) {
+        return batchCommitment(ids);
+    }
+
+    /// @dev Also pinned in crates/da-blob/src/settlement.rs and internal/l1sync/evidence_test.go.
+    function testBatchCommitmentVector() public view {
+        bytes32[] memory ids = new bytes32[](3);
+        (ids[0], ids[1], ids[2]) = (keccak256("a"), keccak256("b"), keccak256("c"));
+        bytes32 three = 0x4aac8551ee2bd83f6ca4265387cbfb3f604f15d817ecd26c62bb081492d08460;
+        assertEq(this.commitment(ids), three);
+        assertEq(commit(ids), three);
+        assertEq(three, keccak256(abi.encode(BATCHES_TAG, uint256(3), ids[0], ids[1], ids[2])));
+        bytes32[] memory two = new bytes32[](2);
+        (two[0], two[1]) = (ids[0], ids[1]);
+        bytes32 pair = 0x6cc7b7ece8b5d04cf287c35347a02dffb475abdcd1aea7e4a32ec2e38eef6dc8;
+        assertEq(this.commitment(two), pair);
+        bytes32 single = 0x5469d76be6d9a0e13088bf492ce06ccb1e5a996df35b4309ceaee9e16f0f23a2;
+        assertEq(this.commitment(one(ids[0])), single);
+        // The commitment to one Batch is not its ID, and no commitment stands in a list for the Batches it
+        // commits to.
+        assertTrue(single != ids[0]);
+        (two[0], two[1]) = (pair, ids[2]);
+        assertTrue(this.commitment(two) != three);
+        assertTrue(this.commitment(one(three)) != three);
+        (two[0], two[1]) = (ids[1], ids[0]);
+        assertTrue(this.commitment(two) != pair);
     }
 }

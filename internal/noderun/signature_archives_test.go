@@ -83,7 +83,12 @@ func TestIndependentSignatureArchiveRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	b := l1sync.SettlementPublication{Accepted: checkpoint.VerifiedAccepted{Head: head, BatchID: id, Outbox: box}, Batches: []l1sync.BatchPublication{{BatchID: id, Manifest: m, BlobVersionedHashes: hashes}}}
+	// The Accepted record carries the commitment to the settled Batches, not a Batch's ID.
+	commitment, err := da.SettledManifests{m}.ID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := l1sync.SettlementPublication{Accepted: checkpoint.VerifiedAccepted{Head: head, BatchID: commitment, Outbox: box}, Batches: []l1sync.BatchPublication{{BatchID: id, Manifest: m, BlobVersionedHashes: hashes}}}
 	encoded, err := m.ABIEncode()
 	if err != nil {
 		t.Fatal(err)
@@ -200,7 +205,7 @@ func TestIndependentSignatureArchiveRecovery(t *testing.T) {
 	if err := recover(pair[1].Root); err == nil {
 		t.Fatal("corrupt blob accepted")
 	}
-	f := protocol.FinalizedRange{BatchID: id, Head: head, Outbox: &box}
+	f := protocol.FinalizedRange{BatchID: commitment, Head: head, Outbox: &box}
 	if _, err := recoveryarchive.Verify(t.Context(), img, "missing-route", pair[0].Root, f); err == nil {
 		t.Fatal("unauthenticated publication accepted")
 	}
@@ -515,7 +520,8 @@ func TestArchiveRecoveryOfSeveralBatches(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, err := restore(l1sync.SettlementPublication{Accepted: checkpoint.VerifiedAccepted{Head: first, BatchID: batches[0].BatchID, Outbox: firstBox}, Batches: batches[:1]}); err != nil || got != first {
+	alone, _ := da.BatchCommitment([]common.Hash{batches[0].BatchID})
+	if got, err := restore(l1sync.SettlementPublication{Accepted: checkpoint.VerifiedAccepted{Head: first, BatchID: alone, Outbox: firstBox}, Batches: batches[:1]}); err != nil || got != first {
 		t.Fatal("first Batch settled alone", got, err)
 	}
 }

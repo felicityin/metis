@@ -22,15 +22,15 @@ struct StateAnchor {
 
 /// @dev Records the post-state of an accepted range under its settlement profile.
 struct AcceptedRecord {
-    /// @dev The settled Batch's ID, or for several Batches their `chainDigest` under `BATCHES_TAG`.
+    /// @dev `batchCommitment` of the IDs of the settled Batches. It is the ID of no Batch, also for one Batch.
     bytes32 batchID;
     bytes32 settlementProfileID;
     StateAnchor postAnchor;
 }
 
 /// @dev Public inputs passed to the verifier for contiguous registered Batches extending the current anchor.
-///      `batch` and `replay` commit to the ordered Batches with `chainDigest`. For a single Batch they are its ID
-///      and replay commitment. The proof checks every Blob against the position-bound root its BatchID commits to,
+///      `batch` commits to the ordered Batch IDs with `batchCommitment`, and `replay` to their replay commitments
+///      with `chainDigest`, which for a single Batch is its replay commitment. The proof checks every Blob against the position-bound root its BatchID commits to,
 ///      and that `publishedBitmap` covers every position of every Batch in the settlement's storage under the
 ///      history checkpoint. `acceptRange` takes the `SettlementClaim` part, commits to its Batch IDs and derives
 ///      the rest from its own state. The Ziren proof commits these fields within `SettlementProofValues`.
@@ -181,12 +181,13 @@ struct SettlementClaim {
     StateAnchor post;
 }
 
-/// @dev Fold tags for the per-Batch IDs and replay commitments of one settlement.
-bytes32 constant BATCHES_TAG = keccak256("METIS_BATCHES_V1");
+/// @dev Domain of the commitment to the Batch IDs of one settlement, and fold tag of their replay commitments.
+bytes32 constant BATCHES_TAG = keccak256("METIS_BATCHES_V2");
 bytes32 constant REPLAYS_TAG = keccak256("METIS_REPLAYS_V1");
 
-/// @dev Extend an ordered commitment by the next Batch's value. The first Batch's value is used as-is, so a
-///      single-Batch settlement commits to exactly that Batch's value.
+/// @dev Extend the ordered commitment to the replay commitments by the next Batch's value. The first Batch's
+///      value is used as-is, so a single-Batch settlement commits to exactly that Batch's value. The Batch IDs
+///      are committed with `batchCommitment`, not with this fold.
 /// @param tag Fold tag for the committed field.
 /// @param previous Commitment to the preceding Batches.
 /// @param next Value of the next Batch.
@@ -195,15 +196,14 @@ function chainDigest(bytes32 tag, bytes32 previous, bytes32 next) pure returns (
     return keccak256(abi.encode(tag, previous, next));
 }
 
-/// @dev Commit to ordered Batch IDs: the ID of a single Batch, or the `chainDigest` of several under
-///      `BATCHES_TAG`. An empty list has no commitment; `L1Settlement` rejects it before calling.
+/// @dev Commit to ordered Batch IDs: the hash of `BATCHES_TAG`, their number and the IDs, each one word. The
+///      number and the fixed width make the encoding injective, so two lists commit to the same value only if
+///      they are the same list: no value stands for several IDs, and the commitment to one Batch is not its
+///      ID. `L1Settlement` rejects an empty list before calling.
 /// @param batches Batch IDs in height order, at least one.
-/// @return commitment Commitment an Accepted record and the proof's public values carry.
-function batchCommitment(bytes32[] calldata batches) pure returns (bytes32 commitment) {
-    commitment = batches[0];
-    for (uint256 i = 1; i < batches.length; ++i) {
-        commitment = chainDigest(BATCHES_TAG, commitment, batches[i]);
-    }
+/// @return Commitment an Accepted record and the proof's public values carry.
+function batchCommitment(bytes32[] calldata batches) pure returns (bytes32) {
+    return keccak256(abi.encodePacked(BATCHES_TAG, batches.length, batches));
 }
 
 /// @dev Bind an accepted record to the network and settlement instance.

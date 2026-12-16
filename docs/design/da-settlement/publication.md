@@ -220,7 +220,7 @@ Development Codec version is 1. `DOMAIN_BATCH`, `DOMAIN_INIT`, `DOMAIN_RECORD`, 
 |---|---|
 | Native CL/EL/Signatures | Source Protocol/Execution Profile: Standard SSZ SHA-256, Metis outer ID/SignDigest, and Consensus SMT Keccak-256, as well as standard EL/signature primitives inheritance |
 | Replay Record, Accumulator, Full Blob Summary | Keccak-256 (Independent Domain for Record/Accumulator; Blob D_i is a full, fixed-length raw byte digest, with the outer KZG transcript binding used for specific purposes and instances) |
-| BatchID, AcceptedID, multi-Batch folds | Keccak-256 + specification ABI encoding, independent Domain |
+| BatchID, AcceptedID, the settlement's Batch commitment, the multi-Batch replay fold | Keccak-256 + specification ABI encoding, independent Domain |
 | History Facts: Summary, CheckpointID, TaskID, InputCommitment, Custom Content/Artifact ID | Keccak-256 + corresponding independent Domain, standardized encoding; does not replace Ethereum's original root, nor verify backend identity or journal |
 | KZG Challenge | Keccak-256 wide Hash-to-Field with independent domain (BLS12-381 scalar domain, §6.1 candidate precise construction pending freeze/audit) |
 | Ethereum Versioned Hash / KZG / MPT / SSZ | It strictly inherits and applies the Ethereum Fork (Versioned Hash; the SHA-256 standard remains unchanged for Beacon SSZ). |

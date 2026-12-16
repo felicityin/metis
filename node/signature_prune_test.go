@@ -39,7 +39,8 @@ func TestFinalizedSignaturePrune(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	id, err := m.ID()
+	// The Accepted record carries the commitment to the settled Batches, not a Batch's ID.
+	id, err := da.SettledManifests{m}.ID()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -171,7 +172,8 @@ func TestSignaturePruneCrash(t *testing.T) {
 		if err != nil {
 			return da.RecoveryCoverage{}, err
 		}
-		id, err := m.ID()
+		// The Accepted record carries the commitment to the settled Batches, not a Batch's ID.
+		id, err := da.SettledManifests{m}.ID()
 		if err != nil {
 			return da.RecoveryCoverage{}, err
 		}
@@ -280,7 +282,8 @@ func checkPrunedKeyRevealPenalty(t *testing.T, n *Node, steps []requestStep, ref
 	if err != nil {
 		t.Fatal(err)
 	}
-	id, err := m.ID()
+	// The Accepted record carries the commitment to the settled Batches, not a Batch's ID.
+	id, err := da.SettledManifests{m}.ID()
 	if err != nil {
 		t.Fatal(err)
 	}

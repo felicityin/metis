@@ -20,13 +20,14 @@ func TestSettledManifests(t *testing.T) {
 		ids[i] = id
 	}
 
-	// One Batch keeps its own ID; several fold left to right, as the contract does.
-	if id, err := (SettledManifests{a}).ID(); err != nil || id != ids[0] {
+	// The ID is the contract's commitment to the Batch IDs, for one Batch too.
+	alone, _ := BatchCommitment(ids[:1])
+	if id, err := (SettledManifests{a}).ID(); err != nil || id != alone || id == ids[0] {
 		t.Fatal("single manifest", id, err)
 	}
 	all := SettledManifests{a, b, c}
 	id, err := all.ID()
-	if err != nil || id != ExtendBatchCommitment(ExtendBatchCommitment(ids[0], ids[1]), ids[2]) {
+	if want, _ := BatchCommitment(ids); err != nil || id != want {
 		t.Fatal("three manifests", id, err)
 	}
 	if other, _ := (SettledManifests{a, c, b}).ID(); other == id {

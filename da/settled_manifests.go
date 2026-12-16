@@ -2,6 +2,7 @@ package da
 
 import (
 	"errors"
+	"math/big"
 	"slices"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -9,13 +10,24 @@ import (
 )
 
 // batchesTag is BATCHES_TAG of the settlement contract.
-var batchesTag = crypto.Keccak256Hash([]byte("METIS_BATCHES_V1"))
+var batchesTag = crypto.Keccak256Hash([]byte("METIS_BATCHES_V2"))
 
-// ExtendBatchCommitment is the settlement contract's
-// chainDigest(BATCHES_TAG, previous, next): the commitment to the Batches
-// through next, given the commitment to the Batches before it.
-func ExtendBatchCommitment(previous, next common.Hash) common.Hash {
-	return crypto.Keccak256Hash(batchesTag[:], previous[:], next[:])
+// BatchCommitment is the settlement contract's batchCommitment: the hash of
+// BATCHES_TAG, the number of the ordered Batch IDs as a 32-byte word, and the
+// IDs. The number makes the encoding injective: two lists commit to the same
+// value only if they are the same list, and the commitment to one Batch is
+// not its ID. There is no commitment to zero Batches.
+func BatchCommitment(ids []common.Hash) (common.Hash, bool) {
+	if len(ids) == 0 {
+		return common.Hash{}, false
+	}
+	data := make([]byte, 0, (2+len(ids))*common.HashLength)
+	data = append(data, batchesTag[:]...)
+	data = append(data, common.BigToHash(new(big.Int).SetUint64(uint64(len(ids)))).Bytes()...)
+	for _, id := range ids {
+		data = append(data, id[:]...)
+	}
+	return crypto.Keccak256Hash(data), true
 }
 
 // SettledManifests are the manifests of the Batches one settlement accepted,
@@ -43,23 +55,21 @@ func (s SettledManifests) Check() error {
 	return nil
 }
 
-// ID is the BatchID of the Accepted record: the ID of the only manifest, or
-// the settlement contract's commitment to the ordered IDs of several.
+// ID is the BatchID of the Accepted record: the settlement contract's
+// commitment to the ordered IDs of the manifests. It is the ID of none of
+// them, also when there is one.
 func (s SettledManifests) ID() (common.Hash, error) {
-	if len(s) == 0 {
-		return common.Hash{}, errors.New("settlement without a Batch manifest")
-	}
-	var commitment common.Hash
+	ids := make([]common.Hash, len(s))
 	for i, m := range s {
 		id, err := m.ID()
 		if err != nil {
 			return common.Hash{}, err
 		}
-		if i == 0 {
-			commitment = id
-		} else {
-			commitment = ExtendBatchCommitment(commitment, id)
-		}
+		ids[i] = id
+	}
+	commitment, ok := BatchCommitment(ids)
+	if !ok {
+		return common.Hash{}, errors.New("settlement without a Batch manifest")
 	}
 	return commitment, nil
 }

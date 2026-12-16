@@ -46,23 +46,12 @@ type batch struct {
 	manifest da.BatchManifest
 }
 
-func extendBatchCommitment(previous, next common.Hash) common.Hash {
-	return da.ExtendBatchCommitment(previous, next)
-}
-
-// batchCommitment folds ordered Batch IDs into the value a RangeAccepted event
-// and its Accepted record carry. One Batch commits to its own ID, so a
-// single-Batch settlement keeps the ID it always had. There is no commitment
-// to zero Batches.
+// batchCommitment commits to ordered Batch IDs as a RangeAccepted event and
+// its Accepted record do. Only that list has the commitment, and the
+// commitment to one Batch is not its ID. There is no commitment to zero
+// Batches.
 func batchCommitment(ids []common.Hash) (common.Hash, bool) {
-	if len(ids) == 0 {
-		return common.Hash{}, false
-	}
-	commitment := ids[0]
-	for _, id := range ids[1:] {
-		commitment = extendBatchCommitment(commitment, id)
-	}
-	return commitment, true
+	return da.BatchCommitment(ids)
 }
 
 func parseRegistered(log types.Log, r route) (*batch, error) {

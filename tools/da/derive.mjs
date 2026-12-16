@@ -269,7 +269,26 @@ async function derive(view) {
     }
   }
   const acceptedLogs = await client.getLogs({ ...query, event: event("RangeAccepted") });
-  const accepted = new Map(acceptedLogs.map((log) => [log.args.batch, log]));
+  // The acceptance of each settled Batch. RangeAccepted carries the commitment to the Batch IDs, which names
+  // none of them, and BatchesAccepted names them: the IDs must have the commitment of the acceptance.
+  const acceptances = new Map(acceptedLogs.map((log) => [log.args.accepted, log]));
+  const accepted = new Map();
+  for (const log of await client.getLogs({ ...query, event: event("BatchesAccepted") })) {
+    const acceptance = acceptances.get(log.args.accepted);
+    const ids = log.args.batches;
+    assert(acceptance && ids.length > 0);
+    assert.equal(
+      keccak256(
+        encodeAbiParameters(parseAbiParameters("bytes32,uint256,bytes32[" + ids.length + "]"), [
+          domain("METIS_BATCHES_V2"),
+          BigInt(ids.length),
+          ids,
+        ]),
+      ),
+      acceptance.args.batch,
+    );
+    for (const id of ids) accepted.set(id, acceptance);
+  }
   const registered = await client.getLogs({ ...query, event: event("BatchRegistered") });
   const published = await client.getLogs({ ...query, event: event("DAPublished") });
   const batches = new Map();

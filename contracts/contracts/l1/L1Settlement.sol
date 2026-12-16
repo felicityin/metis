@@ -385,11 +385,12 @@ contract L1Settlement is Ownable2StepUpgradeable {
     }
 
     /// @notice As an authorized prover, extend the accepted chain by one or more verified contiguous Batches.
-    /// @dev The prover supplies the claim and names a proof configuration.
+    /// @dev The prover supplies the claim.
     ///
     ///      The claim lists the IDs of the Batches. The contract commits to them (`batchCommitment`), stores the
-    ///      commitment in the Accepted record and emits the IDs in `BatchesAccepted`. It requires every listed ID
-    ///      to be a registered Batch, so the list is the only one that folds to the commitment.
+    ///      commitment in the Accepted record and emits the IDs in `BatchesAccepted`. The commitment binds their
+    ///      number and each of them, so the list is the only one with that commitment. The contract also requires
+    ///      every listed ID to be a registered Batch.
     ///
     ///      The contract builds the proof's public values from its own state (`proofPublicValues`): its network,
     ///      instance, profile and address, the configuration's rollup configuration hash and child program key
@@ -439,8 +440,7 @@ contract L1Settlement is Ownable2StepUpgradeable {
         if (!historyRegistry.registered(claim.historyCheckpointID)) revert InvalidRange();
         ProofConfig memory config = _proofConfig;
         if (!isValidProofConfig(config)) revert InvalidRange();
-        // An ID of a registered Batch has a nonzero bitmap. A commitment to several IDs has none, so the list
-        // cannot name the commitment to some of its Batches in their place and still fold to the same value.
+        // An ID of a registered Batch has a nonzero bitmap, so the list names nothing a reader cannot resolve.
         for (uint256 i = 0; i < claim.batches.length; ++i) {
             if (publishedBitmap[claim.batches[i]] == 0) revert InvalidRange();
         }

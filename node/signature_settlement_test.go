@@ -48,7 +48,7 @@ func TestFinalizedSettlementOfSeveralBatches(t *testing.T) {
 	}
 	firstID, _ := first.ID()
 	secondID, _ := second.ID()
-	if id != da.ExtendBatchCommitment(firstID, secondID) || id == firstID || id == secondID {
+	if want, _ := da.BatchCommitment([]common.Hash{firstID, secondID}); id != want || id == firstID || id == secondID {
 		t.Fatal("settlement BatchID is not the commitment to both Batches")
 	}
 	head, err := records.InstalledHeadAt(2)
