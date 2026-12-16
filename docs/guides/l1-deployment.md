@@ -44,6 +44,25 @@ node tools/deployment/l1.mjs broadcast build/deployment/settlement --account met
 
 When a separate business owner grants the DA roles, the plan lists each destination and exact calldata in `ownerActions`. After the deployment transactions have mined, execute these calls through that owner's governance mechanism, then run `export`. Export checks every configured grant, the implementation and both owners together at the recorded authorization block. A pending ownership transfer blocks export. The settlement stage verifies HistoryRegistry, the proof verifier bindings, the settlement implementation and transparent proxy, the accepted-finality verifier and their governance.
 
+## Proof configuration
+
+After deployment the proof configuration changes through `upgradeAndCall` on the proxy admin, with the implementation in place. `SetProofConfig.s.sol` checks a new configuration against the deployed Settlement and prints that call. It broadcasts nothing; the upgrade owner sends the call.
+
+```sh
+cd contracts
+METIS_PROOF_CONFIG="$(cat proof-config.json)" METIS_SETTLEMENT="$SETTLEMENT" \
+  forge script script/SetProofConfig.s.sol --rpc-url "$L1_RPC_URL"
+```
+
+`proof-config.json` is the document the prover prints for its programs and the network's Genesis files: the five values of the `ProofConfig`, and the rollup configuration field by field. The script:
+
+1. hashes the rollup configuration with `rollupConfigHash` and requires the hash of the document;
+2. requires the fields that are on L1 to be the ones of the document: the network instance, the Outbox domains and activation height of the Settlement, the chain ID of the L1, and the Ethereum genesis hash, Gloas epoch and Beacon preset of the HistoryRegistry;
+3. picks `setProgramKeys` when the Settlement holds that hash already and `setProofConfig` otherwise;
+4. runs the call as the owner of the proxy admin and requires the Settlement to hold the configuration afterwards.
+
+L1 holds nothing to check the other fields against: the execution chain ID and profile, the Hub upgrade heights, the execution Genesis height and the rest of the L1 authority. Review them in the document.
+
 ## Bridge and Genesis bindings
 
 A fresh Genesis with a bridge pins the settlement, Hub, Dispatcher and METIS identities. To prepare a new instance with these circular dependencies:
