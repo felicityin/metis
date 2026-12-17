@@ -142,6 +142,7 @@ bytes32 constant L1_AUTHORITY_TAG = keccak256("METIS_L1_AUTHORITY_V1");
 
 /// @dev Hash of an L1 authority, a word of `rollupConfigHash`: the tag and the fields in their order, 52 words. An
 ///      absent value hashes as a zero word. Same as the range program's `authority_hash`, with shared vectors.
+///      The words are encoded in three parts because one `abi.encode` of 52 values does not fit the stack.
 /// @param a L1 authority.
 /// @return L1 authority hash.
 function l1AuthorityHash(L1Authority memory a) pure returns (bytes32) {

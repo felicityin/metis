@@ -1,8 +1,8 @@
 package da
 
 import (
+	"encoding/binary"
 	"errors"
-	"math/big"
 	"slices"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -23,7 +23,9 @@ func BatchCommitment(ids []common.Hash) (common.Hash, bool) {
 	}
 	data := make([]byte, 0, (2+len(ids))*common.HashLength)
 	data = append(data, batchesTag[:]...)
-	data = append(data, common.BigToHash(new(big.Int).SetUint64(uint64(len(ids)))).Bytes()...)
+	var count common.Hash
+	binary.BigEndian.PutUint64(count[common.HashLength-8:], uint64(len(ids)))
+	data = append(data, count[:]...)
 	for _, id := range ids {
 		data = append(data, id[:]...)
 	}

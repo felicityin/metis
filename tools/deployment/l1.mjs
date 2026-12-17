@@ -225,9 +225,9 @@ async function state(client, plan, contracts, blockNumber, verifyGrants = true) 
     await check("Settlement", "L1Settlement", "genesisAnchor", c.anchor);
     // A development deployment gets placeholder program keys from the script.
     if (!c.development) {
-      const approved = await read("Settlement", "L1Settlement", "proofConfig", []);
+      const stored = await read("Settlement", "L1Settlement", "proofConfig", []);
       for (const key of proofConfigKeys)
-        equal(approved[key], c.proofConfig[key], "Settlement.proofConfig." + key);
+        equal(stored[key], c.proofConfig[key], "Settlement.proofConfig." + key);
     }
     for (let i = 0; i < c.profiles.length; i++)
       await check(

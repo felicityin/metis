@@ -89,6 +89,12 @@ contract SetProofConfig is Script {
             vm.parseJsonBytes32(json, ".proofConfig.rollupConfigHash")
         );
         require(isValidProofConfig(p.config), "zero value in the proof configuration");
+        // The fields read here and no other, as for the blob forks: a field this script does not know is not one
+        // it has checked.
+        require(vm.parseJsonKeys(json, "$").length == 2, "document fields");
+        require(vm.parseJsonKeys(json, ".proofConfig").length == 5, "proof configuration fields");
+        require(vm.parseJsonKeys(json, ".rollupConfig").length == 11, "rollup configuration fields");
+        require(vm.parseJsonKeys(json, ".rollupConfig.authority").length == 17, "L1 authority fields");
         RollupConfig memory c = rollupConfig(json);
         require(rollupConfigHash(c) == p.config.rollupConfigHash, "rollup configuration hash");
         checkSettlement(c, settlement);
@@ -191,7 +197,12 @@ contract SetProofConfig is Script {
         a.osakaTime = number(json, ".rollupConfig.authority.osakaTime");
         a.hasAmsterdam = vm.parseJsonBool(json, ".rollupConfig.authority.hasAmsterdam");
         a.amsterdamTime = number(json, ".rollupConfig.authority.amsterdamTime");
-        require(!vm.keyExistsJson(json, ".rollupConfig.authority.blobForks[7]"), "blob forks");
+        require(
+            !vm.keyExistsJson(
+                json, string.concat(".rollupConfig.authority.blobForks[", vm.toString(L1_BLOB_FORKS), "]")
+            ),
+            "blob forks"
+        );
         for (uint256 i; i < L1_BLOB_FORKS; ++i) {
             string memory fork = string.concat(".rollupConfig.authority.blobForks[", vm.toString(i), "]");
             // The five fields read below and no other.
