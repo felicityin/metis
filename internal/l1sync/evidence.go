@@ -136,10 +136,11 @@ var rangeAcceptedEvent = func() abi.Event {
 	if err != nil {
 		panic(err)
 	}
-	args := abiArgs("uint64", "uint64", "bytes32", "bytes32")
+	args := abiArgs("uint64", "uint64", "bytes32", "bytes32", "bytes32[]")
 	args[0].Name, args[1].Name = "start", "end"
 	args[2].Name, args[2].Indexed = "accepted", true
-	args[3].Name, args[3].Indexed = "batch", true
+	args[3].Name, args[3].Indexed = "batchCommitment", true
+	args[4].Name = "batches"
 	args = append(args, abi.Argument{Name: "parent", Type: anchor}, abi.Argument{Name: "post", Type: anchor})
 	return abi.NewEvent("RangeAccepted", "RangeAccepted", false, args)
 }()
@@ -154,12 +155,31 @@ func acceptedRange(event abi.Event, log types.Log) (start, end uint64, parent, p
 		return
 	}
 	start, end = args[0].(uint64), args[1].(uint64)
-	parent = *abi.ConvertType(args[2], new(publicationAnchor)).(*publicationAnchor)
-	post = *abi.ConvertType(args[3], new(publicationAnchor)).(*publicationAnchor)
+	parent = *abi.ConvertType(args[3], new(publicationAnchor)).(*publicationAnchor)
+	post = *abi.ConvertType(args[4], new(publicationAnchor)).(*publicationAnchor)
 	if start == 0 || start-1 != parent.ConsensusHeight || post.ConsensusHeight != end || start > end {
 		err = errors.New("invalid RangeAccepted endpoints")
 	}
 	return
+}
+
+// acceptedBatches returns the Batch IDs a RangeAccepted event names, in the
+// order of the settlement. A caller that has not authenticated the log checks
+// them against the commitment of the Accepted record.
+func acceptedBatches(event abi.Event, log types.Log) ([]common.Hash, error) {
+	if len(log.Topics) != 3 || log.Topics[0] != event.ID {
+		return nil, errors.New("invalid RangeAccepted topics")
+	}
+	args, err := event.Inputs.NonIndexed().Unpack(log.Data)
+	if err != nil {
+		return nil, err
+	}
+	list := args[2].([][32]byte)
+	ids := make([]common.Hash, len(list))
+	for i, id := range list {
+		ids[i] = id
+	}
+	return ids, nil
 }
 
 func (index publicationIndex) verify(image *genesis.Image, r route) (l1source.Anchor, checkpoint.VerifiedAccepted, error) {
@@ -309,12 +329,10 @@ type publicationLogs struct {
 	byEnd        map[uint64]types.Log
 	registration map[common.Hash]types.Log
 	publications map[common.Hash][]types.Log
-	// batches holds, by Accepted ID, the Batch IDs a BatchesAccepted event names.
-	batches map[common.Hash][]common.Hash
 }
 
 func newPublicationLogs() publicationLogs {
-	return publicationLogs{make(map[uint64]types.Log), make(map[common.Hash]types.Log), make(map[common.Hash][]types.Log), make(map[common.Hash][]common.Hash)}
+	return publicationLogs{make(map[uint64]types.Log), make(map[common.Hash]types.Log), make(map[common.Hash][]types.Log)}
 }
 
 func readPublicationLogs(ctx context.Context, el *ethclient.Client, event abi.Event, r route, through uint64) (publicationLogs, error) {
@@ -325,7 +343,7 @@ func readPublicationLogs(ctx context.Context, el *ethclient.Client, event abi.Ev
 			FromBlock: new(big.Int).SetUint64(first),
 			ToBlock:   new(big.Int).SetUint64(last),
 			Addresses: []common.Address{r.Address},
-			Topics:    [][]common.Hash{{event.ID, batchRegistered, daPublished, batchesAccepted}},
+			Topics:    [][]common.Hash{{event.ID, batchRegistered, daPublished}},
 		}
 		var logs []types.Log
 		err := request(ctx, func(ctx context.Context) error {
@@ -364,23 +382,6 @@ func (index publicationLogs) add(logs []types.Log, event abi.Event, address comm
 				return errors.New("duplicate Accepted endpoint in L1 log response")
 			}
 			index.byEnd[end] = log
-		case batchesAccepted:
-			if len(log.Topics) != 2 {
-				return errors.New("invalid BatchesAccepted in L1 log response")
-			}
-			accepted := log.Topics[1]
-			if _, found := index.batches[accepted]; found {
-				return errors.New("duplicate BatchesAccepted in L1 log response")
-			}
-			args, err := batchesLogArgs.Unpack(log.Data)
-			if err != nil {
-				return err
-			}
-			ids := args[0].([][32]byte)
-			index.batches[accepted] = make([]common.Hash, len(ids))
-			for i, id := range ids {
-				index.batches[accepted][i] = id
-			}
 		case batchRegistered:
 			index.registration[log.Topics[1]] = log
 		case daPublished:
@@ -413,7 +414,7 @@ func (logs publicationLogs) ranges(event abi.Event, r route, target uint64) ([]p
 		if err != nil {
 			return nil, err
 		}
-		members, err := logs.settledBatches(r, a, end)
+		members, err := logs.settledBatches(event, r, a, end)
 		if err != nil {
 			return nil, err
 		}
@@ -439,15 +440,17 @@ type registeredBatch struct {
 }
 
 // settledBatches returns the registered Batches one acceptance settled, in
-// the order its BatchesAccepted event names them. The settlement emits the
-// event with every acceptance, and the commitment does not name a Batch, so
-// an acceptance without it cannot be resolved. The event itself is not
-// authenticated here: verifyPublicationRanges requires the IDs to have the
-// commitment of the RangeAccepted event, which only that list has.
-func (logs publicationLogs) settledBatches(r route, accept types.Log, end uint64) ([]registeredBatch, error) {
-	ids := logs.batches[accept.Topics[1]]
+// the order its RangeAccepted event names them. The commitment does not name
+// a Batch, so the IDs come from the event. The event is not authenticated
+// here: verifyPublicationRanges requires the IDs to have its commitment,
+// which only that list has.
+func (logs publicationLogs) settledBatches(event abi.Event, r route, accept types.Log, end uint64) ([]registeredBatch, error) {
+	ids, err := acceptedBatches(event, accept)
+	if err != nil {
+		return nil, err
+	}
 	if len(ids) == 0 {
-		return nil, fmt.Errorf("no BatchesAccepted for the range accepted at H%d", end)
+		return nil, fmt.Errorf("no Batch named by the range accepted at H%d", end)
 	}
 	members := make([]registeredBatch, 0, len(ids))
 	for _, id := range ids {

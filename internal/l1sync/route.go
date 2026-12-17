@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"slices"
 
 	"github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/common"
@@ -217,64 +218,69 @@ func (r route) proofs(ctx context.Context, el *ethclient.Client, at common.Hash,
 // settlementStart returns the first height of the settlement whose Accepted
 // record carries commitment and ends at end. The proved storage record
 // authenticates the commitment, the commitment authenticates the Batch IDs
-// that BatchesAccepted names, and the first ID authenticates its Manifest's
+// that RangeAccepted names, and the first ID authenticates its Manifest's
 // start height. Logs only locate the preimages. The commitment names no Batch,
 // also for a settlement of one, so the IDs come from the event: that is two
-// searches back through the logs for each record.
-func (r route) settlementStart(ctx context.Context, el *ethclient.Client, at l1Point, accepted, commitment common.Hash, end uint64) (uint64, error) {
+// searches back through the logs for each record. The first starts at block
+// from and the function returns the block it found the event in, so a caller
+// that walks the records back searches each stretch of the chain once: the
+// settlement before this one was accepted in that block or an earlier one.
+func (r route) settlementStart(ctx context.Context, el *ethclient.Client, from uint64, accepted, commitment common.Hash, end uint64) (start, block uint64, err error) {
 	var ids []common.Hash
-	block, found, err := r.findLog(ctx, el, at.Number, batchesAccepted, accepted, func(log types.Log) bool {
-		args, err := batchesLogArgs.Unpack(log.Data)
+	block, found, err := r.findLog(ctx, el, from, func(log types.Log) bool {
+		named, err := acceptedBatches(rangeAcceptedEvent, log)
 		if err != nil {
 			return false
-		}
-		list := args[0].([][32]byte)
-		named := make([]common.Hash, len(list))
-		for i, id := range list {
-			named[i] = id
 		}
 		if got, ok := da.BatchCommitment(named); !ok || got != commitment {
 			return false
 		}
 		ids = named
 		return true
-	})
+	}, rangeAcceptedEvent.ID, accepted, commitment)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	if !found {
-		return 0, fmt.Errorf("%w: Batches of the settlement accepted at H%d", l1source.ErrReferencePending, end)
+		return 0, 0, fmt.Errorf("%w: Batches of the settlement accepted at H%d", l1source.ErrReferencePending, end)
 	}
-	var start uint64
 	// A Batch is registered before the settlement that accepts it.
-	_, found, err = r.findLog(ctx, el, block, batchRegistered, ids[0], func(log types.Log) bool {
+	_, found, err = r.findLog(ctx, el, block, func(log types.Log) bool {
 		batch, err := parseRegistered(log, r)
-		// The last Batch of a settlement ends at the Accepted height.
-		if err != nil || batch.manifest.EndHeight > end || (len(ids) == 1) != (batch.manifest.EndHeight == end) {
+		if err != nil {
+			return false
+		}
+		// The last Batch of a settlement ends at the Accepted height, and
+		// the first is the last only when it is the only one.
+		if last := batch.manifest.EndHeight; len(ids) == 1 && last != end || len(ids) > 1 && last >= end {
 			return false
 		}
 		start = batch.manifest.StartHeight
 		return true
-	})
+	}, batchRegistered, ids[0])
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	if !found {
-		return 0, fmt.Errorf("%w: manifest for Accepted batch %s", l1source.ErrReferencePending, ids[0])
+		return 0, 0, fmt.Errorf("%w: manifest for Accepted batch %s", l1source.ErrReferencePending, ids[0])
 	}
-	return start, nil
+	return start, block, nil
 }
 
-// findLog searches the settlement's logs with the two topics from block from
-// back to the route's first block. It returns the block of the first log that
+// findLog searches the settlement's logs with exactly these topics from block
+// from back to the route's first block. It returns the block of the first log that
 // match accepts, and whether there is one. match is not called again after it
 // accepts a log.
-func (r route) findLog(ctx context.Context, el *ethclient.Client, from uint64, event, topic common.Hash, match func(types.Log) bool) (uint64, bool, error) {
+func (r route) findLog(ctx context.Context, el *ethclient.Client, from uint64, match func(types.Log) bool, topics ...common.Hash) (uint64, bool, error) {
+	filter := make([][]common.Hash, len(topics))
+	for i, topic := range topics {
+		filter[i] = []common.Hash{topic}
+	}
 	for last := from; last >= r.FromBlock; {
 		first := last - min(l1LogWindow-1, last-r.FromBlock)
 		query := ethereum.FilterQuery{
 			FromBlock: new(big.Int).SetUint64(first), ToBlock: new(big.Int).SetUint64(last),
-			Addresses: []common.Address{r.Address}, Topics: [][]common.Hash{{event}, {topic}},
+			Addresses: []common.Address{r.Address}, Topics: filter,
 		}
 		var logs []types.Log
 		err := request(ctx, func(ctx context.Context) error {
@@ -286,7 +292,7 @@ func (r route) findLog(ctx context.Context, el *ethclient.Client, from uint64, e
 			return 0, false, err
 		}
 		for _, log := range logs {
-			if log.Removed || log.Address != r.Address || len(log.Topics) != 2 || log.Topics[0] != event || log.Topics[1] != topic {
+			if log.Removed || log.Address != r.Address || !slices.Equal(log.Topics, topics) {
 				continue
 			}
 			if match(log) {

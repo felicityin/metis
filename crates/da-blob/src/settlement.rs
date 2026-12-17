@@ -19,7 +19,13 @@ sol! {
         OutboxCheckpoint outbox;
     }
     event RangeAccepted(
-        uint64 start, uint64 end, bytes32 indexed accepted, bytes32 indexed batch, StateAnchor parent, StateAnchor post
+        uint64 start,
+        uint64 end,
+        bytes32 indexed accepted,
+        bytes32 indexed batchCommitment,
+        bytes32[] batches,
+        StateAnchor parent,
+        StateAnchor post
     );
     struct SettlementPublicValues {
         bytes32 network;

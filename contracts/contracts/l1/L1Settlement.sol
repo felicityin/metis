@@ -136,31 +136,36 @@ contract L1Settlement is Ownable2StepUpgradeable {
     /// @param prover Address whose range submission permission was set.
     /// @param authorized Whether it can submit a range.
     event ProverUpdated(address indexed prover, bool authorized);
-    /// @notice Records the accepted interval, its batch commitment and Accepted ID, and both endpoint anchors.
+    /// @notice Records the accepted interval, its Accepted ID, its Batches and both endpoint anchors.
+    /// @dev The Accepted record carries only the commitment to the Batch IDs. A reader takes the IDs from here
+    ///      and checks them against the commitment.
     /// @param start First consensus height in the range.
     /// @param end Last consensus height in the range.
     /// @param accepted Identifier of the new Accepted record.
-    /// @param batch Commitment to the IDs of the settled Batches (`batchCommitment`). It is the ID of no Batch.
+    /// @param batchCommitment Commitment to `batches` (`batchCommitment`), as in the Accepted record.
+    /// @param batches IDs of the settled Batches, in height order.
     /// @param parent Anchor immediately before the range.
     /// @param post Anchor at the accepted endpoint.
     event RangeAccepted(
-        uint64 start, uint64 end, bytes32 indexed accepted, bytes32 indexed batch, StateAnchor parent, StateAnchor post
+        uint64 start,
+        uint64 end,
+        bytes32 indexed accepted,
+        bytes32 indexed batchCommitment,
+        bytes32[] batches,
+        StateAnchor parent,
+        StateAnchor post
     );
-    /// @notice Names the Batches of an Accepted record, in height order. Emitted with every `RangeAccepted`.
-    /// @dev The record and `RangeAccepted` carry only the commitment to these IDs. A reader takes the IDs from
-    ///      here and checks them against that commitment.
-    /// @param accepted Identifier of the Accepted record.
-    /// @param batches IDs of the settled Batches.
-    event BatchesAccepted(bytes32 indexed accepted, bytes32[] batches);
     /// @notice The range, anchor, proof inputs or verifier configuration fail settlement validation.
+    /// @dev Also whatever the verifier's call fails with, running out of gas included: a settlement sent with too
+    ///      little gas for the verification reverts with this error and its proof may be valid.
     error InvalidRange();
     /// @notice Emitted when the proof configuration is set.
     /// @param config Verifier, program keys and rollup configuration hash accepted from now on.
     event ProofConfigSet(ProofConfig config);
     /// @notice Emitted when the proof configuration is withdrawn. No range is accepted until one is set.
     event ProofConfigWithdrawn();
-    /// @notice A value of the proof configuration is zero, its verifier has no code, or program keys are set while
-    ///         it is withdrawn.
+    /// @notice A value of the proof configuration is zero, its verifier has no code, program keys are set while it
+    ///         is withdrawn, or the verifier a production settlement is initialized with gives no key hash.
     error InvalidProofConfig();
 
     /// @notice Set the implementation's proof dependencies and execution Outbox identity schedule.
@@ -220,6 +225,13 @@ contract L1Settlement is Ownable2StepUpgradeable {
         // Before the production check below calls the verifier: one without code is named as such.
         _setProofConfig(genesisProofConfig);
         if (settlementProgram != 0) {
+            bytes32 verifierHash;
+            // A contract that is no Ziren verifier is named as such too.
+            try IZKMVerifierWithHash(genesisProofConfig.verifier).VERIFIER_HASH() returns (bytes32 hash) {
+                verifierHash = hash;
+            } catch {
+                revert InvalidProofConfig();
+            }
             bytes32 schedule = keccak256(abi.encode(keccak256("METIS_SOURCE_PROFILE_SCHEDULE_V1"), profiles));
             if (
                 instance_ != settlementInstanceID(block.chainid, historyRegistry.network(), address(this))
@@ -232,7 +244,7 @@ contract L1Settlement is Ownable2StepUpgradeable {
                             SettlementProgram(
                                 genesisProofConfig.aggregationVkey,
                                 childProgramsCommitment(genesisProofConfig),
-                                IZKMVerifierWithHash(genesisProofConfig.verifier).VERIFIER_HASH(),
+                                verifierHash,
                                 ZIREN_JOURNAL_SCHEMA
                             )
                         )
@@ -420,7 +432,7 @@ contract L1Settlement is Ownable2StepUpgradeable {
     /// @dev The prover supplies the claim.
     ///
     ///      The claim lists the IDs of the Batches. The contract commits to them (`batchCommitment`), stores the
-    ///      commitment in the Accepted record and emits the IDs in `BatchesAccepted`. The commitment binds their
+    ///      commitment in the Accepted record and emits both in `RangeAccepted`. The commitment binds their
     ///      number and each of them, so the list is the only one with that commitment. The contract also requires
     ///      every listed ID to be a registered Batch.
     ///
@@ -446,23 +458,26 @@ contract L1Settlement is Ownable2StepUpgradeable {
         if (!authorizedProvers[msg.sender]) revert Unauthorized();
         StateAnchor memory parent = currentAnchor();
         StateAnchor calldata post = claim.post;
+        // The heights move forward, within the limit, and execution by no more than consensus.
         if (
             post.consensusHeight <= parent.consensusHeight
                 || post.consensusHeight - parent.consensusHeight > MAX_SETTLED_HEIGHTS
                 || post.executionHeight < parent.executionHeight
                 || post.executionHeight - parent.executionHeight > post.consensusHeight - parent.consensusHeight
-                || (post.outbox.present
-                        ? outboxDomain == 0 || post.outbox.identity != outboxDomainAt(post.executionHeight)
-                        : post.outbox.identity != 0 || post.outbox.root != 0 || post.outbox.count != 0)
-                || (parent.outbox.present
-                    && (!post.outbox.present
-                        || (post.outbox.identity == parent.outbox.identity && post.outbox.count < parent.outbox.count)
-                        || (post.outbox.identity == parent.outbox.identity
-                            && post.outbox.count == parent.outbox.count
-                            && post.outbox.root != parent.outbox.root)))
-        ) {
-            revert InvalidRange();
-        }
+        ) revert InvalidRange();
+        // The Outbox is under the identity configured for its height, or absent and empty.
+        if (post.outbox.present
+                ? outboxDomain == 0 || post.outbox.identity != outboxDomainAt(post.executionHeight)
+                : post.outbox.identity != 0 || post.outbox.root != 0 || post.outbox.count != 0) revert InvalidRange();
+        // An Outbox stays. Under one identity it does not shrink, and it has another root only if it grew.
+        if (
+            parent.outbox.present
+                && (!post.outbox.present
+                    || (post.outbox.identity == parent.outbox.identity && post.outbox.count < parent.outbox.count)
+                    || (post.outbox.identity == parent.outbox.identity
+                        && post.outbox.count == parent.outbox.count
+                        && post.outbox.root != parent.outbox.root))
+        ) revert InvalidRange();
         if (
             parent.executionHeight == post.executionHeight
                 && (parent.executionBlockHash != post.executionBlockHash
@@ -487,8 +502,9 @@ contract L1Settlement is Ownable2StepUpgradeable {
         acceptedRecords[post.consensusHeight] = record;
         latestAcceptedHeight = post.consensusHeight;
         bytes32 accepted = acceptedID(network, settlementInstance, record);
-        emit RangeAccepted(parent.consensusHeight + 1, post.consensusHeight, accepted, batch, parent, post);
-        emit BatchesAccepted(accepted, claim.batches);
+        emit RangeAccepted(
+            parent.consensusHeight + 1, post.consensusHeight, accepted, batch, claim.batches, parent, post
+        );
     }
 
     /// @notice The exact bytes the proof of the next settlement must commit: this settlement's network, instance,

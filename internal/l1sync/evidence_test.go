@@ -193,7 +193,7 @@ func (f *settlementFixture) batch(start, end uint64, variant byte) registeredTes
 // the AcceptedID the contract derives from the stored record.
 func (f *settlementFixture) accept(parent, post publicationAnchor, commitment common.Hash) types.Log {
 	f.t.Helper()
-	data, err := f.event.Inputs.NonIndexed().Pack(parent.ConsensusHeight+1, post.ConsensusHeight, parent, post)
+	data, err := f.event.Inputs.NonIndexed().Pack(parent.ConsensusHeight+1, post.ConsensusHeight, [][32]byte{}, parent, post)
 	if err != nil {
 		f.t.Fatal(err)
 	}
@@ -202,19 +202,24 @@ func (f *settlementFixture) accept(parent, post publicationAnchor, commitment co
 	return f.log(data, f.event.ID, id, commitment)
 }
 
-// named emits the BatchesAccepted event that follows an acceptance, with the
-// Batch IDs the settlement call listed.
+// named returns the acceptance with these Batch IDs as the ones its event
+// names. accept leaves the list empty, so that a test chooses the names apart
+// from the commitment.
 func (f *settlementFixture) named(accept types.Log, ids ...common.Hash) types.Log {
 	f.t.Helper()
+	args, err := f.event.Inputs.NonIndexed().Unpack(accept.Data)
+	if err != nil {
+		f.t.Fatal(err)
+	}
 	list := make([][32]byte, len(ids))
 	for i, id := range ids {
 		list[i] = id
 	}
-	data, err := batchesLogArgs.Pack(list)
-	if err != nil {
+	args[2] = list
+	if accept.Data, err = f.event.Inputs.NonIndexed().Pack(args...); err != nil {
 		f.t.Fatal(err)
 	}
-	return f.log(data, batchesAccepted, accept.Topics[1])
+	return accept
 }
 
 // resolve reads the logs as one eth_getLogs response and resolves the Accepted
@@ -268,9 +273,9 @@ func TestSettlementOfSeveralBatches(t *testing.T) {
 	second := f.accept(f.anchor(2), f.anchor(8), commitment)
 	e := f.batch(9, 9, 0)
 	third := f.accept(f.anchor(8), f.anchor(9), one(e.id))
-	prefix := slices.Concat(a.logs(), []types.Log{first, f.named(first, a.id)})
-	suffix := slices.Concat(e.logs(), []types.Log{third, f.named(third, e.id)})
-	accepted := []types.Log{second, f.named(second, b.id, c.id, d.id)}
+	prefix := slices.Concat(a.logs(), []types.Log{f.named(first, a.id)})
+	suffix := slices.Concat(e.logs(), []types.Log{f.named(third, e.id)})
+	accepted := []types.Log{f.named(second, b.id, c.id, d.id)}
 	wantRejected := func(t *testing.T, err error, reason string) {
 		t.Helper()
 		if err == nil || !strings.Contains(err.Error(), reason) {
@@ -352,7 +357,7 @@ func TestSettlementOfSeveralBatches(t *testing.T) {
 		// contiguous registered history.
 		swapped, _ := da.BatchCommitment([]common.Hash{c.id, b.id, d.id})
 		other := f.accept(f.anchor(2), f.anchor(8), swapped)
-		rejected(t, other, "discontinuous Accepted history", prefix, b.logs(), c.logs(), d.logs(), []types.Log{other, f.named(other, c.id, b.id, d.id)})
+		rejected(t, other, "discontinuous Accepted history", prefix, b.logs(), c.logs(), d.logs(), []types.Log{f.named(other, c.id, b.id, d.id)})
 		_, err := f.verify(other, replaced(other, b, c, d))
 		wantRejected(t, err, "registered Batches differ from the commitment")
 	})
@@ -363,21 +368,16 @@ func TestSettlementOfSeveralBatches(t *testing.T) {
 		// commitment of the acceptance.
 		swapped, _ := da.BatchCommitment([]common.Hash{c.id, b.id, d.id})
 		other := f.accept(f.anchor(2), f.anchor(8), swapped)
-		rejected(t, other, "registered Batches differ from the commitment", prefix, b.logs(), c.logs(), d.logs(), []types.Log{other, f.named(other, b.id, c.id, d.id)})
-		rejected(t, second, "discontinuous Accepted history", prefix, b.logs(), c.logs(), d.logs(), []types.Log{second, f.named(second, b.id, d.id)})
-		rejected(t, second, "registered Batches differ from the commitment", prefix, b.logs(), competing.logs(), c.logs(), d.logs(), []types.Log{second, f.named(second, b.id, competing.id, d.id)})
+		rejected(t, other, "registered Batches differ from the commitment", prefix, b.logs(), c.logs(), d.logs(), []types.Log{f.named(other, b.id, c.id, d.id)})
+		rejected(t, second, "discontinuous Accepted history", prefix, b.logs(), c.logs(), d.logs(), []types.Log{f.named(second, b.id, d.id)})
+		rejected(t, second, "registered Batches differ from the commitment", prefix, b.logs(), competing.logs(), c.logs(), d.logs(), []types.Log{f.named(second, b.id, competing.id, d.id)})
 		_, err := f.verify(second, replaced(second, b, competing, d))
 		wantRejected(t, err, "registered Batches differ from the commitment")
 	})
 	t.Run("unnamed Batches", func(t *testing.T) {
 		// The commitment names no Batch, so the event must.
 		_, err := f.resolve(second, prefix, b.logs(), c.logs(), d.logs(), []types.Log{second})
-		wantRejected(t, err, "no BatchesAccepted for the range accepted at H")
-		index := newPublicationLogs()
-		named := f.named(second, b.id, c.id, d.id)
-		if err := index.add([]types.Log{named, named}, f.event, f.r.Address, 1, f.block); err == nil {
-			t.Fatal("an Accepted record named its Batches twice")
-		}
+		wantRejected(t, err, "no Batch named by the range accepted at H")
 	})
 	t.Run("incomplete coverage", func(t *testing.T) {
 		for _, uncovered := range []registeredTestBatch{b, c, d} {
@@ -425,7 +425,7 @@ func TestSettlementOfSeveralBatches(t *testing.T) {
 		post := f.anchor(8)
 		post.ConsensusBlockID[31] ^= 1
 		other := f.accept(f.anchor(2), post, commitment)
-		rejected(t, other, "discontinuous Accepted history for Batch "+d.id.String(), prefix, b.logs(), c.logs(), d.logs(), []types.Log{other, f.named(other, b.id, c.id, d.id)})
+		rejected(t, other, "discontinuous Accepted history for Batch "+d.id.String(), prefix, b.logs(), c.logs(), d.logs(), []types.Log{f.named(other, b.id, c.id, d.id)})
 		_, err := f.verify(other, replaced(other, b, c, d))
 		wantRejected(t, err, "discontinuous Accepted history for Batch "+d.id.String())
 	})
@@ -433,7 +433,7 @@ func TestSettlementOfSeveralBatches(t *testing.T) {
 		parent := f.anchor(2)
 		parent.ConsensusBlockID[31] ^= 1
 		other := f.accept(parent, f.anchor(8), commitment)
-		rejected(t, other, "discontinuous Accepted history", prefix, b.logs(), c.logs(), d.logs(), []types.Log{other, f.named(other, b.id, c.id, d.id)})
+		rejected(t, other, "discontinuous Accepted history", prefix, b.logs(), c.logs(), d.logs(), []types.Log{f.named(other, b.id, c.id, d.id)})
 		_, err := f.verify(other, replaced(other, b, c, d))
 		wantRejected(t, err, "discontinuous Accepted history")
 	})
@@ -454,7 +454,7 @@ func TestSettlementIsResolvedByName(t *testing.T) {
 	}
 	commitment, _ := da.BatchCommitment(ids)
 	accept := f.accept(f.anchor(0), f.anchor(heights), commitment)
-	ranges, err := f.resolve(accept, logs, []types.Log{accept, f.named(accept, ids...)})
+	ranges, err := f.resolve(accept, logs, []types.Log{f.named(accept, ids...)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -466,7 +466,7 @@ func TestSettlementIsResolvedByName(t *testing.T) {
 
 // The safe view walks the Accepted records back by the first height of each
 // settlement. The record's commitment names no Batch, so the start comes from
-// the Batches BatchesAccepted names, which must have the commitment.
+// the Batches RangeAccepted names, which must have the commitment.
 func TestSettlementStart(t *testing.T) {
 	f := newSettlementFixture(t)
 	commit := func(ids ...common.Hash) common.Hash {
@@ -482,27 +482,28 @@ func TestSettlementStart(t *testing.T) {
 		t.Helper()
 		pair := testL1Pair{logs: slices.Concat(registered, logs)}
 		_, el := pair.endpoints(t)
-		return f.r.settlementStart(t.Context(), el, l1Point{Number: f.block + 8}, accept.Topics[1], commitment, end)
+		got, _, err := f.r.settlementStart(t.Context(), el, f.block+8, accept.Topics[1], commitment, end)
+		return got, err
 	}
-	if got, err := start(first, commit(a.id), 2, first, f.named(first, a.id)); err != nil || got != 1 {
+	if got, err := start(first, commit(a.id), 2, f.named(first, a.id)); err != nil || got != 1 {
 		t.Fatalf("settlement of one Batch: %d, %v", got, err)
 	}
-	if got, err := start(second, commit(b.id, c.id, d.id), 8, second, f.named(second, b.id, c.id, d.id)); err != nil || got != 3 {
+	if got, err := start(second, commit(b.id, c.id, d.id), 8, f.named(second, b.id, c.id, d.id)); err != nil || got != 3 {
 		t.Fatalf("settlement of three Batches: %d, %v", got, err)
 	}
 	for name, logs := range map[string][]types.Log{
-		"no BatchesAccepted":     {second},
-		"other Batches":          {second, f.named(second, c.id, d.id)},
-		"Batches in other order": {second, f.named(second, c.id, b.id, d.id)},
-		"commitment as the ID":   {second, f.named(second, commit(b.id, c.id, d.id))},
-		"another acceptance's":   {second, f.named(first, b.id, c.id, d.id)},
+		"no acceptance":          {},
+		"no Batches named":       {second},
+		"other Batches":          {f.named(second, c.id, d.id)},
+		"Batches in other order": {f.named(second, c.id, b.id, d.id)},
+		"commitment as the ID":   {f.named(second, commit(b.id, c.id, d.id))},
 	} {
 		if _, err := start(second, commit(b.id, c.id, d.id), 8, logs...); !errors.Is(err, l1source.ErrReferencePending) {
 			t.Fatalf("%s: %v", name, err)
 		}
 	}
 	// The record's end bounds the Batch: a single Batch ends there.
-	if _, err := start(first, commit(a.id), 3, first, f.named(first, a.id)); !errors.Is(err, l1source.ErrReferencePending) {
+	if _, err := start(first, commit(a.id), 3, f.named(first, a.id)); !errors.Is(err, l1source.ErrReferencePending) {
 		t.Fatalf("Batch ending elsewhere: %v", err)
 	}
 }

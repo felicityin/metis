@@ -48,13 +48,12 @@ acceptRange(claim, proof):
     require the Ziren verifier accepts the proof under config.aggregationVkey over the exact ProofValues
     store immutable AcceptedRecord(batch, profile, post) at post.consensus_height
     advance latestAcceptedHeight atomically
-    emit RangeAccepted(parent.H + 1, post.H, AcceptedID, batch, parentAnchor, postAnchor)
-    emit BatchesAccepted(AcceptedID, claim.batches)
+    emit RangeAccepted(parent.H + 1, post.H, AcceptedID, batch, claim.batches, parentAnchor, postAnchor)
 ```
 
 One call accepts one or more complete contiguous Batches. `claim.batches` lists their BatchIDs in height order. The contract commits to the list as `Keccak256(DOMAIN ‖ n ‖ id_0 ‖ … ‖ id_{n-1})`, with `DOMAIN` the Keccak-256 of `METIS_BATCHES_V2` and the number `n` of the IDs as a 32-byte word. The number and the fixed width of the IDs make the encoding injective: two lists have the same commitment only if they are the same list. The commitment to one Batch is therefore not its BatchID, and no value stands in a list for the Batches it commits to. `claim.replay` commits to the ordered ReplayCommitments by a fold: the first value, then `Keccak256(abi.encode(DOMAIN, previous, next))` for each further Batch, with `DOMAIN` the Keccak-256 of `METIS_REPLAYS_V1`; for one Batch it is its ReplayCommitment. Interior Batch endpoints have no Accepted record.
 
-The Accepted record and `RangeAccepted` carry the commitment only. `BatchesAccepted` names the Batches, so a reader takes them from the event and checks that they have the commitment. The list is the only one with that commitment, whatever is registered: this follows from the encoding and needs no lookup. The contract also requires every listed ID to be a registered Batch, one with a nonzero `publishedBitmap`, so that a reader can resolve each of them. A list of Batches that are not completely published or not contiguous has no proof.
+The Accepted record carries the commitment only. `RangeAccepted` carries the commitment and names the Batches, so a reader takes them from the event and checks that they have the commitment. The list is the only one with that commitment, whatever is registered: this follows from the encoding and needs no lookup. The contract also requires every listed ID to be a registered Batch, one with a nonzero `publishedBitmap`, so that a reader can resolve each of them. A list of Batches that are not completely published or not contiguous has no proof.
 
 One settlement names at most 64 Batches (`MAX_SETTLED_BATCHES`) and advances at most 1,024 consensus heights (`MAX_SETTLED_HEIGHTS`). These are the limits within which a node recovers a settlement as one range: its Manifests fit the bounded reply that carries them to a peer, and its heights fit one signature synchronization.
 

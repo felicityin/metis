@@ -670,15 +670,12 @@ contract L1SettlementTest is Test {
         vm.recordLogs();
         forwarder.accept(registry, claim(r), hex"aa");
         Vm.Log[] memory logs = vm.getRecordedLogs();
-        assertEq(logs.length, 2);
+        assertEq(logs.length, 1);
         assertEq(logs[0].emitter, address(registry));
+        assertEq(logs[0].topics[0], L1Settlement.RangeAccepted.selector);
         assertEq(logs[0].topics[2], r.v.batch);
-        assertEq(logs[0].data, abi.encode(uint64(1), uint64(1), r.v.parent, r.v.post));
-        // The Batches follow under the same Accepted ID.
-        assertEq(logs[1].emitter, address(registry));
-        assertEq(logs[1].topics[0], L1Settlement.BatchesAccepted.selector);
-        assertEq(logs[1].topics[1], logs[0].topics[1]);
-        assertEq(logs[1].data, abi.encode(one(batchId(r.m))));
+        // The Batches are named beside their commitment.
+        assertEq(logs[0].data, abi.encode(uint64(1), uint64(1), one(batchId(r.m)), r.v.parent, r.v.post));
     }
 
     /// @dev The verifier reverts for an invalid proof. Any revert rejects the range and writes nothing.
@@ -912,9 +909,7 @@ contract L1SettlementTest is Test {
 
         AcceptedRecord memory record = AcceptedRecord(v.batch, PROFILE, v.post);
         vm.expectEmit(address(registry));
-        emit L1Settlement.RangeAccepted(1, 3, acceptedID(NETWORK, INSTANCE, record), v.batch, v.parent, v.post);
-        vm.expectEmit(address(registry));
-        emit L1Settlement.BatchesAccepted(acceptedID(NETWORK, INSTANCE, record), ids);
+        emit L1Settlement.RangeAccepted(1, 3, acceptedID(NETWORK, INSTANCE, record), v.batch, ids, v.parent, v.post);
         registry.acceptRange(all, hex"bb");
         assertEq(registry.latestAcceptedHeight(), 3);
         assertEq(abi.encode(registry.currentAnchor()), abi.encode(v.post));
@@ -995,6 +990,23 @@ contract L1SettlementTest is Test {
         bytes32 slot = keccak256(abi.encode(batchId(r.m), registry.PUBLISHED_BITMAP_SLOT()));
         assertEq(vm.load(address(registry), slot), bytes32(uint256(1)));
         assertEq(registry.publishedBitmap(batchId(r.m)), 1);
+    }
+
+    /// @dev A production settlement asks the verifier it is initialized with for its key hash. A contract that
+    ///      gives none is no Ziren verifier, and the configuration is rejected as such.
+    function testProductionInitializeRejectsVerifierWithoutKeyHash() public {
+        L1Settlement implementation = new L1Settlement(registry.historyRegistry(), 0, 0, 0, bytes32(uint256(1)));
+        L1Settlement.SourceProfileRange[] memory profiles = new L1Settlement.SourceProfileRange[](1);
+        profiles[0] = L1Settlement.SourceProfileRange(1, PROFILE);
+        L1Settlement.GenesisAnchor memory g = L1Settlement.GenesisAnchor(NETWORK, PROFILE, INSTANCE, PROFILE);
+        ProofConfig memory config = proofConfig();
+        config.verifier = address(registry.historyRegistry());
+        vm.expectRevert(L1Settlement.InvalidProofConfig.selector);
+        new TransparentUpgradeableProxy(
+            address(implementation),
+            address(this),
+            abi.encodeCall(L1Settlement.initialize, (address(this), NETWORK, INSTANCE, PROFILE, profiles, g, config))
+        );
     }
 
     function testInitializeRejectsIncompleteProofConfig() public {
