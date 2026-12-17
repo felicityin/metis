@@ -1612,27 +1612,7 @@ fn check_acceptance_receipt(
     public: &metis_da_blob::settlement::SettlementPublicValues,
 ) -> Result<()> {
     use alloy_sol_types::{SolEvent, SolValue};
-    // The archives hold receipts of settlements recorded on a devnet, before the event named the Batches.
-    alloy_sol_types::sol! {
-        struct OutboxCheckpoint {
-            bool present;
-            bytes32 identity;
-            bytes32 root;
-            uint64 count;
-        }
-        struct StateAnchor {
-            uint64 consensusHeight;
-            bytes32 consensusBlockID;
-            bytes32 consensusStateRoot;
-            uint64 executionHeight;
-            bytes32 executionBlockHash;
-            bytes32 executionStateRoot;
-            OutboxCheckpoint outbox;
-        }
-        event RangeAccepted(
-            uint64 start, uint64 end, bytes32 indexed accepted, bytes32 indexed batch, StateAnchor parent, StateAnchor post
-        );
-    }
+    use metis_da_blob::settlement::RangeAccepted;
     let receipt: serde_json::Value =
         serde_json::from_slice(&fixture.read(&format!("{name}.receipt.json"))?)?;
     assert_eq!(receipt["status"], "0x1");
@@ -1655,8 +1635,13 @@ fn check_acceptance_receipt(
             )
         );
         assert_eq!(
-            (event.batch, event.accepted),
+            (event.batchCommitment, event.accepted),
             (public.batch, public.accepted_id())
+        );
+        // The event names the Batches its commitment is of.
+        assert_eq!(
+            metis_da_blob::settlement::batch_commitment(&event.batches),
+            Some(public.batch)
         );
         assert_eq!(event.parent.abi_encode(), public.parent.abi_encode());
         assert_eq!(event.post.abi_encode(), public.post.abi_encode());
@@ -1733,8 +1718,13 @@ fn maximum_recovery_settlement() -> Result<()> {
         let carriers = fixture.read(&format!("{name}.blobs"))?;
         let (blobs, tail) = carriers.as_chunks::<{ metis_da_blob::BLOB_BYTES }>();
         ensure!(tail.is_empty(), "incomplete blob");
+        // The settlement commits to its Batch IDs, also to one: the commitment is not the ID.
+        assert_eq!(
+            metis_da_blob::settlement::batch_commitment(&[batch.id()]),
+            Some(public.batch)
+        );
         let openings = batch.bind_replay(
-            public.batch,
+            batch.id(),
             public.instance,
             BlockIDDomain(Hash(domain.0)),
             (&hashes, blobs),
@@ -1821,7 +1811,8 @@ fn capacity_batch() -> Result<()> {
         assert_eq!(
             (public.batch, public.replay, public.network, public.profile),
             (
-                m.id(),
+                // The commitment to the one Batch ID, which is not the ID.
+                metis_da_blob::settlement::batch_commitment(&[m.id()]).unwrap(),
                 replay,
                 m.networkInstanceId,
                 serde_json::from_value::<B256>(data["Target"]["Profile"].clone())?
@@ -1853,7 +1844,7 @@ fn capacity_batch() -> Result<()> {
         let (blobs, tail) = carriers.as_chunks::<{ metis_da_blob::BLOB_BYTES }>();
         ensure!(tail.is_empty(), "incomplete blob");
         let recovered = m.bind_replay(
-            public.batch,
+            m.id(),
             public.instance,
             BlockIDDomain(Hash(domain.0)),
             (&hashes, blobs),
