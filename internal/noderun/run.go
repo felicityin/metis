@@ -13,7 +13,6 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
-	"github.com/libp2p/go-libp2p/core/network"
 	ma "github.com/multiformats/go-multiaddr"
 
 	"github.com/metisl2/metis/consensus"
@@ -305,16 +304,33 @@ func (s *service) operate(ctx context.Context, gateway bool) error {
 		return s.updateGateway(ctx)
 	}
 	var r protocol.SignedRoute
-	renew := p2p.Reservations{}
+	s.startGateways(ctx)
+	var nextKeys time.Time
+	var lastParent protocol.Head
+	var production <-chan time.Time
+	if s.role == ValidatorRole {
+		tick := time.NewTicker(250 * time.Millisecond)
+		defer tick.Stop()
+		production = tick.C
+	}
+	var keyRetry <-chan time.Time
+	q := s.schedule()
 	for ctx.Err() == nil {
 		s.mu.Lock()
+		if s.role == ValidatorRole {
+			if err := s.restoreResult(ctx); err != nil && ctx.Err() == nil {
+				telemetry.Log(ctx, slog.LevelWarn, "result recovery failed", "result", telemetry.Result(err))
+			}
+		}
 		auth := s.node.RouteAuthority()
 		s.mu.Unlock()
 		var err error
 		r, err = s.operatorRoute(ctx, auth, r, wallClock{}.Now())
 		if err != nil {
 			if errors.Is(err, consensus.ErrRouteSignerUnauthorized) {
-				s.reconcileRetired(ctx)
+				s.roleRoute.Store(nil)
+				s.reportGateways(ctx, 0)
+				s.reconcileRetired(ctx, q)
 			} else if ctx.Err() == nil {
 				telemetry.Log(ctx, slog.LevelWarn, "route signing failed", "result", telemetry.Result(err))
 			}
@@ -324,46 +340,44 @@ func (s *service) operate(ctx context.Context, gateway bool) error {
 			}
 			continue
 		}
-		route := r
-		s.roleRoute.Store(&route)
-		available := s.maintainGateways(ctx, renew, r)
+		s.updateLinks(r)
+		if auth.Head != lastParent || (!nextKeys.IsZero() && !time.Now().Before(nextKeys)) {
+			lastParent = auth.Head
+			s.recoverActivePublicKeys(ctx)
+			nextKeys = time.Time{}
+			keyRetry = nil
+			if len(s.node.History().MissingActivePublicKeys()) > 0 {
+				nextKeys = time.Now().Add(keyRevealInventoryInterval)
+				keyRetry = time.After(time.Until(nextKeys))
+			}
+		}
+		available := s.maintainGateways(ctx, q)
 		if available && s.role == ValidatorRole {
-			_ = s.produce(ctx, r)
+			_ = s.produce(ctx, r, q)
 		}
 		select {
 		case <-ctx.Done():
-		case <-time.After(250 * time.Millisecond):
+		case <-production:
+		case <-keyRetry:
+		case <-time.After(time.Until(time.Unix(int64(r.Record.Issued+protocol.RouteLifetimeSeconds/2), 0))): // #nosec G115 -- local route clock
+		case <-s.links.changed:
+		case <-s.host.Progress():
+		case <-q.retry():
 		}
 	}
 	return nil
 }
-func (s *service) reconcileRetired(ctx context.Context) {
+func (s *service) reconcileRetired(ctx context.Context, q *syncSchedule) {
 	for _, g := range s.gateways {
 		attempt, stop := context.WithTimeout(ctx, 3*time.Second)
 		if s.host.Connect(attempt, g) == nil {
-			_ = s.synchronize(attempt, g, s.role == ValidatorRole)
+			_ = s.scheduledSync(attempt, g, s.role == ValidatorRole, q)
 		}
 		stop()
 	}
 }
 
-func (s *service) maintainGateways(ctx context.Context, renew p2p.Reservations, r protocol.SignedRoute) bool {
-	usable := 0
-	for _, g := range s.gateways {
-		err := renew.Ensure(ctx, s.host, g, r)
-		if err == nil {
-			s.recoverActivePublicKeys(ctx)
-			err = s.synchronize(ctx, g, s.role == ValidatorRole)
-		} else if ctx.Err() == nil && s.host.Network().Connectedness(g.ID) == network.Connected {
-			// History remains available while the local signing role is catching up.
-			_ = s.synchronize(ctx, g, false)
-		}
-		if err != nil {
-			delete(renew, g.ID)
-			continue
-		}
-		usable++
-	}
+func (s *service) reportGateways(ctx context.Context, usable int) {
 	if s.metrics != nil {
 		if usable != s.usableGateways {
 			telemetry.Log(ctx, slog.LevelInfo, "usable gateway count changed", "usable", usable)
@@ -371,30 +385,50 @@ func (s *service) maintainGateways(ctx context.Context, renew p2p.Reservations, 
 		}
 		s.metrics.Usable.WithLabelValues().Set(float64(usable))
 	}
-	return usable > 0
 }
-func (s *service) produce(ctx context.Context, r protocol.SignedRoute) (retErr error) {
+func (s *service) produce(ctx context.Context, r protocol.SignedRoute, q *syncSchedule) (retErr error) {
 	ctx, end := telemetry.Start(ctx, "node", "produce")
 	defer func() { end(telemetry.Result(retErr)) }()
 	// Gateway synchronization can install a new parent and change the roster.
 	s.mu.Lock()
 	auth := s.node.RouteAuthority()
 	s.mu.Unlock()
+	started := time.Now()
+	prepCtx, finish := telemetry.Start(ctx, "auction", "prepare")
+	s.routes.Roster(auth.Sequencers)
 	var prepare sync.WaitGroup
+	var slowest time.Duration
+	var timing sync.Mutex
 	var offers []consensus.Offer
 	for idx := range auth.Sequencers {
 		circuit := p2p.AuctionCircuit{
 			Host: s.host, Gateways: s.gateways, Target: idx, Route: r,
 		}
-		prepare.Go(func() { circuit.PrepareBids(ctx) })
+		prepare.Go(func() {
+			start := time.Now()
+			s.routes.Prepare(prepCtx, &circuit)
+			elapsed := time.Since(start)
+			timing.Lock()
+			slowest = max(slowest, elapsed)
+			timing.Unlock()
+		})
 		offers = append(offers, consensus.Offer{Index: idx, Direct: &circuit})
 	}
 	prepare.Wait()
+	finish(telemetry.Result(ctx.Err()))
+	telemetry.Log(ctx, slog.LevelInfo, "auction prepared", "targets", len(offers), "slowest_us", slowest.Microseconds(), "elapsed_us", time.Since(started).Microseconds())
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.node.Head() != auth.Head {
 		return errors.New("auction parent changed during route discovery")
 	}
+	s.node.BeforeOpen = func() error {
+		if err := s.checkOpenProgress(q); err != nil {
+			return err
+		}
+		return s.checkGatewayLease(q)
+	}
+	defer func() { s.node.BeforeOpen = nil }()
 	defer s.l1Offer.Store(nil)
 	s.node.OnPublicAuction = func(a protocol.PublicAuction) { s.offerAuction(a, r) }
 	height := s.node.Head().H + 1
@@ -403,7 +437,7 @@ func (s *service) produce(ctx context.Context, r protocol.SignedRoute) (retErr e
 		if errors.Is(retErr, consensus.ErrSafetyHalt) {
 			s.host.Update(s.node.RouteAuthority())
 		}
-		if retErr != nil && ctx.Err() == nil {
+		if retErr != nil && !errors.Is(retErr, errSyncing) && ctx.Err() == nil {
 			result := telemetry.Result(retErr)
 			if errors.Is(retErr, rolesigner.ErrAttemptClosed) {
 				result = "closed_without_selection"
@@ -418,7 +452,24 @@ func (s *service) produce(ctx context.Context, r protocol.SignedRoute) (retErr e
 	if err != nil {
 		return err
 	}
-	if err = s.node.Import(ctx, raw); err != nil {
+	return s.installResult(ctx, raw)
+}
+
+// Called under the node coordinator before route discovery. Only a signed
+// Result can be recovered locally. Other auction duties still need routes.
+func (s *service) restoreResult(ctx context.Context) error {
+	raw, err := s.node.ResumeSignedResult(ctx, s.signer)
+	if err == nil && raw != nil {
+		err = s.installResult(ctx, raw)
+	}
+	if errors.Is(err, consensus.ErrSafetyHalt) {
+		s.host.Update(s.node.RouteAuthority())
+	}
+	return err
+}
+
+func (s *service) installResult(ctx context.Context, raw []byte) error {
+	if err := s.node.Import(ctx, raw); err != nil {
 		return err
 	}
 	s.signalHistory()
@@ -449,7 +500,14 @@ func (s *service) close() {
 	}
 	s.mu.Lock()
 	s.stopping = true
+	s.syncer.closed = true
+	if step := s.syncer.active; step != nil {
+		step.cancel()
+		s.syncer.active = nil
+	}
 	s.mu.Unlock()
+	s.syncer.workers.Wait()
+	s.routes.Close()
 	_ = s.host.Close()
 	if s.pool != nil {
 		_ = s.pool.Close()

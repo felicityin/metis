@@ -8,8 +8,10 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
@@ -25,6 +27,7 @@ import (
 	"github.com/metisl2/metis/p2p"
 	"github.com/metisl2/metis/protocol"
 	"github.com/metisl2/metis/storage"
+	"github.com/metisl2/metis/txpool"
 )
 
 // The two archives contain different signed results for H1 on the same Genesis.
@@ -49,6 +52,8 @@ func TestSyncForkEvidence(t *testing.T) {
 			if err := remote.bootstrap(t.Context(), dir, 2); err != nil {
 				t.Fatal(err)
 			}
+			// The advertised target must advance before injecting the wrong-height reply.
+			awaitRemoteHead(t, local.host, info.ID, remote.commonHead())
 			remote.history.ServeSignedReplay(func(uint64) (storage.SignedReplay, error) {
 				return remote.node.ExportSignedReplay(1)
 			})
@@ -138,7 +143,11 @@ func TestOpenCatchesUpThroughSecondGateway(t *testing.T) {
 		}
 		local.gateways = append(local.gateways, info)
 	}
-	open := protocol.SignedOpen{Open: protocol.Open{Parent: second.node.Head()}}
+	awaitRemoteHead(t, local.host, second.host.ID(), second.commonHead())
+	if sources := local.openSources(2); sources[0].ID != second.host.ID() || sources[1].ID != first.host.ID() {
+		t.Fatal("did not prefer advertised parent")
+	}
+	open := protocol.SignedOpen{Open: protocol.Open{Parent: second.node.Head(), BidDeadline: (wallClock{}).Now() + consensus.BidWindowSeconds}}
 	if _, err := local.receiveOpen(t.Context(), first.host.ID(), protocol.SignedRoute{}, &open); err == nil {
 		t.Fatal("unsigned Open received a bid")
 	}
@@ -149,14 +158,8 @@ func TestOpenCatchesUpThroughSecondGateway(t *testing.T) {
 
 func TestValidatorPublishesPrunedHistory(t *testing.T) {
 	t.Chdir("../..")
-	nodes := archivedServices(t, "consensus", "consensus")
+	nodes := archivedServices(t, "consensus", "consensus", "consensus")
 	validator, gateway := nodes[0], nodes[1]
-	if err := validator.bootstrap(t.Context(), unpackHistory(t, "consensus"), 2); err != nil {
-		t.Fatal(err)
-	}
-	if err := validator.node.PruneWitnesses(1, 2); err != nil {
-		t.Fatal(err)
-	}
 	key, err := crypto.ToECDSA(common.LeftPadBytes([]byte{1}, 32))
 	if err != nil {
 		t.Fatal(err)
@@ -170,6 +173,25 @@ func TestValidatorPublishesPrunedHistory(t *testing.T) {
 	if err := validator.host.Connect(t.Context(), addr); err != nil {
 		t.Fatal(err)
 	}
+	q := newSyncSchedule()
+	if err := validator.scheduledSync(t.Context(), addr, true, q); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-validator.host.Progress():
+	default:
+	}
+	if err := validator.bootstrap(t.Context(), unpackHistory(t, "consensus"), 2); err != nil {
+		t.Fatal(err)
+	}
+	if err := validator.node.PruneWitnesses(1, 2); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-validator.host.Progress():
+	default:
+		t.Fatal("install did not wake publication")
+	}
 	replay, err := validator.node.ExportSignedReplay(2)
 	if err != nil {
 		t.Fatal(err)
@@ -181,11 +203,19 @@ func TestValidatorPublishesPrunedHistory(t *testing.T) {
 	if _, err := validator.host.Call(t.Context(), addr.ID, p2p.Publish, unsignedRoute); err == nil || gateway.commonHead().H != 1 {
 		t.Fatalf("Gateway accepted publication without an authorized route: %v", err)
 	}
-	if err := validator.synchronize(t.Context(), addr, true); err != nil {
+	if err := validator.scheduledSync(t.Context(), addr, true, q); err != nil {
 		t.Fatalf("publish H2 to Gateway at H%d: %v", gateway.commonHead().H, err)
 	}
 	if got, want := gateway.commonHead(), validator.commonHead(); got != want || got.H != 2 {
 		t.Fatalf("Gateway head = %+v, want %+v", got, want)
+	}
+	other := nodes[2]
+	backup := peer.AddrInfo{ID: other.host.ID(), Addrs: other.host.Addrs()}
+	if err := validator.host.Connect(t.Context(), backup); err != nil {
+		t.Fatal(err)
+	}
+	if err := validator.scheduledSync(t.Context(), backup, true, q); err != nil || other.commonHead() != validator.commonHead() {
+		t.Fatal("A1 second Gateway publication", err)
 	}
 	if has, err := gateway.node.Records().HasWitness(2); err != nil || !has {
 		t.Fatalf("locally generated Gateway witness at H2: %v", err)
@@ -260,7 +290,7 @@ func TestCrossNetworkHistory(t *testing.T) {
 	if err := foreign.host.Connect(t.Context(), addr); err != nil {
 		t.Fatal(err)
 	}
-	if err := foreign.synchronize(t.Context(), addr, false); err == nil || !strings.Contains(err.Error(), "protocols not supported") || foreign.node.Head().H != 0 {
+	if err := foreign.synchronize(t.Context(), addr, false); err == nil || foreign.node.Head().H != 0 {
 		t.Fatalf("cross-network history: head %v, error %v", foreign.node.Head(), err)
 	}
 }
@@ -303,5 +333,221 @@ func TestOperatorRouteRenewal(t *testing.T) {
 	auth.Validator = protocol.KeyRecord{}
 	if _, err := s.operatorRoute(t.Context(), auth, got, renewAt+1); !errors.Is(err, consensus.ErrRouteSignerUnauthorized) {
 		t.Fatalf("cached route survived revocation: %v", err)
+	}
+}
+
+func awaitRemoteHead(t *testing.T, h *p2p.Host, id peer.ID, want protocol.Head) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	for {
+		got, _, err := h.RemoteProgress(ctx, id)
+		if err == nil && got == want {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("remote progress H=%d want %d: %v", got.H, want.H, err)
+		case <-h.Progress():
+		}
+	}
+}
+
+func (s *service) synchronize(ctx context.Context, g peer.AddrInfo, validator bool) error {
+	return s.scheduledSync(ctx, g, validator, newSyncSchedule())
+}
+
+func TestOpenSlowGatewayBudget(t *testing.T) { testSlowOpen(t, false, "") }
+func TestDualRelayOpenCatchUp(t *testing.T)  { testSlowOpen(t, true, "") }
+
+func TestBackgroundOpenBid(t *testing.T) {
+	for _, mode := range []string{"reuse", "switch", "timeout"} {
+		t.Run("A3_"+mode, func(t *testing.T) { testSlowOpen(t, false, mode) })
+	}
+}
+
+func testSlowOpen(t *testing.T, relayed bool, mode string) {
+	t.Chdir("../..")
+	ctx := t.Context()
+	nodes := archivedServices(t, "consensus", "consensus")
+	first, second := nodes[0], nodes[1]
+	local := serviceAtGenesis(t, "spec/genesis", "")
+	waitForPathHistory(t, local)
+	release, started := make(chan struct{}), make(chan struct{}, 1)
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	var exports atomic.Int32
+	first.history.ServeSignedReplay(func(h uint64) (storage.SignedReplay, error) {
+		exports.Add(1)
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		<-release
+		if mode != "" {
+			return first.node.ExportSignedReplay(h)
+		}
+		return storage.SignedReplay{}, errors.New("unavailable")
+	})
+	if mode == "timeout" {
+		second.history.ServeSignedReplay(func(h uint64) (storage.SignedReplay, error) {
+			<-release
+			return second.node.ExportSignedReplay(h)
+		})
+	}
+	for _, g := range nodes {
+		info := peer.AddrInfo{ID: g.host.ID(), Addrs: g.host.Addrs()}
+		local.gateways = append(local.gateways, info)
+	}
+	anchor, root := second.node.PublishedL1Anchor()
+	facts := l1source.ArchivedFacts{anchor.Finality: anchor}
+	v, err := testkeys.Open(t.TempDir(), auctionFixtureKey(t, 1).Private, facts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = v.Close() }()
+	local.signer, err = testkeys.Open(t.TempDir(), auctionFixtureKey(t, 2).Private, facts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = local.signer.Close() }()
+	local.pool, err = txpool.New(local.node.InstalledView, &local.index)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = local.pool.Close() }()
+	local.prices = consensus.PoolBidPrices{Mode: "fixed", Fixed: consensus.FixedBidPrices{EmptyGwei: 10, FundedGwei: 10}}
+	auth := second.node.RouteAuthority()
+	state, err := second.node.History().NativeAtHead(auth.Head)
+	if err != nil {
+		t.Fatal(err)
+	}
+	validator := second.host
+	if relayed {
+		core := func(authority consensus.RouteAuthority) *p2p.Host {
+			key, _, err := lpcrypto.GenerateEd25519Key(rand.Reader)
+			if err != nil {
+				t.Fatal(err)
+			}
+			h, err := p2p.New(key, authority, nil, local.gateways)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = h.Close() })
+			return h
+		}
+		validator = core(auth)
+		local.host = core(local.node.RouteAuthority())
+		local.host.ServeBids(ctx, local.receiveOpen, nil)
+	}
+	route, err := auth.Sign(ctx, v, protocol.ValidatorRoute(), []byte(validator.ID()), wallClock{}.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	circuit := p2p.AuctionCircuit{Host: validator, Gateways: local.gateways, Route: route, Target: local.index}
+	if relayed {
+		seq, err := auth.Sign(ctx, local.signer, protocol.SequencerRoute(local.index), []byte(local.host.ID()), wallClock{}.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, g := range local.gateways {
+			if err := (p2p.Reservations{}).Ensure(ctx, validator, g, route); err != nil {
+				t.Fatal(err)
+			}
+			if err := (p2p.Reservations{}).Ensure(ctx, local.host, g, seq); err != nil {
+				t.Fatal(err)
+			}
+		}
+		circuit.PrepareBids(ctx)
+	}
+	for _, g := range local.gateways {
+		if err := local.host.Connect(ctx, g); err != nil {
+			t.Fatal(err)
+		}
+		awaitRemoteHead(t, local.host, g.ID, auth.Head)
+	}
+	var background chan error
+	if mode != "" {
+		background = make(chan error, 1)
+		go func() { background <- local.scheduledSync(ctx, local.gateways[0], false, newSyncSchedule()) }()
+		select {
+		case <-started:
+			started <- struct{}{}
+		case <-time.After(3 * time.Second):
+			t.Fatal("no background request")
+		}
+		if mode == "reuse" {
+			go func() {
+				tick := time.NewTicker(time.Millisecond)
+				defer tick.Stop()
+				for {
+					select {
+					case <-ctx.Done():
+						return
+					case <-release:
+						return
+					case <-tick.C:
+					}
+					local.mu.Lock()
+					joined := local.syncer.active != nil && local.syncer.active.waiters == 2
+					local.mu.Unlock()
+					if joined {
+						unblock()
+						return
+					}
+				}
+			}()
+		}
+	}
+	now := wallClock{}.Now()
+	o, err := consensus.Open(auth.Head, auth.Validator, second.image, second.node.CurrentHeader(), root, now, protocol.FirstAttempt, state.Execution.MaxCandidateBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err := second.node.PublicPlan(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sig, err := v.SignOpen(ctx, &o, plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var bid protocol.SignedBid
+	if relayed {
+		err = circuit.Bid(ctx, o, sig, func(provider string, read consensus.BidRead) error {
+			if provider != string(local.host.ID()) {
+				return errors.New("wrong Bid provider")
+			}
+			var readErr error
+			bid, readErr = read(wallClock{}.Now)
+			if readErr != nil {
+				return readErr
+			}
+			return protocol.VerifySignature(auth.SignaturePolicy, protocol.BidSigning, &bid.Bid, bid.Signature, local.signer.Key())
+		})
+	} else {
+		bid, err = local.receiveOpen(ctx, validator.ID(), route, &protocol.SignedOpen{Open: o, Signature: sig})
+	}
+	if mode != "" {
+		before := local.commonHead()
+		unblock()
+		if e := <-background; e != nil || exports.Load() != 1 || local.commonHead() != auth.Head {
+			t.Fatal("background", e, exports.Load())
+		}
+		if mode == "timeout" {
+			if err == nil || bid.Bid.Amount != 0 || before.H != 0 {
+				t.Fatal("unexpected Bid or install", err, before.H)
+			}
+			return
+		}
+		if err != nil || before != auth.Head {
+			t.Fatal("parent or bid unavailable at bid time", err)
+		}
+		if e := protocol.VerifySignature(auth.SignaturePolicy, protocol.BidSigning, &bid.Bid, bid.Signature, local.signer.Key()); e != nil {
+			t.Fatal(e)
+		}
+	}
+	if err != nil || len(started) != 1 || local.commonHead() != auth.Head || bid.Bid.Amount != 10 || (wallClock{}).Now() > o.BidDeadline {
+		t.Fatalf("first=%d head=%d bid=%d err=%v", len(started), local.commonHead().H, bid.Bid.Amount, err)
 	}
 }

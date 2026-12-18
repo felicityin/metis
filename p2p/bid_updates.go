@@ -24,7 +24,14 @@ const (
 func (d *AuctionCircuit) ListenBidUpdates(ctx context.Context, o protocol.Open, receive consensus.BidReceiver) func() {
 	h := d.Host
 	reads, cancel := context.WithDeadline(ctx, time.Unix(int64(o.BidDeadline+1), 0)) // #nosec G115 -- locally signed Open bounds the window
+	round, _ := o.AuctionID()
+	h.lock.Lock()
+	h.updates = &updateWindow{round, reads}
+	h.lock.Unlock()
 	h.handleStream(reads, BidUpdate, nil, func(ctx context.Context, s network.Stream) error {
+		if !h.allowedReverse(ctx, round) {
+			return network.ErrNoConn
+		}
 		id := s.Conn().RemotePeer()
 		err := receive(string(id), func(complete func() uint64) (protocol.SignedBid, error) {
 			stop := context.AfterFunc(ctx, func() { _ = s.SetReadDeadline(time.Now()) })
@@ -47,7 +54,10 @@ func (d *AuctionCircuit) ListenBidUpdates(ctx context.Context, o protocol.Open, 
 		return writeFrame(s, terminalFrame, nil, 0, false)
 	})
 	return func() {
-		h.RemoveStreamHandler(h.IDFor(BidUpdate))
+		h.RemoveStreamHandler(BidUpdate.ID())
+		h.lock.Lock()
+		h.updates = nil
+		h.lock.Unlock()
 		cancel()
 	}
 }
@@ -96,8 +106,13 @@ func (h *Host) SendBidUpdate(ctx context.Context, gateways []peer.AddrInfo, vali
 	if err != nil {
 		return err
 	}
-	send := func() error {
-		result, err := h.Call(ctx, validator, BidUpdate, raw)
+	send := func(c network.Conn) error {
+		release, err := h.bindAuction(ctx, c, BidUpdate, bid.Bid.AuctionID, time.Now().Add(requestTimeout))
+		if err != nil {
+			return err
+		}
+		defer release()
+		result, err := h.exchange(ctx, streamTarget{circuit: c}, BidUpdate, raw, nil)
 		if err != nil {
 			return err
 		}
@@ -111,12 +126,12 @@ func (h *Host) SendBidUpdate(ctx context.Context, gateways []peer.AddrInfo, vali
 		}
 		return errors.New("unknown BidUpdate response")
 	}
-	if h.Network().Connectedness(validator) != network.NotConnected {
-		err = send()
+	for c := range h.validatorCircuits(ctx, validator) {
+		err = send(c)
 		if err == nil || errors.Is(err, rolesigner.ErrProposalLimit) {
 			return err
 		}
-		if len(h.Network().ConnsToPeer(validator)) != 0 {
+		if !c.IsClosed() || ctx.Err() != nil {
 			// Avoid replacing a live Open or Reveal circuit.
 			return err
 		}
@@ -126,12 +141,13 @@ func (h *Host) SendBidUpdate(ctx context.Context, gateways []peer.AddrInfo, vali
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		var c network.Conn
 		routes, err := h.lookupCandidates(ctx, g, protocol.ValidatorRoute())
 		if err == nil {
-			_, err = h.connectCandidates(ctx, g, routes, validator)
+			c, err = h.connectCandidates(ctx, g, routes, validator)
 		}
 		if err == nil {
-			err = send()
+			err = send(c)
 		}
 		if err == nil || errors.Is(err, rolesigner.ErrProposalLimit) {
 			return err

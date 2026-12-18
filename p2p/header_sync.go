@@ -7,23 +7,28 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
+	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
+	libprotocol "github.com/libp2p/go-libp2p/core/protocol"
+	multistream "github.com/multiformats/go-multistream"
 
 	"github.com/metisl2/metis/internal/telemetry"
 	"github.com/metisl2/metis/protocol"
 	"github.com/metisl2/metis/storage"
 )
 
+var ErrNoHeaderService = errors.New("peer does not serve header ranges")
+
 // HeaderExchange synchronizes signed headers with a locally coordinated history.
 type HeaderExchange struct {
-	Host         *Host
-	Head         func() protocol.Head
-	BlockIDAt    func(uint64) (common.Hash, error)
-	CheckOverlap func(protocol.SignedHeader) (common.Hash, error)
-	ObserveNext  func(protocol.SignedHeader) error
-	Install      func(context.Context, peer.ID, protocol.SignedHeader, storage.SignedReplay) error
-	Range        func(HeaderRangeRequest) ([]byte, error)
-	Gossip       func(protocol.SignedHeader, time.Time) pubsub.ValidationResult
+	Host            *Host
+	Head            func() protocol.Head
+	InstalledHeadAt func(uint64) (protocol.Head, error)
+	CheckOverlap    func(protocol.SignedHeader) error
+	ObserveNext     func(protocol.SignedHeader) error
+	Install         func(context.Context, peer.ID, protocol.SignedHeader, storage.SignedReplay) error
+	Range           func(HeaderRangeRequest) ([]byte, error)
+	Gossip          func(protocol.SignedHeader, time.Time) pubsub.ValidationResult
 }
 
 func (s HeaderExchange) SyncPage(ctx context.Context, id peer.ID) error {
@@ -41,27 +46,42 @@ func (s HeaderExchange) SyncPage(ctx context.Context, id peer.ID) error {
 		}
 	}
 	end(telemetry.Result(err))
+	if errors.Is(err, multistream.ErrNotSupported[libprotocol.ID]{}) {
+		_ = s.Host.Peerstore().RemoveProtocols(id, HeadersByRange.ID())
+		return ErrNoHeaderService
+	}
 	if err != nil {
 		return err
 	}
 
 	telemetry.From(ctx).ObserveRemote(page.Head.H, page.Head.E)
 	overlap := min(parent.H, page.Head.H)
-	var known common.Hash
 	if len(page.Headers) == 1 && overlap > 0 && page.Headers[0].Header.Height == overlap {
-		known, err = s.CheckOverlap(page.Headers[0])
+		// Authenticate signed evidence even if the unsigned tip is inconsistent.
+		if err := s.CheckOverlap(page.Headers[0]); err != nil {
+			return err
+		}
 	} else if len(page.Headers) > 0 {
 		return s.importPage(ctx, id, parent, page)
-	} else {
-		known, err = s.BlockIDAt(overlap)
 	}
-	if err != nil {
-		return err
+	if page.Head.H > parent.H {
+		return ErrMissingHistory
 	}
-	if page.Head.H <= parent.H && known == page.Head.BlockID {
-		return nil
+	return s.checkPageHead(parent, page.Head)
+}
+
+func (s HeaderExchange) checkPageHead(installed, advertised protocol.Head) error {
+	if advertised.H < installed.H {
+		historical, err := s.InstalledHeadAt(advertised.H)
+		if err != nil {
+			return err
+		}
+		installed = historical
 	}
-	return ErrMissingHistory
+	if installed != advertised {
+		return ErrInvalidHeaderPage
+	}
+	return nil
 }
 
 func (s HeaderExchange) importPage(ctx context.Context, id peer.ID, parent protocol.Head, page HeaderPage) error {
@@ -74,8 +94,8 @@ func (s HeaderExchange) importPage(ctx context.Context, id peer.ID, parent proto
 		}
 	}
 	installed := s.Head()
-	if installed.H == page.Head.H && installed != page.Head {
-		return errors.Join(ErrInvalidHeaderPage, errors.New("advertised head differs from verified range"))
+	if installed.H >= page.Head.H {
+		return s.checkPageHead(installed, page.Head)
 	}
 	return nil
 }
@@ -84,23 +104,15 @@ func (s HeaderExchange) importHeader(ctx context.Context, id peer.ID, h protocol
 	if err := s.ObserveNext(h); err != nil {
 		return err
 	}
-	b, err := s.Host.FetchSignedReplay(ctx, id, h.Header.Height)
+	// ObserveNext authenticates a late overlap under the coordinator lock.
+	if h.Header.Height <= s.Head().H {
+		return nil
+	}
+	b, err := s.Host.sharedReplay(ctx, id, h.Header.Height)
 	if err != nil {
 		return err
 	}
 	return s.Install(ctx, id, h, b)
-}
-
-func (h *Host) PeerHead(ctx context.Context, id peer.ID) (protocol.Head, error) {
-	var remote protocol.Head
-	raw, err := h.Call(ctx, id, Status, nil)
-	if err == nil {
-		err = Decode(raw, &remote)
-	}
-	if err == nil {
-		telemetry.From(ctx).ObserveRemote(remote.H, remote.E)
-	}
-	return remote, err
 }
 
 type HistoryHead interface {
@@ -108,9 +120,24 @@ type HistoryHead interface {
 	BlockIDAt(uint64) (common.Hash, error)
 }
 
-// SyncHistory reconciles a fetched status with local history. A publisher can
+// ReconciliationHistory also resolves commitments overtaken by a range.
+type ReconciliationHistory interface {
+	HistoryHead
+	InstalledHeadAt(uint64) (protocol.Head, error)
+}
+
+var ErrHeadMismatch = errors.New("peer head disagrees with installed commitments")
+
+// PublicationProgress tracks consecutive Publish acknowledgments on
+// one connection. A failed call leaves the last acknowledged height intact.
+type PublicationProgress struct {
+	Connection string
+	Through    uint64
+}
+
+// SyncHistory advances one range or record, or checks overlap. A publisher can
 // supply signed publications when the peer is behind.
-func (h *Host) SyncHistory(ctx context.Context, id peer.ID, remote protocol.Head, history HistoryHead, tryRange func(uint64) (bool, error), install func(context.Context, uint64, storage.SignedReplay) error, publication func(uint64) (ReplayPublication, error)) error {
+func (h *Host) SyncHistory(ctx context.Context, id peer.ID, remote protocol.Head, history ReconciliationHistory, tryRange func(uint64) (bool, error), install func(context.Context, uint64, storage.SignedReplay) error, destination *PublicationProgress, publication func(uint64) (ReplayPublication, error)) error {
 	local := history.Head()
 	if remote.H > local.H {
 		return h.pullHistory(ctx, id, remote, history, tryRange, install)
@@ -122,10 +149,30 @@ func (h *Host) SyncHistory(ctx context.Context, id peer.ID, remote protocol.Head
 	if blockID != remote.BlockID {
 		return h.checkPeerConflict(ctx, id, remote.H, install)
 	}
-	if publication == nil {
+	overlap := local
+	if remote.H < local.H {
+		overlap, err = history.InstalledHeadAt(remote.H)
+		if err != nil {
+			return err
+		}
+	}
+	if remote != overlap {
+		return ErrHeadMismatch
+	}
+	if destination == nil {
 		return nil
 	}
-	for height := remote.H; height < local.H; height++ {
+	var conn network.Conn
+	for _, c := range h.Network().ConnsToPeer(id) {
+		if c.ID() == destination.Connection {
+			conn = c
+			break
+		}
+	}
+	if conn == nil {
+		return network.ErrNoConn
+	}
+	for height := max(remote.H, destination.Through); height < local.H; height++ {
 		msg, err := publication(height + 1)
 		if err != nil {
 			return err
@@ -134,13 +181,14 @@ func (h *Host) SyncHistory(ctx context.Context, id peer.ID, remote protocol.Head
 		if err != nil {
 			return err
 		}
-		reply, err := h.Call(ctx, id, Publish, data)
+		reply, err := h.exchange(ctx, streamTarget{circuit: conn}, Publish, data, nil)
 		if err != nil {
 			return err
 		}
 		if len(reply) != 0 {
 			return errors.New("unexpected publication response")
 		}
+		destination.Through = height + 1
 	}
 	return nil
 }

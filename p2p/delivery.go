@@ -9,6 +9,7 @@ import (
 	"io"
 	"time"
 
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 	ma "github.com/multiformats/go-multiaddr"
@@ -28,7 +29,7 @@ const (
 	challengeBytes         = 16
 )
 
-var deliveryStream = method{"selection", controlLimit, protocol.MaxCandidateDeliveryBytes, false, true}
+var deliveryStream = method{"auction/selection", methodV1, controlLimit, protocol.MaxCandidateDeliveryBytes, false, true}
 
 // The handler authenticates the entire selection before acknowledging readiness.
 // A candidate can become available at any point on the live authorization.
@@ -120,12 +121,12 @@ func answerProbe(s io.Writer, r *bufio.Reader, candidates <-chan []byte) (bool, 
 	return false, nil
 }
 
-func (h *Host) Deliver(ctx, setup context.Context, to, via peer.ID, req []byte, deadlineSecond uint64, receive func(func() ([]byte, error)) error) (window *protocol.CircuitWindow, retErr error) {
+func (h *Host) Deliver(ctx, setup context.Context, conn network.Conn, via peer.ID, req []byte, round common.Hash, deadlineSecond uint64, receive func(func() ([]byte, error)) error) (window *protocol.CircuitWindow, retErr error) {
 	ctx, finish := h.request(ctx, deliveryStream, "outbound")
 	defer func() { finish(telemetry.Result(retErr)) }()
-	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
 	defer cancel()
-	stream, err := h.NewStream(network.WithAllowLimitedConn(setup, "selected delivery"), to, h.IDFor(deliveryStream))
+	stream, err := h.openStream(setup, streamTarget{circuit: conn}, deliveryStream)
 	if err != nil {
 		return nil, err
 	}
@@ -147,7 +148,7 @@ func (h *Host) Deliver(ctx, setup context.Context, to, via peer.ID, req []byte, 
 		return nil, errors.New("selection used a different relay")
 	}
 	sent := time.Now()
-	evidence := protocol.CircuitWindow{Gateway: []byte(via), Winner: []byte(to), SentNanos: uint64(sent.UnixNano())}
+	evidence := protocol.CircuitWindow{Gateway: []byte(via), Winner: []byte(conn.RemotePeer()), SentNanos: uint64(sent.UnixNano())}
 	if err = writeFrame(stream, requestFrame, req, deliveryStream.requestLimit, false); err != nil {
 		return nil, err
 	}
@@ -159,6 +160,11 @@ func (h *Host) Deliver(ctx, setup context.Context, to, via peer.ID, req []byte, 
 	// Once READY is obtained, keep the continuous service window through
 	// its closing handshake even when setup shared a budget with a standby.
 	deadline, _ = ctx.Deadline()
+	// READY establishes the service window only if setup has not frozen.
+	// If already draining, the original setup reference remains the cap.
+	if release, bindErr := h.bindAuction(ctx, conn, deliveryStream, round, deadline); bindErr == nil {
+		defer release()
+	}
 	if err = stream.SetDeadline(deadline); err != nil {
 		return &evidence, err
 	}

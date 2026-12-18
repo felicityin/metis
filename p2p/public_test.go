@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"errors"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -18,10 +19,12 @@ import (
 	lpcrypto "github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/host"
 	"github.com/libp2p/go-libp2p/core/peer"
+	libprotocol "github.com/libp2p/go-libp2p/core/protocol"
 	"github.com/libp2p/go-libp2p/p2p/host/peerstore/pstoremem"
 	mocknet "github.com/libp2p/go-libp2p/p2p/net/mock"
 	ma "github.com/multiformats/go-multiaddr"
 	manet "github.com/multiformats/go-multiaddr/net"
+	multistream "github.com/multiformats/go-multistream"
 
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/internal/jsonfile"
@@ -211,13 +214,16 @@ func TestPublicGossipIdentity(t *testing.T) {
 			Topic, SSZ string
 			MessageID  common.Hash
 		}
-		Instance, TransactionHash, MessageID common.Hash
-		Topic, Envelope                      string
+		Instance, ConsensusGenesis, ExecutionGenesis, TransactionHash, MessageID common.Hash
+		Topic, Envelope                                                          string
 	}]("../spec/testvectors/public-wire.json")
 	if err != nil {
 		t.Fatal(err)
 	}
-	h := Host{instance: v.Instance}
+	h := Host{instance: v.Instance, consensusGenesis: v.ConsensusGenesis, executionGenesis: v.ExecutionGenesis}
+	if v.Topic != string(h.publicPrefix())+"/"+publicTxTopic || v.Active.Topic != string(h.publicPrefix())+"/"+publicAuctionTopic {
+		t.Fatal("public topics differ from wire vector")
+	}
 	m := pubsubpb.Message{Topic: &v.Topic, Data: common.FromHex(v.Envelope)}
 	id := common.BytesToHash([]byte(h.gossipID(&m)))
 	if id != v.MessageID || id == v.TransactionHash {
@@ -372,6 +378,13 @@ func TestPublicGossipHasNoAuthor(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = mesh.Routing.Close() }()
+	prefix := h.publicPrefix()
+	protocols := h.Mux().Protocols()
+	for _, id := range []libprotocol.ID{prefix + "/kad/1.0.0", prefix + "/meshsub/1.1.0"} {
+		if !slices.Contains(protocols, id) {
+			t.Fatalf("missing public protocol %s in %v", id, protocols)
+		}
+	}
 	sub, err := mesh.Transactions.Subscribe()
 	if err != nil {
 		t.Fatal(err)
@@ -704,5 +717,54 @@ func TestPublicHeaderPeerAdmission(t *testing.T) {
 	defer mesh.headers.mu.Unlock()
 	if mesh.headers.byPeer[sender.ID()] != 0 || remoteCalls.Load() != 1 {
 		t.Fatal("graylisted sender charged after its slot was released")
+	}
+}
+
+func TestPublicMeshSameInstanceDifferentGenesis(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), requestTimeout)
+	defer cancel()
+	join := func(auth consensus.RouteAuthority) (*Host, *PublicMesh) {
+		h := newNetworkPeer(t, auth)
+		accept := func(context.Context, peer.ID, *pubsub.Message) pubsub.ValidationResult {
+			return pubsub.ValidationAccept
+		}
+		mesh, err := h.JoinPublic(ctx, nil, accept, accept, accept)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = mesh.Routing.Close() })
+		return h, mesh
+	}
+	auth := consensus.RouteAuthority{Instance: common.Hash{1}, ConsensusGenesis: common.Hash{2}, ExecutionGenesis: common.Hash{3}}
+	a, x := join(auth)
+	for _, field := range []string{"CL", "EL"} {
+		t.Run(field, func(t *testing.T) {
+			other := auth
+			if field == "CL" {
+				other.ConsensusGenesis[0] ^= 1
+			} else {
+				other.ExecutionGenesis[0] ^= 1
+			}
+			b, y := join(other)
+			if x.Transactions.String() == y.Transactions.String() || x.Blocks.String() == y.Blocks.String() || x.Auctions.String() == y.Auctions.String() {
+				t.Fatal("shared topic across Genesis")
+			}
+			// Probe the actual public protocols over a compatible connection so the
+			// foreign application's Status rejection cannot mask a shared namespace.
+			probe := newNetworkPeer(t, other)
+			if err := probe.Connect(ctx, peer.AddrInfo{ID: b.ID(), Addrs: b.Addrs()}); err != nil {
+				t.Fatal(err)
+			}
+			for _, id := range []libprotocol.ID{a.publicPrefix() + "/kad/1.0.0", a.publicPrefix() + publicMeshProtocol} {
+				s, err := probe.NewStream(ctx, b.ID(), id)
+				if err == nil {
+					_ = s.Reset()
+					t.Fatalf("negotiated foreign protocol %s", id)
+				}
+				if !errors.Is(err, multistream.ErrNotSupported[libprotocol.ID]{}) {
+					t.Fatalf("unexpected negotiation failure: %v", err)
+				}
+			}
+		})
 	}
 }

@@ -14,7 +14,7 @@ import (
 const signatureArtifactType = 4
 const signatureArtifactLimit = protocol.MaxProofArtifactProofBytes + protocol.SignatureProofArtifactOverhead
 
-var authenticationEvidence = method{"get-authentication-evidence", controlLimit, controlLimit, false, false}
+var authenticationEvidence = method{"history/authentication-evidence", methodV1, controlLimit, controlLimit, false, false}
 
 type signatureOffer struct {
 	Start, End uint64
@@ -115,7 +115,7 @@ func (h *Host) FetchSignatureEvidence(ctx context.Context, id peer.ID, height ui
 // BatchID of the Accepted record authenticated by its own Settlement verifier.
 // A reply holds controlLimit / da.ManifestABIBytes manifests at most; a node
 // syncs a settlement of more Batches from signature proofs instead.
-var finalizedManifest = method{"get-finalized-manifest", controlLimit, controlLimit, false, false}
+var finalizedManifest = method{"history/finalized-manifest", methodV1, controlLimit, controlLimit, false, false}
 
 func (h *Host) ServeFinalizedManifests(get func(common.Hash) ([]byte, error)) {
 	h.Handle(finalizedManifest, func(_ peer.ID, raw []byte) ([]byte, error) {
