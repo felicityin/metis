@@ -661,12 +661,8 @@ impl NativeParent<'_> {
                                 m.identity.beneficiary = rec.recipient;
                                 true
                             }
-                            // Not an `if let` guard: the zkVM toolchain compiles this
-                            // crate with a rustc that does not have them.
-                            kind::SET_SEQUENCER_KEY if rotate.is_some() => {
-                                if let Some(new_key) = rotate {
-                                    m.identity.key = new_key;
-                                }
+                            kind::SET_SEQUENCER_KEY if let Some(new_key) = rotate => {
+                                m.identity.key = new_key;
                                 true
                             }
                             kind::NOMINATE_OWNER if owner && !m.discipline.exiting => {
