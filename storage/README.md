@@ -154,19 +154,27 @@ The tree index uses a 32-byte SourceDomain ID for `sourceDomain`. On the Metisâ†
 
 ### Executor Scheduling Database and Transaction Log
 
-The scheduling database uses the account directory `<queue>/<Genesis.Hex()>/<decimal ChainID>/<Sender.Hex()>`. The transaction log directory comes from configuration. Opening it binds the account and initial nonce through `domain`. The databases retain scheduling obligations and actual signed transactions, respectively. [Scheduler Initialization](../executor/scheduler/queue.go) / [Transaction Log Initialization](../executor/txmanager/manager.go)
+The scheduling database uses the account directory `<queue>/<Genesis.Hex()>/<decimal ChainID>/<Sender.Hex()>`. Publisher and Executor use `<JournalRoot>/<Genesis.Hex()>/<decimal ChainID>/<Sender.Hex()>` for the account journal. Only `tx init` creates the domain and starting nonce. Opening an existing account verifies the stored identity, cursors and unresolved versions. The databases retain scheduling obligations and actual signed transactions, respectively. [Scheduler Initialization](../executor/scheduler/queue.go) / [Transaction Log Initialization](../txmanager/manager.go)
 
 | Database | Key Bytes | Value Encoding and Use | Source Code |
 | --- | --- | --- | --- |
 | Scheduling | `"discovered/" + sourceDomain` | `BE64(nextSourceNonce)`, the next unregistered message. Registers a bounded prefix from the authenticated source count. | [Scheduling](../executor/scheduler/queue.go) |
-| Scheduling | `"due/" + sourceDomain + BE64(unixMillis) + BE64(sourceNonce)` | Empty bytes or `BE64(transactionNonce)`. Iterate by due time. Once bound to a transaction, store its account nonce. | [Scheduling](../executor/scheduler/queue.go) |
+| Scheduling | `"due/" + sourceDomain + BE64(unixMillis) + BE64(sourceNonce)` | Empty for a newly discovered row. On retry, one failure-count byte. A binding appends `BE64(transactionNonce)` and a provisional binding also appends the 32-byte proposed MessageID. A bare `BE64(transactionNonce)` is also readable. Iterate by due time. | [Scheduling](../executor/scheduler/queue.go) |
+| Scheduling | `"early/" + sourceDomain + BE64(sourceNonce)` | Empty marker for a restored position beyond the discovery cursor. Discovery removes it instead of creating another due row. | [Scheduling](../executor/scheduler/queue.go) |
 | Scheduling | `"receipt/" + transactionHash + messageID` | `JSON(Settlement)`, recording the outcome, execution fees, DA fees, and revenue by destination transaction and message. | [Scheduling](../executor/scheduler/queue.go) |
 | Scheduling | `"reserved-batch"` | `JSON([]Reservation)`, storing ordered scheduling items bound to the same pending transaction. Written in the same batch as the pending item bindings. | [Scheduling](../executor/scheduler/queue.go) |
-| Transaction | `"domain"` | `JSON(txmanager.Domain)`, persisting the log identity including its chain, account, and initial nonce. | [Transaction Log](../executor/txmanager/manager.go) |
-| Transaction | `"next"` | `BE64(nextNonce)`, updated in the same batch as the transaction log advances. | [Transaction Log](../executor/txmanager/manager.go) |
-| Transaction | `"nonce/" + BE64(nonce)` | `JSON(txmanager.Record)`, containing transaction intent, signed versions, and inclusion facts, for recovery and replacement purposes. | [Transaction Log](../executor/txmanager/manager.go) |
-| Transaction | `"da-overrun/" + authorizationID + BE64(nonce)` | 32-byte hash of the included transaction. Records transactions whose DA spending exceeds the reservation under an authorization. | [Transaction Log](../executor/txmanager/manager.go) / [Fee Authorization](../executor/txmanager/fees.go) |
-| Transaction | `"ethereum-finalized"` | `BE64(ethereumNumber) + ethereumHash`, the Ethereum finalized checkpoint durably checked by the transaction log. | [Transaction Log](../executor/txmanager/manager.go) |
+| Transaction | `"domain"` | `JSON(txmanager.Domain)`, persisting the log identity including its chain, account, and initial nonce. | [Transaction Log](../txmanager/manager.go) |
+| Transaction | `"next"` | `BE64(nextNonce)`, updated in the same batch as the transaction log advances. | [Transaction Log](../txmanager/manager.go) |
+| Transaction | `"nonce/" + BE64(nonce)` | `JSON(txmanager.Record)`, containing transaction intent, signed versions, and inclusion facts, for recovery and replacement purposes. | [Transaction Log](../txmanager/manager.go) |
+| Transaction | `"orphan/" + transactionHash + blockHash` | `JSON(txmanager.Inclusion)` for every rolled-back external inclusion, including nonces with local versions. Both hashes are raw 32-byte values. The pair prevents duplicate cumulative charges when a block returns. | [Transaction Log](../txmanager/manager.go) |
+| Transaction | `"da-overrun/" + authorizationID + BE64(nonce)` | 32-byte hash of the included transaction. Records transactions whose DA spending exceeds the reservation under an authorization. | [Transaction Log](../txmanager/manager.go) / [Fee Authorization](../txmanager/fees.go) |
+| Transaction | `"ethereum-finalized"` | `BE64(ethereumNumber) + ethereumHash`, the Ethereum finalized checkpoint durably checked by the transaction log. | [Transaction Log](../txmanager/manager.go) |
+| Transaction | `spending/through`, `spending/day/` + BE64(day), `spending/permit/` + authorization | BE64 cursor and unsigned big-endian wei totals. Canonical settlement and reorg reversal update the cursor and fees together. | [Budget](../txmanager/budget.go) |
+| Transaction | `task/` + task key, `watch/` + task key | JSON publication observations or settled reports and the active observation index. The final publication observation and watch deletion share one synced batch. | [Tasks](../txmanager/operations.go) |
+| Transaction | `unsettled/` + BE64(nonce) | IntentID awaiting business reconciliation. The synced report write removes the entry. | [Settlement](../txmanager/operations.go) |
+| Transaction | `retired/` + signing digest | Public versions, operator action ID and verified carrier. Retirement deletes active ownership and detaches the task in the same batch. | [DA retirement](../txmanager/operations.go) |
+| Transaction | `operation/` + operation ID | Request binding, start time, completion and public result or failure class. | [Manual operations](../txmanager/operations.go) |
+| Transaction | `frozen`, `counters` | JSON freeze evidence and account counters. | [Account state](../txmanager/snapshot.go) |
 
 ### Executor Publication Ledger / `<index directory>.publication`
 

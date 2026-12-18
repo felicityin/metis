@@ -5,6 +5,8 @@ import (
 	"context"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/params"
 
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/genesis"
@@ -12,6 +14,9 @@ import (
 )
 
 type settlementView struct {
+	Head      *types.Header
+	Chain     *params.ChainConfig
+	FromBlock uint64
 	da.SettlementTarget
 	Network                               common.Hash
 	Execution                             string
@@ -25,8 +30,8 @@ func readSettlementView(ctx context.Context, route string, img *genesis.Image) (
 		return settlementView{}, err
 	}
 	return settlementView{
-		SettlementTarget: cut.Target(),
-		Network:          cut.Network, Execution: cut.Execution, Implementation: cut.Implementation,
+		Chain: img.SourceAuthority().Chain, Head: cut.ExecutionHead, FromBlock: cut.FromBlock, SettlementTarget: cut.Target(),
+		Network: cut.Network, Execution: cut.Execution, Implementation: cut.Implementation,
 		ProxyCodeHash: cut.ProxyCodeHash, ImplementationCodeHash: cut.ImplementationCodeHash,
 	}, nil
 }

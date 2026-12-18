@@ -19,6 +19,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto/kzg4844"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/metisl2/metis/da"
 )
@@ -137,7 +138,12 @@ func (s Store) immutable(ctx context.Context, key string, data []byte) error {
 	return nil
 }
 
-func (a Archives) Archive(ctx context.Context, m da.BatchManifest, id common.Hash, blobs []kzg4844.Blob) error {
+// Limit simultaneous S3 requests, Prepared reads and commitment checks.
+const archiveWorkers = 8
+
+// Archive verifies each required replica and fills gaps from a verified copy
+// or the supplied source. Publish manifests only after all Blobs are durable.
+func (a Archives) Archive(ctx context.Context, m da.BatchManifest, id common.Hash, hashes []common.Hash, load func(context.Context, int) ([]byte, error)) error {
 	if len(a) == 0 {
 		return errors.New("at least one S3 DA archive is required")
 	}
@@ -145,15 +151,71 @@ func (a Archives) Archive(ctx context.Context, m da.BatchManifest, id common.Has
 	if err != nil {
 		return err
 	}
-	for _, store := range a {
-		for i := range blobs {
-			key := BlobKey(m.NetworkInstanceID, id, i)
-			if err := store.immutable(ctx, key, blobs[i][:]); err != nil {
-				return fmt.Errorf("archive %s, Batch %s Blob %d: %w", store.target.Bucket, id, i, err)
-			}
+	verify := func(ctx context.Context, i int) error {
+		key := BlobKey(m.NetworkInstanceID, id, i)
+		if err := a.archiveBlob(ctx, key, hashes[i], func() ([]byte, error) { return load(ctx, i) }); err != nil {
+			return fmt.Errorf("archive Batch %s Blob %d: %w", id, i, err)
 		}
+		return nil
+	}
+	// Check the first position before fanning out across a missing bucket.
+	if len(hashes) > 0 {
+		if err := verify(ctx, 0); err != nil {
+			return err
+		}
+	}
+	group, work := errgroup.WithContext(ctx)
+	group.SetLimit(archiveWorkers)
+	for i := 1; i < len(hashes) && work.Err() == nil; i++ {
+		group.Go(func() error { return verify(work, i) })
+	}
+	if err := group.Wait(); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	for _, store := range a {
 		if err := store.immutable(ctx, ManifestKey(m.NetworkInstanceID, id), manifest); err != nil {
 			return fmt.Errorf("archive %s, Batch %s Manifest: %w", store.target.Bucket, id, err)
+		}
+	}
+	return nil
+}
+
+func (a Archives) archiveBlob(ctx context.Context, key string, hash common.Hash, load func() ([]byte, error)) error {
+	var source []byte
+	var missing Archives
+	var failures []error
+	for _, store := range a {
+		data, err := store.read(ctx, key, len(kzg4844.Blob{}))
+		if err != nil {
+			missing = append(missing, store)
+			failures = append(failures, fmt.Errorf("archive %s: %w", store.target.Bucket, err))
+			continue
+		}
+		if source == nil {
+			if _, err = DecodeBlob(data, hash); err != nil {
+				return fmt.Errorf("archive %s, immutable object %s: %w", store.target.Bucket, key, err)
+			}
+			source = data
+		} else if !bytes.Equal(source, data) {
+			return fmt.Errorf("archive %s, immutable object %s differs", store.target.Bucket, key)
+		}
+	}
+	if source == nil {
+		data, err := load()
+		if err != nil {
+			return errors.Join(append(failures, err)...)
+		}
+		if _, err = DecodeBlob(data, hash); err != nil {
+			return err
+		}
+		source = data
+	}
+	for _, store := range missing {
+		if err := store.immutable(ctx, key, source); err != nil {
+			return fmt.Errorf("archive %s: %w", store.target.Bucket, err)
 		}
 	}
 	return nil

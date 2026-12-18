@@ -7,7 +7,6 @@ import (
 	"testing"
 
 	"github.com/cockroachdb/pebble/v2"
-
 	"github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
@@ -22,12 +21,14 @@ type feeCut struct {
 func (c feeCut) HeaderByNumber(context.Context, *big.Int) (*types.Header, error) {
 	return c.header, nil
 }
+
 func (c feeCut) TransactionReceipt(_ context.Context, h common.Hash) (*types.Receipt, error) {
 	if h != c.winning {
 		return nil, ethereum.NotFound
 	}
 	return &types.Receipt{TxHash: h, BlockHash: c.header.Hash(), BlockNumber: c.header.Number, EffectiveGasPrice: big.NewInt(2), GasUsed: 5}, nil
 }
+
 func (c feeCut) DACharge(_ context.Context, h, block common.Hash, execution *big.Int) (*big.Int, error) {
 	if h != c.winning || block != c.header.Hash() || execution.Cmp(big.NewInt(10)) != 0 {
 		return nil, errors.New("wrong charge")
@@ -40,8 +41,11 @@ func TestDAExposureAndReceiptAcrossVersions(t *testing.T) {
 	domain := Domain{ChainID: big.NewInt(44), Genesis: common.Hash{2}, Sender: common.Address{3}}
 	nonce := uint64(0)
 	dir := t.TempDir()
+	if err := createJournal(dir, domain); err != nil {
+		t.Fatal(err)
+	}
 	open := func() *Manager {
-		m, err := Open(dir, domain, chain, nil, nil)
+		m, err := openJournal(dir, domain, chain, nil, nil, false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -79,6 +83,11 @@ func TestDAExposureAndReceiptAcrossVersions(t *testing.T) {
 	if err := m.Close(); err != nil {
 		t.Fatal(err)
 	}
+	// These synthetic liabilities intentionally lack authentic signatures.
+	if bad, e := Open(dir, domain, chain, nil, nil); e == nil {
+		_ = bad.Close()
+		t.Fatal("opened unauthenticated pending records")
+	}
 	m = open()
 	risk, err := m.AccountExposure()
 	if err != nil || !risk.UnboundedDA || risk.UnknownSignatures != 3 || risk.MaxSignedFieldsWei.Cmp(big.NewInt(106)) != 0 || risk.OperatingTotalWei.Cmp(big.NewInt(119)) != 0 {
@@ -99,7 +108,6 @@ func TestDAExposureAndReceiptAcrossVersions(t *testing.T) {
 	if err = m.checkSpending(common.Hash{5}); err != nil {
 		t.Fatal("independent authorization", err)
 	}
-	rec.Included = nil
 	if err = m.save(nonce, rec, &nonce); err != nil {
 		t.Fatal(err)
 	}
@@ -109,6 +117,21 @@ func TestDAExposureAndReceiptAcrossVersions(t *testing.T) {
 	restored, err := m.AccountExposure()
 	if err != nil || restored.OperatingTotalWei.Cmp(risk.OperatingTotalWei) != 0 {
 		t.Fatal("reorg lost signed liability", restored, err)
+	}
+	// The same block can become canonical again. Restore its charge
+	// without counting another inclusion or another overrun.
+	pending, err := m.Record(nonce)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pending.Included = rec.Included
+	if err = m.save(nonce, pending, &advance); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := m.Snapshot(0, nil)
+	c := snapshot.Counters
+	if err != nil || c.Inclusion != 1 || c.Reorg != 1 || c.DAOverrun != 1 || c.NetworkFeeWei.Cmp(big.NewInt(25)) != 0 || c.CanonicalFeeWei.Cmp(big.NewInt(25)) != 0 {
+		t.Fatal("reinstated receipt", c, err)
 	}
 	for _, tc := range []struct {
 		name, version string
@@ -139,8 +162,11 @@ func TestSpendingLimitsAcrossReconciliation(t *testing.T) {
 	chain := feeCut{header: &types.Header{Number: big.NewInt(6), Time: secondsPerUTCDay - 1}}
 	dir := t.TempDir()
 	domain := Domain{ChainID: big.NewInt(44), Genesis: common.Hash{2}, Sender: common.Address{3}}
+	if err := createJournal(dir, domain); err != nil {
+		t.Fatal(err)
+	}
 	open := func() *Manager {
-		m, err := Open(dir, domain, chain, nil, nil)
+		m, err := openJournal(dir, domain, chain, nil, nil, false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -184,7 +210,6 @@ func TestSpendingLimitsAcrossReconciliation(t *testing.T) {
 	check("authorization survives midnight", 1, id, 30, 44, 100, 0, 30, false)
 	check("new authorization", 1, other, 30, 30, 100, 0, 30, true)
 	next = 0
-	r.Included = nil
 	if err := m.save(0, r, &next); err != nil {
 		t.Fatal(err)
 	}

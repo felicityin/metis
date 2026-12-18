@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"math/big"
+	"time"
 
 	"github.com/cockroachdb/pebble/v2"
 	"github.com/ethereum/go-ethereum/common"
@@ -13,6 +15,8 @@ import (
 )
 
 type SpendingApproval struct {
+	// Expires bounds this approval only. Signed versions remain liabilities.
+	Expires                                    time.Time
 	DA                                         *DAQuote
 	Balance, Daily, MinimumBalance, Cumulative *big.Int
 }
@@ -20,13 +24,16 @@ type SpendingApproval struct {
 const secondsPerUTCDay = 24 * 60 * 60
 
 var spendCursor = []byte("spending/through")
-var ErrBudget = errors.New("working account spending limit exceeded")
+var (
+	ErrBudget     = errors.New("working account spending limit exceeded")
+	ErrDaily      = fmt.Errorf("%w: daily budget", ErrBudget)
+	ErrCumulative = fmt.Errorf("%w: cumulative authorization", ErrBudget)
+	ErrBalance    = fmt.Errorf("%w: retained balance", ErrBudget)
+)
 
 func (m *Manager) accountedThrough() (uint64, error) {
 	b, c, err := m.db.Get(spendCursor)
-	if errors.Is(err, pebble.ErrNotFound) {
-		return m.domain.FirstNonce, nil
-	}
+
 	if err != nil {
 		return 0, err
 	}
@@ -36,6 +43,7 @@ func (m *Manager) accountedThrough() (uint64, error) {
 	}
 	return binary.BigEndian.Uint64(b), nil
 }
+
 func spendTotal(r pebble.Reader, key []byte) (*big.Int, error) {
 	b, c, err := r.Get(key)
 	if errors.Is(err, pebble.ErrNotFound) {
@@ -47,19 +55,33 @@ func spendTotal(r pebble.Reader, key []byte) (*big.Int, error) {
 	defer func() { _ = c.Close() }()
 	return new(big.Int).SetBytes(b), nil
 }
+
 func dayKey(timestamp uint64) []byte {
 	return binary.BigEndian.AppendUint64([]byte("spending/day/"), timestamp/secondsPerUTCDay)
 }
+
 func permissionKey(id common.Hash) []byte { return append([]byte("spending/permit/"), id[:]...) }
+func (i *Inclusion) networkFee() *big.Int {
+	cost := new(big.Int).Set(i.ExecutionFee)
+	if i.ActualBlobWei != nil {
+		cost.Add(cost, i.ActualBlobWei)
+	}
+	if i.ActualDAWei != nil {
+		cost.Add(cost, i.ActualDAWei)
+	}
+	return cost
+}
+
 func changeSpend(b *pebble.Batch, r pebble.Reader, i *Inclusion, undo bool) error {
 	if i == nil || i.ExecutionFee == nil {
 		return errors.New("missing canonical cost")
 	}
-	cost := new(big.Int).Set(i.ExecutionFee)
-	if i.ActualDAWei != nil {
-		cost.Add(cost, i.ActualDAWei)
+	cost := i.networkFee()
+	keys := [][]byte{dayKey(i.BlockTime)}
+	if !i.External {
+		keys = append(keys, permissionKey(i.Authorization))
 	}
-	for _, key := range [][]byte{dayKey(i.BlockTime), permissionKey(i.Authorization)} {
+	for _, key := range keys {
 		total, err := spendTotal(r, key)
 		if err != nil {
 			return err
@@ -78,20 +100,7 @@ func changeSpend(b *pebble.Batch, r pebble.Reader, i *Inclusion, undo bool) erro
 	}
 	return nil
 }
-func (m *Manager) rollbackSpend(b *pebble.Batch, n uint64) error {
-	through, err := m.accountedThrough()
-	if err != nil || through <= n {
-		return err
-	}
-	old, err := m.Record(n)
-	if err != nil {
-		return err
-	}
-	if err = changeSpend(b, m.db, old.Included, true); err != nil {
-		return err
-	}
-	return b.Set(spendCursor, binary.BigEndian.AppendUint64(nil, n), nil)
-}
+
 func (m *Manager) authorizeSpend(ctx context.Context, view View, id common.Hash, nonce uint64, candidate *big.Int, p *SpendingApproval) error {
 	for _, v := range []*big.Int{p.Balance, p.Daily, p.MinimumBalance, p.Cumulative} {
 		if v == nil || v.Sign() < 0 {
@@ -100,9 +109,6 @@ func (m *Manager) authorizeSpend(ctx context.Context, view View, id common.Hash,
 	}
 	next, err := m.nextNonce()
 	if err != nil {
-		return err
-	}
-	if err = m.catchUpSpend(ctx, next); err != nil {
 		return err
 	}
 	day, err := spendTotal(m.db, dayKey(view.Block.Time))
@@ -118,8 +124,13 @@ func (m *Manager) authorizeSpend(ctx context.Context, view View, id common.Hash,
 		return err
 	}
 	permit.Add(permit, authorized)
-	if day.Add(day, pending).Cmp(p.Daily) > 0 || permit.Cmp(p.Cumulative) > 0 || new(big.Int).Sub(p.Balance, pending).Cmp(p.MinimumBalance) < 0 {
-		return ErrBudget
+	switch {
+	case day.Add(day, pending).Cmp(p.Daily) > 0:
+		return ErrDaily
+	case permit.Cmp(p.Cumulative) > 0:
+		return ErrCumulative
+	case new(big.Int).Sub(p.Balance, pending).Cmp(p.MinimumBalance) < 0:
+		return ErrBalance
 	}
 	return nil
 }
@@ -130,52 +141,6 @@ func (m *Manager) CheckSpend(ctx context.Context, view View, intent Intent, tx *
 	defer m.mu.Unlock()
 	_, err := m.authorizedReservation(ctx, view, intent, tx, nil)
 	return err
-}
-
-func (m *Manager) catchUpSpend(ctx context.Context, next uint64) error {
-	through, err := m.accountedThrough()
-	if err != nil {
-		return err
-	}
-	for n := through; n < next; n++ {
-		r, err := m.Record(n)
-		if err != nil {
-			return err
-		}
-		if r.Included == nil {
-			return errors.New("missing canonical receipt")
-		}
-		// Journals created before accounting began retain the inclusion's block identity.
-		if r.Included.BlockTime == 0 {
-			h, err := m.chain.HeaderByNumber(ctx, new(big.Int).SetUint64(r.Included.Height))
-			if err != nil {
-				return err
-			}
-			if h.Hash() != r.Included.Block {
-				return ErrReorg
-			}
-			r.Included.BlockTime = h.Time
-			if err = m.save(n, r, nil); err != nil {
-				return err
-			}
-		}
-		if err = m.accountInclusion(n, r.Included); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (m *Manager) accountInclusion(n uint64, included *Inclusion) error {
-	b := m.db.NewBatch()
-	defer func() { _ = b.Close() }()
-	if err := changeSpend(b, m.db, included, false); err != nil {
-		return err
-	}
-	if err := b.Set(spendCursor, binary.BigEndian.AppendUint64(nil, n+1), nil); err != nil {
-		return err
-	}
-	return b.Commit(pebble.Sync)
 }
 
 func (m *Manager) pendingSpend(next, nonce uint64, id common.Hash, candidate *big.Int) (*big.Int, *big.Int, error) {

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math/big"
 	"slices"
 	"time"
@@ -13,21 +14,21 @@ import (
 	"github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
-	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/ethclient"
 
 	"github.com/metisl2/metis/executor/imt"
 	"github.com/metisl2/metis/executor/indexer"
 	"github.com/metisl2/metis/executor/scheduler"
-	"github.com/metisl2/metis/executor/txmanager"
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/abimethod"
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/protocol/bridge"
 	metisrpc "github.com/metisl2/metis/rpc"
+	"github.com/metisl2/metis/txmanager"
 )
 
 var (
+	errQueueProposal           = errors.New("queue proposal differs from indexed message")
 	latestOriginSelector       = abimethod.Selector("latest()")
 	authenticatedRootsSelector = abimethod.Selector("authenticatedRoots(bytes32)")
 )
@@ -48,26 +49,48 @@ type candidate struct {
 
 type scanRound struct {
 	*worker
-	index      *indexer.Index
-	queue      *scheduler.Queue
-	manager    *txmanager.Manager
-	view       txmanager.View
-	nonce      uint64
-	pending    txmanager.Record
-	streams    map[common.Hash]candidate
-	receipts   map[uint64]receiptReport
-	replace    bool
-	now, retry time.Time
-	number     uint64
-	originID   common.Hash
-	snapshot   indexer.EthereumSnapshot
-	source     *ethclient.Client
-	image      *genesis.Image
+	index        *indexer.Index
+	queue        *scheduler.Queue
+	manager      *txmanager.Manager
+	view         txmanager.View
+	nonce        uint64
+	pending      txmanager.Record
+	permission   scheduler.Permission
+	streams      map[common.Hash]candidate
+	receipts     map[uint64]receiptReport
+	observing    bool
+	nonceBlocked bool
+	batchRetried bool
+	submitted    bool
+	now, retry   time.Time
+	number       uint64
+	originID     common.Hash
+	snapshot     indexer.EthereumSnapshot
+	source       *ethclient.Client
+	image        *genesis.Image
 }
 
-func (w *worker) scan(ctx context.Context, m *txmanager.Manager, view txmanager.View, nonce uint64, frozen error, replace bool, now time.Time) error {
+// Check the stream permission before pagination even when the account is idle.
+func (w *worker) indexedPermission() (scheduler.Permission, error) {
+	if w.permit == "" {
+		return scheduler.Permission{}, nil
+	}
+	p, err := w.readPermit()
+	if err == nil && (!p.Indexed || len(p.Tasks) != 0) {
+		err = errors.New("indexed submission requires an explicit indexed-stream spending permission")
+	}
+	return p, err
+}
+
+func (w *worker) scan(ctx context.Context, m *txmanager.Manager, view txmanager.View, nonce uint64, reconcileErr, balanceErr error, now time.Time) (result error) {
+	if blocked := errors.Join(reconcileErr, balanceErr); blocked != nil {
+		defer func() { result = errors.Join(blocked, result) }()
+	}
+	if err := w.validateIndexedQueue(); err != nil {
+		return err
+	}
 	cfg := w.cfg.Indexed
-	if cfg.ScanLimit == 0 || w.cfg.MaxRetrySeconds < cfg.RetrySeconds || cfg.RetrySeconds == 0 || cfg.Directory == "" || cfg.Queue == "" {
+	if cfg.ScanLimit == 0 || cfg.Directory == "" {
 		return errors.New("invalid index or scheduling bounds")
 	}
 	x, err := indexer.Open(cfg.Directory)
@@ -81,7 +104,7 @@ func (w *worker) scan(ctx context.Context, m *txmanager.Manager, view txmanager.
 	}
 	defer func() { _ = q.Close() }()
 
-	round := scanRound{worker: w, index: x, queue: q, manager: m, view: view, nonce: nonce, receipts: make(map[uint64]receiptReport), replace: replace, now: now, retry: now.Add(time.Duration(cfg.RetrySeconds) * time.Second)}
+	round := scanRound{worker: w, index: x, queue: q, manager: m, view: view, nonce: nonce, receipts: make(map[uint64]receiptReport), now: now, retry: now.Add(time.Duration(cfg.RetrySeconds) * time.Second)}
 	defer func() {
 		if round.source != nil {
 			round.source.Close()
@@ -93,30 +116,63 @@ func (w *worker) scan(ctx context.Context, m *txmanager.Manager, view txmanager.
 	if !round.snapshot.Deployed {
 		return nil
 	}
-	jobs, err := round.due()
-	if err != nil {
+	round.pending, err = m.Record(nonce)
+	if err != nil && !errors.Is(err, pebble.ErrNotFound) {
 		return err
 	}
-	if frozen == nil {
-		record, err := m.Record(nonce)
-		if err != nil && !errors.Is(err, pebble.ErrNotFound) {
+	var permitErr error
+	round.nonceBlocked = reconcileErr != nil
+	if !round.nonceBlocked {
+		if balanceErr == nil {
+			round.permission, permitErr = w.indexedPermission()
+		}
+		if balanceErr != nil || permitErr != nil || w.permit == "" {
+			w.recovery = txmanager.Wait
+		} else if err := w.planRecovery(view, round.pending, round.permission); err != nil {
 			return err
 		}
-		round.pending = record
 	}
-	jobs, err = round.reconcileDue(ctx, jobs)
+	round.observing = round.nonceBlocked || w.recovery == txmanager.Wait
+	jobs, err := round.due()
 	if err != nil {
-		return err
+		return errors.Join(permitErr, err)
 	}
-	if frozen != nil {
-		return frozen
+	if err := round.schedule(ctx, jobs); err != nil || len(round.pending.Intent.Messages) != 0 || round.submitted {
+		return errors.Join(permitErr, err)
 	}
-	return round.schedule(ctx, jobs)
+	w.budgetBlock, err = q.UnreservedBlock(slices.SortedFunc(maps.Keys(round.streams), common.Hash.Cmp))
+	return errors.Join(permitErr, err)
 }
 
 func (round *scanRound) schedule(ctx context.Context, jobs []candidate) error {
-	if sent, err := round.tryBatch(ctx, jobs); sent || (err != nil && !retryableIO(err)) {
-		return err
+	jobs, dueErr := round.reconcileDue(ctx, jobs)
+	// Frozen reservations stay in place while independent receipts import.
+	if dueErr != nil && (!round.observing || !errors.Is(dueErr, txmanager.ErrUnknownNonce)) {
+		return dueErr
+	}
+	// The pending batch can extend beyond this discovery page. Check its
+	// entire identity before advancing the independent settlement cursor.
+	var reserved []scheduler.Reservation
+	if len(round.pending.Intent.Messages) != 0 {
+		var err error
+		reserved, err = round.restoreBatch(ctx)
+		if err != nil {
+			return errors.Join(dueErr, err)
+		}
+	}
+	if err := round.importSettlements(ctx); err != nil || dueErr != nil {
+		return errors.Join(dueErr, err)
+	}
+	if len(reserved) != 0 {
+		return round.recoverPending(ctx, reserved)
+	}
+	if round.observing {
+		return nil
+	}
+	if len(jobs) >= 2 && round.rangeMethod.Sig == scheduler.ExecuteRangeSignature {
+		if sent, err := round.planBatch(ctx, jobs); sent || (err != nil && !retryableIO(err)) {
+			return err
+		}
 	}
 	return round.scheduleSingles(ctx, jobs, round.process)
 }
@@ -168,7 +224,7 @@ func (round *scanRound) resolveOrigin(ctx context.Context) error {
 	number := uint64(origin.BlockNumber)
 	snapshot, err := x.EthereumAt(number)
 
-	if cfg.Network != "" && errors.Is(err, pebble.ErrNotFound) {
+	if !w.preview && cfg.Network != "" && errors.Is(err, pebble.ErrNotFound) {
 		if err = round.openEthereum(ctx); err != nil {
 			return err
 		}
@@ -217,7 +273,16 @@ func (round *scanRound) openEthereum(ctx context.Context) error {
 
 func (round *scanRound) due() ([]candidate, error) {
 	w, cfg, q, now := round.worker, round.cfg.Indexed, round.queue, round.now
-	sources := append([]bridge.SourceDomain{w.cfg.Source}, cfg.AdditionalSources...)
+	// Recovery owns the whole pending batch independently of this page.
+	// Even an active replay can stall on a narrower permit or retry deadline.
+	pageReceipts := round.observing || len(round.pending.Intent.Messages) != 0
+	if !pageReceipts {
+		w.observeAfter = nil
+	}
+	if w.observeAfter == nil {
+		w.observeThrough = now
+	}
+	sources := w.sources()
 	var all []candidate
 	round.streams = make(map[common.Hash]candidate)
 	seen := map[common.Hash]bool{}
@@ -241,7 +306,7 @@ func (round *scanRound) due() ([]candidate, error) {
 		if err = q.Discover(domain, root.RootGlobalCount, cfg.ScanLimit, now); err != nil {
 			return nil, err
 		}
-		rows, err := q.Ready(domain, now, cfg.ScanLimit)
+		rows, err := q.ReadyAfter(domain, w.observeThrough, cfg.ScanLimit, w.observeAfter)
 		if err != nil {
 			return nil, err
 		}
@@ -253,9 +318,18 @@ func (round *scanRound) due() ([]candidate, error) {
 		if order := cmp.Compare(a.item.At, b.item.At); order != 0 {
 			return order
 		}
-		return cmp.Compare(a.item.Nonce, b.item.Nonce)
+		if order := cmp.Compare(a.item.Nonce, b.item.Nonce); order != 0 {
+			return order
+		}
+		return a.root.SourceDomain.Cmp(b.root.SourceDomain)
 	})
-	return all[:min(uint64(len(all)), cfg.ScanLimit)], nil
+	jobs := all[:min(uint64(len(all)), cfg.ScanLimit)]
+	w.observeAfter = nil
+	if pageReceipts && uint64(len(jobs)) == cfg.ScanLimit {
+		last := jobs[len(jobs)-1]
+		w.observeAfter = &scheduler.Reservation{Domain: last.root.SourceDomain, Due: last.item}
+	}
+	return jobs, nil
 }
 
 func (round *scanRound) domainRoot(domain common.Hash) (bridge.RootIdentity, error) {
@@ -266,52 +340,154 @@ func (round *scanRound) domainRoot(domain common.Hash) (bridge.RootIdentity, err
 	return r, err
 }
 
+// A nil record means the proposal was never owned by a journal request.
+func (round *scanRound) binding(item scheduler.Due, id common.Hash) (*txmanager.Record, error) {
+	m := round.manager
+	r, err := m.Record(*item.TransactionNonce)
+	if err != nil && !errors.Is(err, pebble.ErrNotFound) {
+		return nil, err
+	}
+	// Prepared can take the nonce after an interrupted Indexed reservation.
+	// Only detach a different local intent if the saved proposal still
+	// identifies this exact source message.
+	proposed := item.ProposedMessage != (common.Hash{})
+	if proposed && item.ProposedMessage != id {
+		return nil, errQueueProposal
+	}
+	member := slices.Contains(r.Intent.Messages, id)
+	if len(r.Versions) == 0 || proposed && !member {
+		if err != nil && *item.TransactionNonce != round.nonce {
+			return nil, txmanager.ErrUnknownNonce
+		}
+		if frozen, e := m.Frozen(); e != nil {
+			return nil, e
+		} else if frozen != nil {
+			return nil, txmanager.ErrUnknownNonce
+		}
+		return nil, nil
+	}
+	if !member {
+		return nil, errors.New("queue member differs from nonce journal")
+	}
+	return &r, nil
+}
+
+// Inclusion can precede the very first successful Indexed scan. Replay
+// saved reports in account order even when no due row ever held the nonce.
+// Only Indexed Metis accounts (no reorgs) use this monotonic cursor.
+func (round *scanRound) importSettlements(ctx context.Context) error {
+	first, end, err := round.manager.SettlementRange()
+	if err != nil {
+		return err
+	}
+	cursor, err := round.queue.SettlementCursor()
+	if err != nil {
+		return err
+	}
+	start := max(cursor, first)
+	next := start
+	var results []scheduler.Settlement
+	for ; next < end && next-start < round.cfg.Indexed.ScanLimit; next++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		r, err := round.manager.Record(next)
+		if err != nil {
+			return err
+		}
+		if len(r.Intent.Messages) == 0 {
+			continue // An external occupant with no local request.
+		}
+		// Even a cancellation or external winner settles the original messages.
+		original, err := r.Versions[0].Request()
+		if err != nil {
+			return err
+		}
+		envelopes, err := round.recordedEnvelopes(original, r.Intent.Messages)
+		if err != nil {
+			return err
+		}
+		for i, env := range envelopes {
+			settled, err := round.messageSettlement(ctx, next, r, env, r.Intent.Messages[i])
+			if err != nil {
+				return err
+			}
+			results = append(results, *settled)
+		}
+		delete(round.receipts, next)
+	}
+	if next == start {
+		return nil
+	}
+	return round.queue.ImportSettlements(next, results)
+}
+
+func (round *scanRound) messageSettlement(ctx context.Context, nonce uint64, r txmanager.Record, env bridge.Envelope, id common.Hash) (*scheduler.Settlement, error) {
+	w, m := round.worker, round.manager
+	var err error
+	result, ok := round.receipts[nonce]
+	if !ok {
+		result, err = w.queueReceipt(ctx, m, nonce, r)
+		if err != nil {
+			return nil, err
+		}
+		round.receipts[nonce] = result
+	}
+	earned := new(big.Int)
+	if amount := result.MessageEarned[id]; amount != nil {
+		earned = amount
+	}
+	if earned.Sign() != 0 && earned.Cmp(env.SourceFee.AmountWei) != 0 {
+		return nil, errors.New("fee ledger accrual differs from authenticated source fee")
+	}
+	outcome, err := scheduler.MessageOutcome(env.MessageType, result.Outcomes[id])
+	if err != nil {
+		return nil, err
+	}
+	return &scheduler.Settlement{Message: id, Transaction: r.Included.Hash, Block: r.Included.Block, Outcome: outcome, ExecutionFeeWei: r.Included.ExecutionFee.String(), DAFeeWei: result.NetworkReceipt.DAFee.ToInt().String(), EarnedWei: earned.String()}, nil
+}
+
 func (round *scanRound) reconcileMessage(ctx context.Context, item *scheduler.Due, domain common.Hash, env bridge.Envelope, commit bridge.Commitments) (bool, error) {
-	w, m, q, retry := round.worker, round.manager, round.queue, round.retry
+	w, q, retry := round.worker, round.queue, round.retry
 	if item.TransactionNonce == nil {
 		return false, nil
 	}
-	r, err := m.Record(*item.TransactionNonce)
-	if err != nil && !errors.Is(err, pebble.ErrNotFound) {
+	r, err := round.binding(*item, commit.MessageID)
+	if err != nil {
 		return false, err
 	}
-	owned := err == nil && slices.Contains(r.Intent.Messages, commit.MessageID)
-	if !owned {
+	if r == nil {
+		// An unattributed pending nonce pauses the round without writing a
+		// freeze. Keep the verified proposal until reconciliation succeeds.
+		if round.nonceBlocked && *item.TransactionNonce == round.nonce {
+			return true, nil
+		}
+		released, err := q.ReleaseUnsigned(domain, *item)
+		if err != nil {
+			return false, err
+		}
+		if !released {
+			return true, nil
+		}
 		item.TransactionNonce = nil
+		item.ProposedMessage = common.Hash{}
 		return false, nil
 	}
 	if r.Included == nil {
 		return false, nil
 	}
-
-	result, ok := round.receipts[*item.TransactionNonce]
-	if !ok {
-		result, err = w.receipt(ctx, m, *item.TransactionNonce)
-		if err != nil {
-			return false, err
-		}
-		round.receipts[*item.TransactionNonce] = result
-	}
-	earned := new(big.Int)
-	if amount := result.MessageEarned[commit.MessageID]; amount != nil {
-		earned = amount
-	}
-	if earned.Sign() != 0 && earned.Cmp(env.SourceFee.AmountWei) != 0 {
-		return false, errors.New("fee ledger accrual differs from authenticated source fee")
-	}
-	outcome, err := scheduler.MessageOutcome(env.MessageType, result.Outcomes[commit.MessageID])
+	settled, err := round.messageSettlement(ctx, *item.TransactionNonce, *r, env, commit.MessageID)
 	if err != nil {
 		return false, err
 	}
-	settled := scheduler.Settlement{Message: commit.MessageID, Transaction: r.Included.Hash, Block: r.Included.Block, Outcome: outcome, ExecutionFeeWei: r.Included.ExecutionFee.String(), DAFeeWei: result.NetworkReceipt.DAFee.ToInt().String(), EarnedWei: earned.String()}
 	var again *time.Time
-	if outcome == scheduler.Unconsumed {
+	if settled.Outcome == scheduler.Unconsumed {
 		again = &retry
 	}
-	if err = q.Update(domain, *item, again, nil, &settled); err != nil {
+	if err = q.Update(domain, *item, again, nil, settled); err != nil {
 		return false, err
 	}
-	_, _ = fmt.Fprintf(w.out, "source nonce=%d outcome=%d earned=%s executionFee=%s daFee=%s\n", item.Nonce, outcome, settled.EarnedWei, settled.ExecutionFeeWei, settled.DAFeeWei)
+	_, _ = fmt.Fprintf(w.out, "source nonce=%d outcome=%d earned=%s executionFee=%s daFee=%s\n", item.Nonce, settled.Outcome, settled.EarnedWei, settled.ExecutionFeeWei, settled.DAFeeWei)
 	return true, nil
 }
 
@@ -382,6 +558,7 @@ func (round *scanRound) openSegment(ctx context.Context, job candidate, leaves [
 	}
 	return segmentOpening{root, proof, siblings}, nil
 }
+
 func (round *scanRound) calldata(ctx context.Context, job candidate, raws [][]byte, leaves []common.Hash) ([]byte, error) {
 	o, err := round.openSegment(ctx, job, leaves)
 	if err != nil {
@@ -402,35 +579,8 @@ func (round *scanRound) calldata(ctx context.Context, job candidate, raws [][]by
 	return data, nil
 }
 
-func (round *scanRound) transaction(p scheduler.Permission, data []byte, ids []common.Hash) (*types.Transaction, error) {
-	w, nonce, m, replace := round.worker, round.nonce, round.manager, round.replace
-	tx := types.NewTx(&types.DynamicFeeTx{ChainID: w.cfg.Domain.ChainID, Nonce: nonce, Gas: p.GasLimit, GasFeeCap: p.FeeCapWei, GasTipCap: p.TipCapWei, To: &w.cfg.Dispatcher, Data: data})
-	r, recordErr := m.Record(nonce)
-	if recordErr != nil && !errors.Is(recordErr, pebble.ErrNotFound) {
-		return nil, recordErr
-	}
-	if recordErr == nil {
-		if !slices.Equal(r.Intent.Messages, ids) {
-			return nil, txmanager.ErrBusy
-		}
-		// Resume the frozen request even if a newer proof is now available.
-		last := r.Versions[len(r.Versions)-1]
-		prev := new(types.Transaction)
-		if err := prev.UnmarshalBinary(last.Unsigned); err != nil {
-			return nil, err
-		}
-		if last.Purpose == txmanager.CancelPurpose {
-			return nil, txmanager.ErrBusy
-		}
-		if !replace {
-			tx = prev
-		}
-	}
-	return tx, nil
-}
-
 func (round *scanRound) process(ctx context.Context, job candidate) (bool, error) {
-	w, x, view, q, retry := round.worker, round.index, round.view, round.queue, round.retry
+	w, x, view, q := round.worker, round.index, round.view, round.queue
 	item, domain := job.item, job.root.SourceDomain
 	raw, err := x.Envelope(domain, item.Nonce)
 	if err != nil {
@@ -458,34 +608,12 @@ func (round *scanRound) process(ctx context.Context, job candidate) (bool, error
 		}
 		return false, nil
 	}
-	p, err := w.readPermit()
-	if err != nil {
-		return false, err
-	}
-	if !p.Indexed || len(p.Tasks) != 0 {
-		return false, errors.New("indexed submission requires an explicit indexed-stream spending permission")
-	}
-
 	if ready, err := round.singleTargetReady(ctx, &job, env, raw, commit.Leaf); !ready || err != nil {
 		return false, err
 	}
 
-	data, err := round.calldata(ctx, job, [][]byte{raw}, []common.Hash{commit.Leaf})
-	if errors.Is(err, errWaiting) && !retryableIO(err) {
-		_, _ = fmt.Fprintf(w.diagnostics, "source nonce=%d: %v\n", item.Nonce, err)
-		return false, q.Update(domain, item, &retry, item.TransactionNonce, nil)
-	}
-	if err != nil {
-		return false, err
-	}
-	tx, err := round.transaction(p, data, []common.Hash{commit.MessageID})
-	if errors.Is(err, txmanager.ErrBusy) {
-		return false, q.Update(domain, item, &retry, item.TransactionNonce, nil)
-	}
-	if err != nil {
-		return false, err
-	}
-	return round.submitMessage(ctx, item, job.source, domain, env, commit, p, tx)
+	member := batchMember{job, raw, commit, env.SourceFee.ServiceGasUnits}
+	return round.submitBatch(ctx, ctx, []batchMember{member}, nil, nil)
 }
 
 // singleTargetReady applies the local wait policy before preparing a transaction.
@@ -540,50 +668,26 @@ func (round *scanRound) deferNoCode(domain common.Hash, item scheduler.Due, id c
 	return err
 }
 
-func (round *scanRound) submitMessage(ctx context.Context, item scheduler.Due, source bridge.SourceDomain, domain common.Hash, env bridge.Envelope, commit bridge.Commitments, p scheduler.Permission, tx *types.Transaction) (bool, error) {
-	w, view, q, retry, nonce := round.worker, round.view, round.queue, round.retry, round.nonce
-	msg, err := scheduler.Decode(w.method, source, w.cfg.Dispatcher, scheduler.Prepared{To: w.cfg.Dispatcher, Data: tx.Data()}, env.SourceFee.ServiceGasUnits)
-	if err != nil || msg.ID != commit.MessageID {
-		return false, errors.New("constructed transaction does not execute the indexed message")
-	}
-	w.indexedMessages, w.indexedData = []scheduler.Message{msg}, tx.Data()
-	intent := txmanager.Intent{Purpose: purpose, Profile: w.cfg.ProtocolProfile, Authorization: p.Authorization, Messages: []common.Hash{msg.ID}}
-	if err = w.authorize(ctx, view, intent, tx); err != nil {
-		if !errors.Is(err, errWaiting) || retryableIO(err) {
-			return false, err
-		}
-		if err = q.Update(domain, item, &retry, item.TransactionNonce, nil); err != nil {
-			return false, err
-		}
-		return false, nil
-	}
-	marks := []scheduler.Reservation{{Domain: domain, Due: item}}
-	hash, err := round.submitReserved(ctx, marks, intent, tx)
-	if err != nil && !errors.Is(err, errWaiting) {
-		return false, err
-	}
-	if hash != (common.Hash{}) {
-		_, _ = fmt.Fprintf(w.out, "source nonce=%d transaction nonce=%d tx=%s\n", item.Nonce, nonce, hash)
-	}
-	if err != nil {
-		return false, fmt.Errorf("reserved execution awaits a fresh check: %w", err)
-	}
-	return hash != (common.Hash{}), nil
-}
-
 func (round *scanRound) reconcileDue(ctx context.Context, jobs []candidate) ([]candidate, error) {
+	var blocked error
 	pending := jobs[:0]
 	for _, job := range jobs {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		// The journal batch owns this nonce. Validate all its positions together
-		// before any stale row can trigger a retry.
-		if n := job.item.TransactionNonce; n != nil && *n == round.nonce && len(round.pending.Intent.Messages) > 1 {
+		// A journal batch is handled as a unit. Retrying an unsigned
+		// batch also invalidates its remaining rows in this snapshot.
+		if n := job.item.TransactionNonce; n != nil && *n == round.nonce && (round.batchRetried || len(round.pending.Intent.Messages) != 0) {
 			continue
 		}
-		if job.item.TransactionNonce != nil || len(round.pending.Intent.Messages) == 1 {
+		if job.item.TransactionNonce != nil {
 			done, err := round.reconcileReserved(ctx, &job)
+			// Keep a frozen proposal in place without starving later receipts.
+			// A mismatched proposal or journal identity still stops the scan.
+			if round.observing && errors.Is(err, txmanager.ErrUnknownNonce) {
+				blocked = err
+				continue
+			}
 			if retryableIO(err) && !errors.Is(ctx.Err(), context.Canceled) {
 				if e := round.retryIO(job); e != nil {
 					return nil, e
@@ -599,7 +703,7 @@ func (round *scanRound) reconcileDue(ctx context.Context, jobs []candidate) ([]c
 		}
 		pending = append(pending, job)
 	}
-	return pending, ctx.Err()
+	return pending, errors.Join(blocked, ctx.Err())
 }
 
 func (round *scanRound) reconcileReserved(ctx context.Context, job *candidate) (bool, error) {
@@ -611,11 +715,6 @@ func (round *scanRound) reconcileReserved(ctx context.Context, job *candidate) (
 	env, commit, err := bridge.DecodeAppended(job.source, raw)
 	if err != nil {
 		return false, err
-	}
-	// A prepared submission can predate indexed scheduling. Restore the receipt
-	// association before this row can be assessed as an unsigned message.
-	if job.item.TransactionNonce == nil && slices.Contains(round.pending.Intent.Messages, commit.MessageID) {
-		return true, round.queue.Update(domain, job.item, &round.now, &round.nonce, nil)
 	}
 	return round.reconcileMessage(ctx, &job.item, domain, env, commit)
 }

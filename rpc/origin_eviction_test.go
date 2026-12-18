@@ -19,13 +19,14 @@ import (
 	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
+	gethpool "github.com/ethereum/go-ethereum/core/txpool"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/ethclient"
 
+	"github.com/metisl2/metis/executor/indexer"
 	"github.com/metisl2/metis/executor/scheduler"
-	"github.com/metisl2/metis/executor/txmanager"
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/internal/testkeys"
@@ -35,6 +36,7 @@ import (
 	"github.com/metisl2/metis/protocol/bridge"
 	metisrpc "github.com/metisl2/metis/rpc"
 	rolesigner "github.com/metisl2/metis/signer"
+	"github.com/metisl2/metis/txmanager"
 	"github.com/metisl2/metis/txpool"
 )
 
@@ -44,6 +46,7 @@ type evictionProof struct {
 	Ref, Block, Root common.Hash
 	Count            uint64
 }
+
 type evictionSend struct {
 	Number, Nonce uint64
 	Message       common.Hash
@@ -54,6 +57,13 @@ func TestArchivedOriginEviction(t *testing.T) {
 	if mode == "" {
 		t.Skip("requires the Generic source projection and signed continuation archive")
 	}
+	t.Run("prepared", func(t *testing.T) { archivedOriginEviction(t, mode, false) })
+	if mode == "online" {
+		t.Run("indexed", func(t *testing.T) { archivedOriginEviction(t, mode, true) })
+	}
+}
+
+func archivedOriginEviction(t *testing.T, mode string, indexed bool) {
 	work := os.Getenv("METIS_BRIDGE_RUN")
 	ctx := t.Context()
 	check := func(e error) {
@@ -84,10 +94,16 @@ func TestArchivedOriginEviction(t *testing.T) {
 	check(e)
 	valRef, seqRef, e := l1source.ReadReferences(filepath.Join(work, "sources.json"))
 	check(e)
+	// The two runs share source history but can select different valid
+	// origins for delivery at the same Metis height. Keep their blocks apart.
+	chainDir := out
+	if indexed {
+		chainDir = t.TempDir()
+	}
 	open := func(id byte, ref l1source.Reference) *rolesigner.Signer {
 		key, e := crypto.ToECDSA(common.LeftPadBytes([]byte{id}, 32))
 		check(e)
-		s, e := testkeys.Open(filepath.Join(out, "signer-"+strconv.Itoa(int(id))), key, ref)
+		s, e := testkeys.Open(filepath.Join(chainDir, "signer-"+strconv.Itoa(int(id))), key, ref)
 		check(e)
 		t.Cleanup(func() { _ = s.Close() })
 		return s
@@ -121,7 +137,7 @@ func TestArchivedOriginEviction(t *testing.T) {
 		return p
 	}
 	block := func(txs [][]byte) {
-		path := filepath.Join(out, fmt.Sprintf("%d.ssz", n.Head().H+1))
+		path := filepath.Join(chainDir, fmt.Sprintf("%d.ssz", n.Head().H+1))
 		raw, e := os.ReadFile(path)
 		if os.IsNotExist(e) && mode == "online" {
 			raw, e = n.Produce(ctx, &clock, val, seq, protocol.Input{BidGwei: 1, Transactions: txs})
@@ -160,7 +176,8 @@ func TestArchivedOriginEviction(t *testing.T) {
 	check(cmd.Run())
 	cfg.RPC = local.URL
 	cfg.Domain.FirstNonce = nonce
-	cfg.Journal = filepath.Join(run, "journal")
+	cfg.JournalRoot = filepath.Join(run, "journal")
+	originalIndex := cfg.Indexed
 	cfg.Indexed = nil
 	cfg.KeystoreFile = filepath.Join(work, "executor-keystore", "executor-v1.json")
 	cfg.PasswordFile = filepath.Join(work, "executor-keystore", ".password")
@@ -175,7 +192,7 @@ func TestArchivedOriginEviction(t *testing.T) {
 	permit.Indexed = false
 	permit.Expires = time.Now().Add(time.Hour)
 	cli := func(extra ...string) []byte {
-		args := append([]string{"transactions", "--config", filepath.Join(run, "config.json"), "--permission", filepath.Join(run, "permission.json")}, extra...)
+		args := append(extra, "--config", filepath.Join(run, "config.json"))
 		cmd := exec.CommandContext(ctx, bin, args...)
 		cmd.Dir = ".."
 		cmd.Stderr = os.Stderr
@@ -183,22 +200,63 @@ func TestArchivedOriginEviction(t *testing.T) {
 		check(e)
 		return b
 	}
+	cli("tx", "init")
+	var previous common.Hash
 	send := func(p evictionProof, wantNonce uint64, bump int64) *types.Transaction {
 		permit.Tasks = []scheduler.Task{{Call: scheduler.Prepared{To: p.To, Data: p.Data}}}
+		if indexed && bump > 1 {
+			// Give the operator no prepared calldata. The expected proof
+			// comes independently from the TypeScript SDK.
+			permit.Indexed, permit.Tasks = true, nil
+			cfg.Indexed = originalIndex
+			cfg.Indexed.Queue = filepath.Join(run, "queue")
+			save("config.json", cfg)
+		}
 		permit.GasLimit = 12000000
 		permit.FeeCapWei = big.NewInt(2000000000 * bump)
 		permit.TipCapWei = big.NewInt(1000000 * bump)
-		save("permission.json", permit)
 		if bump > 1 {
-			cli("--replace")
+			args := []string{"tx", "replace", "--permission", filepath.Join(run, "permission.json"), "--nonce", strconv.FormatUint(wantNonce, 10), "--expected-hash", previous.Hex()}
+			// Preview a larger gas allowance for the rebuilt proof, then
+			// preview and apply the limit in the signed continuation.
+			for _, gas := range []uint64{permit.GasLimit + 1_000_000, permit.GasLimit} {
+				candidate := permit
+				candidate.GasLimit = gas
+				save("permission.json", candidate)
+				var preview struct {
+					Record         txmanager.PublicRecord
+					FeeWei, TipWei string
+					Reservation    *txmanager.Reservation
+				}
+				check(json.Unmarshal(cli(args...), &preview))
+				if len(preview.Record.Versions) != 1 || preview.Record.Versions[0].Hash != previous || preview.Reservation == nil || pool.PooledTransaction(previous) == nil {
+					t.Fatal("preview changed pending version or omitted reservation")
+				}
+				fee, ok := new(big.Int).SetString(preview.FeeWei, 10)
+				if !ok || preview.Reservation.MaxExecutionFeeWei.Cmp(new(big.Int).Mul(fee, new(big.Int).SetUint64(gas))) != 0 {
+					t.Fatal("wrong gas reservation after origin eviction", gas)
+				}
+				if indexed {
+					if _, err := os.Stat(cfg.Indexed.Queue); !os.IsNotExist(err) {
+						t.Fatal("preview touched the scheduling queue")
+					}
+				}
+			}
+			apply := append(args, "--apply", "--operation-id", "proof-replacement")
+			result := cli(apply...)
+			if !bytes.Equal(result, cli(apply...)) {
+				t.Fatal("repeated operation lost result")
+			}
 		} else {
-			cli()
+			save("permission.json", permit)
+			cli("run", "--once", "--permission", filepath.Join(run, "permission.json"))
 		}
 		_, pending, _, e := pool.PendingAccount(cfg.Domain.Sender)
 		check(e)
 		if len(pending) != 1 || pending[0].Nonce() != wantNonce || !bytes.Equal(pending[0].Data(), p.Data) {
 			t.Fatal("public pool did not receive permitted version")
 		}
+		previous = pending[0].Hash()
 		return pending[0]
 	}
 	call := func(to common.Address, data []byte) ([]byte, error) {
@@ -248,6 +306,20 @@ func TestArchivedOriginEviction(t *testing.T) {
 				t.Fatal("old root count")
 			}
 			stale = send(old, nonce, 1)
+			// Exercise the Metis pool before advancing the projection. Increasing the
+			// fee cap alone cannot replace the signed call even if the new cap doubles.
+			payer, e := crypto.ToECDSA(common.LeftPadBytes([]byte{9}, 32))
+			check(e)
+			if crypto.PubkeyToAddress(payer.PublicKey) != cfg.Domain.Sender {
+				t.Fatal("wrong development payer")
+			}
+			low, e := types.SignNewTx(payer, types.LatestSignerForChainID(cfg.Domain.ChainID), &types.DynamicFeeTx{
+				ChainID: cfg.Domain.ChainID, Nonce: nonce, Gas: stale.Gas(), GasTipCap: stale.GasTipCap(), GasFeeCap: new(big.Int).Lsh(stale.GasFeeCap(), 1), To: stale.To(), Data: stale.Data(),
+			})
+			check(e)
+			if _, e = pool.Admit(low); !errors.Is(e, gethpool.ErrReplaceUnderpriced) || pool.PooledTransaction(stale.Hash()) == nil {
+				t.Fatal("underpriced replacement changed Metis pool", e)
+			}
 			_, e = call(old.To, old.Data)
 			check(e)
 		}
@@ -301,6 +373,18 @@ func TestArchivedOriginEviction(t *testing.T) {
 	check(e)
 	if ok, _ := root(old.Root); ok || outcome(first.Message) != 0 || earned().Cmp(before) != 0 {
 		t.Fatal("stale candidate mutated state")
+	}
+	if indexed {
+		var applied metisrpc.AppliedOrigin
+		check(client.Client().CallContext(ctx, &applied, "metis_getAppliedOrigin"))
+		x, e := indexer.Open(originalIndex.Directory)
+		check(e)
+		_, e = deliverySnapshot(ctx, x, image, seqRef, uint64(applied.BlockNumber))
+		check(errors.Join(e, x.Close()))
+		newProof = proof("indexed", first.Nonce)
+		if newProof.Block != applied.BlockHash || newProof.Ref == old.Ref {
+			t.Fatal("wrong indexed replacement reference")
+		}
 	}
 	replacement := send(newProof, nonce, 2)
 	if pool.PooledTransaction(stale.Hash()) != nil || pool.PooledTransaction(replacement.Hash()) == nil {
@@ -375,10 +459,14 @@ func TestArchivedOriginEviction(t *testing.T) {
 		Record    txmanager.Record
 		EarnedWei *big.Int
 	}
-	check(json.Unmarshal(cli("--report", strconv.FormatUint(nonce, 10)), &report))
+	cli("tx", "reconcile", "--apply", "--operation-id", "settlement", "--nonce", strconv.FormatUint(nonce, 10))
+	check(json.Unmarshal(cli("tx", "report", "--nonce", strconv.FormatUint(nonce, 10)), &report))
 	record := report.Record
 	if len(record.Versions) != 2 || record.Versions[0].Hash != stale.Hash() || record.Versions[1].Hash != replacement.Hash() || record.Included == nil || record.Included.Hash != replacement.Hash() || record.Included.ExecutionFee.Sign() <= 0 || record.Included.ActualDAWei.Sign() <= 0 || report.EarnedWei.Cmp(fee) != 0 {
 		t.Fatal("replacement journal or fee accounting differs")
+	}
+	if indexed {
+		return
 	}
 	middle := earned()
 	if len(files) < anchor+2*capacity {

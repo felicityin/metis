@@ -221,12 +221,15 @@ if (action === "init") {
     params: [worker, tx],
   });
   const config = "worker.json";
-  const first = existsSync(path(config))
+  const initialize = !existsSync(path(config));
+  const first = !initialize
     ? load(config).Domain.FirstNonce
     : await l2.getTransactionCount({ address: worker });
-  save(config, {
+  // Publish worker.json only once its account journal has been initialized.
+  const candidate = initialize ? "worker.init.json" : config;
+  save(candidate, {
     RPC: endpoint("sequencer-a"),
-    Journal: path("worker-nonces"),
+    JournalRoot: path("worker-nonces"),
     DispatcherArtifact: "contracts/out/L2BridgeDispatcher.sol/L2BridgeDispatcher.json",
     Domain: {
       GenesisHeight: m.ExecutionGenesisHeight ?? 0,
@@ -277,9 +280,13 @@ if (action === "init") {
     TipCapWei: 1,
     GasLimit: 8000000,
   });
+  if (initialize) {
+    run(path("metis-executor"), ["tx", "init", "--config", path(candidate)], { stdio: "inherit" });
+    renameSync(path(candidate), path(config));
+  }
   const stores = load("stores.json");
   save("executor.json", {
-    Execution: { Config: path(config), Permission: path("permission.json") },
+    Execution: { Config: path(config) },
     Proof: {
       Database: path("proof-index"),
       Inbox: path("publication-inbox"),
@@ -368,7 +375,8 @@ if (action === "init") {
       status[key] = {
         updatedAt: monitor.updatedAt,
         error: monitor.lastError,
-        head: monitor.head?.H ?? monitor.metis?.Head.H,
+        head: monitor.metis?.Head.H,
+        executionHeight: monitor.height,
       };
     }
   }

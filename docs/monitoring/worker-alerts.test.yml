@@ -1,0 +1,73 @@
+rule_files: [worker-alerts.yml]
+evaluation_interval: 5s
+tests:
+  - interval: 30s
+    input_series:
+      - series: 'metis_worker_blocked{service="executor",reason="unknown_nonce"}'
+        values: '1 0 0 0'
+      - series: 'metis_worker_balance_warning_native{service="publisher"}'
+        values: '1 1 1 1'
+      - series: 'metis_worker_available_native{service="publisher"}'
+        values: '-1 0 0 1'
+      - series: 'metis_worker_blocked{service="executor",reason="authorization_budget"}'
+        values: '1 0 0 0'
+      - series: 'metis_worker_blocked{service="executor",reason="fee_cap"}'
+        values: '0 1 0 0'
+      - series: 'metis_worker_blocked{service="executor",reason="balance"}'
+        values: '0 0 1 0'
+      - series: 'metis_worker_blocked{service="publisher",reason="fee_cap"}'
+        values: '0 0 1 0'
+      - series: 'metis_worker_budget_remaining_native{service="executor"}'
+        values: '1 1 1 1'
+    alert_rule_test:
+      - eval_time: 5s
+        alertname: WorkerBudgetBlocked
+        exp_alerts:
+          - exp_labels: {service: executor, reason: authorization_budget, severity: warning}
+      - eval_time: 30s
+        alertname: WorkerBudgetBlocked
+        exp_alerts:
+          - exp_labels: {service: executor, reason: fee_cap, severity: warning}
+      - eval_time: 60s
+        alertname: WorkerBudgetBlocked
+        exp_alerts:
+          - exp_labels: {service: executor, reason: balance, severity: warning}
+          - exp_labels: {service: publisher, reason: fee_cap, severity: warning}
+      - eval_time: 90s
+        alertname: WorkerBudgetBlocked
+        exp_alerts: []
+      - eval_time: 5s
+        alertname: WorkerFrozen
+        exp_alerts:
+          - exp_labels: {service: executor, reason: unknown_nonce, severity: critical}
+      - eval_time: 30s
+        alertname: WorkerFrozen
+        exp_alerts: []
+      - eval_time: 60s
+        alertname: WorkerBalanceLow
+        exp_alerts:
+          - exp_labels: {service: publisher, severity: warning}
+      - eval_time: 90s
+        alertname: WorkerBalanceLow
+        exp_alerts: []
+  - interval: 30s
+    input_series:
+      - series: 'metis_worker_balance_last_success_timestamp_seconds{service="publisher"}'
+        values: '0 0 0 0 120'
+      - series: 'metis_worker_balance_interval_seconds{service="publisher"}'
+        values: '30 30 30 30 30'
+      - series: 'metis_worker_last_reconcile_success_timestamp_seconds{service="publisher"}'
+        values: '0 30 60 90 120'
+      - series: 'metis_worker_poll_seconds{service="publisher"}'
+        values: '12 12 12 12 12'
+    alert_rule_test:
+      - eval_time: 90s
+        alertname: WorkerObservationLost
+        exp_alerts: []
+      - eval_time: 95s
+        alertname: WorkerObservationLost
+        exp_alerts:
+          - exp_labels: {service: publisher, severity: critical}
+      - eval_time: 120s
+        alertname: WorkerObservationLost
+        exp_alerts: []
