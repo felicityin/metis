@@ -10,6 +10,8 @@ import {
   http,
   parseAbi,
   parseEther,
+  toHex,
+  toFunctionSelector,
 } from "viem";
 import { privateKeyToAccount, generatePrivateKey } from "viem/accounts";
 import { businessOwner } from "./accounts.mjs";
@@ -111,3 +113,101 @@ await withWalletFork(source, receipt.blockNumber - 1n, chainID, async (rpc, scra
     }),
   );
 });
+
+// The business owner cannot change the implementation trusted by the bridge.
+const adminABI = parseAbi([
+  "function upgradeAndCall(address,address,bytes)",
+  "error OwnableUnauthorizedAccount(address)",
+]);
+await assert.rejects(
+  client.simulateContract({
+    account: businessOwner,
+    address: load("bridge-deployment/addresses.json").contracts.Dispatcher.admin,
+    abi: adminABI,
+    functionName: "upgradeAndCall",
+    args: [
+      cfg.l1Dispatcher,
+      load("bridge-deployment/plan.json").contracts.DispatcherImplementation.address,
+      "0x",
+    ],
+  }),
+  (error) =>
+    error.walk((e) => e.data?.errorName === "OwnableUnauthorizedAccount")?.data.args[0] ===
+    businessOwner.address,
+);
+
+// Reopen the same pinned Dispatcher under each actual applied origin.
+const l2 = createPublicClient({ transport: http(l2RPC) });
+const readJSON = (path) => JSON.parse(readFileSync(path));
+const { L1Origin, L2Outbox } = readJSON("spec/protocol/v1.json").SystemAddresses;
+const box = readJSON("contracts/out/L2Outbox.sol/L2Outbox.json");
+const origin = {
+  address: L1Origin,
+  abi: readJSON("contracts/out/L1Origin.sol/L1Origin.json").abi,
+};
+const rows = [];
+let activationAccount;
+const invalid = (error) =>
+  error.walk(
+    (e) => e.data?.errorName === "InvalidProof" || e.data === toFunctionSelector("InvalidProof()"),
+  ) != null;
+for (const step of ["asset-activate-l2", "asset-retire", "asset-refund-l2"]) {
+  const blockNumber = BigInt(load(step + ".receipts.json")[0].Receipt.blockNumber);
+  const applied = await l2.readContract({ ...origin, functionName: "latest", blockNumber });
+  const originID = await l2.readContract({
+    ...origin,
+    functionName: "identity",
+    args: [applied],
+  });
+  const at = { blockHash: applied.blockHash, requireCanonical: true };
+  const p = await client.getProof({
+    ...at,
+    address: cfg.l1Dispatcher,
+    storageKeys: [],
+  });
+  assert.equal(p.codeHash, cfg.Receiver.CodeHash);
+  const proof = p.accountProof;
+  const call = {
+    address: L2Outbox,
+    abi: box.abi,
+    functionName: "remoteReceiverStorageRoot",
+    args: [originID, proof],
+  };
+  assert.equal(await l2.readContract({ ...call, blockNumber }), p.storageHash);
+  if (step === "asset-activate-l2") activationAccount = proof;
+  if (step === "asset-refund-l2") {
+    assert.equal(originID, load("asset-refund-l2.json").originID);
+    // The same proxy at activation has a proof under a different state root.
+    await assert.rejects(
+      l2.readContract({ ...call, blockNumber, args: [originID, activationAccount] }),
+      invalid,
+    );
+    // Vary one approved identity field at a time without changing the real MPT proof.
+    await withWalletFork(l2RPC, blockNumber, await l2.getChainId(), async (rpc) => {
+      const fork = createPublicClient({ transport: http(rpc) });
+      assert.equal(await fork.readContract(call), p.storageHash);
+      const receiver = box.storageLayout.storage.find((entry) => entry.label === "receiver");
+      const base = BigInt(receiver.slot);
+      for (const [offset, value] of [
+        [0n, toHex(BigInt(cfg.l1Hub), { size: 32 })],
+        [1n, toHex(0, { size: 32 })],
+      ]) {
+        const stateDiff = [{ slot: toHex(base + offset, { size: 32 }), value }];
+        await assert.rejects(
+          fork.readContract({ ...call, stateOverride: [{ address: L2Outbox, stateDiff }] }),
+          invalid,
+        );
+      }
+    });
+  }
+  rows.push({
+    step,
+    originID,
+    number: String(applied.blockNumber),
+    blockHash: applied.blockHash,
+    proxy: cfg.l1Dispatcher,
+    codeHash: p.codeHash,
+    storageRoot: p.storageHash,
+  });
+}
+writeFileSync(file("receiver-bindings.json"), JSON.stringify(rows));

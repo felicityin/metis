@@ -1,3 +1,4 @@
+import { bridgeVersionV1 } from "@metisl2/sdk/bridge";
 import { z } from "zod";
 import { getAddress, isAddress, isHash, type Hash } from "viem";
 
@@ -6,6 +7,7 @@ const address = z
   .refine(isAddress)
   .transform((value) => getAddress(value));
 const hash = z.custom<Hash>((value) => typeof value === "string" && isHash(value));
+const deployment = z.object({ Account: address, CodeHash: hash });
 const endpoint = z
   .string()
   .min(1)
@@ -30,19 +32,16 @@ const chain = z.object({
   registry: address,
   factory: address,
   fromBlock: z.number().int().nonnegative(),
-  instances: z
-    .array(
-      z.object({
-        id: hash,
-        domain: hash,
-        capacity: z
-          .number()
-          .int()
-          .min(1)
-          .max(2 ** 32),
-      }),
-    )
-    .nonempty(),
+  instance: z.object({
+    id: hash,
+    domain: hash,
+    bridgeVersion: z.literal(bridgeVersionV1),
+    capacity: z
+      .number()
+      .int()
+      .min(1)
+      .max(2 ** 32),
+  }),
 });
 const pair = z
   .object({
@@ -55,17 +54,10 @@ const pair = z
     proof: z.object({
       network: hash,
       instance: hash,
-      settlementProfile: hash,
       registry: address,
       settlement: address,
-      finality: address,
-      transition: z
-        .object({
-          primary: hash,
-          successor: hash,
-          activationBlock: z.string().regex(/^\d+$/),
-        })
-        .optional(),
+      receiver: deployment,
+      settlementDeployment: deployment,
     }),
     assets: z.array(
       z.object({

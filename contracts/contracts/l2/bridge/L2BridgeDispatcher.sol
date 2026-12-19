@@ -2,7 +2,6 @@
 pragma solidity 0.8.39;
 import {LegacyDisposition} from "./LegacyDisposition.sol";
 import {LegacyTokenController, LEGACY_TOKEN_CONTROLLER} from "./LegacyTokenController.sol";
-import {InstanceTransition} from "../../shared/bridge/OutboxInstances.sol";
 import {AssetMappingRegistry} from "../../shared/bridge/AssetMappingRegistry.sol";
 import {AssetDisposition} from "../../shared/bridge/AssetDisposition.sol";
 import {
@@ -27,7 +26,7 @@ import {AcceptedRecord} from "../../l1/SettlementRange.sol";
 import {L1Origin} from "../origin/L1Origin.sol";
 import {GenericDelivery} from "../../shared/bridge/GenericDelivery.sol";
 import {GenericCallerFactory} from "../../shared/bridge/GenericCallerFactory.sol";
-import {HistoricalDeployment} from "../../shared/proofs/HistoricalDeployment.sol";
+import {DeploymentProof} from "../../shared/proofs/DeploymentProof.sol";
 import {OutboxStorage} from "../../shared/proofs/OutboxStorage.sol";
 import {L2FeeLedger} from "./L2FeeLedger.sol";
 import {L1_ORIGIN, L2_CALLER_FACTORY, L2_FEE_LEDGER} from "../system/SystemAddresses.sol";
@@ -39,7 +38,7 @@ contract L2BridgeDispatcher is BusinessOwner, GenericDelivery {
     /// @notice Metis genesis execution height excluded from receive preparation.
     uint64 public immutable genesisExecutionHeight;
     AcceptedStorage.Route private settlement;
-    HistoricalDeployment.Proxy private sourceHub;
+    DeploymentProof.Deployment private sourceHub;
     /// @notice Invalid deployment binding or insufficient post-genesis bootstrap evidence.
     error InvalidBootstrap();
     /// @notice Records the source domain, Accepted ID and L1 origin used to prepare Generic receiving.
@@ -48,36 +47,28 @@ contract L2BridgeDispatcher is BusinessOwner, GenericDelivery {
     /// @param originIdentity Applied Ethereum origin authenticating the Accepted record.
     event ReceivePrepared(bytes32 indexed sourceDomain, bytes32 indexed acceptedID, bytes32 originIdentity);
 
-    /// @notice Bind the Dispatcher to Metis ownership, Ethereum source deployments and the source domain schedule.
+    /// @notice Bind the Dispatcher to Metis ownership, Ethereum source deployments and the fixed source domain.
     /// @param admin Initial business owner.
-    /// @param source Initial Ethereum-to-Metis source descriptor.
+    /// @param source Fixed Ethereum-to-Metis source descriptor.
     /// @param genesisE Metis genesis execution height.
-    /// @param route Approved Ethereum settlement proxy, identity and profile.
-    /// @param hub Approved Ethereum source Hub proxy and implementation.
+    /// @param route Approved Ethereum settlement proxy and identity.
+    /// @param hub Approved Ethereum source Hub proxy.
     /// @param capacity Maximum leaves per source Outbox epoch.
-    /// @param transition Optional source domain successor schedule.
     constructor(
         address admin,
         BridgeCodec.SourceDomain memory source,
         uint64 genesisE,
         AcceptedStorage.Route memory route,
-        HistoricalDeployment.Proxy memory hub,
-        uint64 capacity,
-        InstanceTransition memory transition
-    ) BusinessOwner(admin) GenericDelivery(source, capacity, GenericCallerFactory(L2_CALLER_FACTORY), transition) {
+        DeploymentProof.Deployment memory hub,
+        uint64 capacity
+    ) BusinessOwner(admin) GenericDelivery(source, capacity, GenericCallerFactory(L2_CALLER_FACTORY)) {
         require(
             source.direction == BridgeCodec.Direction.EthereumToMetis && source.targetChainId == block.chainid
                 && source.targetNetworkInstanceId == route.network && route.network != 0 && route.instance != 0
-                && route.profile != 0 && route.deployment.proxy.account != address(0)
-                && route.deployment.implementation.account != address(0) && route.deployment.proxy.codeHash != 0
-                && route.deployment.implementation.codeHash != 0,
+                && route.deployment.account != address(0) && route.deployment.codeHash != 0,
             InvalidBootstrap()
         );
-        require(
-            hub.proxy.account != address(0) && hub.implementation.account != address(0) && hub.proxy.codeHash != 0
-                && hub.implementation.codeHash != 0,
-            InvalidBootstrap()
-        );
+        require(hub.account != address(0) && hub.codeHash != 0, InvalidBootstrap());
         sourceHub = hub;
         genesisExecutionHeight = genesisE;
         settlement = route;
@@ -131,7 +122,7 @@ contract L2BridgeDispatcher is BusinessOwner, GenericDelivery {
     /// @dev L1 origin reference and proofs of the approved Hub deployment and its Outbox commitment.
     struct RootProof {
         bytes32 originIdentity;
-        HistoricalDeployment.ProxyProof deployment;
+        bytes[] account;
         OutboxStorage.Proof tree;
     }
 
@@ -182,26 +173,27 @@ contract L2BridgeDispatcher is BusinessOwner, GenericDelivery {
     }
 
     /// @dev Decode canonical RootProof evidence for an uncached batch root.
-    function _authenticateBatchRoot(RootInput calldata input) internal override {
-        if (authenticatedRoots[_identity(input.identity)].authenticated) return;
+    function _authenticateBatchRoot(bytes32 key, RootInput calldata input) internal override {
         bytes calldata evidence = input.authenticationEvidence;
         require(evidence.length >= 32 && bytes32(evidence[:32]) == bytes32(uint256(32)), InvalidDelivery());
         // abi.encode(RootProof) starts with the offset to its dynamic tuple.
         RootProof calldata proof;
         assembly ("memory-safe") { proof := add(evidence.offset, 32) }
         require(keccak256(evidence) == keccak256(abi.encode(proof)), InvalidDelivery());
-        _authenticate(input.identity, proof);
+        _authenticateUncached(key, input.identity, proof);
+    }
+
+    function _authenticate(RootIdentity calldata r, RootProof calldata proof) private {
+        bytes32 key = _identity(r);
+        if (!authenticatedRoots[key].authenticated) _authenticateUncached(key, r, proof);
     }
 
     /// @dev Open the source Hub and Outbox commitment under a retained L1 origin on first use.
-    function _authenticate(RootIdentity calldata r, RootProof calldata proof) private {
-        bytes32 key = _identity(r);
-        if (!authenticatedRoots[key].authenticated) {
-            bytes32 stateRoot = L1Origin(L1_ORIGIN).getStateRoot(proof.originIdentity);
-            bytes32 storageRoot = HistoricalDeployment.proxyStorageRoot(sourceHub, stateRoot, proof.deployment);
-            OutboxStorage.verify(storageRoot, r, proof.tree);
-            _certify(key, keccak256(abi.encode(proof.originIdentity, sourceHub, proof)));
-        }
+    function _authenticateUncached(bytes32 key, RootIdentity calldata r, RootProof calldata proof) private {
+        bytes32 stateRoot = L1Origin(L1_ORIGIN).getStateRoot(proof.originIdentity);
+        bytes32 storageRoot = DeploymentProof.storageRoot(sourceHub, stateRoot, proof.account);
+        OutboxStorage.verify(storageRoot, r, proof.tree);
+        _certify(key, keccak256(abi.encode(proof.originIdentity, sourceHub, proof)));
     }
 
     /// @notice As owner, set the retirement cutoff from a source closure proven under L1Origin.
@@ -212,12 +204,10 @@ contract L2BridgeDispatcher is BusinessOwner, GenericDelivery {
     function retireAssetReceiving(
         RetirementBoundary calldata b,
         bytes32 origin,
-        HistoricalDeployment.ProxyProof calldata sourceAccount,
+        bytes[] calldata sourceAccount,
         bytes[] calldata closed
     ) external nonReentrant onlyOwner {
-        bytes32 root = HistoricalDeployment.proxyStorageRoot(
-            sourceHub, L1Origin(L1_ORIGIN).getStateRoot(origin), sourceAccount
-        );
+        bytes32 root = DeploymentProof.storageRoot(sourceHub, L1Origin(L1_ORIGIN).getStateRoot(origin), sourceAccount);
         (, uint256 value) =
             StateProof.storageSlot(root, closureSlot(b.sourceDomain, b.assetId, b.mappingVersion), closed);
         _retire(b, bytes32(value));
@@ -233,7 +223,7 @@ contract L2BridgeDispatcher is BusinessOwner, GenericDelivery {
         bytes calldata raw,
         RefundEntitlement calldata entitlement,
         bytes32 origin,
-        HistoricalDeployment.ProxyProof calldata receiverAccount,
+        bytes[] calldata receiverAccount,
         EntitlementProof calldata proof
     ) external nonReentrant {
         bytes32 root = L2Outbox(L2_OUTBOX).remoteReceiverStorageRoot(origin, receiverAccount);
@@ -265,10 +255,9 @@ contract LegacyL2BridgeDispatcher is L2BridgeDispatcher, LegacyDisposition {
         BridgeCodec.SourceDomain memory source,
         uint64 genesisE,
         AcceptedStorage.Route memory route,
-        HistoricalDeployment.Proxy memory hub,
-        uint64 capacity,
-        InstanceTransition memory transition
-    ) L2BridgeDispatcher(admin, source, genesisE, route, hub, capacity, transition) {}
+        DeploymentProof.Deployment memory hub,
+        uint64 capacity
+    ) L2BridgeDispatcher(admin, source, genesisE, route, hub, capacity) {}
 
     function _deliverPrincipal(AssetDisposition memory ctx) internal override {
         if (!_beginLegacy(ctx, activeAssetDisposition)) {

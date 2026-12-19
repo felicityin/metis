@@ -33,23 +33,22 @@ import {
 } from "../contracts/l2/system/SystemAddresses.sol";
 import {L2Outbox} from "../contracts/l2/bridge/L2Outbox.sol";
 import {GenericOutbox} from "../contracts/shared/bridge/GenericOutbox.sol";
-import {InstanceTransition} from "../contracts/shared/bridge/OutboxInstances.sol";
 import {BridgeCodec as B} from "../contracts/shared/bridge/BridgeCodec.sol";
 import {AcceptedStorage} from "../contracts/shared/proofs/AcceptedStorage.sol";
-import {HistoricalDeployment} from "../contracts/shared/proofs/HistoricalDeployment.sol";
+import {DeploymentProof} from "../contracts/shared/proofs/DeploymentProof.sol";
 
 /// @dev Bypass only the remote bootstrap proof to exercise production sending and collection.
 contract OperationsSource is L2Outbox {
     constructor(B.SourceDomain memory d, AcceptedStorage.Route memory route)
-        L2Outbox(msg.sender, d, Config(100000, 4096, 3, 0, 13), route, route.deployment, InstanceTransition(0, 0, 0))
+        L2Outbox(msg.sender, d, Config(100000, 4096, 3, 0, 13), route, route.deployment)
     {}
 
     function enableNative(bytes32 asset, bytes32 commitment) external {
-        _enableAsset(sourceDomain(), asset, 1, commitment);
+        _enableAsset(sourceDomain, asset, 1, commitment);
     }
 
     function enable() external {
-        _enableGeneric(sourceDomain());
+        _enableGeneric(sourceDomain);
     }
 }
 
@@ -195,10 +194,9 @@ contract OperationsVaultTest is Test {
 
     function deploySource() private returns (OperationsSource) {
         bytes32 key = bytes32(uint256(1));
-        B.SourceDomain memory d = B.SourceDomain(block.chainid, key, 1, key, key, 1, 1, B.Direction.MetisToEthereum);
-        HistoricalDeployment.Deployment memory account = HistoricalDeployment.Deployment(address(42), key);
-        AcceptedStorage.Route memory route =
-            AcceptedStorage.Route(HistoricalDeployment.Proxy(account, account), key, key, key);
+        B.SourceDomain memory d = B.SourceDomain(block.chainid, key, 1, key, key, 1, B.Direction.MetisToEthereum);
+        DeploymentProof.Deployment memory account = DeploymentProof.Deployment(address(42), key);
+        AcceptedStorage.Route memory route = AcceptedStorage.Route(account, key, key);
         deployCodeTo("OperationsSource", abi.encode(d, route), L2_OUTBOX);
         return OperationsSource(L2_OUTBOX);
     }

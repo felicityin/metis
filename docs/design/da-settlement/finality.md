@@ -10,50 +10,73 @@ Implementation entry: [contracts/contracts/l1/L1Settlement.sol](../../../contrac
 
 ### 11.1 Authoritative Status and Permissions
 
-L1Settlement manages DA publication and Accepted state; verifier is deployed independently, with HistoryRegistry/AcceptedFinalityVerifier also independent. Logical Solidity state (layout, ABI, and precise types to be Profile):
+L1Settlement manages DA publication and the Accepted cursor. The Range verifier and HistoryRegistry proxy are separate deployments. The [approved storage layout](../contracts/settlement.md#52-manifest-publication-and-real-blobhash) fixes the network and instance at slots 5 and 6, `proofConfigs` at 7, upgrades at 8, the publication bitmap at 10 and Accepted records at 12. Slot 13 packs the initial version and latest Accepted execution time. The schedule prefix mapping occupies slot 14.
 
 ```solidity
-mapping(address => bool) authorizedDAPublishers;
-mapping(address => bool) authorizedProvers;
-// Each set bit authenticates one manifest position.
-mapping(bytes32 => uint256) publishedBitmap;
+struct ProofConfig {
+    address verifier;
+    uint32 protocolVersion;
+    uint32 historyVersion;
+    bool enabled;
+}
 struct AcceptedRecord {
-    bytes32 batchID;
-    bytes32 settlementProfileID;
+    bytes32 batchCommitment;
+    bytes32 proofConfigHash;
     StateAnchor postAnchor;
 }
-uint64 latestAcceptedHeight;
+mapping(bytes32 proofConfigHash => ProofConfig) public proofConfigs;
+mapping(uint32 => bytes32) scheduleCommitments;
 mapping(uint64 => AcceptedRecord) acceptedRecords;
 ```
 
-The deployed configuration binds the GenesisAnchor and SettlementInstanceID. Genesis supplies the initial anchor, and Accepted records begin at nonzero batch endpoints. For the implemented fresh deployment, `currentAnchor()` derives H=0, E=0 and an absent Outbox from the four stored Genesis commitments before the first acceptance. After that, the cursor identifies the immutable Accepted record at the range endpoint. The AcceptedID uses the format `Keccak256(abi.encode(Keccak256("METIS_ACCEPTED_V1"), NetworkInstanceID, SettlementInstanceID, batchID, settlementProfileID, postAnchor))`; the start/parent/Blob sequences are bound by the Manifest of the BatchID, and the specific Accepted authentication is derived from this immutable record. There is no root/cursor write allowed by an administrator. The Owner undergoes a two-stage transition, is non-zero, and does not renounce; `setDAPublisher` and `setProver` are independent collections and events, which are not synchronized from the L2 Registry, and neither DAAdmin nor ProverAdmin are added. The msg.sender is directly checked, and the wrapper is authorized to be checked with its own address; unauthorized wrappers do not have permission for external callers. The right to revoke publication does not revoke the historical Publication; the right to revoke Prover does not revoke the legitimate historical Accepted; without authorization, new publication/acceptance is not possible. The ordinary authorization management on L1 does not alter the protocol upgrade permissions.
+Initialization approves the first proof program and version prefix. The protected ProxyAdmin owner can approve additional program commitments for an existing version pair. Verify the adapter and recompute P = ProofConfigHash from the approved program, protocol and history rules. The unique key P is permanent. Its slot holds verifier, protocol version, history version and enabled at byte offsets 0, 20, 24 and 28 from the low end. Disabling P stops future submissions through that route and leaves all records and checkpoint versions intact. Delayed submission requires an enabled matching route and the exact proof for its P.
+
+A separate `appendUpgrade` requires the next consecutive version, an enabled route for the active Registry version, and a strictly increasing activation later than both the last accepted execution time and Ethereum block time plus one second. Retain the full old plan. Before either protocol or independent Registry activation, verify coverage for outstanding and future obligations, match the approved Guest rules to each Registry deployment, and coordinate finality, clock skew, prebuilt work and signed Opens. Keep the necessary old programs available.
+
+The separate nonzero business Owner uses two-step transfer, cannot renounce, and manages `authorizedDAPublishers` and `authorizedProvers` independently through `setDAPublisher` and `setProver`. Check the immediate caller, including wrappers. Revocation affects future calls. The business Owner cannot approve or disable configurations, append upgrades, set a root or advance the cursor manually.
+
+Before the first acceptance, `currentAnchor()` derives H=0, E=0 and an absent Outbox from the four Genesis commitments. Later it reads the immutable endpoint at `latestAcceptedHeight`. Each 384-byte record contains BatchCommitment at [0,32), actual ProofConfigHash at [32,64), and the ten-word PostAnchor at [64,384). The second word equals the third public word.
+
+```text
+AcceptedID = K(abi.encode(D("METIS_ACCEPTED_V1"), NetworkInstanceID,
+               SettlementInstanceID, BatchCommitment, ProofConfigHash, PostAnchor))
+```
 
 ### 11.2 Acceptance Algorithm
 
+Select one version from the full approved schedule at both L2 execution times. Publication supplies each 256-byte Manifest. Acceptance supplies one claim for 1–64 consecutive complete Batches, including the singleton case. Its packed range is four consecutive unsigned big-endian 64-bit values in start height, end height, start execution time, end execution time order. The proof establishes these bounds from the actual Manifests and records, every Open’s applicable rules, the first parent, intermediate anchors, CL-only inheritance, historical requests and transitions. All Batches share one authenticated checkpoint. See [Blob and list commitments](publication.md#6-blob-binding-and-da-guest).
+
 ```text
-acceptRange(manifest, packedOpenings, historyCheckpointID, post, proof):
+acceptRange(bytes32 P, SettlementClaim claim, bytes proof)
     require authorizedProvers[msg.sender]
-    compute BatchID from the Manifest
-    validate Manifest and derive positive Blob count N
-    require publishedBitmap[BatchID] == (1 << N) - 1
-    require manifest.start_height == latestAcceptedHeight + 1 (checked)
+    (ids, range, replay, checkpoint, post) = claim
+    (start, end, firstTime, lastTime) = unpackRange(range)
+    require 1 <= ids.length <= 64 and start == latestAcceptedHeight + 1
+    require end >= start and ids.length <= end - start + 1
+    require latestAcceptedExecutionTime <= firstTime <= lastTime
+    v = versionAt(firstTime)
+    require versionAt(lastTime) == v
+    h = historyRegistry.checkpointVersions(checkpoint)
+    config = proofConfigs[P]
+    require h != 0 and config.enabled and (config.protocolVersion, config.historyVersion) == (v,h)
     parent = currentAnchor()
-    require manifest.parent_block_id == parent.consensus_block_id
-    require manifest.end_height == post.consensus_height
-    require manifest.last_block_id == post.consensus_block_id
-    require valid H/E bounds, CL-only inheritance and Outbox transition
-    require approved HistoryRegistry authenticates exact historyCheckpointID
-    require exactly 160 * N opening bytes
-    derive ordered versioned hashes from commitments and check blobHashesRoot
-    verify every KZG Opening and compute OpeningDigest (§6)
-    construct PublicValues using configuration, Manifest, OpeningDigest, checkpoint, parent and post
-    require approved verifier returns exact ABI true over the canonical PublicValues
-    store immutable AcceptedRecord at manifest.end_height
-    advance latestAcceptedHeight atomically
-    emit RangeAccepted(start, end, AcceptedID, BatchID, parentAnchor, postAnchor)
+    require post.H == end, nonzero block ID and consensus root
+    require 0 <= post.E - parent.E <= end - parent.H
+    check fixed-domain Outbox continuity and exact EL and Outbox inheritance if E unchanged
+    masks = [publishedBitmap[id] for id in ids]
+    require all masks nonzero
+    batches = BatchCommitment(ids)
+    publication = RangePublicationCommitment(range, masks)
+    values = abi.encode(network, instance, P, scheduleCommitments[v], batches,
+                        replay, publication, checkpoint, parent, post)
+    require exact ABI true from config.verifier for values and proof
+    acceptedRecords[end] = (batches, P, post)
+    latestAcceptedHeight = end
+    latestAcceptedExecutionTime = lastTime
+    emit RangeAccepted(AcceptedID, batches, start, end, parent, post, P, ids)
 ```
 
-Any failure will trigger a rollback of the entire call, with no PendingAccepted, challenge period, or manual approval. The verification entry prevents external calls from re-entering and errors; Verifier routing is used for controlled verification calls. The system must not show a semi-accepted state before or after a unique atomic commit. Multiple authorizations exist; only a complete Batch that meets the current cursor and parent anchor can succeed at the same time. Duplicate acceptations, jumps, partial Batches, and cross-Batch aggregate acceptations are all rejected. The competitive release does not equal the fork selection rules. If an accepted H causes the local Batch prefix to expire, the remaining unaccepted history that has not been covered by a valid continuous task will be replanned according to §7.1.2, without retaining the old Batch acceptance. The authorization Prover can use the historical registrations of other authorization DA Publishers without additional DA rights. The proof calculator can be different from the submitter.
+The public values occupy 896 bytes. The eight leading words precede the parent at [256,576) and post at [576,896). The Guest derives the expected full masks from authenticated Blob counts. A partial nonzero L1 mask changes word seven and fails proof verification. Only the final endpoint creates a record. Every failure reverts the call. A competing acceptance changes the required parent. Replan uncovered work under §7.1.2. A Prover can use another authorized Publisher’s publications.
 
 Acceptance can occur before Ethereum marks its transaction Safe or finalized. If the necessary checkpoint registration, approval routing, or historical evidence for State/History Proof is missing, acceptRange must be rejected; legitimate L2 production and DA releases that do not rely on the missing items can continue. The L1 reorganization allows for the revocation of unfinalized Publication/Accepted items. Nodes and operators will rebuild the index based on the actual L1, without rolling back the authenticated history or Signer of the L2. An invalid L1 or proof cannot be bypassed through the owner's permissions.
 
@@ -61,31 +84,20 @@ The Go Submitter uses the configured full Ethereum CL/EL pair to select its live
 
 ## 12. Accepted Finality Verification
 
-The standalone `L1AcceptedFinalityVerifier` uses a shared history verification library with §10, a dedicated Accepted Finality Guest, and a protected, independent versioning verifier. The public authentication entry does not require DA Publisher or Prover permissions; it verifies historically immutable facts without creating new Accepteds.
+Two proofs of history serve different decisions. Before acceptance, the Registry proxy must contain the exact checkpoint in the Range public values. The History Guest covers the parent and every required UPDATE candidate, including results without NORMAL execution. After acceptance, a checkpoint must cover the actual Ethereum state containing the record. The first check cannot establish the second.
 
-```solidity
-function authenticateAcceptedFinality(bytes32 acceptedID,
-    bytes32 historyCheckpointID, bytes calldata proof) external;
-function isAcceptedFinalized(bytes32 acceptedID) external view returns (bool);
-```
+### 12.1 Native endpoint verification and T21
 
-Logical authentication: Check the precise HistoryRegistry checkpoint. The Guest recalculates the checkpointID from the actual full checkpoint field, and authenticates the true final Ethereum Execution StateRoot. It authenticates the complete MPT Proof of L1Settlement historical accounts, addresses/instances, code identities, applicable actual proxy implementations, and Storage Layout. Verify specific non-empty AcceptedRecord (H>0, the record exists and the slot matches postAnchor.H), BatchID, Settlement Profile, and all StateAnchor fields from the corresponding acceptedRecords slot. Recalculate the AcceptedID independently. GenesisAnchor does not constitute an Accepted record. Finally, the public values bind the network, contracts/instances, checkpoint, and acceptedID. L1 stores this fact in a permanently idempotent cache after verification by the approved program. When bridge consumption occurs, specific CL/EL/Outbox anchors are bound through the determined AcceptedRecord and authenticated ID. It is not allowed to only check the latest height, events, receipts, the current accepted flag, fixed waiting time, or RPC tags. The Cache only authenticates this immutable historical record, without verifying the current mutable permissions or fund status. The same new acceptRange cannot immediately prove its Finality; previously independently authenticated records can be reused.
+Genesis and the approved route fix governed L1 proxy addresses and runtime CodeHashes. Deployment checks and audit records also verify the initial implementation addresses and code, ProxyAdmin and UpgradeOwner. Runtime authentication directly trusts protected ProxyAdmin governance. A historical state proof establishes the proxy account and its storage at that root. It does not establish which implementation preserved the intended semantics. Governance must authorize upgrades, audit implementation code and dependencies, preserve layouts, history and business semantics, and control privilege transfers separately from business ownership. Incompatible layout or protocol changes require a formal protocol upgrade. This trust applies only to those governed proxies. Continue to verify proof programs, verifier identities and non-proxy code as specified.
 
-M→E: The current Epoch root originates from a specific Accepted-finalized Outbox checkpoint; sealed or closed historical roots and refund final states can be authenticated via the actual historical MPT under the Accepted EVMStateRoot in accordance with Main Spec §§6.7 and §6.10. The bridge still verifies message membership, as well as current consumption/assets/authorizations and refund exclusivity. E→M: L2 Earn/Claim/Mint and OperationsVault withdrawals do not wait for per-transaction L1 finalization. BootstrapProof must prove a specific Accepted-finalized record with cumulative `E > GenesisE`; the bridge is disabled first, with the target receiver preparing ahead of the source sender; it does not rely on the bridge itself being activated. Old chain migrations only inherit an independent Genesis State and cannot reuse the Accepted/Blob cursors from the old chain.
+1. Authenticate a finalized Ethereum execution state from the approved trust anchor using FinalizedEvidence. Check the Registry proxy and runtime CodeHash under that root. Prove the canonical nonzero uint32 `checkpointVersions[checkpointID]` under its storage root. Require the same version in the [eight-word preimage](../contracts/settlement.md#61-l1historyregistry-p0) and recompute its ID. Match the Ethereum genesis and Registry instance. Use independently approved rules for that genesis and version, with the slot of each historical object selecting its SSZ layout. This checkpoint may be newer than the one used for settlement.
+2. Verify the historical SSZ path from that checkpoint to the execution state containing the Accepted endpoint. Use the fork’s payload or executed-parent semantics. Open the Settlement proxy and check its runtime CodeHash under this second state root. Prove slots 5 and 6 for the network and instance and all twelve words beginning at `keccak256(abi.encode(uint64(height), uint256(12)))`. Check the endpoint and Outbox. Preserve the record’s own ProofConfigHash and recompute AcceptedID. Reject a missing or substituted word. No current or initial configuration lookup, implementation slot or implementation account proof participates in either opening. Never splice witnesses across the two roots.
+3. Index by network, Settlement instance, H, AcceptedID and checkpoint. Preserve independently authenticated alternatives for the same ID. When two independently valid IDs conflict at one height, preserve both and halt affected operations. Malformed candidates and unavailable RPCs cannot establish a conflict.
 
-### 12.1 Executor Certification Material Provider Interface
+T21 maintains a shared recoverable collection for all endpoints, including those with no messages. Journal requests and registrations before submission, recover by checking canonical inclusion, and retain registration preimages, finalized root evidence, SSZ history and Settlement openings. Rebuild derived indices by verification. A file, event, receipt or process exit code never establishes authority. Nodes, DA recovery and permanent publishers independently verify the same evidence. Snapshot import requires its own authenticated trust input.
 
-Comply with the [Executor specification](../executor/README.md) §2/§5/§6. DA/ZK shall retain the unique Accepted Finality Guest/Verifier and HistoryRegistry authority; no full ZK algorithm will be replicated within Executor. Logical interface (precise API/encoding pending freeze):
+Live Ethereum execution uses the record on the chosen branch immediately. It does not advance node finality, authorize Archive backfill, permit pruning or satisfy the network release gate. Missing post-acceptance evidence delays those consumers while independent work continues.
 
-| Entry | Input → Output |
-|---|---|
-| `ReadAcceptedRecord` | Specific AcceptedID/Historical L1 View → Complete and accurate AcceptedRecord, StateAnchor, and L1 authentication references; does not use the maximum H as a substitute for identity |
-| `RequestAcceptedFinalityEvidence` | Specific AcceptedID, Approval History/Verifier Profile, Applicable Checkpoint → Reusable Independent Proof Task and Verifiable Product or Classification Failure |
-| `GetAcceptedFinalityEvidence` | Exact Task/AcceptedID and checkpoint/Profile → Complete Proof, public values, registered references, and true verifiable dependencies; not tied to future transaction senders |
-
-Only specific Accepted and actual historical evidence that has been truly finalized can be considered valid. This is consistent with the task identity/product verification in §9.3, and cannot be replaced by unfinalized Accepted, FinalityTracker self-report, events, or missing states. The generation of Proof, historical fact verification, and the separation of on-chain submission from `authenticateAcceptedFinality` are required. The Executor/public can request and verify valid credentials without needing `authorizedProvers`, and do not obtain `acceptRange` permissions. The registration by HistoryRegistry, as per §10.4, is provided by T17F/T21 with a certification interface and actual operation; legitimate registered checkpoints and historical routes must be preserved. Proof-only Executors do not need to hold an L1 private key. The public RootRef release uses a finalized registration verification process; specific Accepted Finality/RootIdentity on-chain verification is required as needed, and there is no need for the DA Tool to send certification transactions for each RootRef. Cached facts still need to retain the original preimage of the first certification and verifiable archive. The same Accepted can support multiple current/archived/closed instance roots and refund MPTs.
-
-When the exclusive product, registration, routing, and historical materials associated with Executor RootRef or Accepted Finality are missing, only the release, authentication, payment, or activation that depend on these items are blocked; legal NORMAL and core DA/Settlement that do not rely on these missing items remain unaffected. If the shared HistoryRegistry, historical routing, or evidence are essential inputs for this State/History Proof, the acceptRange must be rejected according to §11.2 in case of the missing item; legal L2 production and DA releases that do not depend on the missing item can continue. The core bootstrap-first model does not rely on the Executor service, but the formal bridge still needs to obtain the Accepted-finalized authentication required by the specific BootstrapProof. Actually incorporated ordinary calldata continues to be fully authenticated according to §3/§8; Tile/RootRef/CDN are not official DA, StateAnchor, or new public proof inputs.
 ## 13. Node synchronization, Safe Head, and FinalityTracker
 
 ### 13.1 Installed settlement anchors
@@ -97,7 +109,7 @@ When the exclusive product, registration, routing, and historical materials asso
 | Safe | The highest Accepted record proved under the common Ethereum Safe execution state root and matched to local installation |
 | Finalized | The highest locally installed Accepted record independently authenticated by Ethereum finality and the approved HistoryRegistry |
 
-The common Safe view inherits the authenticated finalized execution anchor. Each independently operated CL/EL pair caps its view at the fully executed justified checkpoint and its canonical EL Safe header. The verifier pins an execution block hash, opens the approved proxy, implementation and Accepted storage against its state root, then confirms the view again. The Accepted BatchID authenticates the Manifest preimage used to locate the preceding endpoint when the latest record cannot be used. L1 reorganization can withdraw Safe while retaining authenticated finalized evidence.
+The common Safe view inherits the authenticated finalized execution anchor. Each independently operated CL/EL pair caps its view at the fully executed justified checkpoint and its canonical EL Safe header. The verifier pins an execution block hash, verifies the approved proxy account and code against its state root, proves the network, instance and latest height at slots 5, 6 and 4, and opens the complete Accepted record, then confirms the view again. When the latest endpoint cannot be used, authenticate the ordered Manifest preimages against the Accepted BatchCommitment. The first Manifest locates the preceding endpoint. L1 reorganization can withdraw Safe while retaining authenticated finalized evidence.
 
 The standard EVM tags resolve the chosen endpoint to its actual installed execution block, including CL-only endpoints that inherit E. The finalized endpoint is the lower bound for effective Safe. Local matches include BlockID, CL and EL roots, execution hash, and Outbox. A contradiction with authenticated finality halts affected node operations. The native settlement view includes Safe, SafeID, SafeView, Accepted, and Finalized. Settlement proof verification uses the node’s own L1 sources and approved authority.
 
@@ -105,7 +117,9 @@ The standard EVM tags resolve the chosen endpoint to its actual installed execut
 
 Replay locates the Manifest and published positions by BatchID in canonical L1 history. Each successful publication must follow the registration and precede the concrete acceptance, ordered by block, transaction and receipt log. A publication's count equals the entire type-3 transaction's ordered hash count. Each transaction hash belongs to position `offset + j` and overlapping positions must agree. Fill every position, rebuild the ordered root, and then authenticate bytes fetched by BatchID and position. Archives and Beacon sources may provide equivalent copies of the same authenticated position. Historical receipt and transaction proofs determine the location and the expected versioned hash. Each downloaded Blob is checked against that hash.
 
-Finalized replay opens the specific Accepted record and approved proxy route against the finalized L1 state root. Parent-linked execution headers connect publication blocks to that authenticated endpoint. The execution header's transaction and receipt roots verify the events and actual Blob hashes, including calls forwarded through wrappers. Safe replay uses the same carrier checks, verifies the complete post-anchor in its temporary workspace, and reconfirms the sampled common Safe block before reporting. Finalized replay installs only after the full requested prefix matches all Accepted anchors. Missing data blocks recovery. Contradictions with independently authenticated Metis history enter SAFETY_HALT.
+An authenticated `RangeAccepted` receipt gives the indexed AcceptedID and BatchCommitment, both anchors, height bounds, ProofConfigHash and the **ordered list** of BatchIDs. Check its emitting proxy, transaction and receipt roots against parent-linked canonical headers. Verify the proxy code, network and instance at the relevant blocks, including calls through wrappers. Recompute the list commitment even for one Batch. Rebuild each complete record, compare its ID, check the next parent, and match the target to the authenticated Settlement storage proof. A different proof program at the next endpoint leaves the parent unchanged.
+
+Resolve registration and complete publication separately for **every** listed Batch. Check the exact order and height, time and parent links from the preceding endpoint. Never fetch a Blob by BatchCommitment. For Safe, replay in a temporary workspace, match the post-anchor and reconfirm the sampled common Safe block. For Finalized, verify the full requested prefix and all anchors before installation. Archive and P2P boundaries may split transport into smaller pieces. Staging or restarting that work confers no earlier finality, signature reclamation or trust in an intermediate height. Missing evidence leaves the whole affected range pending. Preserve contradictions with independently authenticated Metis history and enter SAFETY_HALT.
 
 ## 14. Archive, Snapshot, and Recovery
 
@@ -116,7 +130,7 @@ Finalized replay opens the specific Accepted record and approved proxy route aga
 | Full Node | Current CL/EL status, required historical and recovery data; pruning can be performed after verifying reachability |
 | Archive Node | Historical state/Preimage and the reconstructable Witness, as well as the original signing responsibility data, are preserved according to the main specification |
 | DA Tool / Builder | Specification for preimages dependent on unfrozen candidates and in-transit frozen tasks, including Record stream or verifiable preimages with clear responsibilities for durable retention, acceptance/waiting/encrypted recovery metadata (§14.2) |
-| DA Archive | Complete original Blob/Commitment/Versioned Hash, Manifest, Replay, Publication transactions/block identity, actual Profile/verification program, necessary historical proof, and Accepted/Finality data |
+| DA Archive | Complete original Blob/Commitment/Versioned Hash, Manifest, Replay, Publication transactions/block identity, approved protocol version, proof configuration, schedule prefix and verifier for the Batch, necessary historical proof, and Accepted/Finality data |
 | HistoryRegistry Registration Operation (T21) | §10.4 Requirements/precise checkpoint identity, initial authentication preimage, transaction intent/signature/nonce/specification inclusion and registration status, historical recovery materials and operation records; T17F provides authentication and interfaces |
 | Executor Service (Independent) | For special projects, permanently store published Tile/Envelope/RootRef/authentication evidence, allowing reuse of verifiable historical archive; coordinate with the source GC for necessary preimages, without replacing the DA Archive or the source's historical authority |
 
@@ -138,7 +152,7 @@ Prover: Admission -> Scheduled -> Proving -> Verified -> Submitted
                           ^          | retry                  | observe actual Accepted
 ```
 
-Builder and Publisher use a DA Tool independent of the node’s CL/EL DB for durable task data. Batches that have not been prepared through Collecting/SealSegment/DecideBatch/FinalizeBatch do not have a formal release status. Recovery is based on a verified common Commit specification record, or on a preimage reference, profile, parent-child relationships, acceptance scope, waiting start/timeout, and selected task chain that meets the retention requirements of §14.1. If the cached sealed Segment exists, its range, Header, length, and content summary must be recorded as durable, and verified against the corresponding specification record before reuse. The preimage can be recovered first via durability, and then its acceptance status, range, and retention responsibilities are atomically recorded. The acceptance retry is idempotent for the same H, and Records that have not been accepted remain pending. After a crash, incomplete or unreliable activity compression streams are discarded, and continuous Records are recovered from the last valid sealed Segment boundary, or the entire unfrozen Batch is rebuilt from scratch. There is no requirement for the private Encoder internal state of the persistent database. Rebuilding may produce different compression bytes, and recompression during a fault does not violate normal incremental path requirements. If the necessary preimage is not available, an alert and recovery are triggered, without skipping the H.
+Builder and Publisher use a DA Tool independent of the node’s CL/EL DB for durable task data. Batches that have not been prepared through Collecting/SealSegment/DecideBatch/FinalizeBatch do not have a formal release status. Recovery is based on a verified common Commit specification record, or on a preimage reference, protocol schedule, parent-child relationships, acceptance scope, waiting start/timeout, and selected task chain that meets the retention requirements of §14.1. If the cached sealed Segment exists, its range, Header, length, and content summary must be recorded as durable, and verified against the corresponding specification record before reuse. The preimage can be recovered first via durability, and then its acceptance status, range, and retention responsibilities are atomically recorded. The acceptance retry is idempotent for the same H, and Records that have not been accepted remain pending. After a crash, incomplete or unreliable activity compression streams are discarded, and continuous Records are recovered from the last valid sealed Segment boundary, or the entire unfrozen Batch is rebuilt from scratch. There is no requirement for the private Encoder internal state of the persistent database. Rebuilding may produce different compression bytes, and recompression during a fault does not violate normal incremental path requirements. If the necessary preimage is not available, an alert and recovery are triggered, without skipping the H.
 
 After a restart and L1 View update, follow §7.1.2 to re-authenticate the actual accepted parent anchor, verify the integrity of the frozen task, rebuild the continuous coverage, and perform BuildCursor. Then decide whether to resume the active candidate or plan a new approach. Do not use the last local height or the maximum task tail height to cover any gaps. The atomic prepared conversion must be associated with the final range, Manifest/BatchID, all original Blobs, and shard locations of the selected local task chain. Large objects must be written in a durable manner and verified for readability before submitting task metadata. Do not advance the cursor to a non-durable output. Once persistent freezing is successful, the original immutable publishing recovery path is entered. Do not re-compress or use different bytes for the same BatchID. Expired tasks are removed from the current coverage, but the still-dependent frozen products or preimages (§14.1) are not deleted. After Reorg, the task can be re-included as a complete and valid task by checking against the current actual parent anchor. The recovery process does not change the acceptance rules of the chain.
 

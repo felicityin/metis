@@ -18,7 +18,7 @@ import { privateKeyToAccount } from "viem/accounts";
 import { bridgeRootIdentityID } from "@metisl2/sdk/bridge";
 import { parseWalletMessage } from "@metisl2/sdk/wallet";
 import { standardTokenDeployment } from "./standard-token.mjs";
-import { acceptedSlots, implementationSlot } from "../da/accepted-layout.mjs";
+import { acceptedSlots } from "../da/accepted-layout.mjs";
 
 const tag = (name) => keccak256(stringToHex("METIS_" + name + "_V1"));
 const digest = (types, args) => keccak256(encodeAbiParameters(parseAbiParameters(types), args));
@@ -56,7 +56,6 @@ export async function assetStep({
   origin,
   originID,
   readySlot,
-  proxyProof,
   entry,
   cli,
   abi,
@@ -71,8 +70,6 @@ export async function assetStep({
     native = eth || metis;
   const mixed = process.env.METIS_BRIDGE_MIXED === "1";
   const versions = [1, 2];
-  const successorsFirst = [...cfg.outboxInstances.m2e].reverse();
-  const switched = successorsFirst.length > 1;
   const assetType = eth ? 2 : metis ? 3 : 1;
   const l1Token = eth ? zeroAddress : metis ? cfg.l1MetisToken : cfg.l1Token;
   const readL1Token = (who) =>
@@ -101,13 +98,6 @@ export async function assetStep({
     const { el1, bn1 } = load(file("sources.json"));
     const { l2RPC } = load(file("wallet-route.json"));
     execFileSync("go", ["run", "./cmd/metis-executor", "index", "metis", "--rpc", l2RPC, ...flags]);
-    const upgrades =
-      kind === "asset"
-        ? ["dispatcher-upgrade.json"]
-            .map(file)
-            .filter((name) => existsSync(name))
-            .flatMap((name) => ["--deployment-upgrade", name])
-        : [];
     execFileSync("go", [
       "run",
       "./cmd/metis-executor",
@@ -118,7 +108,6 @@ export async function assetStep({
       "--beacon",
       bn1,
       ...flags,
-      ...upgrades,
     ]);
     return dir;
   };
@@ -130,6 +119,40 @@ export async function assetStep({
     assert.equal(id, acceptedID);
     return { height: BigInt(height), id, record };
   };
+  async function releaseEpoch(epoch, { height, id, record }) {
+    const { id: instance, domain } = cfg.outboxInstances.m2e;
+    const release = load(file("static-execute-" + epoch + ".json"));
+    const {
+      args: [identity, proof],
+    } = decodeFunctionData({ abi: abi("L1BridgeDispatcher"), data: release.data });
+    assert.equal(proof.height, height);
+    assert.equal(proof.acceptedID, id);
+    // Epoch 0 is sealed. The DUSD successor mapping uses the current checkpoint.
+    for (const nodes of [proof.outboxAccount, proof.tree.count, proof.tree.root])
+      assert.equal(nodes.length > 0, epoch === 0);
+    assert.equal(identity.epoch, BigInt(epoch));
+    assert.equal(identity.rootGlobalCount, native ? 1n : BigInt(2 + epoch));
+    if (epoch === 0)
+      assert.equal(
+        identity.root,
+        await read(l2, "L2Outbox", a.L2Outbox, "sealedRoot", [domain, 0n]),
+      );
+    else assert.equal(identity.root, record.postAnchor.outbox.root);
+    assert.equal(identity.sourceDomain, domain);
+    assert.equal(identity.outboxInstanceId, instance);
+    await txL1(release);
+    await txL1(release);
+    const rootID = bridgeRootIdentityID(identity);
+    const [authenticated] = await read(
+      l1,
+      "L1BridgeDispatcher",
+      cfg.l1Dispatcher,
+      "authenticatedRoots",
+      [rootID],
+    );
+    assert(authenticated);
+    return { instance, domain, epoch, rootID, count: identity.rootGlobalCount };
+  }
   if (action === "asset-deploy") {
     const nonce = await l2.getTransactionCount({ address: m.LiquidRecipient });
     const adapter = getContractAddress({ from: m.LiquidRecipient, nonce: BigInt(nonce) });
@@ -169,6 +192,8 @@ export async function assetStep({
       : read(l2, "BridgedERC20", token, "balanceOf", [who]);
   const source = await read(l1, "L1BridgeHub", cfg.l1Hub, "sourceDomain");
   const outbound = await read(l2, "L2Outbox", a.L2Outbox, "sourceDomain");
+  assert.equal(source, await read(l2, "L2BridgeDispatcher", a.L2BridgeDispatcher, "sourceDomain"));
+  assert.equal(outbound, cfg.outboxInstances.m2e.domain);
   if (action === "asset-register") {
     const code = async (client, address) => keccak256(await client.getCode({ address }));
     const mapping = {
@@ -255,79 +280,61 @@ export async function assetStep({
     }
     const { height, id } = await accepted("asset-bootstrap");
     for (const version of versions) {
-      for (const { domain } of successorsFirst) {
-        const receipt = await sendL1("L1BridgeDispatcher", cfg.l1Dispatcher, "prepareAsset", [
-          domain,
-          asset,
-          version,
-          height,
-          id,
-        ]);
-        save("asset-prepared.json", { block: receipt.blockHash });
-      }
+      const receipt = await sendL1("L1BridgeDispatcher", cfg.l1Dispatcher, "prepareAsset", [
+        outbound,
+        asset,
+        version,
+        height,
+        id,
+      ]);
+      save("asset-prepared.json", { block: receipt.blockHash });
     }
   } else if (action === "asset-activate-l2") {
     const { height, id, record } = await accepted("asset-bootstrap");
     const slots = acceptedSlots(height);
     for (const version of versions) {
-      for (const { domain } of successorsFirst) {
-        const key = assetSlot("ASSET_RECEIVE_PREPARED", domain, asset, version);
-        const [p, impl, d, di] = await Promise.all([
-          opening(
-            l1,
-            route.address,
-            [implementationSlot, ...slots.config, ...slots.record],
-            origin.blockHash,
-          ),
-          opening(l1, route.implementation, [], origin.blockHash),
-          opening(l1, cfg.l1Dispatcher, [implementationSlot, key], origin.blockHash),
-          opening(l1, cfg.Receiver.Implementation.Account, [], origin.blockHash),
-        ]);
-        assert.equal(
-          BigInt(entry(d, key).value),
-          BigInt(
-            (
-              await read(l2, "AssetMappingRegistry", a.L2AssetAdapterRegistry, "route", [
-                asset,
-                version,
-              ])
-            ).commitment,
-          ),
-        );
-        const proof = {
-          deployment: proxyProof(p, impl),
-          config: slots.config.map((k) => entry(p, k).proof),
-          record: slots.record.map((k) => entry(p, k).proof),
-        };
-        const boot = [asset, version, originID, id, record, proof];
-        if (mixed && domain === outbound && version === 1)
-          await sign(
-            3,
-            a.L2BridgeDispatcher,
-            calldata("L2BridgeDispatcher", "enableReceiving", [
-              source,
-              originID,
-              id,
-              record,
-              proof,
-            ]),
-          );
-        if (domain === outbound)
-          await sign(
-            3,
-            a.L2BridgeDispatcher,
-            calldata("L2BridgeDispatcher", "prepareAsset", [source, ...boot]),
-          );
+      const key = assetSlot("ASSET_RECEIVE_PREPARED", outbound, asset, version);
+      const [p, d] = await Promise.all([
+        opening(l1, route.address, [...slots.config, ...slots.record], origin.blockHash),
+        opening(l1, cfg.l1Dispatcher, [key], origin.blockHash),
+      ]);
+      assert.equal(
+        BigInt(entry(d, key).value),
+        BigInt(
+          (
+            await read(l2, "AssetMappingRegistry", a.L2AssetAdapterRegistry, "route", [
+              asset,
+              version,
+            ])
+          ).commitment,
+        ),
+      );
+      const proof = {
+        account: p.accountProof,
+        config: slots.config.map((k) => entry(p, k).proof),
+        record: slots.record.map((k) => entry(p, k).proof),
+      };
+      const boot = [asset, version, originID, id, record, proof];
+      if (mixed && version === 1)
         await sign(
           3,
-          a.L2Outbox,
-          calldata("L2Outbox", "enableAssetSending", [
-            domain,
-            ...boot,
-            { deployment: proxyProof(d, di), prepared: entry(d, key).proof },
-          ]),
+          a.L2BridgeDispatcher,
+          calldata("L2BridgeDispatcher", "enableReceiving", [source, originID, id, record, proof]),
         );
-      }
+      await sign(
+        3,
+        a.L2BridgeDispatcher,
+        calldata("L2BridgeDispatcher", "prepareAsset", [source, ...boot]),
+      );
+      await sign(
+        3,
+        a.L2Outbox,
+        calldata("L2Outbox", "enableAssetSending", [
+          outbound,
+          ...boot,
+          { account: d.accountProof, prepared: entry(d, key).proof },
+        ]),
+      );
     }
   } else if (action === "asset-send-l1" || action === "asset-enable-l1") {
     const { height, id, record } = await accepted("asset-enabled");
@@ -542,12 +549,10 @@ export async function assetStep({
       await sign(
         3,
         token,
-        calldata("BridgedERC20", "approve", [a.L2Outbox, returned + (native ? pendingReturn : 0n)]),
+        calldata("BridgedERC20", "approve", [a.L2Outbox, returned + pendingReturn]),
       );
     }
-    for (const amount of native
-      ? [returned, pendingReturn]
-      : [switched ? returned - 1n : returned]) {
+    for (const amount of [native ? returned : returned - 1n, pendingReturn]) {
       const tx = cli(
         "prepare-send",
         "m2e",
@@ -556,14 +561,13 @@ export async function assetStep({
         "1",
         String(amount),
         native ? l1Recipient : address,
-        native ? l2Refund : m.LiquidRecipient,
+        l2Refund,
       );
       await sign(3, tx.to, tx.data, BigInt(tx.value));
     }
-    if (native)
-      await sign(3, a.L2Outbox, calldata("L2Outbox", "closeAssetSending", [outbound, asset, 1, 2]));
-  } else if (action === "asset-successor-burn") {
-    assert.equal(outbound, cfg.outboxInstances.m2e[1].domain);
+    await sign(3, a.L2Outbox, calldata("L2Outbox", "closeAssetSending", [outbound, asset, 1, 2]));
+  } else if (action === "asset-burn-v2") {
+    assert.equal(m.GenericBridge.EpochCapacity, 2);
     const tx = cli("prepare-send", "m2e", "asset", asset, "2", "1", address, m.LiquidRecipient);
     await sign(3, tx.to, tx.data, BigInt(tx.value));
   } else if (action === "asset-retire") {
@@ -574,15 +578,14 @@ export async function assetStep({
     ] = await events(l1, "L1BridgeHub", cfg.l1Hub, "AssetSendingClosed");
     assert.equal(boundary.closeSourceNonce, mixed ? 5n : 2n);
     const key = assetSlot("ASSET_CLOSURE_SLOT", source, asset);
-    const p = await opening(l1, cfg.l1Hub, [implementationSlot, key], origin.blockHash);
-    const impl = await opening(l1, cfg.Hub.Implementation.Account, [], origin.blockHash);
+    const p = await opening(l1, cfg.l1Hub, [key], origin.blockHash);
     await sign(
       3,
       a.L2BridgeDispatcher,
       calldata("L2BridgeDispatcher", "retireAssetReceiving", [
         boundary,
         originID,
-        proxyProof(p, impl),
+        p.accountProof,
         entry(p, key).proof,
       ]),
     );
@@ -590,28 +593,11 @@ export async function assetStep({
     await sign(3, retirementWorker, "0x", 25000000000000000n);
     await sign(3, m.FeeLedgerOwner, "0x", 25000000000000000n);
   } else if (action === "asset-release") {
-    const { height, id, record } = await accepted("asset-return");
+    const checkpoint = await accepted("asset-return");
+    const { height, id, record } = checkpoint;
     const releasedRoots = [];
-    for (const { id: instance, domain } of cfg.outboxInstances.m2e) {
-      const release = load(file("static-execute-" + instance + ".json"));
-      const {
-        args: [identity],
-      } = decodeFunctionData({ abi: abi("L1BridgeDispatcher"), data: release.data });
-      assert.equal(identity.sourceDomain, domain);
-      assert.equal(identity.outboxInstanceId, instance);
-      await txL1(release);
-      await txL1(release);
-      const rootID = bridgeRootIdentityID(identity);
-      const [authenticated] = await read(
-        l1,
-        "L1BridgeDispatcher",
-        cfg.l1Dispatcher,
-        "authenticatedRoots",
-        [rootID],
-      );
-      assert(authenticated);
-      releasedRoots.push({ instance, domain, rootID, count: identity.rootGlobalCount });
-    }
+    for (const epoch of native ? [0] : [0, 1])
+      releasedRoots.push(await releaseEpoch(epoch, checkpoint));
     const [
       {
         args: { entitlement },
@@ -661,29 +647,35 @@ export async function assetStep({
     if (native) {
       assert.equal(await readL1Token(l1Recipient), BigInt(baseline.initialL1Recipient) + returned);
       assert.equal(await readL1Token(l1Refund), BigInt(baseline.initialL1Refund) + pending);
-      const [
-        {
-          args: { boundary },
-        },
-      ] = await events(l2, "L2Outbox", a.L2Outbox, "AssetSendingClosed");
-      assert.equal(boundary.closeSourceNonce, 2n);
-      const key = assetSlot("ASSET_CLOSURE_SLOT", outbound, asset);
-      const p = await opening(l2, a.L2Outbox, [key], record.postAnchor.executionBlockHash);
-      await sendL1("L1BridgeDispatcher", cfg.l1Dispatcher, "retireAssetReceiving", [
-        boundary,
-        height,
-        id,
-        p.accountProof,
-        entry(p, key).proof,
-      ]);
-      const tx = cli("prepare-execution", "m2e", "1", String(height), id);
-      const terminal = await txL1(tx);
-      await txL1(tx);
-      save("asset-l1-terminal.json", { block: terminal.blockHash });
     } else {
       assert.equal(await readL1Token(address), BigInt(baseline.before) - outstanding);
-      assert.equal(await read(l2, "BridgedERC20", token, "totalSupply"), outstanding);
+      assert.equal(
+        await read(l2, "BridgedERC20", token, "totalSupply"),
+        outstanding - pendingReturn,
+      );
     }
+    const [
+      {
+        args: { boundary },
+      },
+    ] = await events(l2, "L2Outbox", a.L2Outbox, "AssetSendingClosed");
+    assert.equal(boundary.closeSourceNonce, 2n);
+    const key = assetSlot("ASSET_CLOSURE_SLOT", outbound, asset);
+    const p = await opening(l2, a.L2Outbox, [key], record.postAnchor.executionBlockHash);
+    await sendL1("L1BridgeDispatcher", cfg.l1Dispatcher, "retireAssetReceiving", [
+      boundary,
+      height,
+      id,
+      p.accountProof,
+      entry(p, key).proof,
+    ]);
+    const tx = cli("prepare-execution", "m2e", "1", String(height), id);
+    const terminal = await txL1(tx);
+    await txL1(tx);
+    save("asset-l1-terminal.json", {
+      block: terminal.blockHash,
+      transaction: terminal.transactionHash,
+    });
     save("asset-result.json", {
       kind,
       acceptedID: id,
@@ -728,7 +720,13 @@ export async function assetStep({
     assert.equal(await read(l2, "L2FeeLedger", a.L2FeeLedger, "claimableETHWei"), earned);
     const beforeClaim = await read(l2, "L2BridgeETH", a.L2ETH, "balanceOf", [m.FeeLedgerOwner]);
     await sign(8, a.L2FeeLedger, calldata("L2FeeLedger", "claimAllETH", [m.FeeLedgerOwner]));
-    save("asset-refund-l2.json", { messageID: entitlement.messageID, earned, beforeClaim });
+    save("asset-refund-l2.json", {
+      messageID: entitlement.messageID,
+      originID,
+      originBlock: origin.blockNumber,
+      earned,
+      beforeClaim,
+    });
   } else if (action === "asset-audit") {
     const { id } = await accepted("asset-refunded");
     const { messageID, earned, beforeClaim } = load(file("asset-refund-l2.json"));
@@ -759,34 +757,36 @@ export async function assetStep({
         BigInt(base.initialSupply) + outstanding + (eth ? BigInt(earned) : 0n),
       );
     const sealedRoots = [];
-    assert.equal(m.GenericBridge.EpochCapacity, 1);
-    for (const [src, dst, outbox, dispatcher, domain, instance, srcABI, dstABI] of [
-      [
-        l1,
-        l2,
-        cfg.l1Hub,
-        a.L2BridgeDispatcher,
-        source,
-        cfg.l1OutboxInstance,
-        "L1BridgeHub",
-        "L2BridgeDispatcher",
-      ],
-      [
-        l2,
-        l1,
-        a.L2Outbox,
-        cfg.l1Dispatcher,
-        outbound,
-        cfg.l2OutboxInstance,
-        "L2Outbox",
-        "L1BridgeDispatcher",
-      ],
-    ]) {
+    if (native) assert.equal(m.GenericBridge.EpochCapacity, 1);
+    for (const [src, dst, outbox, dispatcher, domain, instance, srcABI, dstABI] of native
+      ? [
+          [
+            l1,
+            l2,
+            cfg.l1Hub,
+            a.L2BridgeDispatcher,
+            source,
+            cfg.outboxInstances.e2m,
+            "L1BridgeHub",
+            "L2BridgeDispatcher",
+          ],
+          [
+            l2,
+            l1,
+            a.L2Outbox,
+            cfg.l1Dispatcher,
+            outbound,
+            cfg.outboxInstances.m2e,
+            "L2Outbox",
+            "L1BridgeDispatcher",
+          ],
+        ]
+      : []) {
       const root = await read(src, srcABI, outbox, "sealedRoot", [domain, 0n]);
       const identity = bridgeRootIdentityID({
         sourceDomain: domain,
-        outboxInstanceId: instance,
-        commitmentVersion: 1,
+        outboxInstanceId: instance.id,
+        bridgeVersion: instance.bridgeVersion,
         epochCapacity: 1n,
         epoch: 0n,
         epochStartNonce: 0n,

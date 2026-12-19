@@ -38,7 +38,6 @@ import (
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/execution"
 	"github.com/metisl2/metis/genesis"
-	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/internal/testgenesis"
 	"github.com/metisl2/metis/internal/testkeys"
 	"github.com/metisl2/metis/l1source"
@@ -57,7 +56,6 @@ type requestStep struct {
 	Interval               *execution.TransactionInterval `json:",omitempty"`
 	RequiredNode           *common.Hash                   `json:",omitempty"`
 	Witness                hexutil.Bytes                  `json:",omitempty"`
-	ReleaseCode            []hexutil.Bytes                `json:",omitempty"`
 	RetiredResultSignature hexutil.Bytes                  `json:",omitempty"`
 	RetiredBidSignature    hexutil.Bytes                  `json:",omitempty"`
 	FalseNormal            hexutil.Bytes                  `json:",omitempty"`
@@ -91,7 +89,7 @@ func newRequestHistory(t *testing.T, img *genesis.Image) *requestHistory {
 
 func newRequestNodes(t *testing.T, img *genesis.Image) *requestHistory {
 	t.Helper()
-	f := &requestHistory{t: t, n: installed(t, t.TempDir(), img), replica: installed(t, t.TempDir(), img), val: validatorSigner(t, t.TempDir(), 1), seq: sequencerSigner(t, t.TempDir(), 2), other: sequencerSigner(t, t.TempDir(), 3), nonce: map[byte]uint64{}}
+	f := &requestHistory{t: t, n: installed(t, t.TempDir(), img), replica: installed(t, t.TempDir(), img), val: signerWithSource(t, t.TempDir(), 1, true, img.Schedule), seq: signerWithSource(t, t.TempDir(), 2, false, img.Schedule), other: signerWithSource(t, t.TempDir(), 3, false, img.Schedule), nonce: map[byte]uint64{}}
 	f.clock = testClock(f.n.head.Time)
 	for _, closer := range []interface{ Close() error }{f.n, f.replica, f.val, f.seq, f.other} {
 		t.Cleanup(func() {
@@ -125,10 +123,9 @@ func (f *requestHistory) vector() {
 	data, err := json.Marshal(struct {
 		Manifest         *genesis.Manifest `json:",omitempty"`
 		Genesis          genesis.Commitments
-		HubUpgrades      [2]uint64
 		Steps            []requestStep
 		ExecutionGenesis uint64 `json:",omitempty"`
-	}{f.Manifest, f.n.image.Commitments, f.n.frozen.Forks.Heights, f.steps, f.n.image.Execution.Number})
+	}{f.Manifest, f.n.image.Commitments, f.steps, f.n.image.Execution.Number})
 	if err != nil {
 		f.t.Fatal(err)
 	}
@@ -215,7 +212,7 @@ func (f *requestHistory) tx(k byte, to common.Address, value uint64, method stri
 }
 
 func (f *requestHistory) keyRevealCharge() *big.Int {
-	word := f.el().GetState(f.n.frozen.Hub, common.Hash{31: 8}) // Hub keyRevealDAFee, checked against compiler layout.
+	word := f.el().GetState(f.n.frozen.Hub, common.Hash{31: execution.HubKeyRevealDAFeeSlot})
 	return new(big.Int).SetBytes(word[:])
 }
 
@@ -560,29 +557,32 @@ func TestNativePayments(t *testing.T) {
 	f.interruptInstall(f.n.image, nil)
 }
 
-func TestDeferredHubUpgrades(t *testing.T) {
+func TestHubBacklogAcrossConsensusOnlyResults(t *testing.T) {
 	t.Parallel()
+	checkHubBacklog(t, newRequestHistory(t, testgenesis.Approved(t)))
+}
 
-	m, err := jsonfile.Read[genesis.Manifest]("../spec/genesis/manifest.json")
-	if err != nil {
-		t.Fatal(err)
+func TestScheduledHubBacklog(t *testing.T) {
+	t.Parallel()
+	img := testgenesis.Approved(t)
+	start := img.Execution.Timestamp
+	img.Schedule = upgradeSchedule(t, start, start+10, start+25)
+	f := newRequestNodes(t, img)
+	checkHubBacklog(t, f)
+	for i, want := range []protocol.ProtocolVersion{1, 2, 3, 3, 3} {
+		r, err := protocol.DecodeRecord(f.steps[i].Record)
+		if err != nil || r.Open.ProtocolVersion != want || r.Header.ExecutionTime != r.Open.ExecutionTime {
+			t.Fatalf("H%d want V%d: %v", i+1, want, err)
+		}
 	}
-	m.HubUpgrades = [2]uint64{2, 3}
-	data, err := json.Marshal(m)
-	if err != nil {
-		t.Fatal(err)
-	}
-	file := filepath.Join(t.TempDir(), "manifest.json")
-	if err = os.WriteFile(file, data, 0600); err != nil {
-		t.Fatal(err)
-	}
-	img := testgenesis.FreshPackage(t, file)
-	f := newRequestHistory(t, img)
+}
+
+func checkHubBacklog(t *testing.T, f *requestHistory) {
+	img := f.n.image
 	f.normal(f.fundRewards(17, 1, 80_000_000)...)
 	f.captureAccessList()
 	hub := f.n.frozen.Hub
-	cursorSlot := common.BytesToHash([]byte{3}) // exported and allocated are packed uint64 fields.
-	releaseSlot := common.BytesToHash([]byte{5})
+	cursorSlot := common.Hash{31: execution.HubCursorSlot} // exported and allocated are packed uint64 fields.
 	prior := f.n.head
 	checkSnapshot := func() {
 		t.Helper()
@@ -601,12 +601,12 @@ func TestDeferredHubUpgrades(t *testing.T) {
 			t.Fatal("snapshot accepted wrong BlockID")
 		}
 		foreign := base
-		foreign.Header.NetworkID[0] ^= 1
+		foreign.Header.NetworkInstanceID[0] ^= 1
 		root, err := protocol.HashTreeRoot(&foreign.Header)
 		if err != nil {
 			t.Fatal(err)
 		}
-		wrongHead.BlockID = common.Hash(protocol.DeriveBlockID(protocol.HeaderRoot(root), protocol.BlockIDDomain(img.ConsensusProfile().BlockDomain)))
+		wrongHead.BlockID = common.Hash(protocol.DeriveBlockID(protocol.HeaderRoot(root)))
 		if err := foreign.VerifyHeader(img, wrongHead); err == nil {
 			t.Fatal("snapshot accepted foreign network")
 		}
@@ -624,15 +624,14 @@ func TestDeferredHubUpgrades(t *testing.T) {
 		db := f.el()
 		cursor := db.GetState(hub, cursorSlot)
 		if f.n.head.E != 1 || f.n.head.ExecutionHash != prior.ExecutionHash || f.n.head.ExecutionRoot != prior.ExecutionRoot ||
-			db.GetCodeHash(hub) != f.n.frozen.Forks.Releases[0].Hash || db.GetState(hub, releaseSlot) != (common.Hash{}) ||
+			db.GetCodeHash(hub) != protocol.V1Rules().HubCodeHash ||
 			binary.BigEndian.Uint64(cursor[16:24]) != 17 || binary.BigEndian.Uint64(cursor[24:]) != 16 ||
 			f.replica.native.ConsumedSequence != 16 || db.GetBalance(f.n.frozen.Escrow).CmpUint64(params.GWei) != 0 || f.replica.native.Custody.RewardPoolGwei != 47 {
 			t.Fatal("initial Hub or queued deposit changed before first NORMAL")
 		}
 	}
-	// At H=2 a discarded NORMAL applies only the intermediate release. Both
-	// this candidate and the H=4 candidate must return the same stored item.
-	probe := func(stage int) []byte {
+	// Discarded candidates before and after CL-only results must export identical bytes.
+	probe := func() []byte {
 		t.Helper()
 		o, err := f.n.open(f.clock.Now(), protocol.FirstAttempt)
 		if err != nil {
@@ -642,9 +641,8 @@ func TestDeferredHubUpgrades(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if pre.Execution.State.GetCodeHash(hub) != f.n.frozen.Forks.Releases[stage].Hash ||
-			pre.Execution.State.GetState(hub, releaseSlot) != common.BigToHash(big.NewInt(int64(stage))) || len(pre.Execution.ExecutionRequests) != 1 {
-			t.Fatalf("discarded candidate did not install Hub release %d", stage)
+		if pre.Execution.State.GetCodeHash(hub) != protocol.V1Rules().HubCodeHash || len(pre.Execution.ExecutionRequests) != 1 {
+			t.Fatal("discarded candidate changed Hub identity or request count")
 		}
 		out := pre.Execution.ExecutionRequests[0]
 		values, err := f.hub.Methods["dequeue"].Outputs.Unpack(out[1:])
@@ -658,20 +656,12 @@ func TestDeferredHubUpgrades(t *testing.T) {
 		checkBacklog()
 		return items[0]
 	}
-	previousProtocol, previousExecution := img.ProfilesAt(prior.H)
 	approvedOpen, err := f.n.open(f.clock.Now(), protocol.FirstAttempt)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if approvedOpen.ProtocolProfile == previousProtocol && approvedOpen.ExecutionProfile == previousExecution {
-		t.Fatal("activation did not advance either profile")
-	}
 	stale := protocol.Record{Open: approvedOpen}
-	stale.Open.ProtocolProfile, stale.Open.ExecutionProfile = previousProtocol, previousExecution
-	stale.Open.HeightContext, err = protocol.HeightContext(prior, previousProtocol, previousExecution)
-	if err != nil {
-		t.Fatal(err)
-	}
+	stale.Open.ProtocolVersion++
 	digest, err := protocol.SigningDigest(protocol.OpenSigning, &stale.Open)
 	if err != nil {
 		t.Fatal(err)
@@ -680,13 +670,13 @@ func TestDeferredHubUpgrades(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := protocol.VerifySignature(f.n.round().SignaturePolicy(), protocol.OpenSigning, &stale.Open, sig, f.val.Key()); err != nil {
+	if err := protocol.VerifySignature(f.n.round().SignaturePolicyAt(stale.Open.ExecutionTime), protocol.OpenSigning, &stale.Open, sig, f.val.Key()); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.n.round().Admit(&stale); err == nil || err.Error() != "auction Open differs from frozen parent or development profile" || f.n.Head() != prior {
-		t.Fatalf("stale re-signed profile at activation: %v", err)
+	if err := f.n.round().Admit(&stale); err == nil || !strings.Contains(err.Error(), "protocol schedule conflict") || f.n.Head() != prior {
+		t.Fatalf("re-signed unapproved version: %v", err)
 	}
-	queued := probe(1)
+	queued := probe()
 	for range 2 {
 		f.clock += 12
 		f.block(consensus.Offer{Index: 1, Signer: f.other, Input: protocol.Input{BidGwei: 1}, Deliver: func(ctx context.Context, s protocol.SignedSelection, _ protocol.DeliveryRecovery) (consensus.Delivery, error) {
@@ -695,28 +685,22 @@ func TestDeferredHubUpgrades(t *testing.T) {
 		checkBacklog()
 		checkSnapshot()
 	}
-	if !bytes.Equal(probe(2), queued) {
-		t.Fatal("upgrades changed the queued request bytes")
+	if !bytes.Equal(probe(), queued) {
+		t.Fatal("CL-only results changed the queued request bytes")
 	}
 	f.normal(f.fundRewards(1, 2, 80_000_000)...)
 	f.captureAccessList()
 	checkSnapshot()
-	want := img.FrozenExecution().Forks.Releases[execution.FinalHubRelease].Hash
+	want := protocol.V1Rules().HubCodeHash
 	actual := f.el()
 	if actual.GetCodeHash(f.n.frozen.Hub) != want || f.n.native.ConsumedSequence != 18 || f.n.native.Custody.RewardPoolGwei != 49 || !actual.GetBalance(f.n.frozen.Escrow).IsZero() {
-		t.Fatal("release, backlog or funds after upgrade")
-	}
-	for pos, value := range map[byte]common.Hash{5: common.BigToHash(big.NewInt(execution.FinalHubRelease)), 6: execution.HubLayoutID} {
-		key := common.BytesToHash([]byte{pos})
-		if actual.GetState(f.n.frozen.Hub, key) != value {
-			t.Fatal("wrong final release or layout")
-		}
+		t.Fatal("unexpected runtime, backlog or funds after resumed execution")
 	}
 	requests := f.steps[3].Requests
 	if len(requests) != 1 || requests[0][0] != protocol.HubRequestType {
 		t.Fatal("missing mixed Hub prefix")
 	}
-	prefix, err := protocol.DecodeRequestPrefix(requests[0][1:], m.HubUpgrades[1])
+	prefix, err := f.n.image.Schedule.DecodeRequestPrefix(requests[0][1:])
 	if err != nil || len(prefix) != 2 {
 		t.Fatal("invalid mixed prefix", err)
 	}
@@ -728,20 +712,15 @@ func TestDeferredHubUpgrades(t *testing.T) {
 		t.Fatal("published export changed the queued request")
 	}
 	for i, r := range prefix {
-		wantHeight, schema := uint64(1), protocol.InitialRequestSchema
-		if i == 1 {
-			wantHeight, schema = 4, protocol.RequestSchema
+		wantHeight := []uint64{1, 4}[i]
+		enqueued, err := protocol.DecodeRecord(f.steps[wantHeight-1].Record)
+		if err != nil {
+			t.Fatal(err)
 		}
-		if r.Sequence != uint64(17+i) || r.Schema != schema || r.EnqueuedHeight != wantHeight || r.GweiAmount != uint64(i+1) || requestAt(t, f.replica.native, r.Sequence).Status != state.Accepted {
+		if r.Sequence != uint64(17+i) || r.EnqueuedExecutionTime != enqueued.Open.ExecutionTime || r.EnqueuedHeight != wantHeight || r.GweiAmount != uint64(i+1) || requestAt(t, f.replica.native, r.Sequence).Status != state.Accepted {
 			t.Fatalf("unexpected mixed prefix item %d", i)
 		}
 	}
-	for _, activation := range []uint64{1, 5} {
-		if _, err := protocol.DecodeRequestPrefix(requests[0][1:], activation); err == nil || err.Error() != "request Schema differs from enqueue profile" {
-			t.Fatalf("schema activation %d: %v", activation, err)
-		}
-	}
-	f.steps[3].ReleaseCode = []hexutil.Bytes{f.n.frozen.Forks.Releases[1].Code, f.n.frozen.Forks.Releases[2].Code}
 	recovered := f.interruptInstall(img, nil)
 	checkSettled := func(head protocol.Head, pool uint64) {
 		t.Helper()
@@ -763,7 +742,7 @@ func TestDeferredHubUpgrades(t *testing.T) {
 		cursor := db.GetState(hub, cursorSlot)
 		if recovered.Head() != head || recovered.native.ConsumedSequence != 18 || recovered.native.Custody.RewardPoolGwei != pool ||
 			binary.BigEndian.Uint64(cursor[16:24]) != 18 || binary.BigEndian.Uint64(cursor[24:]) != 18 ||
-			db.GetState(hub, releaseSlot) != common.BigToHash(big.NewInt(execution.FinalHubRelease)) || db.GetCodeHash(hub) != want || !db.GetBalance(f.n.frozen.Escrow).IsZero() {
+			db.GetCodeHash(hub) != want || !db.GetBalance(f.n.frozen.Escrow).IsZero() {
 			t.Fatal("recovered Hub cursor, pool, escrow or runtime differs")
 		}
 	}
@@ -777,7 +756,7 @@ func TestDeferredHubUpgrades(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx := state.RequestContext{SignaturePolicy: protocol.SignaturePolicyFor(testkeys.Profile), Instance: recovered.profile.Instance, Hub: hub, Height: nextOpen.Height, ExecutionHeight: e, Time: nextOpen.ExecutionTime, Parent: recovered.native}
+	ctx := state.RequestContext{SignaturePolicy: protocol.SignaturePolicyFor(testkeys.Version), Instance: recovered.image.NetworkInstanceID(), Hub: hub, Height: nextOpen.Height, ExecutionHeight: e, Time: nextOpen.ExecutionTime, Parent: recovered.native}
 	if _, err := trial.EndNormal(ctx, 1, 1, prefix[:1]); err == nil || err.Error() != "hub request sequence mismatch" {
 		t.Fatalf("resubmitted original sequence 17 after recovery: %v", err)
 	}
@@ -955,7 +934,7 @@ func TestOperatorRotation(t *testing.T) {
 		f.tx(4, hub, 0, "authorizeSequencerCreation", owner),
 		f.tx(3, f.n.frozen.Hub, 2000, "createSequencer", owner, owner, f.keyID(createKey)),
 		f.tx(3, hub, 0, "configurePayout", uint64(2), beneficiary), f.tx(4, hub, 0, "restoreSequencer", uint64(0)))
-	if f.n.native.ValidatorKey != oldValidator.Key().Record(protocol.NetworkInstanceID(f.n.profile.Instance)) || f.n.native.Members[0].Key != oldOperator.Key().Record(protocol.NetworkInstanceID(f.n.profile.Instance)) || len(f.n.native.Members) != 2 || f.el().GetBalance(f.n.frozen.Escrow).CmpUint64(4000*params.GWei) != 0 {
+	if f.n.native.ValidatorKey != oldValidator.Key().Record(protocol.NetworkInstanceID(f.n.image.NetworkInstanceID())) || f.n.native.Members[0].Key != oldOperator.Key().Record(protocol.NetworkInstanceID(f.n.image.NetworkInstanceID())) || len(f.n.native.Members) != 2 || f.el().GetBalance(f.n.frozen.Escrow).CmpUint64(4000*params.GWei) != 0 {
 		t.Fatal("key commitments changed roles or consumed escrow")
 	}
 	for i := uint64(1); i <= 6; i++ {
@@ -970,7 +949,7 @@ func TestOperatorRotation(t *testing.T) {
 	reveals := []revealFixture{f.reveal(1, fixtureFor(next).key), f.reveal(3, fixtureFor(operator).key), f.reveal(5, fixtureFor(created).key)}
 	sidecars := make([]protocol.KeyRevealSidecar, 0, len(reveals))
 	for _, v := range reveals {
-		sidecar, err := protocol.NewKeyRevealSidecar(protocol.NetworkInstanceID(f.n.profile.Instance), v.Sequence, v.Algorithm, v.PublicKey, v.Proof)
+		sidecar, err := protocol.NewKeyRevealSidecar(protocol.NetworkInstanceID(f.n.image.NetworkInstanceID()), v.Sequence, v.Algorithm, v.PublicKey, v.Proof)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1026,12 +1005,12 @@ func TestOperatorRotation(t *testing.T) {
 		t.Fatal("execution block lacks ordered key reveals", err)
 	}
 
-	domain := protocol.BlockIDDomain(f.n.profile.BlockDomain)
-	manifest, blobs, err := da.BuildBatch([][]byte{block.Record}, domain)
+	schedule := f.n.image.Schedule
+	manifest, blobs, err := da.BuildBatch([][]byte{block.Record}, schedule)
 	if err != nil {
 		t.Fatal(err)
 	}
-	restored, err := da.RecoverBatch(manifest, blobs, domain)
+	restored, err := da.RecoverBatch(manifest, blobs, schedule)
 	if err != nil || len(restored) != 1 || !sameReplayBytes(restored[0], block.Record) {
 		t.Fatal("DA failed to recover the block containing the exact reveal bytes", err)
 	}
@@ -1248,7 +1227,7 @@ func TestConsecutiveKeyRotations(t *testing.T) {
 }
 
 func (f *requestHistory) keyID(pub []byte) protocol.Hash {
-	return protocol.ConsensusKeyID(protocol.NetworkInstanceID(f.n.profile.Instance), protocol.MLDSA65Algorithm, pub)
+	return protocol.ConsensusKeyID(protocol.NetworkInstanceID(f.n.image.NetworkInstanceID()), protocol.MLDSA65Algorithm, pub)
 }
 
 type revealFixture struct {
@@ -1272,7 +1251,7 @@ func (f *requestHistory) reveal(seq uint64, key *ecdsa.PrivateKey) revealFixture
 }
 func (f *requestHistory) withReveals(reveals []revealFixture, txs ...[]byte) {
 	f.t.Helper()
-	refs, sidecars := revealInputs(f.t, f.n.profile.Instance, reveals)
+	refs, sidecars := revealInputs(f.t, f.n.image.NetworkInstanceID(), reveals)
 	f.block(consensus.Offer{Index: 0, Signer: f.seq, Input: protocol.Input{BidGwei: 1, KeyReveals: refs, Transactions: txs}, KeyRevealWitnesses: sidecars})
 }
 func revealInputs(t *testing.T, network common.Hash, reveals []revealFixture) ([]protocol.KeyRevealCommitment, []protocol.KeyRevealSidecar) {
@@ -1291,7 +1270,7 @@ func revealInputs(t *testing.T, network common.Hash, reveals []revealFixture) ([
 }
 
 func (f *requestHistory) admitKeyReveal(v revealFixture) (bool, error) {
-	sidecar, err := protocol.NewKeyRevealSidecar(protocol.NetworkInstanceID(f.n.profile.Instance), v.Sequence, v.Algorithm, v.PublicKey, v.Proof)
+	sidecar, err := protocol.NewKeyRevealSidecar(protocol.NetworkInstanceID(f.n.image.NetworkInstanceID()), v.Sequence, v.Algorithm, v.PublicKey, v.Proof)
 	if err != nil {
 		return false, err
 	}
@@ -1783,7 +1762,11 @@ func (f *requestHistory) committedCandidate(index uint64, signer *rolesigner.Sig
 			return protocol.SignedBid{}, err
 		}
 		b := protocol.Bid{SequencerKeyID: f.n.native.Members[index].Key.KeyID, AuctionID: id, SequencerIndex: index, Amount: 1, Payload: protocol.PayloadCommitment(protocol.Hash(id), d, nil), ExecutionHash: executionHash}
-		sig, err := signer.SignBid(f.t.Context(), &o, &b, raw, &f.clock)
+		plan, err := f.n.PublicPlan(o.PublicationPlan)
+		if err != nil {
+			return protocol.SignedBid{}, err
+		}
+		sig, err := signer.SignBid(f.t.Context(), &o, plan, &b, raw, &f.clock)
 		return protocol.SignedBid{Bid: b, Signature: sig, Descriptor: d}, err
 	}
 	offer.Deliver = func(context.Context, protocol.SignedSelection, protocol.DeliveryRecovery) (consensus.Delivery, error) {
@@ -2074,7 +2057,7 @@ func TestFinalizedKeyRotationRecovery(t *testing.T) {
 	f.val = last
 	f.normal()
 	recovered := checkCommitmentOnlyKeyReplay(t, f, []revealFixture{reveal, second})
-	retired := next.Key().Record(protocol.NetworkInstanceID(f.n.profile.Instance))
+	retired := next.Key().Record(protocol.NetworkInstanceID(f.n.image.NetworkInstanceID()))
 	if _, err := recovered.PublicKey(retired); !errors.Is(err, protocol.ErrPublicKeyUnavailable) {
 		t.Fatalf("active-key recovery unexpectedly included the intermediate Validator: %v", err)
 	}
@@ -2124,11 +2107,11 @@ func TestFinalizedKeyRotationRecovery(t *testing.T) {
 		}
 		snap.PublicKeys = append(snap.PublicKeys, chainsnapshot.PublicKeyOpening{Key: ref, PublicKey: raw})
 	}
-	if err := recovered.restoreSnapshotPublicKeys(&snap, recovered.Head().H); err != nil {
+	if err := recovered.restoreSnapshotPublicKeys(&snap); err != nil {
 		t.Fatal(err)
 	}
 	snap.PublicKeys = slices.DeleteFunc(snap.PublicKeys, func(o chainsnapshot.PublicKeyOpening) bool { return o.Key == retired })
-	if err := recovered.restoreSnapshotPublicKeys(&snap, recovered.Head().H); err == nil {
+	if err := recovered.restoreSnapshotPublicKeys(&snap); err == nil {
 		t.Fatal("snapshot missing a retired validator key passed import")
 	}
 	if err := recovered.CheckInstalledHeader(protocol.SignedHeader{Header: underRetired.Header, Signature: underRetired.Signature}); err != nil {
@@ -2141,7 +2124,7 @@ func TestTransactionCountBeforeDeliveryWitnesses(t *testing.T) {
 		t.Run(strconv.Itoa(count), func(t *testing.T) {
 			f := newRequestNodes(t, testgenesis.Approved(t))
 			f.normal(f.creationTransactions(1, 1000)...)
-			refs, _ := revealInputs(t, f.n.profile.Instance, f.creationReveals(1, 1))
+			refs, _ := revealInputs(t, f.n.image.NetworkInstanceID(), f.creationReveals(1, 1))
 			raw, err := protocol.MarshalSSZ(&protocol.Input{BidGwei: 1, Transactions: make([][]byte, count), KeyReveals: refs})
 			if err != nil {
 				t.Fatal(err)
@@ -2186,7 +2169,7 @@ func TestUnavailableKeyRevealCannotSettleDelivery(t *testing.T) {
 	}
 	f.normal(f.tx(3, crypto.PubkeyToAddress(admin.PublicKey), 30000000, ""),
 		f.tx(4, f.n.frozen.Hub, 0, "appointValidator", fixtureAddress(f.other), f.keyID(testkeys.PublicKey(next))))
-	refs, witnesses := revealInputs(t, f.n.profile.Instance, []revealFixture{f.reveal(1, next)})
+	refs, witnesses := revealInputs(t, f.n.image.NetworkInstanceID(), []revealFixture{f.reveal(1, next)})
 	raw, err := protocol.MarshalSSZ(&protocol.Input{BidGwei: 1, KeyReveals: refs})
 	if err != nil {
 		t.Fatal(err)
@@ -2233,7 +2216,7 @@ func TestInvalidKeyReveal(t *testing.T) {
 	last := &bad[len(bad)-1]
 	last.Proof = bytes.Clone(last.Proof)
 	last.Proof[0] ^= 1
-	refs, witnesses := revealInputs(t, f.n.profile.Instance, bad)
+	refs, witnesses := revealInputs(t, f.n.image.NetworkInstanceID(), bad)
 	input := protocol.Input{BidGwei: 1, KeyReveals: refs, Transactions: [][]byte{{}}}
 	size, err := protocol.SizeSSZ(&input)
 	if err != nil {
@@ -2260,7 +2243,7 @@ func TestInvalidKeyReveal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.steps[2].AuthStatementRoots, err = inputs.AuthRoots(protocol.BlockIDDomain(f.n.profile.BlockDomain))
+	f.steps[2].AuthStatementRoots, err = inputs.AuthRoots()
 	if err != nil || len(f.steps[2].AuthStatementRoots) != protocol.BaseReplaySignatureCount+16 {
 		t.Fatalf("incorrect authentication for predicate 3: %v", err)
 	}
@@ -2293,11 +2276,11 @@ func TestInvalidKeyReveal(t *testing.T) {
 		}
 	}
 
-	manifest, blobs, err := da.BuildBatch([][]byte{step.Record}, protocol.BlockIDDomain(f.n.profile.BlockDomain))
+	manifest, blobs, err := da.BuildBatch([][]byte{step.Record}, f.n.image.Schedule)
 	if err != nil {
 		t.Fatal(err)
 	}
-	restored, err := da.RecoverBatch(manifest, blobs, protocol.BlockIDDomain(f.n.profile.BlockDomain))
+	restored, err := da.RecoverBatch(manifest, blobs, f.n.image.Schedule)
 	if err != nil || len(restored) != 1 || !sameReplayBytes(restored[0], step.Record) {
 		t.Fatal("Proven Replay lost committed penalty evidence", err)
 	}
@@ -2309,8 +2292,8 @@ func TestInvalidKeyReveal(t *testing.T) {
 		f.replica.native.Custody.PendingPenaltyGwei != 0 || !f.el().GetBalance(treasury).Eq(settled) || !f.el().GetBalance(escrow).Eq(deposits) {
 		t.Fatal("next NORMAL failed to settle or resolve the pending request independently")
 	}
-	active := state.RequestContext{SignaturePolicy: protocol.SignaturePolicyFor(testkeys.Profile), Parent: f.replica.native, Hub: f.n.frozen.Hub, Instance: f.n.profile.Instance}
-	goodRefs, goodWitnesses := revealInputs(t, f.n.profile.Instance, good[:1])
+	active := state.RequestContext{SignaturePolicy: protocol.SignaturePolicyFor(testkeys.Version), Parent: f.replica.native, Hub: f.n.frozen.Hub, Instance: f.n.image.NetworkInstanceID()}
+	goodRefs, goodWitnesses := revealInputs(t, f.n.image.NetworkInstanceID(), good[:1])
 	if err := active.AuthenticateKeyRevealCommitments(goodRefs, goodWitnesses); !errors.Is(err, state.ErrInvalidKeyReveal) {
 		t.Fatalf("repeated terminal sequence: %v", err)
 	}
@@ -2346,7 +2329,7 @@ func TestInvalidKeyReveal(t *testing.T) {
 				t.Fatal(err)
 			}
 			inputs.Header = r.Header
-			if _, err := verifier.verificationRound().ReplayAccepted(t.Context(), &inputs, protocol.BlockIDDomain(verifier.profile.BlockDomain)); err == nil {
+			if _, err := verifier.verificationRound().ReplayAccepted(t.Context(), &inputs); err == nil {
 				t.Fatalf("finalized replay with incorrect fault locator: %v", err)
 			}
 		}
@@ -2386,7 +2369,7 @@ func checkCommitmentOnlyKeyReplay(t *testing.T, f *requestHistory, detached []re
 	t.Helper()
 	destination := t.TempDir()
 	recovered := installed(t, destination, f.n.image)
-	domain := protocol.BlockIDDomain(f.n.profile.BlockDomain)
+	schedule := f.n.image.Schedule
 	rows := recovered.cl.NewIterator([]byte("public-key/"), nil)
 	var keys [][]byte
 	for rows.Next() {
@@ -2410,11 +2393,11 @@ func checkCommitmentOnlyKeyReplay(t *testing.T, f *requestHistory, detached []re
 		}
 	}
 	for i, step := range f.steps {
-		manifest, blobs, err := da.BuildBatch([][]byte{step.Record}, domain)
+		manifest, blobs, err := da.BuildBatch([][]byte{step.Record}, schedule)
 		if err != nil {
 			t.Fatal(err)
 		}
-		inputs, err := da.RecoverBatch(manifest, blobs, domain)
+		inputs, err := da.RecoverBatch(manifest, blobs, schedule)
 		if err != nil || len(inputs) != 1 {
 			t.Fatalf("open commitment-only DA carrier: %v", err)
 		}
@@ -2558,7 +2541,7 @@ func TestRejectedKeyRevealReplay(t *testing.T) {
 	parent := f.replica.Head()
 	prior := f.replica.native.Members[winner]
 	slash := f.replica.native.SlashGwei
-	repeatedRefs, _ := revealInputs(t, f.n.profile.Instance, []revealFixture{reveal})
+	repeatedRefs, _ := revealInputs(t, f.n.image.NetworkInstanceID(), []revealFixture{reveal})
 	replayed, err := protocol.MarshalSSZ(&protocol.Input{BidGwei: 1, KeyReveals: repeatedRefs})
 	if err != nil {
 		t.Fatal(err)
@@ -2585,7 +2568,7 @@ func TestRejectedKeyRevealReplay(t *testing.T) {
 	var domain [32]byte
 	copy(domain[:], "METIS_STATE_KEY")
 	requestPath := func(namespace uint16) protocol.Hash {
-		return protocol.Hash(crypto.Keccak256Hash(domain[:], f.n.profile.Instance[:],
+		return protocol.Hash(crypto.Keccak256Hash(domain[:], f.n.image.NetworkInstanceID().Bytes(),
 			binary.LittleEndian.AppendUint16(nil, namespace), binary.LittleEndian.AppendUint64(nil, sequence)))
 	}
 	statusPath, pendingPath := requestPath(state.RequestRecordNamespace), requestPath(state.PendingKeyNamespace)
@@ -2598,8 +2581,8 @@ func TestRejectedKeyRevealReplay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	request := state.RequestContext{SignaturePolicy: protocol.SignaturePolicyFor(testkeys.Profile), Parent: &opened, Hub: f.n.frozen.Hub, Instance: f.n.profile.Instance}
-	refs, witnesses := revealInputs(t, f.n.profile.Instance, []revealFixture{reveal})
+	request := state.RequestContext{SignaturePolicy: protocol.SignaturePolicyFor(testkeys.Version), Parent: &opened, Hub: f.n.frozen.Hub, Instance: f.n.image.NetworkInstanceID()}
+	refs, witnesses := revealInputs(t, f.n.image.NetworkInstanceID(), []revealFixture{reveal})
 	if err := request.AuthenticateKeyRevealCommitments(refs, witnesses); !errors.Is(err, sszutils.ErrUnexpectedEOF) {
 		t.Fatalf("withheld rejected status did not stop verification: %v", err)
 	}
@@ -2675,7 +2658,7 @@ func checkKeyRevealEvidence(t *testing.T, verifier *Node, r *protocol.Record, st
 	if err != nil {
 		t.Fatal(err)
 	}
-	context := state.RequestContext{SignaturePolicy: protocol.SignaturePolicyFor(testkeys.Profile), Parent: &parent, Hub: verifier.frozen.Hub, Instance: verifier.profile.Instance, Height: r.Header.Height}
+	context := state.RequestContext{SignaturePolicy: protocol.SignaturePolicyFor(testkeys.Version), Parent: &parent, Hub: verifier.frozen.Hub, Instance: verifier.image.NetworkInstanceID(), Height: r.Header.Height}
 	valid := good[0]
 	wrongAlgorithm := valid
 	wrongAlgorithm.Algorithm++
@@ -2701,7 +2684,7 @@ func checkKeyRevealEvidence(t *testing.T, verifier *Node, r *protocol.Record, st
 		{"proof length", []revealFixture{shortProof}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			refs, witnesses := revealInputs(t, verifier.profile.Instance, tc.reveals)
+			refs, witnesses := revealInputs(t, verifier.image.NetworkInstanceID(), tc.reveals)
 			err := context.AuthenticateKeyRevealCommitments(refs, witnesses)
 			if tc.invalid && !errors.Is(err, state.ErrInvalidKeyReveal) || !tc.invalid && err != nil {
 				t.Fatalf("objective invalidity %t, got %v", tc.invalid, err)
@@ -2798,12 +2781,12 @@ func TestBusinessRejectedKeyAvailability(t *testing.T) {
 	if err != nil || !bytes.Equal(raw, pub) {
 		t.Fatal("native history lost a business-rejected key", err)
 	}
-	domain := protocol.BlockIDDomain(f.n.profile.BlockDomain)
-	m, blobs, err := da.BuildBatch([][]byte{f.steps[0].Record, f.steps[1].Record}, domain)
+	schedule := f.n.image.Schedule
+	m, blobs, err := da.BuildBatch([][]byte{f.steps[0].Record, f.steps[1].Record}, schedule)
 	if err != nil {
 		t.Fatal(err)
 	}
-	records, dict, err := da.RecoverBatchWithKeys(m, blobs, nil, domain, f.n.image.ProfilesAt)
+	records, dict, err := da.RecoverBatchWithKeys(m, blobs, nil, schedule)
 	if err != nil || len(dict) != sequence || !bytes.Equal(dict[ref.KeyID].PublicKey, pub) {
 		t.Fatal("Genesis DA recovery lost the only opening", err)
 	}

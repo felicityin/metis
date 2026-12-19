@@ -10,8 +10,10 @@ prepare_standalone_node "$node" "$run/archive" "$work/source" full >/dev/null
 accepted=$(jq -er .acceptedID "$work/fulu.accepted.json")
 dir="$work/accepted-finality"
 checkpoint=$(jq -er .id "$work/window/settlement-gloas.json")
-result="$dir/$accepted.$checkpoint.result.json"
-trust=(--route "$work/route.json" --accepted-id "$accepted" --checkpoint-id "$checkpoint")
+result="$run/native.json"
+go run ./cmd/metis-da settlement verify-registration --work "$work" --accepted-id "$accepted" --checkpoint-id "$checkpoint" | jq '{verified:.}' > "$result"
+version=$(jq -er .HistoryVersion "$dir/$checkpoint.registration.json")
+trust=(--route "$work/route.json" --history-version "$version" --accepted-id "$accepted" --checkpoint-id "$checkpoint")
 export_args=(snapshot --datadir "$run/archive" export "${trust[@]}" --registration "$dir/$checkpoint.registration.json" --accepted-evidence "$dir/$accepted.$checkpoint.evidence.json")
 if "$node" "${export_args[@]}" "$run/incomplete.json" 2>"$run/missing-history.txt"; then
   echo "Snapshot export accepted incomplete local history" >&2
@@ -51,16 +53,13 @@ jq -e --slurpfile accepted "$result" '.Retention.Mode=="archive" and .Ranges.CLS
 kill -TERM "$pid"
 wait "$pid"
 trap - EXIT
-jq -n --slurpfile route "$work/route.json" --arg registered "$checkpoint" --arg accepted "$accepted" '{Route:$route[0],RegisteredID:$registered,AcceptedID:$accepted}' > "$run/trust.json"
+jq -n --slurpfile route "$work/route.json" --arg registered "$checkpoint" --arg accepted "$accepted" --argjson version "$version" '{Route:$route[0],RegisteredID:$registered,HistoryVersion:$version,AcceptedID:$accepted}' > "$run/trust.json"
 export METIS_SNAPSHOT_RUN="$run" METIS_GENESIS_SOURCE_DIR="$work/source"
 go test -count=1 ./internal/replay -run '^TestSnapshotBatchReplayCursor$'
 go test -race -count=1 -v ./node -run '^Test(FinalizedSnapshot|FinalizedSnapshotSignatureRange|FinalizedStateRotation)$'
 go test -race -count=1 -v ./internal/noderun -run '^TestFinalizedAutomaticStateRotation$'
 go test -count=1 ./p2p -run '^TestSnapshotHeaderRange$'
 cp "$work/history/"*.ssz "$work/history/"*.rlp "$work/history/head.json" "$work/source/"*.json "$work/source/execution.l2state" "$run/"
-for runtime in "$work/source"/0x*.bin; do
-  if [[ -f "$runtime" ]]; then cp "$runtime" "$run/"; fi
-done
 cp "$result" "$run/accepted.json"
 go run ./cmd/metis-node genesis inspect records --network "$work/source" > "$run/genesis_state.json"
 METIS_MIXED_HISTORY="$run" cargo test --locked -p metis-protocol --test consensus finalized_snapshot_interval -- --ignored

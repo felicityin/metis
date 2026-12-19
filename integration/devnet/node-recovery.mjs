@@ -101,7 +101,7 @@ try {
   mkdirSync(fixture);
   mkdirSync(trusted);
   execFileSync("tar", ["-xzf", "spec/testvectors/distributed-history.tar.gz", "-C", fixture]);
-  for (const f of freshNetworkFiles(fixture)) copyFileSync(join(fixture, f), join(trusted, f));
+  for (const f of freshNetworkFiles) copyFileSync(join(fixture, f), join(trusted, f));
   const expected = read(join(fixture, "head.json"));
   const seed = await startArchive("seed", 1);
   const first = await startArchive("first", 0, "--seed", seed.address);
@@ -230,11 +230,11 @@ try {
     metis_consensus_height: expected.H,
     metis_slot_number: expected.H,
     metis_execution_height: expected.E,
-    metis_l1_published_timestamp_seconds: recovered.L1Source.ExecutionTime,
+    metis_l1_published_timestamp_seconds: recovered.L1Source.L1ExecutionTime,
     metis_l1_published_slot: recovered.L1Source.BeaconSlot,
     metis_l1_lag_at_common_head_seconds: Math.max(
       0,
-      expected.Time - recovered.L1Source.ExecutionTime,
+      expected.Time - recovered.L1Source.L1ExecutionTime,
     ),
   }))
     assert.equal(

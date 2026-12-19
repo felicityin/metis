@@ -1,9 +1,5 @@
 {
-  "HubUpgrades": [
-    0,
-    0
-  ],
-  "ExecutionProfileID": "0xa3a522e0256f13c73e2bacd18336ee241257f1a1b41a04794d54af27dd6e97a7",
+  "ProtocolVersion": 1,
   "Instance": "0x6d657469732f66726573682f6c6f63616c000000000000000000000000000000",
   "ChainID": 761001,
   "Validator": {

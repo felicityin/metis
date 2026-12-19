@@ -1,0 +1,21 @@
+{
+  "algorithms": {
+    "1": {
+      "name": "ML-DSA-65",
+      "encoding": "FIPS 204 pure, empty context, Metis 32-byte signing digest",
+      "publicKeyBytes": 1952,
+      "signatureBytes": 3309,
+      "proofOfPossessionBytes": 3309
+    }
+  },
+  "versions": {
+    "1": {
+      "signingAlgorithms": [
+        1
+      ],
+      "enrollmentAlgorithms": [
+        1
+      ]
+    }
+  }
+}

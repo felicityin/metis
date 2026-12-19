@@ -26,10 +26,10 @@ publish() {
   go run ./cmd/metis-executor run --config "$service" --once
 }
 if [[ $range == asset-return ]]; then
-  while IFS= read -r instance; do
-    manifest="$work/static-$instance.json"
-    publish "$manifest" "$instance" 0 "$rpc"
-  done < <(jq -er '.outboxInstances.m2e[].id' "$work/bridge.json")
+  publish "$work/static-0.json" 0 "$rpc"
+  if [[ $METIS_BRIDGE_ASSET == asset ]]; then
+    publish "$work/static-1.json" 1 "$rpc"
+  fi
 elif [[ $range == static-history ]]; then
   range=enabled height=$(jq -er .height "$work/enabled.accepted.json") checkpoint=$(jq -er .id "$work/static-first-registration.json") publish "$work/static-manifest.json"
   publish "$work/static-history-manifest.json"
@@ -40,7 +40,7 @@ elif [[ $range == static-history ]]; then
   go run ./cmd/metis-executor publication rebuild --config "$service"
 else
   checkpoint=$(jq -er .id "$work/static-first-registration.json") publish "$work/static-manifest.json"
-  publish "$work/static-alternate.json"
+  range=alternate checkpoint=$(jq -er .id "$work/static-alternate-registration.json") publish "$work/static-alternate.json"
   # Fault injection is confined to the freshly created local mirror.
   tree=$(jq -er .tree "$work/static-manifest.json")
   key="v1/trees/$tree/epochs/0/messages/0"

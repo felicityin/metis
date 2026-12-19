@@ -20,8 +20,7 @@ struct SourceDomainDescriptor {
     uint256 targetChainId;
     bytes32 targetNetworkInstanceId;
     bytes32 outboxInstanceId;
-    uint32 messageVersion;
-    uint32 commitmentVersion;
+    uint32 bridgeVersion;
     uint8 direction;
 }
 enum MessageType { Invalid, AssetTransfer, GenericCall }
@@ -41,7 +40,9 @@ struct Envelope {
 }
 ```
 
-`SourceDomain = Keccak256(abi.encode(DOMAIN_SOURCE_DOMAIN, descriptor))`, the complete descriptor is derived from the approved historical identity (bound network instance/Genesis) and is not a free parameter for the caller. The complete SourceDomainDescriptor, SourceDomain, MessageVersion, CommitmentVersion, and EpochCapacity (including tree depth/leaf/node/EmptyHash rules) of the same Outbox instance are immutable; any change in any field or tree commitment semantics requires permanent shutdown of the old instance and creation of a new OutboxInstance and new SourceDomain, with independent counting. Only compatible code/Layout upgrades that do not alter the above identity/commitment semantics and preserve historical evidence, as well as normal Owner/rate changes, retain the original domain. The same ChainID or historical data on an old chain does not generate a same-domain environment. `sourceSender` is the actual source service entry caller; when the Router serves as the source entity, its internal user permissions are managed by this Router, and the bridge does not use the outer EOA.
+`SourceDomain = Keccak256(abi.encode(Keccak256("METIS_SOURCE_DOMAIN_V1"), descriptor))`. The approved descriptor occupies seven ABI words (224 bytes). Its two network instances bind the source and destination, even on chains with equal chain IDs. An Outbox accepts only its configured direction and `BridgeVersion`. Version 1 selects the Envelope and payload encodings, MessageID, SourceKey, leaf, ordered nodes, empty tree, depth, range proof and RootIdentity rules. Reject any unsupported version before trusting the source or a cached root.
+
+The descriptor, domain and EpochCapacity are immutable within an instance. Changing them or the tree semantics requires permanent closure to new appends and a new instance with a new domain and counter. Retain the old messages, Caller identities, proofs and unsettled obligations. Compatible code or layout changes must preserve these commitments and the evidence needed to verify them. A fee or Owner update retains the domain. `sourceSender` is the caller of the source entry. A Router calling that entry manages its own user permissions.
 
 ### 8.2 Payload and Canonical Bytes
 
@@ -73,7 +74,7 @@ Envelope does not include its derived MessageID/LeafHash; all target entries are
 
 ### 8.4 Source send atomicity and events
 
-Type-safe business interfaces are provided by the source bridges on both sides, and any Append with self-declared Envelope/leaf is not allowed. The following is the logical ABI for SDK integration; asset responsibility additional fields, type widths, and selectors are frozen according to the Profile:
+The source contract constructs the Envelope and leaf from the typed send operation. The SDK uses the following V1 entry points.
 
 ```solidity
 function sendAsset(bytes32 assetId, uint32 mappingVersion, uint256 amount,
@@ -83,7 +84,7 @@ function sendGeneric(address target, bytes calldata data, uint64 targetGasLimit,
                      bytes32 expectedSourceDomain, uint64 expectedFeeVersion) external payable returns (bytes32 messageID);
 ```
 
-The actual sourceSender, SourceNonce, SourceDomain, payment amount, and version are derived from legitimate source entries, and callers cannot directly set these authoritative fields using input data. The asset identity must match the current legitimate sending mapping and the actual permissions of the chain; Generic targets and Gas/byte resources must fall within the legitimate domain allowed by the historical Profile.
+The actual sourceSender, SourceNonce, SourceDomain, payment amount, and version are derived from legitimate source entries, and callers cannot directly set these authoritative fields using input data. The asset identity must match the current legitimate sending mapping and the actual permissions of the chain; Generic targets and Gas/byte resources must fall within the limits of the approved source instance.
 
 The source entry locks the actual sending eligibility, current source domain/instance, FeeVersion, and rate before external asset calls are made. It compares expectedSourceDomain with the current source domain and expectedFeeVersion with the current fee version. Any mismatch results in a rollback (including reusing old rate values or version numbers for new instances). The specification message is generated based on the actual call order. Locking assets/terminating, actual charging, source responsibility, nonce/IMT Append, and identical EVM transaction atomic commits are all atomic operations. Any failure results in no message being established, the count not changing, or the root being sealed. The source does not have limits on single transactions, windows, or uncollected exposure transactions; the amount is still constrained by the representable range, actual funds, and deterministic resource constraints. Permanent shutdown/instance switching must be mutually exclusive with sending (§16–17).
 
@@ -111,7 +112,7 @@ struct IMTState {
 }
 ```
 
-Shared increment on both sides, `EpochIMTLib`, with fixed depth d=32, node `Keccak256(left || right)`; The EmptyHash sequence is frozen according to the historical CommitmentVersion, without using exchangeable pairs or another tree structure. K=EpochCapacity, `1 <= K <= 2^32`, does not require a square of the base value, and the instance lifecycle is immutable; the full source domain, message/commitment versions, and tree rules are also immutable (§8.1). The existence of sealed records is determined by the specification count/historical instance relationship and actual storage authentication; zero Hash is not considered a separate existence predicate. The tree state of each Outbox instance is independent; when the same physical contract supports multiple historical instances, the current tree state and the sealed root are isolated per instance identity, and the last root/count of the closed instance remains practically proven, `checkpoint`. The current Epoch/Count and the next nonce are derived from the unique globalCount of this instance:
+Both directions use a depth-32 ordered Epoch IMT with node hash `Keccak256(left || right)` and the EmptyHash sequence of the approved BridgeVersion. Each direction has a fixed instance, SourceDomain, BridgeVersion, tree rules and capacity `1 <= K <= 2^32`. K need not be a power of two. Determine whether an Epoch is sealed from the authenticated global count and verify its storage proof. A hash value alone cannot establish existence. The current Epoch, count and next nonce follow from globalCount as follows.
 
 ```text
 globalCount == 0: epoch=0; epochCount=0
@@ -142,12 +143,12 @@ Append(canonicalEnvelope):
     emit exact MessageAppended
 ```
 
-The valid position of Frontier is determined by the count; during switching, invalid old nodes must not be consumed by the new tree (physical cleanup or equivalent specification coverage is frozen by the Layout). No full tree or each historical intermediate root is preserved on-chain; off-chain, incremental recovery can be performed layer by layer for complete nodes, with the Executor physical stability layers set to 0/8/16/24 and independent of the TileProfile. Tests are conducted for K=1, non-power-of-two values, K=2^32, full trees/next leaf, and multiple rollovers within the same block. If the switch fails, the count is not saved, and the instance is stopped permanently, halting Append. The last currentEpochRoot/globalCount (including those not switched or full) and all sealed roots are retained. If either the K or SourceDomainDescriptor field, or theCodec/CommitmentVersion changes, a new instance/new domain, independent counting, and revalidation of the direction/version access control are required, and the old responsibilities are not reset. The instance switch is atomic: the old Append is permanently stopped, and the new instance is enabled. Preparation for the target instance occurs before the switch, ensuring a single active instance that meets the conditions for preserving the historical redemption path as per §17.1. The old and new roots, code, and historical proof paths must remain legal and recoverable.
+The count determines which Frontier entries are valid. Rollover must ignore stale entries from the previous Epoch. A full Epoch remains current until the next successful append seals it and opens the next Epoch. A reverted append leaves the count, current root and sealed roots unchanged. The Executor reconstructs intermediate roots from ordered leaves and retained nodes at levels 0/8/16/24. Test K=1, non-power-of-two values, K=2^32, the last leaf, the next append and multiple rollovers in a block. A change to K, the source descriptor or commitment semantics requires a separately approved new instance and domain under [§6.10](../protocol/bridge.md). Preserve all outstanding obligations and historical proofs.
 
-Each direction of Fresh Genesis can specify a successor. When the construction parameter `InstanceTransition(successorInstance, successorCapacity, activationBlock)` is all zero, there is only an initial domain; when a successor is specified, a new non-zero instance of K and the source execution block switch height are fixed. The source contracts on both sides use the domain-specific tree under the same address. Set `base = keccak256(abi.encode(keccak256("METIS_OUTBOX_TREE_V1"), sourceDomain))`: the capacity and count are respectively located in the first and second uint64 starting from the lower bit of the base slot. The current root is located at base+2, and the sealed root is located in the epoch mapping with a slot at base+35. `checkpointFor(domain)` can read the root, count, K, and deadline block number of the approved instance. The activation of the successor requires proof that the actual target is prepared; the activation of the predecessor also requires that the same functionality verification for the successor has been completed. The decommissioning entry explicitly specifies the domain, allowing the permanent decommissioning and refund of original messages based on the final count of the closed instance. The recipient M→E can authenticate the historical Outbox deployments on the activated Accepted-finalized EVM StateRoot of the successor, and then open the slot of the predecessor’s exclusive tree. [Genesis Instances and Historical Roots](#sc-9)
+Fresh Genesis binds `L1OutboxInstanceID` and `L1BridgeVersion` to Ethereum→Metis and `L2OutboxInstanceID` and `L2BridgeVersion` to Metis→Ethereum. Both use `EpochCapacity`. The source tree starts at `base = keccak256(abi.encode(keccak256("METIS_OUTBOX_TREE_V1"), sourceDomain))`. Capacity and global count occupy the low two uint64 fields of the base slot, respectively. The current root is at base+2 and the sealed root mapping is at base+35. `checkpointFor(domain)` returns the current root, global count and K for the bound domain. `sealedRoot(domain, epoch)` only returns earlier Epochs. Preparation, sending, retirement and delivery must match the configured domain. Mapping version replacement keeps the same nonce sequence and retirement boundary. The Metis→Ethereum Dispatcher checks the matching Accepted checkpoint directly or authenticates a sealed Epoch through the approved Outbox account and storage under that record’s execution state root.
 
 
-L2Outbox `checkpoint() external view returns (bytes32 root, uint64 globalCount)`; EndBlock outputs the true current checkpoint read-only, with the applicable instance identity authenticated by historical Profiles, without an Epoch field; it outputs regardless of whether there is a pause or no changes. CL does not append leaf by leaf, nor does it maintain a sealed root/IMT Frontier. SC10; T17/T18/T25, V46/V77, EX02.
+EndBlock reads `L2Outbox.checkpoint() external view returns (bytes32 root, uint64 globalCount)`, including while paused or unchanged. Together with the approved Metis source domain this yields `OutboxCheckpoint(present,identity,root,count)`. CL-only heights inherit the checkpoint. The source domain commits to the bridge version, and the count determines the Epoch. CL keeps no additional tree or frontier. SC10, T17/T18/T25, V46/V77, EX02.
 
 ### 9.3 Contiguous RangeProof (same as algorithm when k=1)
 
@@ -179,7 +180,7 @@ Solidity uses a continuous memory array for layer-by-layer folding, with constra
 
 ### 10.1 Ethereum Account/Storage MPT
 
-Strict usage required: `MPTProofLib` / `RLPReaderLib`. For V1, standard independent AccountProof/StorageProof (not custom MPT Multiproof) is used. The real authentication StateRoot must be established first, and all account and slot evidence are bound to the same historical root and actual Profile. Logical type:
+V1 authenticates account and storage proofs with `MPTProofLib` and `RLPReaderLib`. Require one authenticated historical state root and the layout specified for each operation.
 
 ```solidity
 struct StorageSlotProof { bytes32 slot; bytes[] proof; }
@@ -194,10 +195,18 @@ The account address is determined by the historical deployment/business identity
 | Historical Account Types | Required Authentication |
 | --- | --- |
 | L1 General Immutable Deployment | Actual account exists, CodeHash, historical layout, and required slots for completion |
-| L1 Transparent Proxy | Proxy runtime CodeHash, ERC-1967 implementation slot under the same conditions, actual implementation address and independent account CodeHash proof, approval Layout/activation boundary and all business slots; verification must cover the proxy runtime as well. |
-| L2 Fixed System Contract | Actual direct runtime CodeHash, hard fork historical version/Layout, and complete business slots; no Proxy implementation slot |
+| Governed L1 transparent proxy | Prove the Genesis address and runtime CodeHash at the historical state root. Use that account’s StorageRoot to prove all required identity and business slots. |
+| L2 fixed system contract | Prove the direct runtime CodeHash, applicable historical version and layout, and all required business slots. |
 
-The proxy certificate package includes an independent AccountProof for the implementation account under the same authentication StateRoot; it cannot be concatenated across historical root levels. The actual implementation and behavior of historical Proxy/ordinary assets must be verifiable; unverifiable paths must not be activated. The MPT library is used for root, Bootstrap, receipt preparation, permanent shutdown of the source, and refunds; different services are defined according to their required slots and identities, and are not generic self-reporting service validators. Pre-existing resource limitations include proof bytes/node count, RLP/path length, number of slots, memory/Gas; malicious proof fail closed. SC11, T17/T18/T17F/T19, V50/V52/V77/V78, EX07/12.
+[`DeploymentProof`](../../../contracts/contracts/shared/proofs/DeploymentProof.sol) authenticates the approved address and runtime before returning the storage root. For Settlement, HistoryRegistry, Hub, Dispatcher and Escrow, the protocol trusts the protected ProxyAdmin governance. Deployment acceptance and audit verify the initial implementation address and CodeHash, ProxyAdmin, UpgradeOwner and separation from ordinary business Owners. Runtime evidence contains the proxy account proof and business storage proofs. It omits the ERC-1967 implementation slot and implementation account.
+
+The E→M root proof ABI is `(bytes32 originIdentity, bytes[] account, (bytes[] count, bytes[] root) tree)`. A first opening verifies the Hub account under the retained origin and both business paths under its storage root. For E→M, the first evidence reference is `keccak256(abi.encode(proof.originIdentity, sourceHub, proof))`, where `sourceHub` is the approved static `(address account, bytes32 codeHash)` tuple. The readiness proof is `(bytes[] account, bytes[] prepared)`. Source retirement and Dispatcher refund openings use the same account proof with their own required slots. The Accepted proof ABI is `(bytes[] account, bytes[][2] config, bytes[][12] record)`. The two configuration openings identify the network and Settlement instance.
+
+A historical state proof establishes the proxy’s state at that block. Governance is responsible for upgrade authorization, implementation code and dependencies, storage layout, authority transfers, and continuity of all historical state and business semantics. A change incompatible with these rules requires a formal protocol upgrade. Verifier program checks and code checks for non-proxy contracts continue to apply.
+
+Under the applied L1 origin, [`AcceptedStorage`](../../../contracts/contracts/shared/proofs/AcceptedStorage.sol) checks the Settlement network and instance at slots 5 and 6. Use a nonzero range endpoint H. Open all twelve words starting at `keccak256(abi.encode(uint64(H), uint256(12)))`. The first two words are the ordered BatchCommitment, including for a singleton, and the actual ProofConfigHash. The remaining ten words encode the post-anchor. Recompute [AcceptedID](settlement.md#ordered-commitments) using the verified identities and this exact record. Substituting one constituent BatchID, another configuration or a different anchor fails authentication. The historical proof needs no live approval lookup.
+
+The bridge authenticates the endpoint and its Outbox. Nodes recovering the underlying history must additionally open the full ordered Batch list and verify every publication before advancing. Use the same MPT verification for roots, readiness, source closure and refunds with their specific identities and slots. Enforce proof byte, node, path and gas limits. Reject malformed or mixed-root evidence. SC11, T17/T18/T17F/T19, V50/V52/V77/V78 and EX07/12 apply.
 
 ### 10.2 RootIdentity and Evidence Identity
 
@@ -205,7 +214,7 @@ The proxy certificate package includes an independent AccountProof for the imple
 struct RootIdentity {
     bytes32 sourceDomain;
     bytes32 outboxInstanceId;
-    uint32 commitmentVersion;
+    uint32 bridgeVersion;
     uint64 epochCapacity;
     uint64 epoch;
     uint64 epochStartNonce;
@@ -217,30 +226,34 @@ struct RootAuthenticationRecord { bool authenticated; bytes32 firstEvidenceRef; 
 mapping(bytes32 => RootAuthenticationRecord) authenticatedRoots;
 ```
 
-`RootIdentityID = Keccak256(abi.encode(DOMAIN_ROOT_IDENTITY, RootIdentity))`, derived from the independent domain and the complete canonical RootIdentity (the unique computational relationship of the primary specification §6.10.1, which is fixed in this document regarding the actual ABI); Go/Rust/TypeScript and Solidity share the same specification identity (the Executor does not redefine this ID). All fields are validated, applicable instances/historical K, counting arithmetic (`EpochStartNonce=Epoch*K; RootGlobalCount=EpochStartNonce+EpochCount`), root categories, and actual historical authentication. RootGlobalCount is the corresponding count for this root, not the latest Outbox count when no evidence exists. The full tree currently has the same identity as the later sealed root. An empty tree does not provide member execution paths. `firstEvidenceRef` includes the precise Anchor/Accepted from the initial authentication, historical Profile, and actual evidence identity; the preimage must be permanently recoverable, with evidence allowing one-to-many relationships without altering the root identity. The cache key promises the complete identity, providing/recomputing the full structure during execution; there are no administrator setRoot, normal deletion/expiration/refresh operations. The off-chain RootRef/TileProfileID is not an on-chain authority or a new root.
+`RootIdentityID = Keccak256(abi.encode(Keccak256("METIS_ROOT_IDENTITY_V1"), RootIdentity))`. Solidity, Go, Rust and TypeScript use this same nine-word tuple. Before looking up a cached root, check the approved historical source domain, Outbox instance, bridge version and capacity K. Require `0 < EpochCount <= K`, `EpochStartNonce = Epoch * K` and `RootGlobalCount = EpochStartNonce + EpochCount` with checked uint64 arithmetic. The count belongs to the selected root. A full current Epoch retains its identity after sealing. An empty tree has no member proofs.
+
+First use requires an authenticated checkpoint or historical opening. Preserve the original evidence, including its Anchor or Accepted record and deployment binding. Multiple proof objects may authenticate the same root. A cached execution still verifies the complete message and membership. The cache exposes no administrative root setter or routine expiry. Changing the off-chain `TileFormatVersion` or `RootRef` cannot change the cache key.
 
 ### 10.3 Bidirectional Root Authentication Path
 
 | Root Type | E→M (Metis Solidity) | M→E (Ethereum Solidity) |
 | --- | --- | --- |
-| Current Epoch | L1Origin’s applied real history: StateRoot → complete L1BridgeHub Account/implementation/Storage MPT → root/count | Specific Accepted-finalized authentication L2 Outbox checkpoint, matching the complete historical instance/version |
-| Save as Epoch | Available with L1Origin applied → complete MPT and sealed root from historical Outbox; verify actual sealing conditions and standard count K | Specific: Accepted-finalized EVMStateRoot → Historical Outbox MPT, sealed root/count relationship |
-| Shut down the instance finally, Epoch | Available L1Origin → Actual deactivation facts, final root/count, and historical deployments | Specific Accepted-finalized checkpoint (applicable) or historical EVM MPT → Close facts, final root/count |
-| Cached root already | The complete RootIdentityID and applicable historical domain are consistent, making reusability valid as a true immutable fact; there is no requirement that the initial evidence routing must remain active. | Same; the initial authentication has been bound to a specific Accepted-finalized |
+| Current Epoch | L1Origin’s applied real history: StateRoot → complete L1BridgeHub proxy account, code hash and storage MPT → root/count | Exact Accepted record and L2 Outbox checkpoint, matching the complete historical instance/version |
+| Save as Epoch | Available with L1Origin applied → complete MPT and sealed root from historical Outbox; verify actual sealing conditions and standard count K | Exact Accepted EVMStateRoot → Historical Outbox MPT, sealed root/count relationship |
+| Final Epoch on permanent shutdown | Preserve the final root, count and historical deployment evidence. | Preserve the matching Accepted checkpoint and proofs of earlier sealed roots. |
+| Cached root already | The complete RootIdentityID and applicable historical domain are consistent, making reusability valid as a true immutable fact; there is no requirement that the initial evidence routing must remain active. | Reuse the exact RootIdentity authenticated on this Ethereum branch, even after the original proof route closes. |
 
-Initial E→M authentication may not use a CL Anchor that has yet to be applied in the block. M→E may not rely on an ordinary Accepted record, the maximum H, Safe, or a receipt. The proof material structure must include at least AnchorRef or a specific AcceptedRef/FinalityEvidenceRef, the actual source contract/historical profile, the corresponding checkpoint or complete AccountStorageProof; the E→M AnchorRef must uniquely bind the applied OriginIdentity (including the authentication version); specific ABI uses canonical types and bounded evidence bytes, with strict validation of the historical path selected for the current operation. Do not confuse ordinary MPT with ZK History Witness; the actual calldata of a real ordinary transaction must be signed, propagated, and replayed in its original form.
+E→M requires an applied L1Origin. M→E reads the exact range endpoint H and AcceptedID from Settlement. Internal Batch boundaries have no Accepted record. A maximum height, log, receipt or Safe tag cannot authenticate a root. Require the matching checkpoint or an ordered historical account and storage proof against that same record. Reject arbitrary intermediate partial roots.
+
+An uncached root can be authenticated for the first time after the proof configuration that accepted its endpoint has been disabled, or after a compatible proxy upgrade. The endpoint’s original record and Outbox evidence remain authoritative. Recheck membership, eligibility and permanent outcomes on every use, including cache hits. The upgrade or configuration change cannot create a second entitlement.
 
 ```text
 AuthenticateRoot(identity, evidence):
     check full immutable identity and applicable historical source domain
     if valid authenticated cache hit: return certified identity
-    require approved evidence verification route enabled
+    require an approved historical bridge source and supported evidence format
     verify exact historical source under direction-specific authority
     verify root/count/epoch and actual deployment/layout
     cache full identity ID + first evidence ref; return certified identity
 ```
 
-The authentication integration Dispatcher serves as the execution entry point, where M→E specific Accepted Finality authentication can be submitted as needed via an independent public entry point; pre-registration for each individual is not required. Legitimate WAITING/terminated transactions can retain their true new root cache (without consumption or earning); invalid proofs, protocol errors, or outer-layer rollbacks will revoke the newly added cache, while previously submitted caches remain unaffected. Once a match is found, the previously eliminated first L1Origin is not reused, nor is it required that the Verifier used for the initial authentication remain enabled; historical message domains, complete root identities, current members and permissions, suspension, retirement, reserve/terminated/paid status still need to be verified. Disabling the initial proof verification route only blocks new authentication created through that route; it does not automatically revoke previously legally authenticated specific AcceptedID, RootIdentity, or checkpoints. If a security incident proves that existing authentications are affected, they shall be handled in accordance with an independent protected protocol, and ordinary Owners are not allowed to clear caches, roll back previously paid transactions, or alter Accepted values.
+On the first successful root authentication the Ethereum Dispatcher stores the digest and emits `FirstRootProof(identity, digest, proof)` with the complete `abi.encode(proof)`. This includes batch, indirect and third-party calls and a normal WAITING result. A rollback discards the event and cache. A cache hit checks the exact identity and retains the original digest. Every attempt still verifies the message membership and current execution rules.
 
 The first time the uncached root is in the next NORMAL BeginBlock may be evicted due to updates in the parent projection. The Executor reads the Published/Applied, available records, and K_origin of the same CommonHead authentication, and then selects the actual available root/evidence or waits, without using the unapplied Anchor in advance. When the old Anchor is evicted and there is no cache, the legal root of the old sealed root, the last Epoch, or other covers of old messages from the current available authentication state is proven; no general recovery for any old Anchor/intermediate root is provided. For instance replacement/upgrade/close operations, all actual verifiable paths (or truly cached covers) of all legal old messages must be preserved, otherwise the change will be blocked. A lack of requirements only blocks the affected business, not an ordinary BeginBlock violation. SC10/11, V50/V77, EX05/07/09/11.
 <a id="sc-11"></a>
@@ -273,9 +286,11 @@ function executeMessages(ExecutionBatch calldata batch) external;
 
 A single batch supports multiple Root and multiple Range values; each Range contains independent continuous leaves with the same Epoch/RootIdentity, and verification is performed identically when k=1. Non-consecutive or across Epochs are combined using independent Ranges, allowing reuse of the same RootInput. Strict checks are applied on rootIndex and resource limits. Within a batch, duplicate MessageID values and nonces/positions of the same source instance (even if they are from different roots or Ranges) are checked for overlap in the bounded range; no permanent duplicate tracking ledger is established. No message is served until all roots and members are verified. The execution order strictly follows the order of the incoming Ranges and the leaves within them. There is no implicit sorting by nonce, and continuous consumption is not required. The application depends on the target business processing.
 
+Both Dispatchers validate the complete identity and derive the cache key once per referenced `RootInput`. On a miss, the direction-specific verifier checks canonical proof encoding and authenticates that same identity before recording the first evidence. The Ethereum Dispatcher emits those exact bytes and their digest in `FirstRootProof`. A hit preserves the original evidence. Every range still requires its own membership proof, and execution uses the current pause, authorization, replay and fee rules.
+
 The development ABI’s `executeMessages` is limited to 32 segments and 256 messages; RootInput must be referenced by at least one segment. The uncached root's authenticationEvidence is direction-specific `abi.encode(RootProof)`, while the cached root can provide empty bytes. `executeRange` is a convenience entry point for a single root with continuous segments. Contract limitations include the remaining leaf nodes of this Epoch, up to 64 auxiliary hashes with a depth of 32, as well as the actual transaction and block resource limits. The Executor uniformly adopts an operational limit of 256 messages for the above automatic submissions, which can be further reduced based on the Gas, DA, and byte budget of the work account.
 
-The Ethereum Dispatcher also exposes `executeGenericOrRevert(RootIdentity, RootProof, bytes, bytes32[])` for single-message wallet delivery. It uses the same finality, member proof and activity lock as `execute`. Only a fresh, successful Generic target CALL commits. A skipped delivery reverts with `GenericNotDelivered()`. A failed target CALL reverts with `GenericTargetFailed()`. The revert unwinds first-use root authentication, Caller creation, target effects and outcome writes. Another submitter can independently use the ordinary public entry points.
+The Ethereum Dispatcher also exposes `executeGenericOrRevert(RootIdentity, RootProof, bytes, bytes32[])` for single-message wallet delivery. It uses the same root authentication, member proof and activity lock as `execute`. Only a fresh, successful Generic target CALL commits. A skipped delivery reverts with `GenericNotDelivered()`. A failed target CALL reverts with `GenericTargetFailed()`. The revert unwinds first-use root authentication, Caller creation, target effects and outcome writes. Another submitter can independently use the ordinary public entry points.
 
 ### 11.3 Terminal States and Current Business Conditions
 

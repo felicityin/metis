@@ -1,3 +1,4 @@
+import type { RefundAnchor } from "@metisl2/sdk/refund";
 import {
   createPublicClient,
   erc20Abi,
@@ -6,6 +7,7 @@ import {
   parseAbi,
   type Address,
   type Hex,
+  type Hash,
   type PublicClient,
 } from "viem";
 import {
@@ -90,23 +92,25 @@ export function targetCaller(r: Route, domain: Hex, account: Address) {
   });
 }
 
-export const outcome = (r: Route, id: Hex) =>
+export const outcome = (r: Route, id: Hex, blockHash?: Hash) =>
   r.target.readContract({
     address: r.to.dispatcher,
     abi: routeAbi,
     functionName: "outcomes",
     args: [id],
+    ...(blockHash ? { blockHash, requireCanonical: true } : {}),
   });
-export const paid = (r: Route, id: Hex) =>
+export const paid = (r: Route, id: Hex, blockHash?: Hash) =>
   r.source.readContract({
     address: r.from.dispatcher,
     abi: routeAbi,
     functionName: "refundPaid",
     args: [id],
+    ...(blockHash ? { blockHash, requireCanonical: true } : {}),
   });
 export async function withdrawal(p: Pair, r: Route, m: WalletMessage) {
-  const instance = r.from.instances.find((i) => i.domain === m.sourceDomain);
-  if (!instance) throw Error("Unknown source domain");
+  const instance = r.from.instance;
+  if (instance.domain !== m.sourceDomain) throw Error("Unknown source domain");
   const capacity = BigInt(instance.capacity);
   const { bridgeTreeID, discoverStaticExecution } = await import("@metisl2/sdk/static-execution");
   const plan = await discoverStaticExecution(
@@ -123,7 +127,7 @@ export async function withdrawal(p: Pair, r: Route, m: WalletMessage) {
         sourceDomain: m.sourceDomain,
         outboxInstanceId: instance.id,
         epochCapacity: capacity,
-        commitmentVersion: 1,
+        bridgeVersion: instance.bridgeVersion,
       }),
       nonce: m.sourceNonce,
       epoch: m.sourceNonce / capacity,
@@ -131,9 +135,9 @@ export async function withdrawal(p: Pair, r: Route, m: WalletMessage) {
       requireGenericSuccess: m.kind === "generic",
     },
   );
-  return { tx: plan.transactions[0], authenticate: plan.transactions.length > 1 };
+  return { tx: plan.transactions[0] };
 }
-export async function refund(p: Pair, r: Route, id: Hex) {
+export async function refund(p: Pair, r: Route, id: Hex, anchor?: RefundAnchor) {
   const { prepareRefund } = await import("@metisl2/sdk/refund");
   return prepareRefund(
     {
@@ -144,11 +148,11 @@ export async function refund(p: Pair, r: Route, id: Hex) {
       sourceDispatcher: r.from.dispatcher,
       targetDispatcher: r.to.dispatcher,
       settlement: p.proof.settlement,
-      finality: p.proof.finality,
       l1Origin: p.l1Origin,
       sourceFromBlock: BigInt(r.from.fromBlock),
       targetFromBlock: BigInt(r.to.fromBlock),
     },
     id,
+    anchor,
   );
 }

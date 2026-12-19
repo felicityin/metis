@@ -21,8 +21,8 @@ const (
 	KeyRevealRequestType byte = 0x72
 )
 
-// RequestHubAddress is fixed by the native protocol profiles. Hub upgrades
-// replace the implementation at this address while request identities hold.
+// RequestHubAddress is fixed by the native protocol versions. A future hard
+// fork must preserve this address and the identities of pending requests.
 func RequestHubAddress() common.Address { return requestHubAddress }
 
 func ValidRequestKind(k RequestKind) bool {
@@ -58,15 +58,16 @@ const (
 )
 
 type HubRequest struct {
-	Schema, Instance           [32]byte
-	Sequence                   uint64
-	Kind                       RequestKind
-	Entity                     uint64
-	Applicant, Recipient       common.Address
-	GweiAmount, EnqueuedHeight uint64
-	Values                     [5]uint64
-	Beneficiary                common.Address
-	KeyID                      [32]byte
+	EnqueuedExecutionTime    uint64
+	Instance                 [32]byte
+	Sequence, EnqueuedHeight uint64
+	Kind                     RequestKind
+	Entity                   uint64
+	Applicant, Recipient     common.Address
+	GweiAmount               uint64
+	Values                   [5]uint64
+	Beneficiary              common.Address
+	KeyID                    [32]byte
 }
 
 func (r HubRequest) ID(hub common.Address) common.Hash {
@@ -76,15 +77,12 @@ func (r HubRequest) ID(hub common.Address) common.Hash {
 	return crypto.Keccak256Hash(domain[:], r.Instance[:], hub[:], sequence[:])
 }
 
-var RequestSchema = func() (schema [32]byte) { copy(schema[:], "METIS_REQUEST_KEY_REVEAL"); return }()
-
-var InitialRequestSchema = func() (schema [32]byte) { copy(schema[:], "METIS_REQUEST_INITIAL"); return }()
 var prefixArgs = abi.Arguments{{Type: abiType("bytes[]", nil)}}
 var requestArgs = abi.Arguments{{Type: abiType("tuple", []abi.ArgumentMarshaling{
-	{Name: "schema", Type: "bytes32"}, {Name: "instance", Type: "bytes32"},
-	{Name: "sequence", Type: "uint64"}, {Name: "kind", Type: "uint8"}, {Name: "entity", Type: "uint64"},
+	{Name: "enqueuedExecutionTime", Type: "uint64"}, {Name: "instance", Type: "bytes32"},
+	{Name: "sequence", Type: "uint64"}, {Name: "enqueuedHeight", Type: "uint64"}, {Name: "kind", Type: "uint8"}, {Name: "entity", Type: "uint64"},
 	{Name: "applicant", Type: "address"}, {Name: "recipient", Type: "address"}, {Name: "gweiAmount", Type: "uint64"},
-	{Name: "enqueuedHeight", Type: "uint64"}, {Name: "values", Type: "uint64[5]"}, {Name: "beneficiary", Type: "address"}, {Name: "keyID", Type: "bytes32"},
+	{Name: "values", Type: "uint64[5]"}, {Name: "beneficiary", Type: "address"}, {Name: "keyID", Type: "bytes32"},
 })}}
 
 func abiType(name string, fields []abi.ArgumentMarshaling) abi.Type {
@@ -95,10 +93,8 @@ func abiType(name string, fields []abi.ArgumentMarshaling) abi.Type {
 	return t
 }
 
-// DecodeRequestPrefix validates the ABI framing, including offsets and padding,
-// and checks the item schema at its enqueue height. A zero activation uses the
-// current schema from Genesis.
-func DecodeRequestPrefix(data []byte, currentSchemaFrom uint64) ([]HubRequest, error) {
+// DecodeRequestPrefix validates the ABI framing, including offsets and padding.
+func (s Schedule) DecodeRequestPrefix(data []byte) ([]HubRequest, error) {
 	if len(data) > MaxHubPrefixBytes {
 		return nil, errors.New("hub output exceeds byte budget")
 	}
@@ -116,7 +112,7 @@ func DecodeRequestPrefix(data []byte, currentSchemaFrom uint64) ([]HubRequest, e
 	}
 	out := make([]HubRequest, len(raw))
 	for i, item := range raw {
-		out[i], err = DecodeHubItem(item, currentSchemaFrom)
+		out[i], err = s.DecodeHubItem(item)
 		if err != nil {
 			return nil, err
 		}
@@ -134,7 +130,7 @@ type DepositResolution struct {
 }
 
 func (r HubRequest) validFields() bool {
-	if r.Schema != RequestSchema && r.Schema != InitialRequestSchema || !ValidRequestKind(r.Kind) {
+	if r.EnqueuedExecutionTime == 0 || !ValidRequestKind(r.Kind) {
 		return false
 	}
 	switch r.Kind {
@@ -167,7 +163,10 @@ func (r HubRequest) Encode() ([HubItemBytes]byte, error) {
 	return [HubItemBytes]byte(raw), nil
 }
 
-func DecodeStoredRequest(item [HubItemBytes]byte) (HubRequest, error) {
+func decodeStoredRequest(item [HubItemBytes]byte) (HubRequest, error) {
+	if !bytes.Equal(item[:24], make([]byte, 24)) {
+		return HubRequest{}, errors.New("unsupported or noncanonical Hub request")
+	}
 	fields, err := requestArgs.Unpack(item[:])
 	if err != nil {
 		return HubRequest{}, err
@@ -180,16 +179,14 @@ func DecodeStoredRequest(item [HubItemBytes]byte) (HubRequest, error) {
 	return r, nil
 }
 
-func DecodeHubItem(item []byte, currentSchemaFrom uint64) (HubRequest, error) {
+func (s Schedule) DecodeHubItem(item []byte) (HubRequest, error) {
 	if len(item) != HubItemBytes {
 		return HubRequest{}, errors.New("invalid Hub item length")
 	}
-	r, err := DecodeStoredRequest([HubItemBytes]byte(item))
-	if err != nil {
+	// The first ABI word is the stable dispatch prefix for every Hub
+	// encoding. Reject an unavailable historical version before decoding.
+	if _, err := s.RequireVersion(binary.BigEndian.Uint64(item[24:32])); err != nil {
 		return HubRequest{}, err
 	}
-	if (r.Schema == InitialRequestSchema) != (r.EnqueuedHeight < currentSchemaFrom) {
-		return HubRequest{}, errors.New("request Schema differs from enqueue profile")
-	}
-	return r, nil
+	return decodeStoredRequest([HubItemBytes]byte(item))
 }

@@ -1,5 +1,4 @@
 // Open one Generic message using its historical evidence or a certified dispatcher root.
-import { implementationSlot } from "../da/accepted-layout.mjs";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import {
@@ -9,11 +8,15 @@ import {
   encodeFunctionData,
   http,
   keccak256,
-  toHex,
   zeroHash,
 } from "viem";
 import { outboxRootSlot } from "@metisl2/sdk/outbox-opening";
-import { bridgeLeaf, bridgeRootIdentityID, bridgeTreeSlot } from "@metisl2/sdk/bridge";
+import {
+  bridgeLeaf,
+  bridgeRootIdentityID,
+  bridgeTreeSlot,
+  bridgeVersionV1,
+} from "@metisl2/sdk/bridge";
 import { tileProof, verifyProof } from "@metisl2/sdk/imt";
 
 const [file, direction, position, reference, evidenceID] = process.argv.slice(2);
@@ -26,12 +29,14 @@ if (
   ((cached || direction === "m2e") && !evidenceID)
 )
   throw Error(
-    "usage: node tools/bridge/prepare-execution.mjs ROUTE e2m [INSTANCE_ID/]NONCE ORIGIN_ID | ROUTE m2e [INSTANCE_ID/]NONCE ACCEPTED_HEIGHT ACCEPTED_ID | ROUTE e2m|m2e [INSTANCE_ID/]NONCE cached SOURCE_BLOCK_HASH",
+    "usage: node tools/bridge/prepare-execution.mjs ROUTE e2m NONCE ORIGIN_ID | ROUTE m2e NONCE ACCEPTED_HEIGHT ACCEPTED_ID | ROUTE e2m|m2e NONCE cached SOURCE_BLOCK_HASH",
   );
 const cfg = JSON.parse(readFileSync(file)),
   inbound = direction === "e2m";
+const instance = cfg.outboxInstances[direction];
+assert.equal(instance.bridgeVersion, bridgeVersionV1, "unsupported bridge version");
 const addresses = JSON.parse(
-  readFileSync(new URL("../../genesis/profile.json", import.meta.url)),
+  readFileSync(new URL("../../spec/protocol/v1.json", import.meta.url)),
 ).SystemAddresses;
 const abi = (name) =>
   JSON.parse(
@@ -66,15 +71,6 @@ if (cached) {
     args: [BigInt(reference)],
   });
   assert.equal(id, evidenceID);
-  assert.equal(
-    await l1.readContract({
-      address: cfg.finality,
-      abi: abi("L1AcceptedFinalityVerifier"),
-      functionName: "isAcceptedFinalized",
-      args: [id],
-    }),
-    true,
-  );
   accepted = record.postAnchor.outbox;
   assert(accepted.present);
   blockHash = record.postAnchor.executionBlockHash;
@@ -91,22 +87,14 @@ const at = async (functionName, args = []) => {
   });
   return decodeFunctionResult({ abi: sourceABI, functionName, data: raw });
 };
-const parts = position.split("/");
-assert(parts.length === 1 || parts.length === 2, "expected [INSTANCE_ID/]NONCE");
-const active = await at("sourceDomain");
-const instance = cfg.outboxInstances[direction].find((x) =>
-  parts.length === 1 ? x.domain === active : x.id === parts[0],
-);
-assert(instance, "unconfigured Outbox instance");
 const { domain } = instance;
 const [currentRoot, count, capacity] = await at("checkpointFor", [domain]);
 if (accepted) {
-  const [activeRoot, activeCount] = await at("checkpoint");
-  assert.equal(accepted.identity, active);
-  assert.equal(accepted.root, activeRoot);
-  assert.equal(accepted.count, activeCount);
+  assert.equal(accepted.identity, domain);
+  assert.equal(accepted.root, currentRoot);
+  assert.equal(accepted.count, count);
 }
-const nonce = BigInt(parts.at(-1));
+const nonce = BigInt(position);
 assert(capacity > 0n && capacity <= 1n << 32n && nonce >= 0n && nonce < count);
 const epoch = nonce / capacity,
   start = epoch * capacity,
@@ -117,7 +105,7 @@ const root = sealed ? await at("sealedRoot", [domain, epoch]) : currentRoot;
 const identity = {
   sourceDomain: domain,
   outboxInstanceId: instance.id,
-  commitmentVersion: 1,
+  bridgeVersion: instance.bridgeVersion,
   epochCapacity: capacity,
   epoch,
   epochStartNonce: start,
@@ -183,14 +171,11 @@ let proof;
 if (cached && inbound) {
   proof = {
     originIdentity: zeroHash,
-    deployment: { proxyAccount: [], implementationSlot: [], implementationAccount: [] },
+    account: [],
     tree: { count: [], root: [] },
   };
-} else if (!cached && (inbound || sealed || active !== domain)) {
-  const opening = await getProof(
-    source,
-    inbound ? [countSlot, rootSlot, implementationSlot] : [countSlot, rootSlot],
-  );
+} else if (!cached && (inbound || sealed)) {
+  const opening = await getProof(source, [countSlot, rootSlot]);
   const slot = (key) => {
     const entry = opening.storageProof.find((x) => BigInt(x.key) === BigInt(key));
     assert(entry);
@@ -198,15 +183,9 @@ if (cached && inbound) {
   };
   const tree = { count: slot(countSlot).proof, root: slot(rootSlot).proof };
   if (inbound) {
-    const implementation = toHex(BigInt(slot(implementationSlot).value), { size: 20 });
-    const impl = await getProof(implementation, []);
     proof = {
       originIdentity: reference,
-      deployment: {
-        proxyAccount: opening.accountProof,
-        implementationSlot: slot(implementationSlot).proof,
-        implementationAccount: impl.accountProof,
-      },
+      account: opening.accountProof,
       tree,
     };
   } else

@@ -1,6 +1,7 @@
+import { verifiedCheckpoint, nativeAccepted } from "../da/native.mjs";
+import { historyRules, checkpointRuleFlags } from "../genesis/checkpoint.mjs";
 import { checkpointRecoveryCommand } from "../go-command.mjs";
 import { bridgeSourceDomain, bridgeTreeSlot } from "@metisl2/sdk/bridge";
-import { implementationSlot } from "../da/accepted-layout.mjs";
 // Authenticate the initial native-asset backing before either endpoint prepares a mapping.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
@@ -27,7 +28,7 @@ const load = (file) => parseProtocolJSON(readFileSync(file));
 const save = (name, value) => writeFileSync(path(name), JSON.stringify(value));
 const cfg = load(path("bridge.json")),
   m = load(path("source/manifest.json")),
-  a = load("genesis/profile.json").SystemAddresses;
+  a = load("spec/protocol/v1.json").SystemAddresses;
 const approved = load(path("source/commitments.json"));
 const hashes = parseProtocolJSON(
   execFileSync("go", [
@@ -57,7 +58,11 @@ const at = (name, label) => {
   return slot(BigInt(v.slot));
 };
 const { acceptedID } = load(path("asset-bootstrap.accepted.json"));
-const { checkpoint } = load(path("accepted-finality", acceptedID + ".authentication.json"));
+const checkpoint =
+  endpoint === "--offline"
+    ? load(path("native-backing.json")).checkpoint
+    : verifiedCheckpoint(work, acceptedID);
+if (endpoint === "--offline") nativeAccepted(work, acceptedID, checkpoint);
 const ev = path("accepted-finality", acceptedID + "." + checkpoint + ".evidence.json");
 const l1Hash = keccak256(load(ev).History.ExecutionRLP);
 const { Post } = load(path("asset-bootstrap.inputs.json"));
@@ -65,22 +70,17 @@ const l2Hash = Post.ExecutionHash;
 const factory = "0x4e59b44847b379578588920cA78FbF26c0B4956C";
 const authority = load(path("source/authority.json"));
 const b = m.GenericBridge;
-const treeKey = (id) =>
-  bridgeTreeSlot(
-    bridgeSourceDomain({
-      sourceChainId: BigInt(b.L1ChainID),
-      sourceNetworkInstanceId: authority.genesis,
-      targetChainId: BigInt(m.ChainID),
-      targetNetworkInstanceId: m.Instance,
-      outboxInstanceId: id,
-      messageVersion: 1,
-      commitmentVersion: 1,
-      direction: 0,
-    }),
-  );
-const trees = [[treeKey(b.L1OutboxInstance), BigInt(b.EpochCapacity)]];
-if (b.L1Transition?.ActivationBlock)
-  trees.push([treeKey(b.L1Transition.SuccessorInstance), BigInt(b.L1Transition.SuccessorCapacity)]);
+const treeKey = bridgeTreeSlot(
+  bridgeSourceDomain({
+    sourceChainId: BigInt(b.L1ChainID),
+    sourceNetworkInstanceId: authority.genesis,
+    targetChainId: BigInt(m.ChainID),
+    targetNetworkInstanceId: m.Instance,
+    outboxInstanceId: b.L1OutboxInstanceID,
+    bridgeVersion: b.L1BridgeVersion,
+    direction: 0,
+  }),
+);
 const escrowFee = at("L1BridgeEscrow", "totalLockedFeeWei");
 const earned = at("L2FeeLedger", "totalEarnedETHWei"),
   claimed = at("L2FeeLedger", "totalClaimedETHWei");
@@ -108,8 +108,7 @@ const onL1 = [
   [factory, []],
   [cfg.nativeTransfer, []],
   [cfg.l1Escrow, [escrowFee]],
-  [m.GenericBridge.Hub.Proxy.Account, [...trees.map(([key]) => key), implementationSlot]],
-  [m.GenericBridge.Hub.Implementation.Account, []],
+  [b.Hub.Account, [treeKey]],
   [m.GenericBridge.L1METISToken, [tokenSupply, balance]],
 ];
 const onL2 = [
@@ -128,12 +127,7 @@ if (endpoint !== "--offline") {
     approved.ExecutionBlockHash,
   );
   const [L1, L2] = await Promise.all([request(l1, l1Hash, onL1), request(l2, l2Hash, onL2)]);
-  const HubImplementation = m.GenericBridge.Hub.Implementation.Account;
-  const HubCode = await l1.request({
-    method: "eth_getCode",
-    params: [HubImplementation, { blockHash: l1Hash, requireCanonical: true }],
-  });
-  save(filename, { L1, L2, HubImplementation, HubCode });
+  save(filename, { L1, L2 });
 }
 const cut = parseProtocolJSON(
   execFileSync(
@@ -143,10 +137,13 @@ const cut = parseProtocolJSON(
       checkpoint,
       "--registration",
       path("accepted-finality", checkpoint + ".registration.json"),
-      "--preset",
-      authority.preset ?? "mainnet",
-      "--gloas-epoch",
-      String(authority.gloasEpoch),
+      ...checkpointRuleFlags(
+        historyRules(
+          authority,
+          authority.genesis,
+          load(path("accepted-finality", checkpoint + ".registration.json")).HistoryVersion,
+        ),
+      ),
       "--accounts",
       path(filename),
       "--route",
@@ -165,24 +162,15 @@ for (const [address] of onL2)
   assert.equal(byAddress(cut.L2, address).CodeHash, byAddress(hashes, address));
 for (const address of [factory, cfg.nativeTransfer])
   assert.equal(byAddress(cut.L1, address).CodeHash, byAddress(hashes, address));
-const hub = byAddress(cut.L1, m.GenericBridge.Hub.Proxy.Account);
-assert.equal(hub.CodeHash, m.GenericBridge.Hub.Proxy.CodeHash);
-assert.equal(
-  BigInt(hub.Words[implementationSlot]),
-  BigInt(m.GenericBridge.Hub.Implementation.Account),
-);
-assert.equal(
-  byAddress(cut.L1, m.GenericBridge.Hub.Implementation.Account).CodeHash,
-  m.GenericBridge.Hub.Implementation.CodeHash,
-);
-assert.equal(BigInt(cut.Escrow), BigInt(cfg.l1Escrow), "historical Hub custody differs");
-const escrow = byAddress(cut.L1, cfg.l1Escrow);
+const hub = byAddress(cut.L1, b.Hub.Account);
+assert.equal(hub.CodeHash, b.Hub.CodeHash);
+assert.equal(BigInt(b.Escrow.Account), BigInt(cfg.l1Escrow), "historical custody differs");
+const escrow = byAddress(cut.L1, b.Escrow.Account);
+assert.equal(escrow.CodeHash, b.Escrow.CodeHash);
 const uint = (acct, key) => BigInt(acct.Words[key]);
-for (const [key, capacity] of trees) {
-  const word = uint(hub, key);
-  assert.equal(BigInt.asUintN(64, word), capacity, "L1 Outbox capacity");
-  assert.equal(BigInt.asUintN(64, word >> 64n), 0n, "in-flight L1 messages");
-}
+const tree = uint(hub, treeKey);
+assert.equal(BigInt.asUintN(64, tree), BigInt(b.EpochCapacity), "L1 Outbox capacity");
+assert.equal(BigInt.asUintN(64, tree >> 64n), 0n, "in-flight L1 messages");
 assert.equal(uint(escrow, escrowFee), 0n, "existing fee locks");
 const ledger = byAddress(cut.L2, a.L2FeeLedger);
 assert.equal(uint(ledger, earned), 0n);

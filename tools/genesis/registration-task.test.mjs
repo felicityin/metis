@@ -4,9 +4,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { keccak256 } from "viem";
+import { historyCheckpointID, checkHistoryCheckpoint } from "./checkpoint.mjs";
 import {
   acceptedDemand,
   discoverAcceptedDemands,
+  collectAcceptedDemands,
   verifyDemandResult,
   readTask,
   saveTask,
@@ -166,7 +168,9 @@ test("pending facts and outstanding signatures drive the budget and window alert
     maxFeeWei: "11",
   };
   const state = {
-    demands: [{ requestedAt: String(now - 16n), batchID: "batch", checkpointID: "checkpoint" }],
+    demands: [
+      { requestedAt: String(now - 16n), batchCommitment: "batch", checkpointID: "checkpoint" },
+    ],
     attempts: [task],
     registered: new Set(),
     timestamp: now,
@@ -193,19 +197,28 @@ test("an independent history reader must observe registration before use", async
   await waitForRegistration(
     {
       readContract: async (call) => {
-        assert.deepEqual(call, { ...contract, functionName: "registered", args: ["checkpoint"] });
-        return ++reads === 2;
+        assert.deepEqual(call, {
+          ...contract,
+          functionName: "checkpointVersions",
+          args: ["checkpoint"],
+        });
+        return ++reads === 2 ? 2 : 0;
       },
     },
     contract,
     "checkpoint",
+    2,
   );
   assert.equal(reads, 2);
+  await assert.rejects(
+    waitForRegistration({ readContract: () => 2 }, contract, "old", 1),
+    /registered History version mismatch/,
+  );
   const now = t.mock.method(Date, "now");
   now.mock.mockImplementationOnce(() => 0);
   now.mock.mockImplementationOnce(() => 120_000);
   await assert.rejects(
-    waitForRegistration({ readContract: () => false }, contract, "absent"),
+    waitForRegistration({ readContract: () => 0 }, contract, "absent", 1),
     /checkpoint unavailable on history reader: absent/,
   );
 });
@@ -248,7 +261,7 @@ test("a repeated finalized scan preserves work and a precise evidence result is 
     warningSlots: 8n,
   };
   assert.deepEqual(registrationBacklog(backlog).pending, ["accepted"]);
-  backlog.demands[0].completed = { blockHash: "finalized" };
+  backlog.demands[0].completed = { checkpoint: "verified", height: "2" };
   assert.deepEqual(registrationBacklog(backlog).pending, []);
 });
 
@@ -257,6 +270,7 @@ test("a crash between a finalized event and its scan cursor resumes the same Acc
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const route = {
     genesisHash: "genesis",
+    network: "metis",
     registry: "registry",
     address: "settlement",
     fromBlock: 1,
@@ -267,13 +281,13 @@ test("a crash between a finalized event and its scan cursor resumes the same Acc
     blockNumber: 2n,
     blockHash: "canonical",
     transactionHash: "tx",
-    args: { accepted: "id", end: 17n, post: { consensusBlockID: "metis" } },
+    args: { acceptedID: "id", end: 17n, post: { consensusBlockID: "metis" } },
   };
   const other = {
     ...event,
     blockNumber: 3n,
     blockHash: "second",
-    args: { ...event.args, accepted: "second" },
+    args: { ...event.args, acceptedID: "second" },
   };
   let failOnSecond = true;
   const reader = {
@@ -310,5 +324,90 @@ test("a crash between a finalized event and its scan cursor resumes the same Acc
     finalized,
     {},
     route,
+  );
+});
+
+test("one-shot discovery keeps a lagging checkpoint pending and detects only verified conflicts", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "metis-demand-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const route = {
+    genesisHash: "eth",
+    network: "metis",
+    registry: "registry",
+    address: "settlement",
+    instance: "one",
+  };
+  const files = ["1", "2"].map((digit) => {
+    const acceptedID = "0x" + digit.repeat(64);
+    const file = "accepted-" + acceptedID + ".json";
+    saveTask(join(dir, file), {
+      acceptedID,
+      network: "eth",
+      metisNetwork: "metis",
+      registry: "registry",
+      settlement: "settlement",
+      instance: "one",
+      height: "10",
+    });
+    return file;
+  });
+  const pending = await collectAcceptedDemands(
+    dir,
+    route,
+    async (path) => path === join(dir, files[1]),
+  );
+  assert.deepEqual([...pending], [[files[0], null]]);
+  await assert.rejects(
+    collectAcceptedDemands(dir, route, async () => true),
+    /conflicting verified Accepted records at H10/,
+  );
+  assert.deepEqual(
+    readTask(join(dir, "conflict-metis-one-10.json")),
+    files.map((name) => readTask(join(dir, name)).acceptedID),
+  );
+});
+
+test("checkpoint identity uses the registered version, independently of deployment and Beacon parameters", () => {
+  const { CheckpointID: id, ...registration } = readTask(
+    new URL("../../spec/testvectors/da/history-checkpoint.json", import.meta.url),
+  );
+  const route = {
+    genesisHash: registration.Network,
+    historyInstance: registration.Instance,
+    historyVersion: 2,
+  };
+  const approved = {
+    genesis: registration.Network,
+    preset: "mainnet",
+    gloasEpoch: (1n << 64n) - 1n,
+  };
+  const cp = { id, registration };
+  assert.equal(historyCheckpointID(registration), id);
+  const rules = checkHistoryCheckpoint(cp, route, approved);
+  assert.equal(rules.version, 1);
+  assert.equal(rules.gloasEpoch, approved.gloasEpoch);
+  assert.equal(rules.slotsPerEpoch, 32);
+  const reported = { ...registration, GloasEpoch: 6, SlotsPerEpoch: 8 };
+  assert.deepEqual(checkHistoryCheckpoint({ id, registration: reported }, route, approved), rules);
+  for (const version of [0, 2]) {
+    const next = { ...registration, HistoryVersion: version };
+    const nextID = historyCheckpointID(next);
+    assert.notEqual(nextID, id);
+    assert.throws(
+      () => checkHistoryCheckpoint({ id, registration: next }, route, approved),
+      /checkpoint preimage/,
+    );
+    assert.throws(
+      () => checkHistoryCheckpoint({ id: nextID, registration: next }, route, approved),
+      /unapproved History/,
+    );
+  }
+  assert.throws(
+    () => checkHistoryCheckpoint(cp, { ...route, historyInstance: id }, approved),
+    /Registry instance/,
+  );
+  assert.throws(
+    () => checkHistoryCheckpoint(cp, route, { ...approved, genesis: id }),
+    /Ethereum genesis/,
   );
 });

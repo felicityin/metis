@@ -1,8 +1,8 @@
 //! Execution portion of an Amsterdam NORMAL from the parent execution Witness.
 //! The caller supplies the execution hashes and fee context authenticated by consensus.
 use super::{
-    BlockEnvironment, Profile, State, TransactionMeter, TransactionReceipt, execute_transaction,
-    origin::system_call,
+    BlockEnvironment, Schedule, State, TransactionMeter, TransactionReceipt, execute_transaction,
+    origin::system_call, spec_id,
 };
 use alloy_consensus::Header;
 use alloy_eips::{eip2935::HISTORY_STORAGE_ADDRESS, eip4788::BEACON_ROOTS_ADDRESS};
@@ -35,13 +35,16 @@ use metis_protocol::native::{
     IdentityUpdate, KeyRevealFeeAction, KeyRevealFeeResolution, MAX_IDENTITY_UPDATES, RolePayments,
 };
 use metis_protocol::normal::{Head, WitnessSections};
+use metis_protocol::{ProtocolRules, ProtocolVersion};
 
 const HUB_QUEUE_CAPACITY: u64 = 128;
-const SEQUENCERS_SLOT: u64 = 9;
-const NOMINATIONS_SLOT: u64 = 10;
+const HUB_CURSOR_SLOT: u64 = 3;
+const SEQUENCERS_SLOT: u64 = 7;
+const NOMINATIONS_SLOT: u64 = 8;
 
 /// Values supplied by the verified consensus transition for this execution slice.
 pub struct Context<'a> {
+    pub schedule: metis_protocol::ReplaySchedule<'a>,
     pub outbox_domain: Option<B256>,
     pub parent_hash: B256,
     pub execution_hash: B256,
@@ -49,8 +52,6 @@ pub struct Context<'a> {
     pub execution_genesis: u64,
     pub da_price: u64,
     pub penalty_gwei: u64,
-    pub upgrades: [u64; 2],
-    pub release_code: &'a [Bytes],
     pub projection: Option<&'a [u8; 192]>,
     /// Mirror installed at the previous NORMAL. The initial mirror is opened against Genesis.
     pub origin_storage_root: Option<B256>,
@@ -105,13 +106,57 @@ pub(super) struct ExecutedBlock {
     pub(super) origin_storage_root: B256,
 }
 
+// The last actual execution header remains the EL cursor across CL-only results.
+// Resolve every due rule in order before the first system call, including
+// intermediate versions whose activation interval contained no NORMAL.
+fn execution_rules<'a>(
+    schedule: &Schedule,
+    parent_time: u64,
+    execution_time: u64,
+    mut resolve: impl FnMut(u64) -> Result<&'a ProtocolRules>,
+) -> Result<&'a ProtocolRules> {
+    ensure!(execution_time > parent_time, "invalid NORMAL time");
+    let mut selected = None;
+    for upgrade in schedule.upgrades_between(parent_time, execution_time)? {
+        selected = Some(resolve(upgrade.timestamp)?);
+    }
+    selected.map_or_else(|| resolve(execution_time), Ok)
+}
+
 pub(super) fn execute_block(
     context: Context<'_>,
     h: Header,
     transactions: &[Bytes],
     el: ParentExecution,
 ) -> Result<ExecutedBlock> {
+    let schedule = context.schedule;
+    schedule.open_rules(h.timestamp)?;
+    execute_scheduled(
+        context,
+        h,
+        transactions,
+        el,
+        |time| schedule.plan().rules_at(time),
+        None,
+    )
+}
+
+// Validate every due step without candidate access. V1 has no predeploy upgrades.
+trait PredeployUpgrades {
+    fn check(&self, previous: &ProtocolRules, next: &ProtocolRules) -> Result<bool>;
+    fn apply(&self, version: ProtocolVersion, state: &mut PredeployState<'_>) -> Result<()>;
+}
+
+fn execute_scheduled<'a>(
+    context: Context<'_>,
+    h: Header,
+    transactions: &[Bytes],
+    el: ParentExecution,
+    mut resolve: impl FnMut(u64) -> Result<&'a ProtocolRules>,
+    predeploys: Option<&dyn PredeployUpgrades>,
+) -> Result<ExecutedBlock> {
     let Context {
+        schedule,
         outbox_domain,
         parent_hash,
         execution_hash,
@@ -119,8 +164,6 @@ pub(super) fn execute_block(
         execution_genesis,
         da_price,
         penalty_gwei,
-        upgrades,
-        release_code,
         projection,
         origin_storage_root,
         consumed,
@@ -156,7 +199,6 @@ pub(super) fn execute_block(
         "execution height mismatch"
     );
     let root = el.header.state_root;
-    let parent_slot = el.header.slot_number.unwrap_or(0);
     ensure!(
         el.ancestors
             .keys()
@@ -167,100 +209,51 @@ pub(super) fn execute_block(
     let mut db = State::open(root, el.nodes, el.codes)?;
     db.ancestors = el.ancestors;
     db.genesis_number = execution_genesis;
-    let profile: Profile = serde_json::from_str(include_str!("../../../genesis/profile.json"))?;
-    let spec_id = profile.spec_id()?;
-    let origin = profile.addresses["L1Origin"];
+    let parent_rules = resolve(el.header.timestamp)?;
+    let mut previous = parent_rules;
+    let mut steps = Vec::new();
+    let rules = execution_rules(schedule.plan(), el.header.timestamp, h.timestamp, |time| {
+        let next = resolve(time)?;
+        if next.protocol_version != previous.protocol_version {
+            if let Some(upgrades) = predeploys
+                && upgrades.check(previous, next)?
+            {
+                steps.push((next, upgrades));
+            } else {
+                ensure!(
+                    previous.hub_hash == next.hub_hash
+                        && previous.deposit_escrow_hash == next.deposit_escrow_hash,
+                    "missing predeploy transition"
+                );
+            }
+            previous = next;
+        }
+        Ok(next)
+    })?;
+    let spec_id = spec_id(rules)?;
+    let origin = metis_protocol::addresses::L1_ORIGIN;
     let parent_origin = db.account(origin)?.context("missing parent L1Origin")?;
     ensure!(
         origin_storage_root.is_none_or(|root| root == parent_origin.storage_root),
         "L1Origin differs from authenticated parent mirror"
     );
     let slot = h.slot_number.context("missing slot")?;
-    let stage = |height| {
-        if upgrades == [0, 0] {
-            2
-        } else {
-            upgrades.partition_point(|h| *h <= height)
-        }
-    };
+    let hub = metis_protocol::addresses::L2_REQUEST_HUB;
     ensure!(
-        upgrades == [0, 0] || (upgrades[0] > 0 && upgrades[0] < upgrades[1]),
-        "unordered Hub upgrades"
+        db.account(hub)?.context("missing Hub")?.code_hash == parent_rules.hub_hash,
+        "unapproved Hub runtime"
     );
-    let from = stage(parent_slot);
-    let target = stage(slot);
-    let hub = profile.addresses["L2RequestHub"];
-    let release_slot = U256::from(5);
-    let layout_slot = U256::from(6);
-    db.access
-        .accounts
-        .entry(hub)
-        .or_default()
-        .storage
-        .update_reads([release_slot, layout_slot].into_iter());
-    let mut account = db.account(hub)?.context("missing Hub")?;
+    let escrow = metis_protocol::addresses::L2_DEPOSIT_ESCROW;
+    db.access.accounts.entry(escrow).or_default();
     ensure!(
-        db.storage(hub, release_slot)? == U256::from(from)
-            && account.code_hash == profile.hub_hashes[from],
-        "Hub predecessor release mismatch"
+        db.account(escrow)?
+            .is_some_and(|account| account.code_hash == parent_rules.deposit_escrow_hash),
+        "unapproved deposit escrow runtime"
     );
-    let layout = |stage| {
-        U256::from_be_bytes(if stage == 2 {
-            keccak256(b"METIS_HUB_LAYOUT_KEY_REVEAL").0
-        } else {
-            keccak256(b"METIS_HUB_LAYOUT_BYTES_QUEUE").0
-        })
-    };
-    let old_layout = db.storage(hub, layout_slot)?;
-    ensure!(
-        old_layout == layout(from),
-        "Hub predecessor layout mismatch"
-    );
-    for release in from + 1..=target {
-        let hash = profile.hub_hashes[release];
-        let code = release_code
-            .iter()
-            .find(|code| keccak256(code) == hash)
-            .context("missing approved Hub release code")?;
-        let a = db.access.accounts.entry(hub).or_default();
-        a.account_info.code_update(
-            Default::default(),
-            &(profile.hub_hashes[from], Default::default()),
-            hash,
-            evm2::bytecode::Bytecode::new_raw_checked(code.clone())?,
-        );
-        a.storage.storage.entry(release_slot).or_default().update(
-            Default::default(),
-            &U256::from(from),
-            U256::from(release),
-        );
-        db.codes.insert(hash, code.clone());
-        account.code_hash = hash;
-        db.put(hub, account)
-            .set_storage(release_slot, U256::from(from), U256::from(release));
-    }
-    let new_layout = layout(target);
-    if new_layout != old_layout {
-        db.access
-            .accounts
-            .entry(hub)
-            .or_default()
-            .storage
-            .storage
-            .entry(layout_slot)
-            .or_default()
-            .update(Default::default(), &old_layout, new_layout);
-        db.put(hub, account)
-            .set_storage(layout_slot, old_layout, new_layout);
-    }
     let base_fee = h.base_fee_per_gas.context("missing base fee")?;
-    let treasury = profile.addresses["L2Treasury"];
+    let treasury = metis_protocol::addresses::L2_TREASURY;
     let environment = BlockEnvironment {
-        profile: if target == 2 {
-            profile.id
-        } else {
-            keccak256([profile.id.0, profile.hub_hashes[target].0].concat())
-        },
+        protocol_version: rules.protocol_version,
         chain_id,
         number: h.number,
         slot,
@@ -271,51 +264,36 @@ pub(super) fn execute_block(
         da_price,
         coinbase: h.beneficiary,
         treasury,
-        operations_vault: profile.addresses["L2OperationsVault"],
+        operations_vault: metis_protocol::addresses::L2_OPERATIONS_VAULT,
     };
     let block = environment.evm_block();
-    for (addr, value) in [
-        (
-            BEACON_ROOTS_ADDRESS,
-            h.parent_beacon_block_root.context("missing beacon root")?,
-        ),
-        (HISTORY_STORAGE_ADDRESS, parent_hash),
-    ] {
-        db.access.accounts.entry(addr).or_default();
-        if db
-            .account(addr)?
-            .is_some_and(|a| a.code_hash != KECCAK_EMPTY)
-        {
-            system_call(
-                spec_id,
-                &mut db,
-                block,
-                chain_id,
-                addr,
-                Bytes::copy_from_slice(value.as_slice()),
-            )?;
-        }
+    let mut state = PredeployState {
+        db: &mut db,
+        spec_id,
+        block,
+        chain_id,
+    };
+    for (next, upgrades) in steps {
+        upgrades.apply(next.protocol_version, &mut state)?;
+        ensure!(
+            state
+                .db
+                .account(hub)?
+                .is_some_and(|a| a.code_hash == next.hub_hash)
+                && state
+                    .db
+                    .account(escrow)?
+                    .is_some_and(|a| a.code_hash == next.deposit_escrow_hash),
+            "invalid predeploy transition"
+        );
     }
-    if penalty_gwei != 0 {
-        db.adjust_balance(
-            treasury,
-            U256::from(penalty_gwei) * U256::from(GWEI_TO_WEI),
-            true,
-        )?;
-    }
+    before_origin(&mut db, &h, &environment, spec_id, penalty_gwei)?;
     if let Some(projection) = projection {
         let mut data =
             keccak256(b"setOrigin((uint64,uint64,bytes32,bytes32,bytes32,bytes32))")[..4].to_vec();
         data.extend_from_slice(projection);
         system_call(spec_id, &mut db, block, chain_id, origin, data.into())?;
     }
-    let escrow = profile.addresses["L2DepositEscrow"];
-    db.access.accounts.entry(escrow).or_default();
-    ensure!(
-        db.account(escrow)?
-            .is_some_and(|account| account.code_hash == profile.deposit_escrow_hash),
-        "unapproved deposit escrow runtime"
-    );
     ensure!(h.excess_blob_gas == Some(0), "unsupported blob environment");
     let mut meter = TransactionMeter::default();
     let mut results = Vec::with_capacity(transactions.len());
@@ -323,8 +301,14 @@ pub(super) fn execute_block(
     let mut bloom = alloy_primitives::Bloom::default();
     for tx in transactions {
         db.next_access_index();
-        let (receipt, logs, result) =
-            execute_transaction(&environment, spec_id, &mut meter, tx, &mut db)?;
+        let (receipt, logs, result) = execute_transaction(
+            &environment,
+            spec_id,
+            rules.da_envelope_units,
+            &mut meter,
+            tx,
+            &mut db,
+        )?;
         results.push(result);
         receipts.push(receipt);
         bloom.accrue_bloom(&logs);
@@ -347,11 +331,16 @@ pub(super) fn execute_block(
         &mut db,
         block,
         chain_id,
-        profile.addresses["L2RequestHub"],
+        metis_protocol::addresses::L2_REQUEST_HUB,
         Bytes::copy_from_slice(&keccak256(b"dequeue()")[..4]),
     )?;
-    let items = metis_protocol::hub::decode_prefix(&prefix, upgrades[1])?;
-    let cursors = db.storage(hub, U256::from(3))?.to_le_bytes::<32>();
+    let items = metis_protocol::hub::decode_prefix_with(&prefix, |_| schedule)?;
+    for item in &items {
+        item.verify_enqueue(slot, h.timestamp)?;
+    }
+    let cursors = db
+        .storage(hub, U256::from(HUB_CURSOR_SLOT))?
+        .to_le_bytes::<32>();
     let exported = u64::from_le_bytes(cursors[..8].try_into()?);
     let allocated = u64::from_le_bytes(cursors[8..16].try_into()?);
     ensure!(
@@ -450,7 +439,7 @@ pub(super) fn execute_block(
             &mut db,
             block,
             chain_id,
-            profile.addresses["L2Outbox"],
+            metis_protocol::addresses::L2_OUTBOX,
             Bytes::copy_from_slice(&keccak256(b"executionCheckpoint()")[..4]),
         )?;
         outbox = metis_protocol::bridge::checkpoint(domain, &raw)?;
@@ -518,6 +507,92 @@ pub(super) fn execute_block(
         },
         origin_storage_root: origin_account.storage_root,
     })
+}
+
+/// Isolated candidate operations available to compiled predeploy upgrades.
+/// Code changes and SYSTEM writes share Amsterdam access index zero.
+pub struct PredeployState<'a> {
+    db: &'a mut State,
+    spec_id: super::SpecId,
+    block: super::BlockEnv,
+    chain_id: u64,
+}
+
+impl PredeployState<'_> {
+    pub fn replace_code(&mut self, address: Address, code: &Bytes) -> Result<()> {
+        let db = &mut *self.db;
+        let hash = keccak256(code);
+        let mut account = db.account(address)?.context("missing predeploy")?;
+        db.access
+            .accounts
+            .entry(address)
+            .or_default()
+            .account_info
+            .code_update(
+                db.access_index,
+                &(account.code_hash, super::Bytecode::default()),
+                hash,
+                super::Bytecode::new_raw_checked(code.clone())?,
+            );
+        db.codes.insert(hash, code.clone());
+        account.code_hash = hash;
+        db.put(address, account);
+        Ok(())
+    }
+
+    pub fn system_call(&mut self, address: Address, data: Bytes) -> Result<Bytes> {
+        let (_, _, output) = system_call(
+            self.spec_id,
+            self.db,
+            self.block,
+            self.chain_id,
+            address,
+            data,
+        )?;
+        Ok(output)
+    }
+}
+
+/// The pre-Origin root includes the standard system calls and the penalty
+/// transfer. Transaction and queue witnesses must continue from this state.
+fn before_origin(
+    db: &mut State,
+    h: &Header,
+    environment: &BlockEnvironment,
+    spec_id: super::SpecId,
+    penalty_gwei: u64,
+) -> Result<()> {
+    let block = environment.evm_block();
+    for (addr, value) in [
+        (
+            BEACON_ROOTS_ADDRESS,
+            h.parent_beacon_block_root.context("missing beacon root")?,
+        ),
+        (HISTORY_STORAGE_ADDRESS, h.parent_hash),
+    ] {
+        db.access.accounts.entry(addr).or_default();
+        if db
+            .account(addr)?
+            .is_some_and(|a| a.code_hash != KECCAK_EMPTY)
+        {
+            system_call(
+                spec_id,
+                db,
+                block,
+                environment.chain_id,
+                addr,
+                Bytes::copy_from_slice(value.as_slice()),
+            )?;
+        }
+    }
+    if penalty_gwei != 0 {
+        db.adjust_balance(
+            environment.treasury,
+            U256::from(penalty_gwei) * U256::from(GWEI_TO_WEI),
+            true,
+        )?;
+    }
+    Ok(())
 }
 
 fn credit_rewards(db: &mut State, coinbase: Address, rewards: RolePayments) -> Result<U256> {
@@ -719,11 +794,112 @@ fn distribute_key_reveal_tip(
 }
 
 #[cfg(test)]
+mod intervals;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::BlockEnv;
     use eth_trie::{EthTrie, MemoryDB};
     use std::sync::Arc;
+
+    #[test]
+    fn scheduled_execution_fork() -> Result<()> {
+        use metis_protocol::ProtocolVersion;
+        let table: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../spec/testvectors/protocol-schedule.json"
+        ))?;
+        let schedule = Schedule::new(
+            serde_json::from_value(table["InitialProtocolVersion"].clone())?,
+            table["GenesisTime"].as_u64().unwrap(),
+            serde_json::from_value(table["Upgrades"].clone())?,
+        )?;
+        let v1 = ProtocolVersion::V1.rules()?;
+        let genesis_config = v1.execution_config.root();
+        let mut v2 = v1.clone();
+        v2.protocol_version = ProtocolVersion(2);
+        v2.enrollment_algorithms = &[];
+        let mut v3 = v1.clone();
+        v3.protocol_version = ProtocolVersion(3);
+        v3.auth_version = B256::repeat_byte(3);
+        let resolve = |t| match schedule.version_at(t) {
+            ProtocolVersion(2) => Ok(&v2),
+            ProtocolVersion(3) => Ok(&v3),
+            _ => schedule.rules_at(t),
+        };
+        for q in table["Queries"].as_array().unwrap() {
+            let time = q["Time"].as_u64().unwrap();
+            let version = q["Version"].as_u64().unwrap();
+            let rules = execution_rules(&schedule, time - 1, time, resolve)?;
+            assert_eq!(u64::from(rules.protocol_version.0), version);
+            assert_eq!(spec_id(rules)?, evm2::SpecId::AMSTERDAM);
+            assert_eq!(rules.signing_algorithms, v1.signing_algorithms);
+            assert_eq!(rules.enrollment_algorithms.is_empty(), version == 2);
+            assert_eq!(rules.auth_version != v1.auth_version, version == 3);
+        }
+        let frozen = metis_protocol::normal::execution_time(999, 999)?;
+        assert_eq!(frozen, 1000);
+        assert_eq!(resolve(frozen)?.protocol_version, ProtocolVersion(2));
+        assert!(metis_protocol::normal::execution_time(u64::MAX, 1000).is_err());
+        // Two CL-only outcomes at 1000 and 1100 leave the EL cursor at 990.
+        let mut visited = Vec::new();
+        let vector: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../spec/testvectors/da/settlement-config.json"
+        ))?;
+        let public = serde_json::from_value(vector["prefixes"][2]["scheduleCommitment"].clone())?;
+        let network = serde_json::from_value(vector["network"].clone())?;
+        let verified = metis_protocol::ReplaySchedule::from_witness(
+            network,
+            ProtocolVersion(3),
+            public,
+            &schedule,
+        )?;
+        // Omitting V2, reordering the history or moving a date must be
+        // rejected before any transitions run.
+        let mut shifted = schedule.upgrades().to_vec();
+        shifted[0].timestamp += 1;
+        let wrong = Schedule::new(ProtocolVersion::V1, 990, shifted)?;
+        assert!(
+            metis_protocol::ReplaySchedule::from_witness(
+                network,
+                ProtocolVersion(3),
+                public,
+                &wrong,
+            )
+            .is_err()
+        );
+        let current = execution_rules(verified.plan(), 990, 1101, |t| {
+            visited.push(t);
+            resolve(t)
+        })?;
+        assert_eq!(visited, [1000, 1100]);
+        assert_eq!(current.protocol_version, ProtocolVersion(3));
+        assert_eq!(spec_id(current)?, evm2::SpecId::AMSTERDAM);
+        assert_eq!(v1.execution_config.root(), genesis_config);
+        visited.clear();
+        execution_rules(verified.plan(), 1101, 1102, |t| {
+            visited.push(t);
+            resolve(t)
+        })?;
+        assert_eq!(visited, [1102]);
+        let unsupported = execution_rules(&schedule, 990, 1101, |t| schedule.rules_at(t));
+        assert_eq!(
+            unsupported.err().unwrap().to_string(),
+            "unsupported protocol version 2 active at 1000"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn hub_storage_layout() -> Result<()> {
+        let spec: serde_json::Value =
+            serde_json::from_str(include_str!("../../../spec/state/key-reveal.json"))?;
+        let slots = &spec["fee"]["storage"];
+        assert_eq!(slots["hubCursors"], HUB_CURSOR_SLOT);
+        assert_eq!(slots["hubSequencers"], SEQUENCERS_SLOT);
+        assert_eq!(slots["hubPendingOwners"], NOMINATIONS_SLOT);
+        Ok(())
+    }
 
     fn role_state() -> Result<State> {
         let mut trie = EthTrie::new(Arc::new(MemoryDB::new(false)));
@@ -744,13 +920,13 @@ mod tests {
 
     #[test]
     fn maximum_identity_sync() -> Result<()> {
-        let profile: Profile = serde_json::from_str(include_str!("../../../genesis/profile.json"))?;
-        let hub = profile.addresses["L2RequestHub"];
+        let rules = metis_protocol::ProtocolVersion::V1.rules()?;
+        let hub = metis_protocol::addresses::L2_REQUEST_HUB;
         let raw: serde_json::Value = serde_json::from_str(include_str!(
             "../../../spec/testvectors/origin-queue-minbond/6.queue.json"
         ))?;
         let codes: Vec<Bytes> = serde_json::from_value(raw["Codes"].clone())?;
-        let hash = profile.hub_hashes[2];
+        let hash = rules.hub_hash;
         let code = codes
             .into_iter()
             .find(|c| keccak256(c) == hash)
@@ -795,7 +971,7 @@ mod tests {
         assert_eq!(data.len(), 7748);
         assert_eq!(updates.len(), 48);
         let (execution, state, output) = system_call(
-            profile.spec_id()?,
+            spec_id(rules)?,
             &mut db,
             BlockEnv::default(),
             761001,
@@ -803,9 +979,9 @@ mod tests {
             data,
         )?;
         assert!(output.is_empty());
-        assert_eq!((execution, state), (776692, 3133440));
+        assert_eq!((execution, state), (776626, 3133440));
         let state_budget = i64::try_from(
-            evm2::Version::base(profile.spec_id()?)
+            evm2::Version::base(spec_id(rules)?)
                 .gas_params
                 .get(evm2::version::GasId::SstoreSetState)
                 * evm2::evm::SYSTEM_MAX_SSTORES_PER_CALL,
@@ -813,7 +989,7 @@ mod tests {
         let spill = (state - state_budget).max(0) as u64;
         assert_eq!(
             crate::origin::EXECUTION_BUDGET - execution - spill,
-            2_656_588
+            2_656_654
         );
         assert_eq!((state_budget - state).max(0), 0);
         for size in [1, 16, 17, 32, 33, 47] {

@@ -12,10 +12,12 @@ import (
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/state"
+	"github.com/ethereum/go-ethereum/core/tracing"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/params"
+	"github.com/ethereum/go-ethereum/params/forks"
 	"github.com/ethereum/go-ethereum/triedb"
 
 	"github.com/metisl2/metis/execution"
@@ -24,6 +26,34 @@ import (
 	"github.com/metisl2/metis/protocol"
 	cl "github.com/metisl2/metis/state"
 )
+
+func TestExecutionForkAcrossConsensusOnlyResults(t *testing.T) {
+	// No NORMAL occurred between these two activations. V2 changes the
+	// geth fork, V3 retains it. Both must be checked from the last EL time.
+	rules := protocol.V1Rules()
+	rules.ExecutionFork = forks.Bogota
+	schedule, err := protocol.NewSchedule(1, 990, []protocol.ProtocolUpgrade{
+		{Timestamp: 1000, Version: 2}, {Timestamp: 1100, Version: 3},
+	}, protocol.RuleTransition{From: 1, To: 2, Rules: rules}, protocol.RuleTransition{From: 2, To: 3, Rules: rules})
+	if err != nil {
+		t.Fatal(err)
+	}
+	config := *params.AllDevChainProtocolChanges
+	config.AmsterdamTime = new(uint64)
+	config.BogotaTime = new(uint64(1000))
+	parent := &types.Header{Time: 990}
+	release := execution.Release{Schedule: schedule}
+	if _, err := release.ExecutionUpgrades(&config, parent, 1105); err != nil {
+		t.Fatal(err)
+	}
+	// The parent and target agree even with this late activation. Checking
+	// only those endpoints would miss the wrong V2 execution environment.
+	config.BogotaTime = new(uint64(1100))
+	_, err = release.ExecutionUpgrades(&config, parent, 1105)
+	if config.LatestFork(parent.Time) != forks.Amsterdam || config.LatestFork(1105) != forks.Bogota || err == nil {
+		t.Fatal("failed to distinguish a skipped intermediate fork")
+	}
+}
 
 func TestCandidateTransactions(t *testing.T) {
 	img := testgenesis.Approved(t)
@@ -167,6 +197,13 @@ func TestCandidateTransactions(t *testing.T) {
 	if _, used := c.Witness.Codes[string(img.FreshExecutionAccount(frozen.Origin).Code)]; used {
 		t.Fatal("unchanged INHERIT projection executed L1Origin code")
 	}
+	t.Run("parent Hub identity", func(t *testing.T) {
+		parentState := db.Copy()
+		parentState.SetCode(frozen.Hub, []byte{0}, tracing.CodeChangeUnspecified)
+		if candidate, err := execution.ExecuteNormal(t.Context(), bc, parent, parentState, h, nil, frozen, false); candidate != nil || err == nil || err.Error() != "unapproved Hub runtime" {
+			t.Fatalf("parent Hub runtime mismatch: %v", err)
+		}
+	})
 	mismatch := frozen
 	mismatch.OriginStorageRoot = common.Hash{}
 	if _, err := execution.ExecuteNormal(t.Context(), bc, parent, db, h, nil, mismatch, true); err == nil || err.Error() != "L1Origin differs from authenticated parent mirror" {

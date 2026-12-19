@@ -21,6 +21,7 @@ import (
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/jsonfile"
+	"github.com/metisl2/metis/internal/l1sync"
 	"github.com/metisl2/metis/internal/testkeys"
 	"github.com/metisl2/metis/l1source"
 	metisnode "github.com/metisl2/metis/node"
@@ -274,9 +275,12 @@ func TestBridgeSnapshotContinuation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	box, err := protocol.OutboxFromRequests(raw, img.FrozenExecution().OutboxDomainAt(n.Head().E))
+	box, err := protocol.OutboxFromRequests(raw, img.FrozenExecution().OutboxDomain)
 	wantCount := uint64(1)
-	if os.Getenv("METIS_BRIDGE_ANCHOR") == "asset-minted" {
+	switch os.Getenv("METIS_BRIDGE_ANCHOR") {
+	case "asset-return":
+		wantCount = 3 // Mapping v2 opens the next epoch after two v1 burns.
+	case "asset-minted":
 		wantCount = 0 // Source enabled, ERC20 minted, first outbound burn still pending.
 	}
 	if err != nil || !box.Present || box.Count != wantCount {
@@ -289,13 +293,7 @@ func TestBridgeSnapshotContinuation(t *testing.T) {
 	if err = n.ReplayDirectory(t.Context(), filepath.Join(work, "history"), tip.H, nil); err != nil || n.Head() != tip {
 		t.Fatal("post-snapshot replay", err)
 	}
-	proof, err := jsonfile.Read[struct {
-		ID       common.Hash
-		Accepted struct {
-			protocol.Head
-			Outbox protocol.OutboxCheckpoint
-		}
-	}](filepath.Join(work, "bridge-replay-publication.json"))
+	proof, err := jsonfile.Read[l1sync.SettlementPublication](filepath.Join(work, "bridge-replay-publication.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -310,8 +308,8 @@ func TestBridgeSnapshotContinuation(t *testing.T) {
 	}
 	offline := protocol.SettlementView{
 		Network: route.Network, Instance: route.Instance, Genesis: n.Records().GenesisHead().BlockID,
-		Finalized: &tip, FinalizedID: proof.ID,
-		FinalizedRecords: []protocol.FinalizedRange{{Head: tip, ID: proof.ID, Outbox: &proof.Accepted.Outbox}},
+		Finalized: &tip, FinalizedID: proof.AcceptedID,
+		FinalizedRecords: []protocol.FinalizedRange{{Head: tip, ID: proof.AcceptedID, BatchCommitment: proof.Accepted.BatchCommitment, Outbox: &proof.Accepted.Outbox}},
 	}
 
 	if err := n.PublishSettlement(offline); err != nil {

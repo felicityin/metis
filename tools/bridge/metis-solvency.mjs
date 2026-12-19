@@ -1,4 +1,6 @@
+import { verifiedCheckpoint, nativeAccepted } from "../da/native.mjs";
 // Reconstruct a fresh-domain accounting cut from finalized Ethereum and installed Metis history.
+import { historyRules, checkpointRuleFlags } from "../genesis/checkpoint.mjs";
 import { checkpointRecoveryCommand } from "../go-command.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
@@ -11,10 +13,7 @@ import {
   createPublicClient,
   decodeAbiParameters,
   encodeAbiParameters,
-  encodeDeployData,
   fromRlp,
-  getContractAddress,
-  hexToBytes,
   http,
   keccak256,
   parseAbiParameters,
@@ -31,7 +30,6 @@ import {
   bridgeTreeSlot,
 } from "@metisl2/sdk/bridge";
 import { outboxRootSlot } from "@metisl2/sdk/outbox-opening";
-import { implementationSlot } from "../da/accepted-layout.mjs";
 import { parseProtocolJSON } from "../da/protocol-json.mjs";
 
 const [work, endpoint, name, archive, registeredID] = process.argv.slice(2);
@@ -45,14 +43,11 @@ const cfg = read(file("bridge.json")),
   manifest = read(file("source/manifest.json")),
   authority = read(file("source/authority.json")),
   b = manifest.GenericBridge,
-  system = read("genesis/profile.json").SystemAddresses;
+  system = read("spec/protocol/v1.json").SystemAddresses;
 const route = read(file("route.json"));
-assert.equal(route.address.toLowerCase(), b.Settlement.Proxy.Account.toLowerCase());
-assert.equal(route.proxyCodeHash, b.Settlement.Proxy.CodeHash);
-assert.equal(route.implementation.toLowerCase(), b.Settlement.Implementation.Account.toLowerCase());
-assert.equal(route.implementationCodeHash, b.Settlement.Implementation.CodeHash);
+assert.equal(route.address.toLowerCase(), b.Settlement.Account.toLowerCase());
+assert.equal(route.proxyCodeHash, b.Settlement.CodeHash);
 assert.equal(route.instance, b.SettlementInstance);
-assert.equal(route.settlementProfile, b.SettlementProfile);
 assert.equal(route.network, manifest.Instance);
 const art = (n) => read("contracts/out/" + n + ".sol/" + n + ".json");
 const layout = (n, field) =>
@@ -62,30 +57,19 @@ const hash = (types, args) => keccak256(encodeAbiParameters(parseAbiParameters(t
 const tag = (n) => keccak256(stringToHex("METIS_" + n + "_V1"));
 const pair = (l, r) => keccak256(concatHex([l, r]));
 const { acceptedID } = read(file(name + ".accepted.json"));
-const { checkpoint } =
+// The report names the cut. The account openings contain only L1 and L2 proofs.
+// Offline verification must still pin the cut to an independently approved ID.
+const checkpoint =
   endpoint === "--offline"
-    ? read(file(name + ".solvency-openings.json"))
-    : read(file("accepted-finality", acceptedID + ".authentication.json"));
+    ? read(file(name + ".solvency.json")).checkpoint
+    : verifiedCheckpoint(work, acceptedID);
 if (endpoint === "--offline") {
   assert.equal(
     checkpoint,
     registeredID,
     "independently registered checkpoint required for offline cut",
   );
-} else {
-  const receipt = parseProtocolJSON(
-    execFileSync("go", [
-      "run",
-      "./cmd/metis-executor",
-      "proof",
-      "verify-registration",
-      "--work",
-      work,
-      "--checkpoint-id",
-      checkpoint,
-    ]),
-  );
-  assert.equal(receipt.Checkpoint, checkpoint);
+  nativeAccepted(work, acceptedID, checkpoint);
 }
 const reg = file("accepted-finality", checkpoint + ".registration.json");
 const evidence = file("accepted-finality", acceptedID + "." + checkpoint + ".evidence.json");
@@ -108,6 +92,8 @@ try {
       file("route.json"),
       "--checkpoint-id",
       checkpoint,
+      "--history-version",
+      String(read(reg).HistoryVersion),
       "--accepted-id",
       acceptedID,
       "--registration",
@@ -130,34 +116,27 @@ const asset = hash("bytes32,bytes32,uint8,address", [
   3,
   b.L1METISToken,
 ]);
-const source =
-  snapshot.Sources?.at(-1)?.Evidence.header ?? read(file("source/evidence.json")).header;
+// An installed UPDATE carries the complete authenticated history in Snapshot.Source.
+// Only a chain with no updates still projects the Genesis header.
+const source = snapshot.Sources?.length
+  ? snapshot.Sources.at(-1).History.Evidence.header
+  : read(file("source/evidence.json")).header;
 assert(BigInt(source.number) <= l1Height, "Metis source projection is ahead of the Ethereum cut");
 if (BigInt(source.number) === l1Height) assert.equal(source.hash, l1Hash);
 const abi = art("L1BridgeHub").abi;
-const outboxes = [b.Hub.Proxy.Account, system.L2Outbox];
-const dispatchers = [b.Receiver.Proxy.Account, system.L2BridgeDispatcher];
+const outboxes = [b.Hub.Account, system.L2Outbox];
+const dispatchers = [b.Receiver.Account, system.L2BridgeDispatcher];
 const slots = new Map();
 const need = (addr, key) => {
   if (!slots.has(addr)) slots.set(addr, new Set());
   slots.get(addr).add(key);
 };
-const start = b.Hub.Implementation.Account,
-  receiverImpl = b.Receiver.Implementation.Account;
-for (const p of [b.Hub.Proxy.Account, b.Receiver.Proxy.Account]) need(p, implementationSlot);
-slots.set(start, new Set());
-slots.set(receiverImpl, new Set());
+for (const { Account } of [b.Hub, b.Receiver, b.Escrow]) slots.set(Account, new Set());
 const latest = word(layout("L1Settlement", "latestAcceptedHeight"));
-need(b.Settlement.Proxy.Account, latest);
+need(b.Settlement.Account, latest);
 const token = b.L1METISToken,
-  escrow = cfg.l1Escrow;
-const custodyArtifact = art("L1BridgeEscrow");
-const EscrowCreation = encodeDeployData({
-  abi: custodyArtifact.abi,
-  bytecode: custodyArtifact.bytecode.object,
-  args: [outboxes[0], dispatchers[0], token],
-});
-need(escrow, implementationSlot);
+  escrow = b.Escrow.Account;
+assert.equal(cfg.l1Escrow.toLowerCase(), escrow.toLowerCase());
 const backingSlot = hash("address,uint256", [escrow, layout("DevelopmentMETIS", "_balances")]);
 need(token, backingSlot);
 const wires = file(name + ".solvency-envelopes.json"),
@@ -200,71 +179,60 @@ const messages = [],
   trees = [];
 for (const direction of [0, 1]) {
   const L1 = direction === 0;
-  const instance = L1 ? b.L1OutboxInstance : b.L2OutboxInstance,
-    transition = L1 ? b.L1Transition : b.L2Transition;
-  const domains = [[instance, BigInt(b.EpochCapacity)]];
-  if (transition?.ActivationBlock)
-    domains.push([transition.SuccessorInstance, BigInt(transition.SuccessorCapacity)]);
-  for (const [id, capacity] of domains) {
-    const domain = bridgeSourceDomain({
-      sourceChainId: BigInt(L1 ? b.L1ChainID : manifest.ChainID),
-      sourceNetworkInstanceId: L1 ? authority.genesis : manifest.Instance,
-      targetChainId: BigInt(L1 ? manifest.ChainID : b.L1ChainID),
-      targetNetworkInstanceId: L1 ? manifest.Instance : authority.genesis,
-      outboxInstanceId: id,
-      messageVersion: 1,
-      commitmentVersion: 1,
-      direction,
-    });
-    const group = raw[direction].filter((wire) => bridgeEnvelope(wire)[0] === domain);
-    const base = bridgeTreeSlot(domain),
-      empty = word(BigInt(base) + 1n);
-    const roots = [];
-    for (let nonce = 0; nonce < group.length; nonce++) {
-      const wire = group[nonce],
-        [, n, , kind, , payload] = bridgeEnvelope(wire);
-      assert.equal(n, BigInt(nonce), "gap in source envelope history");
-      if (kind === 1) {
-        const [assetID, , assetDirection, amount] = decodeAbiParameters(
-          parseAbiParameters("bytes32,uint32,uint8,uint256,address,address"),
-          payload,
-        );
-        if (assetID === asset) {
-          assert.equal(assetDirection, direction);
-          const messageID = bridgeMessageID(wire),
-            outcome = hash("bytes32,bytes32", [tag("MESSAGE_OUTCOME_SLOT"), messageID]),
-            entitlement = hash("bytes32,bytes32", [tag("REFUND_ENTITLEMENT_SLOT"), messageID]),
-            paid = hash("bytes32,uint256", [messageID, paidSlots[direction]]);
-          messages.push({ direction, messageID, amount, outcome, entitlement, paid });
-          if (L1) need(dispatchers[0], paid);
-          else {
-            need(dispatchers[0], outcome);
-            need(dispatchers[0], entitlement);
-          }
+  const id = L1 ? b.L1OutboxInstanceID : b.L2OutboxInstanceID;
+  const capacity = BigInt(b.EpochCapacity);
+  const domain = bridgeSourceDomain({
+    sourceChainId: BigInt(L1 ? b.L1ChainID : manifest.ChainID),
+    sourceNetworkInstanceId: L1 ? authority.genesis : manifest.Instance,
+    targetChainId: BigInt(L1 ? manifest.ChainID : b.L1ChainID),
+    targetNetworkInstanceId: L1 ? manifest.Instance : authority.genesis,
+    outboxInstanceId: id,
+    bridgeVersion: L1 ? b.L1BridgeVersion : b.L2BridgeVersion,
+    direction,
+  });
+  const group = raw[direction].filter((wire) => bridgeEnvelope(wire)[0] === domain);
+  const base = bridgeTreeSlot(domain),
+    empty = word(BigInt(base) + 1n);
+  const roots = [];
+  for (let nonce = 0; nonce < group.length; nonce++) {
+    const wire = group[nonce],
+      [, n, , kind, , payload] = bridgeEnvelope(wire);
+    assert.equal(n, BigInt(nonce), "gap in source envelope history");
+    if (kind === 1) {
+      const [assetID, , assetDirection, amount] = decodeAbiParameters(
+        parseAbiParameters("bytes32,uint32,uint8,uint256,address,address"),
+        payload,
+      );
+      if (assetID === asset) {
+        assert.equal(assetDirection, direction);
+        const messageID = bridgeMessageID(wire),
+          outcome = hash("bytes32,bytes32", [tag("MESSAGE_OUTCOME_SLOT"), messageID]),
+          entitlement = hash("bytes32,bytes32", [tag("REFUND_ENTITLEMENT_SLOT"), messageID]),
+          paid = hash("bytes32,uint256", [messageID, paidSlots[direction]]);
+        messages.push({ direction, messageID, amount, outcome, entitlement, paid });
+        if (L1) need(dispatchers[0], paid);
+        else {
+          need(dispatchers[0], outcome);
+          need(dispatchers[0], entitlement);
         }
       }
     }
-    const epochs = group.length ? Number((BigInt(group.length) - 1n) / capacity + 1n) : 1;
-    for (let epoch = 0; epoch < epochs; epoch++) {
-      const key = outboxRootSlot(domain, BigInt(epoch), epoch + 1 < epochs);
-      if (L1) need(outboxes[0], key);
-      roots.push(key);
-    }
-    if (L1) {
-      need(outboxes[0], base);
-      need(outboxes[0], empty);
-    }
-    trees.push({ direction, domain, capacity, group, base, empty, roots });
   }
+  const epochs = group.length ? Number((BigInt(group.length) - 1n) / capacity + 1n) : 1;
+  for (let epoch = 0; epoch < epochs; epoch++) {
+    const key = outboxRootSlot(domain, BigInt(epoch), epoch + 1 < epochs);
+    if (L1) need(outboxes[0], key);
+    roots.push(key);
+  }
+  if (L1) {
+    need(outboxes[0], base);
+    need(outboxes[0], empty);
+  }
+  trees.push({ direction, domain, capacity, group, base, empty, roots });
 }
 if (endpoint !== "--offline") {
   const l1 = createPublicClient({ transport: http(read(file("sources.json")).el1) });
   const block = { blockHash: l1Hash, requireCanonical: true };
-  const impl = await l1.request({
-    method: "eth_getStorageAt",
-    params: [escrow, implementationSlot, block],
-  });
-  slots.set("0x" + impl.slice(-40), new Set());
   const L1 = Object.fromEntries(
     await Promise.all(
       [...slots].map(async ([address, keys]) => {
@@ -285,17 +253,8 @@ if (endpoint !== "--offline") {
       }),
     ),
   );
-  const HubCode = await l1.request({ method: "eth_getCode", params: [start, block] });
-  writeFileSync(
-    openings,
-    JSON.stringify({ checkpoint, L1, L2: {}, HubImplementation: start, HubCode, EscrowCreation }),
-  );
+  writeFileSync(openings, JSON.stringify({ L1, L2: {} }));
 }
-assert.equal(
-  read(openings).EscrowCreation,
-  EscrowCreation,
-  "missing approved fresh-domain custody constructor",
-);
 const verified = parseProtocolJSON(
   execFileSync(
     ...checkpointRecoveryCommand([
@@ -304,10 +263,7 @@ const verified = parseProtocolJSON(
       checkpoint,
       "--registration",
       reg,
-      "--preset",
-      authority.preset ?? "mainnet",
-      "--gloas-epoch",
-      String(authority.gloasEpoch),
+      ...checkpointRuleFlags(historyRules(authority, authority.genesis, read(reg).HistoryVersion)),
       "--accounts",
       openings,
       "--route",
@@ -329,34 +285,12 @@ const l1Word = (account, key) => {
   return v;
 };
 assert.equal(
-  BigInt(l1Word(b.Settlement.Proxy.Account, latest)),
+  BigInt(l1Word(b.Settlement.Account, latest)),
   BigInt(verified.H),
   "Ethereum tip has accepted a newer Metis state",
 );
-assert.equal(verified.Escrow.toLowerCase(), escrow.toLowerCase());
-// The approved transparent proxy creates its immutable ProxyAdmin as its first child.
-const proxy = read(
-  "contracts/out/TransparentUpgradeableProxy.sol/TransparentUpgradeableProxy.default.json",
-).deployedBytecode;
-const proxyCode = hexToBytes(proxy.object);
-const admin = word(BigInt(getContractAddress({ from: escrow, nonce: 1n })));
-const refs = Object.values(proxy.immutableReferences);
-assert.equal(refs.length, 1);
-for (const { start, length } of refs[0]) {
-  assert.equal(length, 32);
-  proxyCode.set(hexToBytes(admin), start);
-}
-assert.equal(addr(verified.L1, escrow).CodeHash, keccak256(proxyCode), "unexpected custody proxy");
-for (const deployment of [b.Hub, b.Receiver]) {
-  assert.equal(addr(verified.L1, deployment.Proxy.Account).CodeHash, deployment.Proxy.CodeHash);
-  assert.equal(
-    addr(verified.L1, deployment.Implementation.Account).CodeHash,
-    deployment.Implementation.CodeHash,
-  );
-  assert.equal(
-    BigInt(l1Word(deployment.Proxy.Account, implementationSlot)),
-    BigInt(deployment.Implementation.Account),
-  );
+for (const deployment of [b.Hub, b.Receiver, b.Escrow, b.Settlement]) {
+  assert.equal(addr(verified.L1, deployment.Account).CodeHash, deployment.CodeHash);
 }
 assert.equal(
   addr(verified.L1, token).CodeHash,
@@ -428,6 +362,7 @@ const evm = snapshot.Accounts.reduce((sum, row) => sum + BigInt(row.Account.Bala
 const custody = snapshot.Config.Custody;
 let cl = [
   custody.BondGwei,
+  custody.BidBalanceGwei,
   custody.UnpaidPrincipalGwei,
   custody.PendingPenaltyGwei,
   custody.RewardPoolGwei,

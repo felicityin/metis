@@ -1,89 +1,70 @@
 package indexer
 
 import (
-	"encoding/binary"
 	"math/big"
-	"strings"
 	"testing"
-
-	"github.com/cockroachdb/pebble/v2"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/crypto"
 
+	"github.com/metisl2/metis/executor/imt"
 	"github.com/metisl2/metis/genesis"
+	"github.com/metisl2/metis/l1source/checkpoint"
+	"github.com/metisl2/metis/protocol/bridge"
 )
 
-func TestUpgradeBindsCanonicalTransaction(t *testing.T) {
-	proxy := common.HexToAddress("0x03")
-	next := common.HexToAddress("0x09")
-	route := genesis.BridgeProxy{Proxy: genesis.BridgeDeployment{Account: proxy}, Implementation: genesis.BridgeDeployment{Account: next}}
-	h := &types.Header{Number: big.NewInt(8)}
-	tx := types.NewTx(&types.LegacyTx{Nonce: 5})
-	receipt := &types.Receipt{Status: types.ReceiptStatusSuccessful, Logs: []*types.Log{{Address: proxy, Topics: []common.Hash{upgradedEvent, common.BytesToHash(next[:])}}}}
-	up := DeploymentUpgrade{Proxy: proxy, Implementation: next, BlockHash: h.Hash(), TransactionHash: tx.Hash(), BlockNumber: 8}
-	txs, receipts := types.Transactions{tx}, types.Receipts{receipt}
-	if err := checkDeploymentChange(h, txs, receipts, route, &up); err != nil {
-		t.Fatal(err)
-	}
-	bad := up
-	bad.TransactionHash = common.Hash{}
-	if err := checkDeploymentChange(h, txs, receipts, route, &bad); err == nil || !strings.Contains(err.Error(), "transaction mismatch") {
-		t.Fatal(err)
-	}
-	bad = up
-	bad.BlockHash = common.Hash{}
-	if err := checkDeploymentChange(h, txs, receipts, route, &bad); err == nil || !strings.Contains(err.Error(), "transaction mismatch") {
-		t.Fatal(err)
-	}
-	if err := checkDeploymentChange(h, nil, nil, route, &up); err == nil || !strings.Contains(err.Error(), "missing approved") {
-		t.Fatal(err)
-	}
-	receipt.Logs[0].Topics[1] = common.BytesToHash(proxy[:])
-	if err := checkDeploymentChange(h, txs, receipts, route, nil); err == nil || !strings.Contains(err.Error(), "unapproved") {
-		t.Fatal(err)
-	}
-}
-
-func TestUpgradeApprovalCannotRewriteIndexedHistory(t *testing.T) {
-	idx, err := Open(t.TempDir())
+func TestGovernedBridgeProxy(t *testing.T) {
+	x, err := Open(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = idx.Close() }()
-	u := DeploymentUpgrade{BlockNumber: 10, Proxy: common.HexToAddress("0x03")}
-	if err = idx.storeUpgrade(common.HexToHash("0x04"), u); err != nil {
-		t.Fatal(err)
-	}
-	if err = idx.db.Set(binary.BigEndian.AppendUint64([]byte("e2m/height/"), 10), []byte("{}"), pebble.Sync); err != nil {
-		t.Fatal(err)
-	}
-	if err = idx.storeUpgrade(common.HexToHash("0x04"), u); err != nil {
-		t.Fatal("persisted approval must be idempotent", err)
-	}
-	u.Proxy = common.HexToAddress("0x04")
-	if err = idx.storeUpgrade(common.HexToHash("0x04"), u); err == nil || !strings.Contains(err.Error(), "already indexed") {
-		t.Fatal(err)
-	}
-}
-
-func TestEarlierUpgradePreservesNextApprovedPredecessor(t *testing.T) {
-	idx, err := Open(t.TempDir())
+	defer func() { _ = x.Close() }()
+	batch := x.db.NewBatch()
+	defer func() { _ = batch.Close() }()
+	domain := indexCase(t).domain
+	domain.Direction = bridge.EthereumToMetis
+	id, err := domain.Hash()
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = idx.Close() }()
-	network := common.Hash{1}
-	u := DeploymentUpgrade{BlockNumber: 20, Proxy: common.Address{2}, Previous: genesis.BridgeDeployment{Account: common.Address{3}, CodeHash: common.Hash{4}}}
-	if err = idx.storeUpgrade(network, u); err != nil {
+	route := genesis.BridgeDeployment{Account: common.Address{1}, CodeHash: common.Hash{2}}
+	treeSlot, rootSlot := hubKeys(id)
+	const capacity = 3
+	var frontier imt.Frontier
+	empty := frontier.Root(0, common.Hash{})
+	account := checkpoint.OpenedAccount{CodeHash: route.CodeHash, Words: map[common.Hash]common.Hash{
+		treeSlot: common.BigToHash(big.NewInt(capacity)), rootSlot: empty,
+	}}
+	materials := ethereumBlock{Header: &types.Header{Number: big.NewInt(1)}}
+	var current ethereumPosition
+	index := func() error { return materials.indexHub(batch, &current, &account, route, domain, id, capacity) }
+	if err = index(); err != nil {
 		t.Fatal(err)
 	}
-	earlier := DeploymentUpgrade{BlockNumber: 10, Proxy: u.Proxy, Implementation: common.Address{5}, NewCodeHash: u.Previous.CodeHash}
-	if err = idx.storeUpgrade(network, earlier); err == nil || !strings.Contains(err.Error(), "next upgrade") {
-		t.Fatal("broke the later approval", err)
+	original := current.Root
+	upgraded := crypto.Keccak256Hash([]byte("Upgraded(address)"))
+	for _, implementation := range []byte{3, 4, 3} {
+		materials.Header.Number.Add(materials.Header.Number, big.NewInt(1))
+		materials.Receipts = types.Receipts{{Status: types.ReceiptStatusSuccessful, Logs: []*types.Log{
+			{Address: route.Account, Topics: []common.Hash{upgraded, common.BytesToHash([]byte{implementation})}},
+		}}}
+		if err = index(); err != nil || current.Root != original {
+			t.Fatalf("upgrade lost active tree: %v", err)
+		}
 	}
-	earlier.Implementation = u.Previous.Account
-	if err = idx.storeUpgrade(network, earlier); err != nil {
-		t.Fatal(err)
+	account.CodeHash = common.Hash{5}
+	if index() == nil {
+		t.Fatal("accepted a different proxy runtime")
+	}
+	account.CodeHash = route.CodeHash
+	account.Words[rootSlot] = common.Hash{6}
+	if index() == nil {
+		t.Fatal("accepted changed root without matching messages")
+	}
+	account.Words[rootSlot] = empty
+	account.Words[treeSlot] = common.BigToHash(big.NewInt(capacity + 1))
+	if index() == nil {
+		t.Fatal("accepted changed epoch capacity")
 	}
 }

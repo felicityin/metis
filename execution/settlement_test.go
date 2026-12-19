@@ -22,6 +22,37 @@ import (
 	native "github.com/metisl2/metis/state"
 )
 
+func TestHubStorageLayout(t *testing.T) {
+	raw, err := os.ReadFile("../spec/state/key-reveal.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var spec struct {
+		Fee struct {
+			Storage map[string]json.RawMessage
+		}
+	}
+	if err := json.Unmarshal(raw, &spec); err != nil {
+		t.Fatal(err)
+	}
+	for field, slot := range map[string]int{
+		"hubOwner":              HubOwnerSlot,
+		"hubPendingOwner":       HubPendingOwnerSlot,
+		"hubInstance":           HubInstanceSlot,
+		"hubCursors":            HubCursorSlot,
+		"hubQueue":              HubQueueSlot,
+		"hubCreationAuthorized": HubCreationAuthorizedSlot,
+		"hubKeyRevealDAFee":     HubKeyRevealDAFeeSlot,
+		"hubSequencers":         HubSequencerSlot,
+		"hubPendingOwners":      HubNominationSlot,
+	} {
+		var expected int
+		if err := json.Unmarshal(spec.Fee.Storage[field], &expected); err != nil || expected != slot {
+			t.Errorf("%s: slot %d, specification %s (%v)", field, slot, spec.Fee.Storage[field], err)
+		}
+	}
+}
+
 func settlementContext(t *testing.T) (*Candidate, *vm.EVM) {
 	t.Helper()
 	db, err := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
@@ -182,8 +213,6 @@ func TestMemberRefundEndBlock(t *testing.T) {
 		for slot, word := range HubIdentitySlots(native.IdentityUpdate{Index: 0, Owner: owner}) {
 			c.State.SetState(hub, slot, word)
 		}
-		c.State.SetState(hub, hubReleaseSlot, common.Hash{31: FinalHubRelease})
-		c.State.SetState(hub, hubLayoutSlot, HubLayoutID)
 		c.State.SetCode(owner, common.FromHex("0x5f5ffd"), tracing.CodeChangeGenesis)
 		c.State.SetBalance(owner, uint256.NewInt(3_000_000_000), tracing.BalanceIncreaseGenesisBalance)
 		c.State.Finalise(evm.GetRules())
@@ -199,30 +228,34 @@ func TestMemberRefundEndBlock(t *testing.T) {
 			t.Fatal(err)
 		}
 		c.Accesses.Merge(c.State.Finalise(evm.GetRules()))
-		queued, err := ReadQueuedRequest(c.State, hub, 1, 0)
+		schedule, _ := protocol.NewSchedule(1, 0, nil)
+		queued, err := ReadQueuedRequest(c.State, hub, 1, schedule)
 		if err != nil || queued.Kind != kind || queued.Applicant != owner || queued.Recipient != owner || queued.GweiAmount != 3 || queued.Entity != 0 {
 			t.Fatal("queued deposit", err, queued)
 		}
 		if _, last, err := ReadHubIdentity(c.State, hub, 0); err != nil || last != 1 {
 			t.Fatal("missing request slot")
 		}
-		frozen := NormalContext{Hub: hub, Escrow: escrow}
-		frozen.Forks.Releases[FinalHubRelease].Hash = c.State.GetCodeHash(hub)
-		frozen.EscrowCodeHash = c.State.GetCodeHash(escrow)
+		frozen := NormalContext{Hub: hub, Escrow: escrow, Schedule: schedule}
 		ledger := native.BidState{Members: map[uint64]native.Member{0: {Owner: native.Address(owner)}}}
-		if err := AuditHub(c.State, frozen, &ledger, 1); err != nil {
+		if err := AuditHub(c.State, frozen, &ledger, 1, c.Header.Time); err != nil {
 			t.Fatal(err)
 		}
-		for _, slot := range []common.Hash{mappingSlot(0, hubSequencerSlot), mappingSlot(1, hubQueueSlot)} {
+		wrong := c.State.Copy()
+		wrong.SetCode(hub, []byte{0}, tracing.CodeChangeUnspecified)
+		if err := AuditHub(wrong, frozen, &ledger, 1, c.Header.Time); err == nil {
+			t.Fatal("accepted wrong Hub code hash")
+		}
+		for _, slot := range []common.Hash{mappingSlot(0, HubSequencerSlot), mappingSlot(1, HubQueueSlot)} {
 			bad := c.State.Copy()
 			bad.SetState(hub, slot, common.Hash{})
-			if err := AuditHub(bad, frozen, &ledger, 1); err == nil {
+			if err := AuditHub(bad, frozen, &ledger, 1, c.Header.Time); err == nil {
 				t.Fatalf("inconsistent Hub slot %s accepted", slot)
 			}
 		}
 		bad := c.State.Copy()
 		bad.SetState(escrow, common.Hash{31: escrowLiabilitySlot}, common.Hash{})
-		if err := AuditHub(bad, frozen, &ledger, 1); err == nil {
+		if err := AuditHub(bad, frozen, &ledger, 1, c.Header.Time); err == nil {
 			t.Fatal("inconsistent Escrow liability accepted")
 		}
 		frozen.Consume = func(requests []protocol.HubRequest) (native.EndBlockResolution, error) {

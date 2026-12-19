@@ -5,7 +5,6 @@ import { deployLocal } from "../deployment/l1.mjs";
 import { businessOwner as account, upgradeOwner } from "../bridge/accounts.mjs";
 import { genesisConfig } from "../deployment/genesis.mjs";
 import { parseProtocolJSON, stringifyProtocolJSON } from "./protocol-json.mjs";
-import { verifySettlementLayout } from "./accepted-layout.mjs";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
@@ -38,9 +37,6 @@ const chain = defineChain({
   rpcUrls: { default: { http: [el0] } },
 });
 const reader = createPublicClient({ chain, transport: http(el0) });
-const artifact = (name) => json("contracts/out/" + name + ".sol/" + name + ".json");
-const settlement = artifact("L1Settlement");
-verifySettlementLayout(settlement.storageLayout);
 const genesisHash = (await reader.getBlock({ blockNumber: 0n })).hash;
 const wallets = ["publisher", "relay"].map((name) => {
   const KeystoreFile = join(work, name + ".keystore.json"),
@@ -73,8 +69,6 @@ const config = genesisConfig(
     deployer: account.address,
     nonce: await reader.getTransactionCount({ address: account.address, blockTag: "pending" }),
     historyInstance: keccak256(stringToHex("Metis.Dev.HistoryRegistry")),
-    historyProfile: keccak256(stringToHex("Metis.Dev.HistoryProfile")),
-    settlementProfile: keccak256(stringToHex("Metis.ReplayDA.Fulu.Development")),
     publishers: wallets.map((w) => w.Address),
     provers: [relay.address],
     funding: {
@@ -86,7 +80,7 @@ const config = genesisConfig(
   },
   { manifest, chainId: chain.id, genesisHash, beacon: bn1 },
 );
-const { outboxDomain, successorOutboxDomain, outboxActivationE } = config;
+const { outboxDomain } = config;
 const {
   plan,
   record: { contracts: c },
@@ -95,12 +89,8 @@ const {
   bytesToHex(account.getHdKey().privateKey),
 ]);
 const { address, blockNumber, codeHash: proxyCodeHash } = c.Settlement;
-const registry = c.HistoryRegistry.address,
-  rangeVerifier = c.RangeVerifier.address,
-  finality = c.AcceptedFinality.address,
-  finalityVerifier = c.FinalityVerifier.address;
-const implementation = c.SettlementImplementation.address;
-const { SettlementInstance: instance, SettlementProfile: settlementProfile } = plan.genesisBindings;
+const registry = c.HistoryRegistry.address;
+const { SettlementInstance: instance } = plan.genesisBindings;
 writeFileSync(join(work, "registrar.key"), bytesToHex(registrar.getHdKey().privateKey), {
   mode: 0o600,
 });
@@ -135,7 +125,6 @@ writeFileSync(
       ChainID: String(chain.id),
       Address: address,
       Instance: instance,
-      Profile: settlementProfile,
     },
     FirstIndex: 0,
     LastIndex: 255,
@@ -158,22 +147,16 @@ writeFileSync(
     beacon: bn1,
     address,
     genesisHash,
-    settlementProfile,
     outboxDomain,
-    successorOutboxDomain,
-    outboxActivationE,
     registry,
     registryCodeHash: c.HistoryRegistry.codeHash,
     registrar: registrar.address,
     registrationBudgetWei: String(registrationBudget),
-    rangeVerifier,
-    finality,
-    finalityVerifier,
-    implementation,
+    historyVersion: config.historyVersion,
+    historyInstance: config.historyInstance,
     instance,
     network,
     proxyCodeHash,
-    implementationCodeHash: c.SettlementImplementation.codeHash,
     fromBlock: blockNumber.toString(),
   }),
 );

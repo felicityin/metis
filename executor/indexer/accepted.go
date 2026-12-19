@@ -3,17 +3,17 @@ package indexer
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
-	"github.com/ethereum/go-ethereum/core/types"
 	gethrpc "github.com/ethereum/go-ethereum/rpc"
 
 	"github.com/metisl2/metis/genesis"
+	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/l1source/checkpoint"
 	"github.com/metisl2/metis/protocol"
-	metisrpc "github.com/metisl2/metis/rpc"
 )
 
 // MatchAccepted compares every field in the verified postAnchor. Accepted does
@@ -27,40 +27,52 @@ func (s Snapshot) MatchAccepted(a checkpoint.VerifiedAccepted) error {
 	return nil
 }
 
+// MatchFinalized is only for independently verified native evidence. A
+// tentative L1 branch may disagree with the index without freezing archival.
+func (s Snapshot) MatchFinalized(a checkpoint.VerifiedAccepted) error {
+	if err := s.MatchAccepted(a); err != nil {
+		return fmt.Errorf("%w at H%d (indexed %s, Accepted %s): %w", l1source.ErrFinalityConflict, a.H, s.Head.BlockID, a.BlockID, err)
+	}
+	return nil
+}
+
 // Accepted headers are traversed backwards before advancing a single cursor.
 // Their SSZ commitments authenticate intermediate heads the primary does not yet know.
 func acceptedHeaders(ctx context.Context, archive *gethrpc.Client, image *genesis.Image, base protocol.Head, target checkpoint.VerifiedAccepted) ([]protocol.Head, error) {
 	var reverse []protocol.Head
-	blockDomain := protocol.BlockIDDomain(image.ConsensusProfile().BlockDomain)
 	id := target.BlockID
+	instance := image.NetworkInstanceID()
 	for n := target.H; n > base.H; n-- {
 		var hdr *protocol.ResultHeader
 		if err := archive.CallContext(ctx, &hdr, "metis_getOutboxHistoryHeader", hexutil.Uint64(n)); err != nil {
 			return nil, err
 		}
-		if hdr == nil || hdr.Height != n || (n == target.H && hdr.ConsensusRoot != target.ConsensusRoot) {
+		if hdr == nil || hdr.Height != n || hdr.NetworkInstanceID != instance || hdr.Time < hdr.ExecutionTime {
 			return nil, errors.New("incomplete Accepted consensus ancestry")
+		}
+		if _, err := image.Schedule.RequireVersion(hdr.ExecutionTime); err != nil {
+			return nil, err
 		}
 		r, err := protocol.HashTreeRoot(hdr)
 		if err != nil {
 			return nil, err
 		}
-		if common.Hash(protocol.DeriveBlockID(protocol.HeaderRoot(r), blockDomain)) != id {
+		if common.Hash(protocol.DeriveBlockID(protocol.HeaderRoot(r))) != id {
 			return nil, errors.New("wrong header in Accepted consensus ancestry")
 		}
 		h := protocol.Head{H: n, BlockID: id, ConsensusRoot: hdr.ConsensusRoot, ExecutionHash: hdr.ExecutionHash}
 		if n == target.H {
 			h.E, h.ExecutionRoot = target.E, target.ExecutionRoot
-		}
-		if n == target.H && h != target.Head {
-			return nil, errors.New("archive header differs from Accepted postAnchor")
+			if h != target.Head {
+				return nil, errors.New("archive header differs from Accepted postAnchor")
+			}
 		}
 		h.Time = hdr.Time
 		reverse = append(reverse, h)
 		id = hdr.ParentID
 	}
 	if id != base.BlockID {
-		return nil, errors.New("verified Accepted ancestry conflicts with installed history")
+		return nil, fmt.Errorf("%w at H%d: verified Accepted parent %s, installed %s", l1source.ErrFinalityConflict, base.H, id, base.BlockID)
 	}
 	return reverse, nil
 }
@@ -79,7 +91,7 @@ func (x *Index) SyncAccepted(ctx context.Context, image *genesis.Image, archive 
 		if err != nil {
 			return s, err
 		}
-		return s, s.MatchAccepted(target)
+		return s, s.MatchFinalized(target)
 	}
 	if archive == nil {
 		return p.Snapshot, errors.New("verified Archive required above primary CommonHead")
@@ -102,29 +114,26 @@ func (x *Index) SyncAccepted(ctx context.Context, image *genesis.Image, archive 
 }
 
 func (x *Index) applyAcceptedRange(ctx context.Context, image *genesis.Image, archive *gethrpc.Client, p position, heads []protocol.Head, target checkpoint.VerifiedAccepted) (Snapshot, error) {
-	_, dispatcher := image.RefundDispatchers()
-	frozen := image.FrozenExecution()
+	source := metisSource(image)
 	for i, h := range slices.Backward(heads) {
 		b, err := readOutboxBlock(ctx, archive, hexutil.Uint64(h.H))
 		if err != nil {
 			return p.Snapshot, err
 		}
-		if i != 0 {
-			h, err = resolveHistoricalExecution(h, p.Head, b.Header)
-			if err != nil {
-				return p.Snapshot, err
-			}
+		observed := b.Head
+		var expected *protocol.OutboxCheckpoint
+		if i == 0 {
+			expected = &target.Outbox
+		} else {
+			// Intermediate ResultHeaders commit to ExecutionHash. Compare only
+			// their fields here. apply checks the original E and ExecutionRoot
+			// against that hash's header or the unchanged CL-only parent.
+			observed.E, observed.ExecutionRoot = 0, common.Hash{}
 		}
-		if b.Head != h {
+		if observed != h {
 			return p.Snapshot, errors.New("archive block differs from authenticated ancestry")
 		}
-		domain, capacity, _ := image.OutboxProfile(h.E)
-		if i == 0 {
-			if err = checkAcceptedOutbox(frozen.OutboxDomainAt(h.E), p.Checkpoint, b, target.Outbox); err != nil {
-				return p.Snapshot, err
-			}
-		}
-		if err = x.apply(p, b, domain, capacity, frozen.Outbox, dispatcher); err != nil {
+		if err = x.apply(p, b, source, expected); err != nil {
 			return p.Snapshot, err
 		}
 		p, err = x.cursor()
@@ -132,34 +141,5 @@ func (x *Index) applyAcceptedRange(ctx context.Context, image *genesis.Image, ar
 			return Snapshot{}, err
 		}
 	}
-	return p.Snapshot, p.MatchAccepted(target)
-}
-
-// Intermediate ResultHeaders commit to the execution hash. Recover the rest
-// of the execution anchor from the matching header or inherit it from the parent.
-func resolveHistoricalExecution(head, parent protocol.Head, header *types.Header) (protocol.Head, error) {
-	if header == nil {
-		head.E, head.ExecutionRoot = parent.E, parent.ExecutionRoot
-		return head, nil
-	}
-	if header.Number == nil || !header.Number.IsUint64() || header.Hash() != head.ExecutionHash {
-		return protocol.Head{}, errors.New("invalid historical execution header")
-	}
-	head.E, head.ExecutionRoot = header.Number.Uint64(), header.Root
-	return head, nil
-}
-
-func checkAcceptedOutbox(domain common.Hash, parent protocol.OutboxCheckpoint, b *metisrpc.OutboxBlock, expected protocol.OutboxCheckpoint) error {
-	outbox := parent
-	if b.Header != nil {
-		var err error
-		outbox, err = protocol.OutboxFromRequests(b.Requests, domain)
-		if err != nil {
-			return err
-		}
-	}
-	if outbox != expected {
-		return errors.New("archive checkpoint differs from Accepted")
-	}
-	return nil
+	return p.Snapshot, p.MatchFinalized(target)
 }

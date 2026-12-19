@@ -33,7 +33,7 @@ const tree = {
       generate: null,
       build: null,
       authenticate: null,
-      inspect: { records: null, "code-hashes": null, "source-profiles": null },
+      inspect: { records: null, "code-hashes": null, "protocol-schedule": null },
       "publish-migration": null,
     },
     replay: { signed: null, finalized: null, safe: null },
@@ -53,6 +53,7 @@ const tree = {
     archive: { serve: null, "fetch-blob": null },
     inputs: { export: null, pin: null, unpin: null, release: null },
     settlement: {
+      "verify-registration": null,
       publications: { collect: null, verify: null },
       checkpoint: { build: null, verify: null, "verify-accepted": null, "verify-block": null },
     },
@@ -63,7 +64,7 @@ const tree = {
     status: null,
     index: { metis: null, ethereum: null },
     publication: { publish: null, rebuild: null },
-    proof: { open: null, "verify-registration": null },
+    proof: { open: null },
     tx: { ...tx, cancel: null },
     "refund-candidate": null,
     reserve: { list: null, recover: null },
@@ -188,6 +189,25 @@ for (const mode of ["safe", "finalized"]) {
 }
 execute("metis-node", ["history", "prune-signatures", "--from", "1"], /unknown flag/);
 execute("metis-node", ["history", "prune-signatures", "--datadir="], /--datadir is required/);
+execute(
+  "metis-executor",
+  [
+    "proof",
+    "open",
+    "--network",
+    "n",
+    "--route=",
+    "--origin",
+    "http://localhost",
+    "--ref",
+    "r",
+    "--source-domain",
+    "domain",
+    "--nonce",
+    "0",
+  ],
+  /network and route must both be nonempty/,
+);
 execute("metis-node", ["proof", "verify", "c", "j", "a", "--network", "n"], /must all be set/);
 execute(
   "metis-node",
@@ -212,13 +232,33 @@ execute(
   ["inputs", "export", "batch", "--datadir=", "--archive", "db", "--network", "n", "--route", "r"],
   /nonempty .*--datadir/,
 );
+for (const count of [2, 64]) {
+  execute(
+    "metis-da",
+    ["inputs", "export", ...Array(count).fill("batch")],
+    /required.*archive.*datadir/,
+  );
+}
+execute(
+  "metis-da",
+  ["inputs", "export", ...Array(65).fill("batch")],
+  /between 1 and 64.*received 65/,
+);
 execute("metis-key", ["native", "public", "--instance", "n"], /at least one of the flags/);
+execute(
+  "metis-da",
+  ["settlement", "verify-registration", "--work", "absent"],
+  /required.*accepted-id.*checkpoint-id/,
+);
 execute("metis-executor", ["index", "ethereum", "--through", "1"], /unknown flag/);
 const finalizedHelp = execute("metis-node", ["replay", "finalized", "--help"]);
 assert.match(finalizedHelp, /at least one of --archive-config and --l1-references/);
 assert.match(finalizedHelp, /Required flags\n.*--datadir/);
 const checkpointHelp = execute("metis-da", ["settlement", "checkpoint", "verify", "--help"]);
-assert.match(checkpointHelp, /Required flags\n.*--checkpoint-id/);
+assert.match(
+  checkpointHelp,
+  /Required flags\n.*--checkpoint-id.*--ethereum-genesis-hash.*--gloas-epoch.*--history-version.*--registration/,
+);
 assert.match(execute("metis-da", ["publisher", "publish", "--help"]), /S3 write access/);
 assert.match(
   execute("metis-node", ["snapshot", "export", "--help"]),

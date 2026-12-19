@@ -7,7 +7,6 @@ import {
   parseAbi,
   parseAbiParameters,
   stringToHex,
-  toHex,
   type Address,
   type Hash,
   type Hex,
@@ -32,29 +31,14 @@ const ethereumRefund = parseAbi([
 ]);
 const metisRefund = parseAbi([
   ...common,
-  "struct ProxyProof {bytes[] proxyAccount; bytes[] implementationSlot; bytes[] implementationAccount;}",
-  "function refund(bytes raw,Entitlement entitlement,bytes32 origin,ProxyProof receiverAccount,Proof proof)",
+  "function refund(bytes raw,Entitlement entitlement,bytes32 origin,bytes[] receiverAccount,Proof proof)",
 ]);
-const [entitlementEvent, refundPaid, isFinalized] = parseAbi([
+const [entitlementEvent, refundPaid, latestHeight] = parseAbi([
   ...common,
   "event RefundEntitlementCreated(bytes32 indexed id,Entitlement entitlement)",
   "function refundPaid(bytes32 id) view returns (bool)",
-  "function isAcceptedFinalized(bytes32 acceptedID) view returns (bool)",
+  "function latestAcceptedHeight() view returns (uint64)",
 ]);
-const postAnchor = settlementRecord[0].outputs[0].components[2];
-const rangeAccepted = {
-  type: "event",
-  name: "RangeAccepted",
-  inputs: [
-    { type: "uint64", name: "start" },
-    { type: "uint64", name: "end" },
-    { type: "bytes32", name: "accepted", indexed: true },
-    { type: "bytes32", name: "batch", indexed: true },
-    { ...postAnchor, name: "parent" },
-    { ...postAnchor, name: "post" },
-  ],
-} as const;
-const implementationSlot = "0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc";
 const pageSize = 1024n;
 
 // Walk back to the deployment boundary. RPC failures must remain distinguishable from absence.
@@ -74,11 +58,9 @@ export type RefundRoute = {
   sourceDispatcher: Address;
   targetDispatcher: Address;
   settlement: Address;
-  finality: Address;
   l1Origin: Address;
   sourceFromBlock: bigint;
   targetFromBlock: bigint;
-  settlementFromBlock?: bigint;
 };
 export type RefundAnchor = { height: bigint; acceptedID: Hash } | { originID: Hash };
 export type RefundCandidate = {
@@ -94,6 +76,7 @@ export type RefundPlan =
       status: "eligible";
       messageID: Hash;
       transaction: BridgeTx;
+      anchor: RefundAnchor;
       recipient: Address;
       amount: bigint;
     };
@@ -122,84 +105,49 @@ export async function prepareRefund(
   )
     return { status: "paid", messageID };
 
-  let anchor = requested;
-  if (!anchor && inbound) {
-    // The newest range is not necessarily finalized. Any finalized later state retains the entitlement.
-    outer: for (const page of blockPages(
-      route.settlementFromBlock ?? route.sourceFromBlock,
-      head.number,
-    )) {
-      const ranges = await source.getLogs({
-        address: route.settlement,
-        event: rangeAccepted,
-        ...page,
-        strict: true,
-      });
-      for (const range of ranges.reverse()) {
-        if (
-          await source.readContract({
-            address: route.finality,
-            abi: [isFinalized],
-            functionName: "isAcceptedFinalized",
-            args: [range.args.accepted],
-            ...fixed,
-          })
-        ) {
-          anchor = { height: range.args.end, acceptedID: range.args.accepted };
-          break outer;
-        }
-      }
-    }
-    if (!anchor) return { status: "pending-anchor", messageID };
-  }
-  if (!anchor) {
-    const latest = await source.readContract({
-      address: route.l1Origin,
-      abi: originABI,
-      functionName: "latest",
-      ...fixed,
-    });
-    const originID = await source.readContract({
-      address: route.l1Origin,
-      abi: originABI,
-      functionName: "identity",
-      args: [latest],
-      ...fixed,
-    });
-    anchor = { originID };
-  }
-
-  let hash: Hash, stateRoot: Hash;
-  if ("acceptedID" in anchor) {
-    if (
-      requested &&
-      !(await source.readContract({
-        address: route.finality,
-        abi: [isFinalized],
-        functionName: "isAcceptedFinalized",
-        args: [anchor.acceptedID],
+  let anchor: RefundAnchor, hash: Hash, stateRoot: Hash;
+  if (inbound) {
+    const selected = requested && "acceptedID" in requested ? requested : undefined;
+    const height =
+      selected?.height ??
+      (await source.readContract({
         ...fixed,
-      }))
-    )
-      throw Error("Accepted finality missing");
-    const [record, id] = await source.readContract({
+        address: route.settlement,
+        abi: [latestHeight],
+        functionName: "latestAcceptedHeight",
+      }));
+    if (!height) return { status: "pending-anchor", messageID };
+    const [record, acceptedID] = await source.readContract({
       address: route.settlement,
       abi: settlementRecord,
       functionName: "readAcceptedRecord",
-      args: [anchor.height],
+      args: [height],
       ...fixed,
     });
-    if (id !== anchor.acceptedID) throw Error("Accepted record differs from refund anchor");
+    if (
+      (selected && acceptedID !== selected.acceptedID) ||
+      record.postAnchor.consensusHeight !== height
+    )
+      throw Error("Accepted record differs from refund anchor");
+    anchor = { height, acceptedID };
     hash = record.postAnchor.executionBlockHash;
     stateRoot = record.postAnchor.executionStateRoot;
   } else {
+    const at = { address: route.l1Origin, abi: originABI, ...fixed };
+    const originID =
+      requested && "originID" in requested
+        ? requested.originID
+        : await source.readContract({
+            ...at,
+            functionName: "identity",
+            args: [await source.readContract({ ...at, functionName: "latest" })],
+          });
     const origin = await source.readContract({
-      address: route.l1Origin,
-      abi: originABI,
+      ...at,
       functionName: "getOrigin",
-      args: [anchor.originID],
-      ...fixed,
+      args: [originID],
     });
+    anchor = { originID };
     hash = origin.blockHash;
     stateRoot = origin.stateRoot;
   }
@@ -280,9 +228,7 @@ export async function prepareRefund(
     address: targetDispatcher,
     blockHash: hash,
     requireCanonical: true,
-    storageKeys: inbound
-      ? [terminalSlot, entitlementSlot]
-      : [implementationSlot, terminalSlot, entitlementSlot],
+    storageKeys: [terminalSlot, entitlementSlot],
   });
   const slot = (key: Hash) => {
     const result = proof.storageProof.find((x) => BigInt(x.key) === BigInt(key));
@@ -298,33 +244,17 @@ export async function prepareRefund(
       args: [envelope, entitlement, anchor.height, anchor.acceptedID, proof.accountProof, slots],
     });
   } else {
-    const impl = slot(implementationSlot);
-    const implementation = await target.getProof({
-      address: toHex(impl.value, { size: 20 }),
-      storageKeys: [],
-      blockHash: hash,
-      requireCanonical: true,
-    });
     data = encodeFunctionData({
       abi: metisRefund,
       functionName: "refund",
-      args: [
-        envelope,
-        entitlement,
-        anchor.originID,
-        {
-          proxyAccount: proof.accountProof,
-          implementationSlot: impl.proof,
-          implementationAccount: implementation.accountProof,
-        },
-        slots,
-      ],
+      args: [envelope, entitlement, anchor.originID, proof.accountProof, slots],
     });
   }
   await source.call({ to: sourceDispatcher, data, ...fixed });
   return {
     status: "eligible",
     messageID,
+    anchor,
     recipient: entitlement.refundRecipient,
     amount: entitlement.amount,
     transaction: { to: sourceDispatcher, value: 0n, data },

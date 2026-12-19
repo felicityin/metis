@@ -17,8 +17,6 @@ import (
 	"github.com/metisl2/metis/internal/jsonfile"
 )
 
-var hubQueueCapacitySelector = abimethod.Selector("QUEUE_CAPACITY()")
-
 func freshNetwork(t *testing.T, manifest string) string {
 	t.Helper()
 	dir := t.TempDir()
@@ -123,17 +121,20 @@ func TestFreshStateRejection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, kind := range []string{"storage", "code", "timestamp"} {
+	for _, kind := range []string{"storage", "code", "Hub runtime", "timestamp"} {
 		t.Run(kind, func(t *testing.T) {
 			el := *constructed.Execution
 			addr := systemAddresses.L2OperationsVault
+			if kind == "Hub runtime" {
+				addr = systemAddresses.L2RequestHub
+			}
 			el.Alloc = maps.Clone(el.Alloc)
 			a := el.Alloc[addr]
 			switch kind {
 			case "storage":
 				a.Storage = maps.Clone(a.Storage)
 				a.Storage[common.Hash{}] = common.HexToHash("0x1234")
-			case "code":
+			case "code", "Hub runtime":
 				a.Code = []byte{0}
 			case "timestamp":
 				el.Timestamp++
@@ -145,6 +146,9 @@ func TestFreshStateRejection(t *testing.T) {
 			}
 			write(buf.Bytes())
 			want := "expected genesis commitments differ"
+			if kind == "Hub runtime" {
+				want = "unapproved Hub runtime"
+			}
 			if kind == "timestamp" {
 				want = "dump header differs"
 			}
@@ -155,8 +159,8 @@ func TestFreshStateRejection(t *testing.T) {
 	}
 }
 
-func TestPackagedHubReleases(t *testing.T) {
-	dir := freshNetwork(t, writeManifest(t, func(m *Manifest) { m.HubUpgrades = [2]uint64{2, 3} }))
+func TestPackagedHubCapacity(t *testing.T) {
+	dir := freshNetwork(t, manifestPath)
 	i, err := Generate(dir, "../contracts/out")
 	if err != nil {
 		t.Fatal(err)
@@ -172,25 +176,19 @@ func TestPackagedHubReleases(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := common.Hash{31: 128}
-	for stage, release := range packaged.forks.Releases {
-		result, _, err := runtime.Execute(release.Code, hubQueueCapacitySelector[:], nil)
+	for _, check := range []struct {
+		addr     common.Address
+		selector [4]byte
+		want     byte
+	}{
+		{systemAddresses.L2RequestHub, abimethod.Selector("QUEUE_CAPACITY()"), 128},
+		{systemAddresses.L1Origin, abimethod.Selector("CAPACITY()"), 16},
+	} {
+		want := common.Hash{31: check.want}
+		result, _, err := runtime.Execute(packaged.fresh.accounts[check.addr].Code, check.selector[:], nil)
 		if err != nil || !bytes.Equal(result, want[:]) {
-			t.Fatalf("packaged Hub release %d returned queue capacity 0x%x: %v", stage, result, err)
+			t.Fatalf("packaged %s returned capacity 0x%x: %v", check.addr, result, err)
 		}
-	}
-	releasePath := releaseFile(dir, development.HubCodeHashes[1])
-	if err = os.Remove(releasePath); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := BuildApproved(dir, ""); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("missing scheduled release: %v", err)
-	}
-	if err = os.WriteFile(releasePath, i.forks.Releases[2].Code, 0600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := BuildApproved(dir, ""); err == nil || !strings.Contains(err.Error(), "unapproved Hub runtime") {
-		t.Fatalf("wrong scheduled release: %v", err)
 	}
 }
 

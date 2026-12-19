@@ -1,6 +1,6 @@
-// Freeze an active, sealed or closed Outbox epoch under an authenticated Accepted record.
+// Freeze a current or sealed Outbox epoch under an authenticated Accepted record.
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+
 import {
   closeSync,
   fsyncSync,
@@ -16,67 +16,33 @@ import { createPublicClient, http, hexToBytes, zeroHash } from "viem";
 import { bridgeTreeSlot } from "@metisl2/sdk/bridge";
 import { verifyOutboxOpening, outboxRootSlot } from "@metisl2/sdk/outbox-opening";
 import { staticRootObjects } from "@metisl2/sdk/static-execution";
-import { checkpointRecoveryCommand, goCommand } from "../go-command.mjs";
+import { nativeAccepted } from "../da/native.mjs";
 import { saveTask } from "../genesis/registration-task.mjs";
-import { finalityValues } from "../da/accepted.mjs";
+
 import { parseProtocolJSON } from "../da/protocol-json.mjs";
-const [work, name, checkpoint, stage, manifest, instanceID, epochArgument, l2RPC, archiveRPC] =
+const [work, name, checkpoint, stage, manifest, epochArgument, l2RPC, archiveRPC] =
   process.argv.slice(2);
 if (!manifest)
   throw Error(
-    "usage: stage-root.mjs WORK RANGE CHECKPOINT STAGE MANIFEST [INSTANCE EPOCH L2_RPC ARCHIVE_RPC]",
+    "usage: stage-root.mjs WORK RANGE CHECKPOINT STAGE MANIFEST [EPOCH L2_RPC ARCHIVE_RPC]",
   );
 const load = (p) => parseProtocolJSON(readFileSync(join(work, p)));
 const abi = (name) =>
   JSON.parse(readFileSync("contracts/out/" + name + ".sol/" + name + ".json")).abi;
 const route = load("route.json"),
-  bridge = load("bridge.json"),
-  auth = load("source/authority.json");
+  bridge = load("bridge.json");
 const acceptedID = /^0x[0-9a-f]{64}$/.test(name) ? name : load(name + ".accepted.json").acceptedID;
-const evidenceDir = join(work, "accepted-finality");
-const prefix = join(evidenceDir, acceptedID + "." + checkpoint);
-const verified = parseProtocolJSON(
-  execFileSync(
-    ...checkpointRecoveryCommand([
-      "verify-accepted",
-      "--registration",
-      join(evidenceDir, checkpoint + ".registration.json"),
-      "--checkpoint-id",
-      checkpoint,
-      "--preset",
-      auth.preset ?? "mainnet",
-      "--gloas-epoch",
-      String(auth.gloasEpoch),
-      "--route",
-      join(work, "route.json"),
-      "--accepted-id",
-      acceptedID,
-      "--accepted-evidence",
-      prefix + ".evidence.json",
-    ]),
-  ),
-);
+const verified = nativeAccepted(work, acceptedID, checkpoint);
 const height = verified.H;
 const l1 = createPublicClient({ transport: http(route.execution) });
 const read = (address, contract, functionName, args) =>
   l1.readContract({ address, abi: abi(contract), functionName, args });
-const registered = parseProtocolJSON(
-  execFileSync(
-    ...goCommand(process.env.METIS_EXECUTOR_BIN, "./cmd/metis-executor", [
-      "proof",
-      "verify-registration",
-      "--work",
-      work,
-      "--checkpoint-id",
-      checkpoint,
-    ]),
-  ),
-);
-assert.equal(registered.Checkpoint, checkpoint);
 const [record, id] = await read(route.address, "L1Settlement", "readAcceptedRecord", [
   BigInt(height),
 ]);
 assert.equal(id, acceptedID);
+assert.equal(record.batchCommitment, verified.BatchCommitment);
+assert.equal(record.proofConfigHash, verified.ProofConfigHash);
 const post = record.postAnchor;
 assert.deepEqual(
   [
@@ -102,31 +68,20 @@ assert.deepEqual(
   { ...verified.Outbox, count: String(verified.Outbox.count) },
 );
 assert(current.present);
-const instances = bridge.outboxInstances.m2e;
-const instance = instances.find((x) =>
-  instanceID ? x.id === instanceID : x.domain === current.identity,
-);
-assert(instance, "unapproved Outbox");
+const instance = bridge.outboxInstances.m2e;
+assert.equal(current.identity, instance.domain, "unapproved Outbox");
 const genesis = load("source/manifest.json").GenericBridge;
-const capacity = BigInt(
-  instance.id === genesis.L2OutboxInstance
-    ? genesis.EpochCapacity
-    : genesis.L2Transition.SuccessorCapacity,
-);
-const active = current.identity === instance.domain;
-if (!active) {
-  assert.equal(instances[0].domain, instance.domain);
-  assert.equal(instances[1]?.domain, current.identity);
-  assert(post.executionHeight >= BigInt(genesis.L2Transition.ActivationBlock));
-}
+assert.equal(instance.id, genesis.L2OutboxInstanceID);
+assert.equal(instance.bridgeVersion, genesis.L2BridgeVersion);
+const capacity = BigInt(genesis.EpochCapacity);
 const opening = {
   height: BigInt(height),
   acceptedID,
   outboxAccount: [],
   tree: { count: [], root: [] },
 };
-let count = current.count,
-  root = current.root;
+const count = current.count;
+let root = current.root;
 const l2 = l2RPC ? createPublicClient({ transport: http(l2RPC) }) : undefined;
 const target = await read(bridge.l1Dispatcher, "L1BridgeDispatcher", "outbox", []);
 const fixed = { blockHash: post.executionBlockHash, requireCanonical: true };
@@ -144,17 +99,13 @@ const proofAt = async (slots) => {
   return archive.request(request);
 };
 const countSlot = bridgeTreeSlot(instance.domain);
-if (!active) {
-  const raw = await proofAt([countSlot]);
-  count = BigInt.asUintN(64, BigInt(raw.storageProof[0].value) >> 64n);
-}
 assert(count > 0n, "empty Outbox");
 const last = (count - 1n) / capacity;
 const epoch = epochArgument === undefined ? last : BigInt(epochArgument);
 assert(epoch >= 0n && epoch <= last);
 const sealed = epoch < last;
 const epochCount = sealed ? capacity : count - epoch * capacity;
-if (!active || sealed) {
+if (sealed) {
   const rootSlot = outboxRootSlot(instance.domain, epoch, sealed);
   const raw = await proofAt([countSlot, rootSlot]);
   const field = (key) => raw.storageProof.find((x) => BigInt(x.key) === BigInt(key));
@@ -166,7 +117,7 @@ assert(root !== zeroHash);
 const identity = {
   sourceDomain: instance.domain,
   outboxInstanceId: instance.id,
-  commitmentVersion: 1,
+  bridgeVersion: genesis.L2BridgeVersion,
   epochCapacity: capacity,
   epoch,
   epochStartNonce: epoch * capacity,
@@ -174,7 +125,7 @@ const identity = {
   rootGlobalCount: epoch * capacity + epochCount,
   root,
 };
-if (!active || sealed)
+if (sealed)
   await verifyOutboxOpening(
     post.executionStateRoot,
     target,
@@ -184,21 +135,11 @@ if (!active || sealed)
     opening.tree.count,
     opening.tree.root,
   );
-const result = parseProtocolJSON(readFileSync(prefix + ".result.json"));
-assert.equal(result.publicValues, finalityValues(route, checkpoint, acceptedID));
-assert.equal(
-  await read(route.finalityVerifier, "IProofVerifier", "verify", [
-    result.publicValues,
-    result.proof,
-  ]),
-  true,
-);
-const staged = staticRootObjects(
-  identity,
-  opening,
-  [record.batchID, record.settlementProfileID, post],
-  { checkpoint, publicValues: result.publicValues, proof: result.proof },
-);
+const staged = staticRootObjects(identity, opening, [
+  record.batchCommitment,
+  record.proofConfigHash,
+  post,
+]);
 for (const [key, raw] of Object.entries(staged.objects)) {
   const path = join(stage, key);
   mkdirSync(dirname(path), { recursive: true });
@@ -227,6 +168,6 @@ if (inbox) {
     manifest: staged.manifest,
     height: String(height),
     stage: resolve(stage),
-    finalEpoch: sealed || !active || identity.epochCount === capacity,
+    finalEpoch: identity.epochCount === capacity,
   });
 }

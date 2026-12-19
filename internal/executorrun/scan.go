@@ -28,14 +28,13 @@ import (
 )
 
 var (
-	errQueueProposal           = errors.New("queue proposal differs from indexed message")
-	latestOriginSelector       = abimethod.Selector("latest()")
-	authenticatedRootsSelector = abimethod.Selector("authenticatedRoots(bytes32)")
+	errQueueProposal     = errors.New("queue proposal differs from indexed message")
+	latestOriginSelector = abimethod.Selector("latest()")
 )
 
 type originProof struct {
 	OriginIdentity common.Hash
-	Deployment     struct{ ProxyAccount, ImplementationSlot, ImplementationAccount [][]byte }
+	Account        [][]byte
 	Tree           struct{ Count, Root [][]byte }
 }
 
@@ -504,18 +503,19 @@ func (round *scanRound) rootAuthority(ctx context.Context, root bridge.RootIdent
 	if err != nil {
 		return originProof{}, err
 	}
-	cacheCall := append(authenticatedRootsSelector[:], rootID[:]...)
+	cacheCall := bridge.RootAuthenticationCall(rootID)
 	cached, err := w.client.CallContractAtHash(ctx, ethereum.CallMsg{To: &w.cfg.Dispatcher, Data: cacheCall}, view.Block.Hash())
 	if err != nil {
 		return originProof{}, err
 	}
-	if len(cached) != 2*common.HashLength {
-		return originProof{}, errors.New("invalid root cache response")
+	authenticated, _, err := bridge.DecodeRootAuthentication(cached)
+	if err != nil {
+		return originProof{}, err
 	}
 	var proof originProof
-	if common.Hash(cached[:32]) == (common.Hash{}) {
+	if !authenticated {
 		opening, err := x.EthereumOpening(number, domain, epoch)
-		if err != nil && (epoch != snapshot.Root.Epoch || snapshot.Root.SourceDomain != domain) && w.cfg.Indexed.Network != "" {
+		if err != nil && epoch < snapshot.Root.Epoch && w.cfg.Indexed.Network != "" {
 			if err = round.openEthereum(ctx); err != nil {
 				return originProof{}, err
 			}
@@ -528,9 +528,7 @@ func (round *scanRound) rootAuthority(ctx context.Context, root bridge.RootIdent
 			return originProof{}, fmt.Errorf("%w: historical root evidence: %w", errWaiting, err)
 		}
 		proof.OriginIdentity = id
-		proof.Deployment.ProxyAccount = opening.ProxyAccount
-		proof.Deployment.ImplementationSlot = opening.ImplementationSlot
-		proof.Deployment.ImplementationAccount = opening.ImplementationAccount
+		proof.Account = opening.Account
 		proof.Tree.Count = opening.CountProof
 		proof.Tree.Root = opening.RootProof
 	}
