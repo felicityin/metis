@@ -2,9 +2,16 @@
 // Fulu CL/EL pair. The only shared inputs with a publisher are the deployment
 // configuration and the approved Metis Genesis.
 import { batchCommitment } from "@metisl2/sdk/settlement";
-import { batchID, decodeManifest } from "./manifest.mjs";
+import { checkedEvent } from "./publication-events.mjs";
+import { blobCount } from "./blob-packing.mjs";
 import { parseProtocolJSON } from "./protocol-json.mjs";
-import { blobHashRoot, publicationCarrier, blobPositions, earlierLog } from "./blob-coverage.mjs";
+import {
+  beaconOffsets,
+  blobHashRoot,
+  publicationCarrier,
+  blobPositions,
+  earlierLog,
+} from "./blob-coverage.mjs";
 import { goCommand } from "../go-command.mjs";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
@@ -21,6 +28,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  toEventSelector,
   createPublicClient,
   http,
   decodeFunctionResult,
@@ -105,7 +113,6 @@ const chainId = await client.getChainId();
 assert.equal(BigInt(chainId), BigInt(authority.chain.chainId));
 const abi = JSON.parse(readFileSync("contracts/out/L1Settlement.sol/L1Settlement.json")).abi;
 const event = (name) => abi.find((e) => e.type === "event" && e.name === name);
-const blobPayloadBytes = 4096 * 31;
 const stringify = (value) =>
   JSON.stringify(value, (_, v) => (typeof v === "bigint" ? JSON.rawJSON(v.toString()) : v));
 const approvedGenesis = JSON.parse(readFileSync(join(genesisDir, "commitments.json")));
@@ -251,10 +258,13 @@ async function derive(view) {
   const published = await client.getLogs({ ...query, event: event("DAPublished") });
   const batches = new Map();
   for (const log of registered) {
-    const m = decodeManifest(log.args.manifest);
-    const id = batchID(log.args.manifest);
-    assert.equal(id, log.args.batchID);
-    const count = Math.ceil(Number(m.encodedLength) / blobPayloadBytes);
+    const { batchID: id, decoded: m } = checkedEvent(
+      log,
+      address,
+      log.args.batchID,
+      "BatchRegistered",
+    );
+    const count = blobCount(m.encodedLength);
     await verifyReceipt(log);
     batches.set(id, { id, m, count, registration: log, publications: [] });
   }
@@ -279,19 +289,16 @@ async function derive(view) {
         : body.execution_payload;
     assert.equal(carrier.block_hash, block.hash);
     const blobs = (await cl("/eth/v1/beacon/blobs/" + root)).data;
-    let offset = 0;
-    const offsets = new Map();
-    for (const tx of block.transactions) {
-      offsets.set(tx.hash, offset);
-      offset += tx.blobVersionedHashes?.length ?? 0;
-    }
-    assert.equal(blobs.length, offset);
+    const offsets = beaconOffsets(block.transactions, blobs.length);
     return { block, blobs, offsets };
   }
   async function verifyReceipt(log) {
     const receipt = await client.getTransactionReceipt({ hash: log.transactionHash });
     assert.equal(receipt.status, "success");
     assert.equal(receipt.blockHash, log.blockHash);
+    assert.equal(receipt.transactionHash, log.transactionHash);
+    assert.equal(receipt.transactionIndex, log.transactionIndex);
+    assert.equal(receipt.blockNumber, log.blockNumber);
     assert(
       receipt.logs.some(
         (l) =>
@@ -303,16 +310,20 @@ async function derive(view) {
     );
   }
   for (const log of published) {
-    const { batchID, offset, count } = log.args;
+    const { batchID } = log.args;
     const batch = batches.get(batchID);
     if (!batch) continue;
-    assert(earlierLog(batch.registration, log) && offset + count <= batch.count);
+    assert(earlierLog(batch.registration, log));
     const acceptance = accepted.get(batchID);
     if (acceptance && !earlierLog(log, acceptance)) continue;
     try {
+      // getLogs decoded the selected event. Check its raw signature as well
+      // before publicationCarrier verifies the exact group word and extent.
+      assert.equal(log.topics[0], toEventSelector(event("DAPublished")));
+      assert.equal(log.address.toLowerCase(), address.toLowerCase());
       await verifyReceipt(log);
       const tx = await client.getTransaction({ hash: log.transactionHash });
-      batch.publications.push(publicationCarrier(log, tx));
+      batch.publications.push(publicationCarrier(log, tx, batch.count));
     } catch (error) {
       // An unavailable copy need not block positions supplied by another transaction.
       console.error(error.message);

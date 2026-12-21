@@ -120,20 +120,22 @@ type Inclusion struct {
 }
 
 type Record struct {
-	PastInclusions   []Inclusion
-	AutoReplacements uint64
-	ID               common.Hash
-	Intent           Intent
-	Versions         []Version
-	Included         *Inclusion
+	PublicationSource string `json:",omitempty"`
+	PastInclusions    []Inclusion
+	AutoReplacements  uint64
+	ID                common.Hash
+	Intent            Intent
+	Versions          []Version
+	Included          *Inclusion
 }
 
 type Manager struct {
-	readOnly    bool
-	sending     bool
-	signSeconds float64
-	signErrors  uint64
-	Policy      Policy
+	indexedPublication bool
+	readOnly           bool
+	sending            bool
+	signSeconds        float64
+	signErrors         uint64
+	Policy             Policy
 	// BeforeBroadcast completes external publication work and returns the
 	// authenticated view against which the saved version must be reconciled.
 	BeforeBroadcast func(context.Context, *types.Transaction) (View, error)
@@ -374,7 +376,17 @@ func (m *Manager) Record(n uint64) (Record, error) {
 		return Record{}, err
 	}
 	defer func() { _ = c.Close() }()
-	return decodeRecord(n, v)
+	r, err := decodeRecord(n, v)
+	if err == nil && m.readOnly && r.Intent.Publication != nil && r.PublicationSource == "" {
+		// Previews can be the first operation after an upgrade, including
+		// after interruption between two legacy records.
+		var legacy bool
+		legacy, err = m.legacyPublications()
+		if legacy {
+			r.PublicationSource = Explicit
+		}
+	}
+	return r, err
 }
 
 func decodeRecord(nonce uint64, raw []byte) (Record, error) {
@@ -1197,8 +1209,14 @@ func (m *Manager) reserve(n uint64, intent Intent, tx *types.Transaction) (Recor
 			return Record{}, err
 		}
 		rec = Record{ID: id, Intent: intent}
+		if intent.Publication != nil {
+			rec.PublicationSource = PublicationSource(m.indexedPublication)
+		}
 	} else if err != nil {
 		return Record{}, err
+	}
+	if intent.Publication != nil && rec.PublicationSource != PublicationSource(m.indexedPublication) {
+		return Record{}, ErrBusy
 	}
 	if rec.ID != id && rec.ID != intent.Cancels {
 		return Record{}, ErrBusy
@@ -1432,4 +1450,66 @@ func (m *Manager) authorizedReservation(ctx context.Context, view View, intent I
 		return approvedSpend{}, errors.New("spending permission expired")
 	}
 	return approvedSpend{risk, q.Expires}, nil
+}
+
+const publicationSourcesKey = "publication-sources"
+
+func (m *Manager) legacyPublications() (bool, error) {
+	_, closer, err := m.db.Get([]byte(publicationSourcesKey))
+	if errors.Is(err, pebble.ErrNotFound) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return false, closer.Close()
+}
+
+// ConfigurePublication runs under the exclusive journal lock. Signed records
+// contain whole Blob sidecars, so persist one nonce at a time. Until the final
+// marker commits, a restart can safely resume by skipping labeled records.
+func (m *Manager) ConfigurePublication(indexed bool) error {
+	m.indexedPublication = indexed
+	legacy, err := m.legacyPublications()
+	if err != nil || !legacy {
+		return err
+	}
+	it, err := m.db.NewIter(&pebble.IterOptions{LowerBound: nonceKey(0), UpperBound: []byte(nonceRecordEnd)})
+	if err != nil {
+		return err
+	}
+	defer func() { _ = it.Close() }()
+	for ok := it.First(); ok; ok = it.Next() {
+		var r Record
+		if err = json.Unmarshal(it.Value(), &r); err != nil {
+			return err
+		}
+		if r.Intent.Publication == nil || r.PublicationSource != "" {
+			continue
+		}
+		r.PublicationSource = Explicit
+		b, e := json.Marshal(r)
+		if e != nil {
+			return e
+		}
+		if e = m.db.Set(it.Key(), b, pebble.Sync); e != nil {
+			return e
+		}
+	}
+	if err = it.Error(); err != nil {
+		return err
+	}
+	return m.db.Set([]byte(publicationSourcesKey), []byte{1}, pebble.Sync)
+}
+
+const (
+	Explicit = "Explicit"
+	Indexed  = "Indexed"
+)
+
+func PublicationSource(indexed bool) string {
+	if indexed {
+		return Indexed
+	}
+	return Explicit
 }

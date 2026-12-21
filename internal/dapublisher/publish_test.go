@@ -13,6 +13,8 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -42,6 +44,63 @@ import (
 	"github.com/metisl2/metis/txmanager"
 )
 
+func TestPublicationCalldata(t *testing.T) {
+	t.Chdir("../..")
+	v, err := jsonfile.Read[struct {
+		Publications []struct {
+			Total, Count       int
+			Offset             uint32
+			ABI, Full, Compact hexutil.Bytes
+			TotalAndGroupIndex uint64
+			GroupIndex         uint32
+			BatchID            common.Hash
+		}
+	}]("spec/testvectors/da/manifest-abi.json")
+	want := [][2]uint32{{1, 0}, {14, 2}, {193, 0}, {256, 42}}
+	if err != nil || len(v.Publications) != len(want) {
+		t.Fatal("missing call vectors", err)
+	}
+	tree, err := jsonfile.Read[struct{ Hashes []common.Hash }]("spec/testvectors/da/merkle-group.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, c := range v.Publications {
+		if c.Total != int(want[i][0]) || c.GroupIndex != want[i][1] {
+			t.Fatal("unexpected publication vector", i, c.Total, c.GroupIndex)
+		}
+		m, err := da.DecodeManifest(c.ABI)
+		if err != nil {
+			t.Fatal(err)
+		}
+		id, err := m.ID()
+		word, e := da.PackTotalAndGroupIndex(uint32(c.Total), c.GroupIndex)
+		if e != nil || err != nil || id != c.BatchID || word != c.TotalAndGroupIndex {
+			t.Fatal("publication identity", err)
+		}
+		hashes := tree.Hashes[:c.Total]
+		if err = m.VerifyBlobHashes(hashes); err != nil {
+			t.Fatal(err)
+		}
+		for compact, want := range map[bool][]byte{false: c.Full, true: c.Compact} {
+			data, err := publicationData(m, hashes, c.GroupIndex, compact)
+			if err != nil || !bytes.Equal(data, want) {
+				t.Fatalf("N=%d compact=%v: calldata differs %v", c.Total, compact, err)
+			}
+			tx := types.NewTx(&types.BlobTx{Data: data, BlobHashes: hashes[c.Offset : int(c.Offset)+c.Count], Sidecar: &types.BlobTxSidecar{Blobs: make([]kzg4844.Blob, c.Count)}})
+			other := m
+			other.EncodedLength--
+			otherID, err := other.ID()
+			if err != nil || otherID == id || other.BlobCount() != m.BlobCount() {
+				t.Fatal("same count length mutation", err)
+			}
+			target := publicationObservation{Manifest: other, BatchID: otherID, GroupIndex: c.GroupIndex, BatchHashes: hashes}
+			if _, err = target.frozenPublication(tx); err == nil {
+				t.Fatal("accepted different registered target")
+			}
+		}
+	}
+}
+
 func TestPublicationVector(t *testing.T) {
 	t.Chdir("../..")
 	source, err := jsonfile.Read[struct {
@@ -55,43 +114,73 @@ func TestPublicationVector(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const offset uint32 = 1
-	proof, err := da.BlobRangeProof(source.BlobVersionedHashes, int(offset), 1)
-	if err != nil {
-		t.Fatal(err)
-	}
-
 	contract, err := registryABI()
 	if err != nil {
 		t.Fatal(err)
 	}
-	txData, err := contract.Pack("publishDA", source.Manifest.Packed(), offset, proof)
-	if err != nil {
-		t.Fatal(err)
+	event := contract.Events["DAPublished"]
+	// For N=43 the Blob offset 6 is itself a valid group index. Only
+	// the exact event for group 1 confirms the requested group.
+	ordered := make([]common.Hash, 43)
+	copy(ordered[6:12], source.BlobVersionedHashes[:6])
+	targetGroup := publicationObservation{GroupIndex: 1, BatchHashes: ordered, BatchID: batch}
+	p := targetGroup.frozenPosition()
+	log := types.Log{Topics: []common.Hash{event.ID, batch}, Data: common.BigToHash(big.NewInt(6)).Bytes()}
+	if p.matches(event, &log) {
+		t.Fatal("interpreted Blob offset as requested group")
 	}
-	canonical, err := source.Manifest.ABIEncode()
-	if err != nil || len(txData) != 4+len(canonical)+(3+len(proof))*common.HashLength || !bytes.Equal(txData[4:4+len(canonical)], canonical) {
-		t.Fatal("publication calldata does not carry the canonical static manifest", err)
+	log.Data = common.BigToHash(big.NewInt(1)).Bytes()
+	if !p.matches(event, &log) {
+		t.Fatal("lost exact group event")
 	}
-	tx := types.NewTx(&types.BlobTx{
-		Data: txData, BlobHashes: []common.Hash{source.BlobVersionedHashes[offset]},
-		Sidecar: &types.BlobTxSidecar{Blobs: make([]kzg4844.Blob, 1)},
-	})
-	decoded, _, err := frozenPublication(tx, batch, offset, source.BlobVersionedHashes)
-	if err != nil || decoded != source.Manifest {
-		t.Fatal("publisher could not recover manifest from the signed archive input", err)
-	}
-	if _, _, err = frozenPublication(tx, batch, offset-1, source.BlobVersionedHashes); err == nil {
-		t.Fatal("archive accepted publication with the wrong position")
-	}
-	proof[0][0] ^= 1
-	wrong, err := contract.Pack("publishDA", source.Manifest.Packed(), offset, proof)
-	if err != nil {
-		t.Fatal(err)
-	}
-	tx = types.NewTx(&types.BlobTx{Data: wrong, BlobHashes: tx.BlobHashes(), Sidecar: tx.BlobTxSidecar()})
-	if _, _, err = frozenPublication(tx, batch, offset, source.BlobVersionedHashes); err == nil {
-		t.Fatal("archive accepted a transaction with a substituted range proof")
+	for g := range uint32(2) {
+		target := publicationObservation{Manifest: source.Manifest, BatchID: batch, GroupIndex: g, BatchHashes: source.BlobVersionedHashes}
+		offset, count, err := da.GroupBounds(9, int(g))
+		if err != nil {
+			t.Fatal(err)
+		}
+		proof, err := da.BlobGroupProof(source.BlobVersionedHashes, int(g))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		txData, err := contract.Pack("publishDA", source.Manifest.Packed(), g, proof)
+		if err != nil {
+			t.Fatal(err)
+		}
+		canonical, err := source.Manifest.ABIEncode()
+		if err != nil || len(txData) != 4+len(canonical)+(3+len(proof))*common.HashLength || !bytes.Equal(txData[4:4+len(canonical)], canonical) {
+			t.Fatal("publication calldata does not carry the canonical static manifest", err)
+		}
+		tx := types.NewTx(&types.BlobTx{
+			Data: txData, BlobHashes: source.BlobVersionedHashes[offset : int(offset)+count],
+			Sidecar: &types.BlobTxSidecar{Blobs: make([]kzg4844.Blob, count)},
+		})
+		if _, err = target.frozenPublication(tx); err != nil {
+			t.Fatal("publisher rejected the signed archive input", err)
+		}
+		wrongPosition := target
+		wrongPosition.GroupIndex ^= 1
+		if _, err = wrongPosition.frozenPublication(tx); err == nil {
+			t.Fatal("archive accepted publication with the wrong position")
+		}
+		if count > 1 {
+			reversed := slices.Clone(tx.BlobHashes())
+			slices.Reverse(reversed)
+			changed := types.NewTx(&types.BlobTx{Data: txData, BlobHashes: reversed, Sidecar: tx.BlobTxSidecar()})
+			if _, err = target.frozenPublication(changed); err == nil {
+				t.Fatal("archive accepted reordered Blob hashes", count)
+			}
+		}
+		proof[0][0] ^= 1
+		wrong, err := contract.Pack("publishDA", source.Manifest.Packed(), g, proof)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tx = types.NewTx(&types.BlobTx{Data: wrong, BlobHashes: tx.BlobHashes(), Sidecar: tx.BlobTxSidecar()})
+		if _, err = target.frozenPublication(tx); err == nil {
+			t.Fatal("archive accepted a transaction with a substituted group proof")
+		}
 	}
 }
 
@@ -144,7 +233,7 @@ func (p publisherRPC) EstimateGas(_ map[string]json.RawMessage, ref rpc.BlockNum
 
 func TestPublicationStatusRetainsReorgObservations(t *testing.T) {
 	id, sender := common.Hash{1}, common.Address{2}
-	o := publicationObservation{BatchID: id, BatchBlobCount: 3, Index: 2, Publisher: sender, PreparedAt: time.Now().UTC()}
+	o := publicationObservation{BatchID: id, BatchBlobCount: 13, GroupIndex: 2, Publisher: sender, PreparedAt: time.Now().UTC()}
 	first := types.Receipt{TxHash: common.Hash{3}, BlockHash: common.Hash{4}, BlockNumber: big.NewInt(7)}
 	o.reconcile(&first)
 	includedAt := o.Included.ObservedAt
@@ -260,6 +349,9 @@ func (p *versionReceiptRPC) GetTransactionCount(sender common.Address, ref rpc.B
 	if p.reorgAtPending != nil && ref.BlockNumber != nil && *ref.BlockNumber == rpc.PendingBlockNumber {
 		p.head = p.reorgAtPending
 	}
+	if p.priorHead != nil && ref.BlockHash != nil && *ref.BlockHash == p.priorHead.Hash() {
+		return p.nonce, nil
+	}
 	return p.publisherRPC.GetTransactionCount(sender, ref)
 }
 
@@ -335,6 +427,9 @@ func (p *versionReceiptRPC) EstimateGas(call map[string]json.RawMessage, ref rpc
 		if p.balance != 0 && cap*params.BlobTxBlobGasPerBlob >= p.balance {
 			return 0, errors.New("insufficient funds for gas * price + value")
 		}
+	}
+	if p.priorHead != nil && ref.BlockHash != nil && *ref.BlockHash == p.priorHead.Hash() {
+		return 50000, nil // revocation only affects the new head
 	}
 	return p.publisherRPC.EstimateGas(call, ref)
 }
@@ -436,7 +531,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	proof, err := da.BlobRangeProof(hashes, 0, 1)
+	proof, err := da.BlobGroupProof(hashes, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -444,7 +539,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	intent := txmanager.Intent{Purpose: publishDAMethod, Authorization: common.Hash{1}, Publication: &txmanager.Publication{Network: view.Network, Target: view.Key(), BatchID: id, Commitment: hashes[0]}}
+	intent := txmanager.Intent{Purpose: publishDAMethod, Authorization: common.Hash{1}, Publication: &txmanager.Publication{Network: view.Network, Target: view.Key(), BatchID: id, VersionedHashes: hashes}}
 	var revoked atomic.Bool
 	authorize := func(context.Context, txmanager.View, txmanager.Intent, *types.Transaction) (*txmanager.SpendingApproval, error) {
 		if revoked.Load() {
@@ -463,7 +558,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 	defer func() { _ = m.Close() }()
 	nonce := uint64(1)
 	priced := func(fee, tip, blobFee uint64) *types.Transaction {
-		return types.NewTx(&types.BlobTx{ChainID: uint256.MustFromBig(chain), Nonce: nonce, Data: call, GasTipCap: uint256.NewInt(tip), GasFeeCap: uint256.NewInt(fee), Gas: 60000, To: to, Value: new(uint256.Int), BlobFeeCap: uint256.NewInt(blobFee), BlobHashes: hashes, Sidecar: sidecar})
+		return types.NewTx(&types.BlobTx{ChainID: uint256.MustFromBig(chain), Nonce: nonce, Data: call, GasTipCap: uint256.NewInt(tip), GasFeeCap: uint256.NewInt(fee), Gas: 400000, To: to, Value: new(uint256.Int), BlobFeeCap: uint256.NewInt(blobFee), BlobHashes: hashes, Sidecar: sidecar})
 	}
 	build := func(price uint64) *types.Transaction { return priced(price, price, price) }
 	first := build(2)
@@ -594,8 +689,13 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		a := account{Domain: domain, TaskDirectory: t.TempDir(), client: client, view: view, manager: m}
 		// The worker stopped between saving this position and writing
 		// its signing request. Another position acquired the nonce.
-		watched := publicationObservation{ProvisionalNonce: &nonce, BatchID: common.Hash{8}, Publisher: sender, Target: view.SettlementTarget, Network: view.Network, BlobHashes: hashes}
+		different := manifest
+		different.EndHeight++
+		differentID, _ := different.ID()
+		watched := publicationObservation{ProvisionalNonce: &nonce, BatchID: differentID, Publisher: sender, Target: view.SettlementTarget, Network: view.Network, Manifest: manifest, BatchBlobCount: len(hashes), BatchHashes: hashes}
+		watched.Manifest = different
 		active := watched
+		active.Manifest = manifest
 		active.BatchID = id
 		active.Nonce, active.ProvisionalNonce = &nonce, nil
 		for _, o := range []*publicationObservation{&watched, &active} {
@@ -639,17 +739,17 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	external, err := types.SignNewTx(otherKey, types.LatestSignerForChainID(chain), &types.BlobTx{ChainID: uint256.MustFromBig(chain), Nonce: 4, Gas: 60000, GasFeeCap: uint256.NewInt(3), GasTipCap: uint256.NewInt(1), To: to, Value: new(uint256.Int), BlobFeeCap: uint256.NewInt(3), BlobHashes: append(sidecar.BlobHashes(), common.Hash{1, 42})})
+	external, err := types.SignNewTx(otherKey, types.LatestSignerForChainID(chain), &types.BlobTx{ChainID: uint256.MustFromBig(chain), Nonce: 4, Gas: 400000, GasFeeCap: uint256.NewInt(3), GasTipCap: uint256.NewInt(1), To: to, Value: new(uint256.Int), BlobFeeCap: uint256.NewInt(3), BlobHashes: sidecar.BlobHashes()})
 	if err != nil {
 		t.Fatal(err)
 	}
 	backend.external = external
-	data, err := event.Inputs.NonIndexed().Pack(uint32(0), uint32(2))
+	data, err := event.Inputs.NonIndexed().Pack(uint32(0))
 	if err != nil {
 		t.Fatal(err)
 	}
 	entry := types.Log{Address: to, Topics: []common.Hash{event.ID, id}, Data: data, TxHash: external.Hash(), BlockHash: header.Hash()}
-	otherData, err := event.Inputs.NonIndexed().Pack(uint32(2), uint32(1))
+	otherData, err := event.Inputs.NonIndexed().Pack(uint32(2))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -659,7 +759,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 	backend.logs = []types.Log{unrelated, entry}
 	backend.receipts[unrelated.TxHash] = &types.Receipt{Status: types.ReceiptStatusSuccessful, TxHash: unrelated.TxHash, BlockHash: header.Hash(), BlockNumber: header.Number, Logs: []*types.Log{&unrelated}}
 	backend.receipts[external.Hash()] = &types.Receipt{Status: types.ReceiptStatusSuccessful, TxHash: external.Hash(), BlockHash: header.Hash(), BlockNumber: header.Number, Logs: []*types.Log{&entry}}
-	o := publicationObservation{BatchID: id, Publisher: sender, Network: view.Network, Target: view.SettlementTarget, BlobHashes: hashes}
+	o := publicationObservation{BatchID: id, Publisher: sender, Network: view.Network, Target: view.SettlementTarget, Manifest: manifest, BatchBlobCount: len(hashes), BatchHashes: hashes}
 	a := account{client: client, view: view}
 	t.Run("journal carrier without log search", func(t *testing.T) {
 		saved := backend.receipts[hash]
@@ -670,7 +770,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		}()
 		backend.logLimit = 1
 		local := entry
-		local.Data, err = event.Inputs.NonIndexed().Pack(uint32(0), uint32(1))
+		local.Data, err = event.Inputs.NonIndexed().Pack(uint32(0))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -705,7 +805,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		journal, e := txmanager.Open(root, domain, client, nil, nil)
 		check(e)
 		defer func() { _ = journal.Close() }()
-		waiting := publicationObservation{BatchID: id, Publisher: sender, Network: view.Network, Target: view.SettlementTarget, BlobHashes: hashes}
+		waiting := publicationObservation{BatchID: id, Publisher: sender, Network: view.Network, Target: view.SettlementTarget, Manifest: manifest, BatchBlobCount: len(hashes), BatchHashes: hashes}
 		check(waiting.saveTracked(journal, true))
 		check(journal.Close())
 		journal, e = txmanager.Open(root, domain, client, nil, nil)
@@ -779,13 +879,13 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 			}
 		}
 		prior, next := uint64(1), uint64(2)
-		task := publicationObservation{BatchID: id, Network: view.Network, Target: view.SettlementTarget, Publisher: sender, Nonce: &prior, Authorization: intent.Authorization, BlobHashes: hashes, BatchHashes: hashes}
+		task := publicationObservation{BatchID: id, Network: view.Network, Target: view.SettlementTarget, Publisher: sender, Nonce: &prior, Authorization: intent.Authorization, Manifest: manifest, BatchBlobCount: len(hashes), BatchHashes: hashes}
 		check(task.save(m))
 		defer func() { check(o.save(m)) }()
 		check(m.Close())
 		budget := big.NewInt(1e9)
 		worker := account{task: &task, view: view, Domain: domain, client: client, DailyBudgetWei: budget, MinBalanceWei: new(big.Int), permit: filepath.Join(dir, "renew-permit"), Prepared: servePrepared(t)}
-		permit := Permission{Target: task.Target, FirstIndex: &task.Index, LastIndex: &task.Index, Authorization: common.Hash{2}, Expires: time.Now().Add(time.Hour), GasLimit: 60000, FeeCapWei: budget, TipCapWei: budget, BlobFeeCapWei: budget, CumulativeBudgetWei: budget, MaxNetworkFeeWei: budget}
+		permit := Permission{Target: task.Target, FirstGroup: &task.GroupIndex, LastGroup: &task.GroupIndex, Authorization: common.Hash{2}, Expires: time.Now().Add(time.Hour), GasLimit: 400000, FeeCapWei: budget, TipCapWei: budget, BlobFeeCapWei: budget, CumulativeBudgetWei: budget, MaxNetworkFeeWei: budget}
 		approve(t, &worker, permit)
 		// Stop at the manager's second spending check, after preflight
 		// persisted the nonce proposal and before the first signing request.
@@ -859,12 +959,8 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 			if err := a.poll(ctx, &out, &Task{BatchID: id}, monitor); err != nil {
 				t.Fatal(err)
 			}
-			var got struct {
-				BatchID, CarrierTxHash common.Hash
-				Index                  *uint32
-				AccountPending         *bool
-			}
-			if err := json.Unmarshal(out.Bytes(), &got); err != nil || got.BatchID != id || got.CarrierTxHash != external.Hash() || got.Index == nil || *got.Index != 0 || got.AccountPending == nil || *got.AccountPending != pending || backend.broadcasts != 2 {
+			var got publicationResult
+			if err := json.Unmarshal(out.Bytes(), &got); err != nil || got.BatchID != id || len(got.Carriers) != 1 || got.Carriers[0].TxHash != external.Hash() || got.Offset != 0 || got.Count != 1 || got.AccountPending != pending || backend.broadcasts != 2 {
 				t.Fatal("incorrect coverage or account state", out.String(), err)
 			}
 		}
@@ -996,9 +1092,9 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 			t.Fatal(err)
 		}
 		budget := big.NewInt(1000000000)
-		task := publicationObservation{BatchID: id, Publisher: sender, Network: view.Network, Target: view.SettlementTarget, Nonce: &nonce, Authorization: intent.Authorization, BlobHashes: hashes, BatchHashes: hashes}
+		task := publicationObservation{BatchID: id, Publisher: sender, Network: view.Network, Target: view.SettlementTarget, Nonce: &nonce, Authorization: intent.Authorization, Manifest: manifest, BatchBlobCount: len(hashes), BatchHashes: hashes}
 		a := account{JournalRoot: dir, Domain: domain, DailyBudgetWei: budget, MinBalanceWei: new(big.Int), client: client, view: view, task: &task, manual: true, permit: filepath.Join(dir, "permit")}
-		permit := Permission{Target: task.Target, FirstIndex: &task.Index, LastIndex: &task.Index, Authorization: intent.Authorization, Expires: time.Now().Add(time.Hour), GasLimit: 60000, FeeCapWei: budget, TipCapWei: budget, BlobFeeCapWei: budget, CumulativeBudgetWei: budget, MaxNetworkFeeWei: budget}
+		permit := Permission{Target: task.Target, FirstGroup: &task.GroupIndex, LastGroup: &task.GroupIndex, Authorization: intent.Authorization, Expires: time.Now().Add(time.Hour), GasLimit: 400000, FeeCapWei: budget, TipCapWei: budget, BlobFeeCapWei: budget, CumulativeBudgetWei: budget, MaxNetworkFeeWei: budget}
 		m, err := txmanager.Open(dir, domain, client, signer, a.authorize)
 		if err != nil {
 			t.Fatal(err)
@@ -1013,6 +1109,89 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 	}
 	t.Run("publication gas limits", func(t *testing.T) {
 		prepared := servePrepared(t)
+		t.Run("authorization revoked on descendant before signing", func(t *testing.T) {
+			a, p := newAccount(t)
+			a.manual, a.task.Nonce, a.Prepared = false, nil, prepared
+			approve(t, a, p)
+			before := backend.broadcasts
+			defer func() { backend.head = nil; backend.priorHead = nil; backend.revoked = false }()
+			next := types.CopyHeader(header)
+			next.ParentHash, next.Number = header.Hash(), big.NewInt(11)
+			backend.priorHead, backend.head, backend.revoked = header, next, true
+			a.manager.BeforeBroadcast = denyBroadcast
+			if e := a.sendPosition(ctx, nonce, txmanager.Record{}, txmanager.Operation{}); !errors.Is(e, errViewChanged) {
+				t.Fatal("signed against stale ancestor", e)
+			}
+			a.view.Head = next
+			if e := a.sendPosition(ctx, nonce, txmanager.Record{}, txmanager.Operation{}); e == nil || !strings.Contains(e.Error(), "revoked") {
+				t.Fatal("missed revocation", e)
+			}
+			if _, e := a.manager.Record(nonce); !errors.Is(e, pebble.ErrNotFound) || backend.broadcasts != before {
+				t.Fatal("reserved revoked spend", e)
+			}
+		})
+		t.Run("scheduled Amsterdam reserve", func(t *testing.T) {
+			a, p := newAccount(t)
+			a.manual, a.task.Nonce, a.Prepared = false, nil, prepared
+			cfg := *a.view.Chain
+			activation := header.Time + 12
+			cfg.AmsterdamTime = &activation
+			a.view.Chain = &cfg
+			p.GasLimit = 300_000
+			approve(t, a, p)
+			a.manager.BeforeBroadcast = denyBroadcast
+			if e := a.sendPosition(ctx, nonce, txmanager.Record{}, txmanager.Operation{}); e == nil || !strings.Contains(e.Error(), "below registration reserve 400000") {
+				t.Fatal("froze insufficient gas", e)
+			}
+			if _, e := a.manager.Record(nonce); !errors.Is(e, pebble.ErrNotFound) {
+				t.Fatal("reserved insufficient gas", e)
+			}
+			p.GasLimit = 400_000
+			approve(t, a, p)
+			if e := a.sendPosition(ctx, nonce, txmanager.Record{}, txmanager.Operation{}); !errors.Is(e, txmanager.ErrArchive) {
+				t.Fatal(e)
+			}
+		})
+		t.Run("Amsterdam announced after freeze", func(t *testing.T) {
+			a, p := newAccount(t)
+			a.manual, a.task.Nonce, a.Prepared = false, nil, prepared
+			cfg := *a.view.Chain
+			cfg.AmsterdamTime = nil
+			a.view.Chain = &cfg
+			p.GasLimit = 300_000
+			approve(t, a, p)
+			a.manager.BeforeBroadcast = denyBroadcast
+			if e := a.sendPosition(ctx, nonce, txmanager.Record{}, txmanager.Operation{}); !errors.Is(e, txmanager.ErrArchive) {
+				t.Fatal(e)
+			}
+			r, e := a.manager.Record(nonce)
+			if e != nil {
+				t.Fatal(e)
+			}
+			saved := r.Versions[0]
+			next := types.CopyHeader(header)
+			next.ParentHash, next.Number, next.Time = header.Hash(), big.NewInt(11), header.Time+12
+			cfg.AmsterdamTime = &next.Time
+			a.view.Head = next
+			defer func() { backend.head = nil; backend.accept = false; backend.revoked = false }()
+			backend.head, backend.accept = next, true
+			a.manager.BeforeBroadcast = func(context.Context, *types.Transaction) (txmanager.View, error) {
+				return txmanager.View{Block: next}, nil
+			}
+			replay := func(id string) error {
+				op := txmanager.Operation{Nonce: nonce, Action: txmanager.Replay, ExpectedHash: saved.Hash, Apply: true, ID: id}
+				return a.manager.Apply(op, p.Authorization, io.Discard, func(out io.Writer) error { return a.applyTransaction(ctx, out, op) })
+			}
+			before := backend.broadcasts
+			backend.revoked = true
+			if e = replay("revoked"); e == nil || !strings.Contains(e.Error(), "revoked") || backend.broadcasts != before {
+				t.Fatal("skipped simulation", e)
+			}
+			backend.revoked = false
+			if e = replay("retry"); e != nil || backend.broadcasts != before+1 || !bytes.Equal(backend.raw, saved.Raw) {
+				t.Fatal("failed frozen fork replay", e)
+			}
+		})
 		t.Run("block limit falls before broadcast", func(t *testing.T) {
 			a, p := newAccount(t)
 			a.manual, a.task.Nonce, a.Prepared = false, nil, prepared
@@ -1044,7 +1223,10 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		}{
 			{"below intrinsic", params.TxGas - 1, false, core.ErrIntrinsicGas.Error()},
 			{"below estimate", 49_999, false, "estimated gas 50000 exceeds publication gas limit 49999"},
-			{"exact estimate", 50_000, false, ""},
+			{"exact estimate below reserve", 50_000, false, "below registration reserve"},
+			{"minimum Osaka reserve", 300_000, false, ""},
+			{"below Amsterdam reserve", 399_999, true, "below registration reserve"},
+			{"minimum Amsterdam reserve", 400_000, true, ""},
 			{"Osaka cap", params.MaxTxGas, false, ""},
 			{"above Osaka cap", params.MaxTxGas + 1, false, core.ErrGasLimitTooHigh.Error()},
 			{"Amsterdam block limit", header.GasLimit, true, ""},
@@ -1113,7 +1295,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		defer monitor.Close()
 		backend.balanceErr = errors.New("balance unavailable")
 		defer func() { backend.balanceErr, backend.logs = nil, nil }()
-		waiting := publicationObservation{BatchID: id, Publisher: sender, Network: view.Network, Target: view.SettlementTarget, BlobHashes: hashes, BatchHashes: hashes}
+		waiting := publicationObservation{BatchID: id, Publisher: sender, Network: view.Network, Target: view.SettlementTarget, Manifest: manifest, BatchBlobCount: len(hashes), BatchHashes: hashes}
 		if err := waiting.saveTracked(worker.manager, true); err != nil {
 			t.Fatal(err)
 		}
@@ -1198,7 +1380,8 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		}
 	})
 	t.Run("cached finalized tag conflicts with carrier branch", func(t *testing.T) {
-		a, _ := newAccount(t)
+		a, permit := newAccount(t)
+		approve(t, a, permit)
 		if _, err := a.manager.Reconcile(ctx, v); err != nil {
 			t.Fatal(err)
 		}
@@ -1212,7 +1395,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		carrier.BlockHash = backend.head.Hash()
 		backend.logs = []types.Log{carrier}
 		backend.receipts[external.Hash()] = &types.Receipt{TxHash: external.Hash(), Status: types.ReceiptStatusSuccessful, BlockNumber: header.Number, BlockHash: carrier.BlockHash, Logs: []*types.Log{&carrier}}
-		waiting := publicationObservation{BatchID: id, Publisher: sender, Network: view.Network, Target: view.SettlementTarget, BlobHashes: hashes}
+		waiting := publicationObservation{BatchID: id, Publisher: sender, Network: view.Network, Target: view.SettlementTarget, Manifest: manifest, BatchBlobCount: len(hashes), BatchHashes: hashes}
 		if err := waiting.saveTracked(a.manager, true); err != nil {
 			t.Fatal(err)
 		}
@@ -1248,7 +1431,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		carrier.BlockNumber, carrier.BlockHash = 11, backend.head.Hash()
 		backend.logs = []types.Log{carrier}
 		backend.receipts[external.Hash()] = &types.Receipt{TxHash: external.Hash(), Status: types.ReceiptStatusSuccessful, BlockNumber: backend.head.Number, BlockHash: carrier.BlockHash, Logs: []*types.Log{&carrier}}
-		waiting := publicationObservation{BatchID: id, Publisher: sender, Network: view.Network, Target: view.SettlementTarget, BlobHashes: hashes}
+		waiting := publicationObservation{BatchID: id, Publisher: sender, Network: view.Network, Target: view.SettlementTarget, Manifest: manifest, BatchBlobCount: len(hashes), BatchHashes: hashes}
 		if err := waiting.saveTracked(a.manager, true); err != nil {
 			t.Fatal(err)
 		}
@@ -1289,7 +1472,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		worker, _ := newAccount(t)
 		defer func() { backend.head, backend.reorgAtFinal, backend.logs = nil, nil, nil }()
 		backend.logs = []types.Log{entry}
-		waiting := publicationObservation{BatchID: id, Publisher: sender, Network: view.Network, Target: view.SettlementTarget, BlobHashes: hashes}
+		waiting := publicationObservation{BatchID: id, Publisher: sender, Network: view.Network, Target: view.SettlementTarget, Manifest: manifest, BatchBlobCount: len(hashes), BatchHashes: hashes}
 		if err := waiting.saveTracked(worker.manager, true); err != nil {
 			t.Fatal(err)
 		}
@@ -1317,7 +1500,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 			backend.head, backend.priorHead, backend.logs = nil, nil, nil
 			backend.stopAfterPage, backend.logLimit = false, 0
 		}()
-		waiting := publicationObservation{BatchID: id, Publisher: sender, Network: view.Network, Target: view.SettlementTarget, BlobHashes: hashes}
+		waiting := publicationObservation{BatchID: id, Publisher: sender, Network: view.Network, Target: view.SettlementTarget, Manifest: manifest, BatchBlobCount: len(hashes), BatchHashes: hashes}
 		check(waiting.saveTracked(worker.manager, true))
 		backend.logs = []types.Log{entry}
 		backend.head = types.CopyHeader(header)
@@ -1455,7 +1638,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 			allow, covered bool
 			maxAttempts    uint64
 		}{
-			{"unapproved", "position already covered", false, true, 2},
+			{"unapproved", "group already covered", false, true, 2},
 			{"without-coverage", "signing recovery requires verified external coverage", true, false, 2},
 			{"exhausted", "signature attempt limit reached", true, true, 1},
 		} {
@@ -1753,15 +1936,36 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		if err = a.preview(ctx, io.Discard, replay, pending); err == nil || !strings.Contains(err.Error(), "--ack-duplicate-spend") {
+			t.Fatal("duplicate replay without acknowledgement", err)
+		}
+		if _, err = m.Submit(ctx, v, intent, build(5), true); err == nil || !strings.Contains(err.Error(), "--ack-duplicate-spend") || backend.broadcasts != before+1 {
+			t.Fatal("duplicate bump without acknowledgement", err)
+		}
+		replay.AcknowledgeDuplicate = true
 		if err = a.preview(ctx, io.Discard, replay, pending); err != nil || backend.broadcasts != before+1 {
 			t.Fatal("failed detached replay preview", err)
 		}
-		replacement, err := m.Submit(ctx, v, intent, build(5), true)
+		// The preview's approval cannot authorize a later operation.
+		bump := txmanager.Operation{Action: txmanager.Replace, Nonce: nonce, ExpectedHash: original, Apply: true, ID: "unacknowledged-bump"}
+		apply := func(op txmanager.Operation) error {
+			return m.Apply(op, permit.Authorization, io.Discard, func(out io.Writer) error { return a.applyTransaction(ctx, out, op) })
+		}
+		if err := apply(bump); err == nil || !strings.Contains(err.Error(), "--ack-duplicate-spend") || backend.broadcasts != before+1 {
+			t.Fatal("preview leaked duplicate approval", err)
+		}
+		bump.ID, bump.AcknowledgeDuplicate = "acknowledged-bump", true
+		err = apply(bump)
+		record, readErr := m.Record(nonce)
+		if readErr != nil || len(record.Versions) != 2 {
+			t.Fatal("missing replacement", readErr, err)
+		}
+		replacement := record.Versions[1].Hash
 		if err == nil || replacement == original || backend.broadcasts != before+2 {
 			t.Fatal("replacement failed after signing", err)
 		}
 		op := txmanager.Operation{Action: txmanager.ActionReconcile, RetireUnexposed: true, Nonce: nonce, ExpectedHash: replacement}
-		if err = m.RetireUnexposed(ctx, client, v, op, external.Hash(), task.key(), nil); !errors.Is(err, txmanager.ErrBusy) {
+		if err = m.RetireUnexposed(ctx, client, v, op, external.Hash(), txmanager.TrackedTask{Key: task.key()}); !errors.Is(err, txmanager.ErrBusy) {
 			t.Fatal("exposed version retired", err)
 		}
 	})
@@ -1952,7 +2156,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		a.manual = false
 		prior := uint64(1)
 		a.task.Nonce = &prior
-		record := txmanager.Record{Intent: intent, Included: &txmanager.Inclusion{External: true, Status: types.ReceiptStatusSuccessful}}
+		record := txmanager.Record{PublicationSource: txmanager.Explicit, Intent: intent, Included: &txmanager.Inclusion{External: true, Status: types.ReceiptStatusSuccessful}}
 		before := backend.broadcasts
 		approve(t, a, permit)
 		if err := a.sendPosition(ctx, nonce, record, txmanager.Operation{}); err == nil || backend.broadcasts != before {
@@ -2397,7 +2601,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer monitor.Close()
-		watched := publicationObservation{BatchID: id, Publisher: sender, Network: view.Network, Target: a.view.SettlementTarget, BlobHashes: hashes, BatchHashes: hashes}
+		watched := publicationObservation{BatchID: id, Publisher: sender, Network: view.Network, Target: a.view.SettlementTarget, Manifest: manifest, BatchBlobCount: len(hashes), BatchHashes: hashes}
 		if err := watched.saveTracked(a.manager, true); err != nil {
 			t.Fatal(err)
 		}
@@ -2577,11 +2781,8 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		if err := a.poll(cycle, &result, &Task{BatchID: id}, monitor); err != nil {
 			t.Fatal(err)
 		}
-		var got struct {
-			CarrierTxHash  common.Hash
-			AccountPending bool
-		}
-		if err := json.Unmarshal(result.Bytes(), &got); err != nil || got.CarrierTxHash != external.Hash() || !got.AccountPending || backend.broadcasts != before {
+		var got publicationResult
+		if err := json.Unmarshal(result.Bytes(), &got); err != nil || len(got.Carriers) != 1 || got.Carriers[0].TxHash != external.Hash() || !got.AccountPending || backend.broadcasts != before {
 			t.Fatal("expected peer coverage with unexposed local liability", result.String(), err)
 		}
 	})
@@ -2609,7 +2810,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		proof, err := da.BlobRangeProof(ordered, 0, 1)
+		proof, err := da.BlobGroupProof(ordered, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -2617,10 +2818,16 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		tx := types.NewTx(&types.BlobTx{ChainID: uint256.MustFromBig(chain), Nonce: nonce, Data: data, GasTipCap: uint256.NewInt(1), GasFeeCap: uint256.NewInt(2), Gas: 60000, To: to, BlobFeeCap: uint256.NewInt(2), BlobHashes: hashes, Sidecar: sidecar})
-		a.task.BatchID, a.task.BatchHashes = batchID, ordered
+		sc := types.NewBlobTxSidecar(types.BlobSidecarVersion0, slices.Repeat(sidecar.Blobs, 6), slices.Repeat(sidecar.Commitments, 6), nil)
+		if err = sc.ToV1(); err != nil {
+			t.Fatal(err)
+		}
+		tx := types.NewTx(&types.BlobTx{ChainID: uint256.MustFromBig(chain), Nonce: nonce, Data: data, GasTipCap: uint256.NewInt(1), GasFeeCap: uint256.NewInt(2), Gas: 400000, To: to, BlobFeeCap: uint256.NewInt(2), BlobHashes: ordered[:6], Sidecar: sc})
+		a.task.BatchID = batchID
+		a.task.bindIndex(batch, ordered, time.Now())
 		pub := *intent.Publication
 		pub.BatchID = batchID
+		pub.VersionedHashes = ordered[:6]
 		request := intent
 		request.Publication = &pub
 		before := backend.broadcasts
@@ -2629,7 +2836,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 			t.Fatal("missing signed version", err)
 		}
 
-		// Both replicas contain the entire Batch. Prepared accepts but never replies.
+		// The archive contains the entire Batch. Prepared accepts but never replies.
 		t.Setenv("AWS_ACCESS_KEY_ID", "test")
 		t.Setenv("AWS_SECRET_ACCESS_KEY", "test")
 		t.Setenv("AWS_IGNORE_CONFIGURED_ENDPOINT_URLS", "false")
@@ -2650,7 +2857,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		var arrivals atomic.Int32
 		both := make(chan struct{})
 		storage := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if missing.Load() && (strings.HasSuffix(r.URL.Path, "/blobs/1") || strings.HasSuffix(r.URL.Path, "/blobs/2")) {
+			if missing.Load() && (strings.HasSuffix(r.URL.Path, "/blobs/6") || strings.HasSuffix(r.URL.Path, "/blobs/7")) {
 				if arrivals.Add(1) == 2 {
 					close(both)
 				}
@@ -2669,19 +2876,19 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 			case strings.HasSuffix(r.URL.Path, "/manifest.abi"):
 				manifests.Add(1)
 				_, _ = w.Write(rawManifest)
-			case missing.Load() && strings.HasSuffix(r.URL.Path, "/blobs/1"):
+			case missing.Load() && strings.HasSuffix(r.URL.Path, "/blobs/6"):
 				http.NotFound(w, r)
 			default:
 				_, _ = w.Write(blob[:])
 			}
 		}))
 		defer storage.Close()
-		targets, err := json.Marshal([]dastore.Target{{Bucket: "first", Region: "us-east-1", Endpoint: storage.URL}, {Bucket: "second", Region: "us-east-1", Endpoint: storage.URL}})
+		target, err := json.Marshal(dastore.Target{Bucket: "archive", Region: "us-east-1", Endpoint: storage.URL})
 		if err != nil {
 			t.Fatal(err)
 		}
-		a.ArchiveConfig = filepath.Join(a.JournalRoot, "archives.json")
-		if err := os.WriteFile(a.ArchiveConfig, targets, 0600); err != nil {
+		a.ArchiveConfig = filepath.Join(a.JournalRoot, "archive.json")
+		if err := os.WriteFile(a.ArchiveConfig, target, 0600); err != nil {
 			t.Fatal(err)
 		}
 		a.manager.Policy.RPCTimeout = 100 * time.Millisecond
@@ -2696,8 +2903,11 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		latest := view
 		latest.Head = &types.Header{ParentHash: header.Hash(), Number: big.NewInt(11), GasLimit: header.GasLimit, Difficulty: new(big.Int), BaseFee: big.NewInt(2)}
 		a.readView = func(context.Context) (settlementView, error) {
-			if manifests.Load() != 2 {
-				t.Fatal("unverified replicas")
+			if manifests.Load() == 0 {
+				return view, nil
+			}
+			if manifests.Load() != 1 {
+				t.Fatal("unverified archive")
 			}
 			backend.head = latest.Head
 			return latest, nil
@@ -2784,12 +2994,12 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		}
 		// A detached observation cannot borrow a journal entry for another
 		// commitment. With the original commitment it can recover offline.
-		detached := publicationObservation{Network: view.Network, Target: view.SettlementTarget, Publisher: sender, BatchID: id, BatchHashes: hashes, BlobHashes: []common.Hash{{9}}}
+		detached := publicationObservation{Network: view.Network, Target: view.SettlementTarget, Publisher: sender, BatchID: id, Manifest: manifest, BatchBlobCount: len(hashes), BatchHashes: []common.Hash{{9}}}
 		a.task = &detached
 		if _, err := a.loadPosition(nonce, nil); err != nil || detached.Nonce != nil {
 			t.Fatal("adopted an unrelated commitment", err)
 		}
-		detached.BlobHashes = hashes
+		detached.BatchHashes = hashes
 		if err := detached.save(a.manager); err != nil {
 			t.Fatal(err)
 		}
@@ -2877,7 +3087,7 @@ func TestCoveredPositionDoesNotReadPreparedBlob(t *testing.T) {
 		t.Fatal(err)
 	}
 	event := contract.Events["DAPublished"]
-	data, err := event.Inputs.NonIndexed().Pack(uint32(0), uint32(1))
+	data, err := event.Inputs.NonIndexed().Pack(uint32(0))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -3151,7 +3361,69 @@ func TestPublishDevelopmentEL(t *testing.T) {
 	if err := id.UnmarshalText([]byte(os.Getenv("METIS_DA_ANVIL_BATCH"))); err != nil {
 		t.Fatal(err)
 	}
-	if err = a.run(t.Context(), os.Stdout, &Task{BatchID: id}); err != nil {
+	request := Task{BatchID: id}
+	group := os.Getenv("METIS_DA_ANVIL_GROUP")
+	if group == "all" {
+		request.All = true
+	} else {
+		n, e := strconv.ParseUint(group, 10, 32)
+		if e != nil || n >= da.MaxGroups {
+			t.Fatalf("invalid group %q", group)
+		}
+		request.GroupIndex = uint32(n)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+	defer cancel()
+	if os.Getenv("METIS_DA_ANVIL_MEASURE") == "" {
+		if err = a.run(ctx, os.Stdout, &request); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	if err = a.open(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	defer a.close()
+	monitor, err := telemetry.StartWorker("", a.StatusFile, "publisher")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer monitor.Close()
+	var archive time.Duration
+	a.manager.BeforeBroadcast = func(ctx context.Context, tx *types.Transaction) (txmanager.View, error) {
+		start := time.Now()
+		defer func() { archive += time.Since(start) }()
+		return a.archiveAndResample(ctx, tx)
+	}
+	start := time.Now()
+	if err = a.poll(ctx, io.Discard, &request, monitor); err != nil {
+		t.Fatal(err)
+	}
+	wall := time.Since(start)
+	var signs uint64
+	for i, c := range a.result.Carriers {
+		r, err := a.manager.Record(uint64(i))
+		if err != nil || r.Included == nil || r.Included.Hash != c.TxHash {
+			t.Fatal("missing local charge", err)
+		}
+		for _, version := range r.Versions {
+			signs += version.SigningAttempts
+		}
+	}
+	var disk int64
+	if err = filepath.Walk(a.Domain.Directory(a.JournalRoot), func(_ string, info os.FileInfo, e error) error {
+		if e == nil && info.Mode().IsRegular() {
+			disk += info.Size()
+		}
+		return e
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err = json.NewEncoder(os.Stdout).Encode(struct {
+		*publicationResult
+		SigningAttempts                            uint64
+		WallMS, ArchiveAndResampleMS, JournalBytes int64
+	}{a.result, signs, wall.Milliseconds(), archive.Milliseconds(), disk}); err != nil {
 		t.Fatal(err)
 	}
 }

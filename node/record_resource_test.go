@@ -650,22 +650,63 @@ func TestTwoBlobFixtureHistory(t *testing.T) {
 	}
 }
 
-// Exercise the largest legal Blob list with ordinary signed NORMALs. Fill each
-// of the first eighteen NONE segments just beyond seven Blob payloads, away from
-// the builder's early-seal threshold. The final record crosses position 132.
+// Exercise 133 or 256 publication positions with signed NORMALs. Adding seven
+// Blob payloads at a time keeps the partial tail below the soft target.
 func TestSettlementBlobCapacity(t *testing.T) {
 	dir := os.Getenv("METIS_CAPACITY_HISTORY")
 	if dir == "" {
 		t.Skip("requires a capacity archive destination")
 	}
+	buildCapacityHistory(t, dir, 0)
+}
+
+// TestPublicationGasInputs uses the same signed NORMAL workload as the live
+// capacity test. Retain complete recovered inputs for replay on both forks.
+func TestPublicationGasInputs(t *testing.T) {
+	sizes := []int{1, 2, 5, 6, 7, 8, 11, 12, 13, 18, 19, 24, 25, 65, 78, 79, 128, 129, 133, 193, 248, 249, 255, 256}
+	// A repeated size would overwrite the same JSON and Blob files.
+	seen := make(map[int]bool, len(sizes))
+	for _, n := range sizes {
+		if seen[n] {
+			t.Fatalf("duplicate publication size %d", n)
+		}
+		seen[n] = true
+	}
+	if len(sizes) != 24 {
+		t.Fatalf("expected 24 publication sizes, got %d", len(sizes))
+	}
+
+	dir := os.Getenv("METIS_PUBLICATION_INPUTS")
+	if dir == "" {
+		t.Skip("requires a benchmark destination")
+	}
+	for _, n := range sizes {
+		t.Run(strconv.Itoa(n), func(t *testing.T) { buildCapacityHistory(t, dir, n) })
+	}
+}
+
+func buildCapacityHistory(t *testing.T, dir string, goal int) {
 	f := newRequestNodes(t, testgenesis.Approved(t))
 	to := fixtureAddress(f.other)
 	const lengthPrefixBytes = 4
 	encoded := lengthPrefixBytes
 	// Lower the base fee with light blocks. Keep intermediate batch tails away
 	// from the collector's soft sealing threshold so the real publisher can
-	// exercise its 133-position hard limit in this single range.
-	const warmup = 20
+	// exercise the requested bitmap in this single range.
+	warmup, targetBlobs := 32, da.MaxBatchBlobs
+	switch os.Getenv("METIS_CAPACITY_BLOBS") {
+	case "133":
+		warmup, targetBlobs = 20, 133
+	case "", "256":
+	default:
+		t.Fatal("expected a 133- or 256-Blob settlement fixture")
+	}
+	if goal > 0 {
+		targetBlobs = goal
+		if goal <= 133 {
+			warmup = 20
+		}
+	}
 	var emptyRecordBytes int
 	for range warmup {
 		nextTail := (encoded + emptyRecordBytes) % da.BlobCapacity
@@ -699,13 +740,14 @@ func TestSettlementBlobCapacity(t *testing.T) {
 		}
 		encoded += length + lengthPrefixBytes
 	}
-	const fullRecords = 18
+	const blobsPerRecord = 7
+	fullRecords := (targetBlobs*da.BlobCapacity - da.BlobCapacity/2 - encoded) / (blobsPerRecord * da.BlobCapacity)
 	envelopeBytes := emptyRecordBytes
 	for i := 0; i <= fullRecords; i++ {
-		size := 7*da.BlobCapacity - envelopeBytes
+		size := blobsPerRecord*da.BlobCapacity - envelopeBytes
 		if i == fullRecords {
-			// Aim halfway into the final partial blob, using the previous four-transaction record for framing.
-			target := ((da.MaxBatchBlobs-1)*da.BlobCapacity + da.MaxBatchBytes) / 2
+			// Aim halfway into the last Blob, allowing for the four transaction envelopes.
+			target := targetBlobs*da.BlobCapacity - da.BlobCapacity/2
 			size = target - encoded - envelopeBytes
 		}
 		if size <= 0 || size > protocol.MinCandidateBytes {
@@ -743,7 +785,7 @@ func TestSettlementBlobCapacity(t *testing.T) {
 		envelopeBytes = int(m.EncodedLength) - lengthPrefixBytes - size
 		encoded += int(m.EncodedLength) - lengthPrefixBytes
 	}
-	if encoded > da.MaxBatchBytes || (encoded+da.BlobCapacity-1)/da.BlobCapacity != da.MaxBatchBlobs {
+	if encoded > da.MaxBatchBytes || (encoded+da.BlobCapacity-1)/da.BlobCapacity != targetBlobs {
 		t.Fatalf("encoded length %d", encoded)
 	}
 	archive, err := da.OpenArchive(t.TempDir(), false)
@@ -758,17 +800,51 @@ func TestSettlementBlobCapacity(t *testing.T) {
 		da.CollectionPolicy{Through: last, MaxWait: time.Minute},
 		func(_ context.Context, height uint64) ([]byte, error) { return f.steps[height-1].Record, nil },
 	)
-	if err != nil || prepared.Manifest.EndHeight != last || len(prepared.BlobVersionedHashes) != da.MaxBatchBlobs {
-		t.Fatalf("maximum unsigned collection: H%d, %d Blobs: %v", prepared.Manifest.EndHeight, len(prepared.BlobVersionedHashes), err)
+	if err != nil || prepared.Manifest.EndHeight != last || len(prepared.BlobVersionedHashes) != targetBlobs {
+		t.Fatalf("capacity fixture collection: H%d, %d Blobs: %v", prepared.Manifest.EndHeight, len(prepared.BlobVersionedHashes), err)
 	}
 
+	if goal > 0 {
+		path := filepath.Join(dir, strconv.Itoa(goal))
+		blobs := make([]kzg4844.Blob, goal)
+		for i := range blobs {
+			blobs[i], err = archive.Blob(prepared.ID, uint32(i))
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		records, err := da.RecoverIndexedBatch(prepared.Manifest, blobs, prepared.BlobVersionedHashes, f.n.image.Schedule)
+		if err != nil || len(records) != len(f.steps) {
+			t.Fatalf("recovery %v %d", err, len(records))
+		}
+		file, err := os.Create(path + ".blobs")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := range blobs {
+			if _, err = file.Write(blobs[i][:]); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err = file.Close(); err != nil {
+			t.Fatal(err)
+		}
+		data, err := json.Marshal(prepared)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = os.WriteFile(path+".json", data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
 	exportResourceHistory(t, f, dir)
 	for i, step := range f.steps {
 		if err := os.WriteFile(filepath.Join(dir, strconv.Itoa(i+1)+".header.rlp"), step.Header, 0600); err != nil {
 			t.Fatal(err)
 		}
 	}
-	t.Logf("NORMALs=%d encoded=%d blobs=%d", len(f.steps), prepared.Manifest.EncodedLength, da.MaxBatchBlobs)
+	t.Logf("NORMALs=%d encoded=%d blobs=%d", len(f.steps), prepared.Manifest.EncodedLength, targetBlobs)
 }
 
 // The publication worker has frozen the range and the proof consumer is offline.
@@ -915,7 +991,9 @@ func (f *requestHistory) installResourceParent(h *types.Header) {
 		n.head.ExecutionHash = h.Hash()
 		n.head.ExecutionRoot = h.Root
 		rawdb.WriteCanonicalHash(n.el, h.Hash(), n.head.E)
-		n.publishInstalledView()
+		if err := n.publishInstalledView(); err != nil {
+			f.t.Fatal(err)
+		}
 	}
 }
 

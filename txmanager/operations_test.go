@@ -106,9 +106,8 @@ func TestRetirementAfterExternalReorg(t *testing.T) {
 	}
 }
 
-// Reopen just the synced bytes at each WAL boundary during finalization.
-// A crash must never leave a stale task outside the watch rotation.
-func TestTrackedTaskCrash(t *testing.T) {
+// Reopen just the synced bytes at every WAL boundary through a journal operation.
+func testJournalCuts(t *testing.T, prepare, apply func(*Manager) error, verify func(*Manager, bool)) {
 	check := func(err error) {
 		t.Helper()
 		if err != nil {
@@ -131,12 +130,11 @@ func TestTrackedTaskCrash(t *testing.T) {
 		}
 		return nil
 	})))
-	const key = "publication/position"
-	check(m.SaveTrackedTask(key, []byte("pending"), true))
+	check(prepare(m))
 	mu.Lock()
 	cuts = nil
 	mu.Unlock()
-	check(m.SaveTrackedTask(key, []byte("final"), false))
+	check(apply(m))
 	mu.Lock()
 	snapshots := append(cuts, fs.CrashClone(vfs.CrashCloneCfg{}))
 	cuts = nil
@@ -147,17 +145,116 @@ func TestTrackedTaskCrash(t *testing.T) {
 	}
 	for i, snapshot := range snapshots {
 		recovered := open(snapshot)
+		verify(recovered, i == len(snapshots)-1)
+		check(recovered.Close())
+	}
+}
+
+// A crash must never leave a stale task outside the watch rotation.
+func TestTrackedTaskCrash(t *testing.T) {
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	const key = "publication/position"
+	const second = "publication/second"
+	testJournalCuts(t, func(m *Manager) error {
+		return m.SaveTrackedTasks(TrackedTask{key, []byte("pending"), true}, TrackedTask{second, []byte("pending"), true})
+	}, func(m *Manager) error {
+		return m.SaveTrackedTasks(TrackedTask{key, []byte("final"), false}, TrackedTask{second, []byte("final"), false})
+	}, func(recovered *Manager, last bool) {
 		task, err := recovered.Task(key)
 		check(err)
 		watch, err := recovered.NextTask("")
 		check(err)
-		check(recovered.Close())
-		if i == len(snapshots)-1 {
+		peer, err := recovered.Task(second)
+		check(err)
+		tracked, err := recovered.Tracked(second)
+		check(err)
+		if string(peer) != string(task) || tracked != (watch != "") {
+			t.Fatal("split group finalization", string(task), watch, string(peer), tracked)
+		}
+		if last {
 			if string(task) != "final" || watch != "" {
 				t.Fatal("lost final observation", string(task), watch)
 			}
 		} else if string(task) != "pending" || watch != key {
 			t.Fatal("partial finalization", string(task), watch)
+		}
+	})
+}
+
+func TestPublicationSourceUpgradeCrash(t *testing.T) {
+	legacy, err := json.Marshal(Record{Intent: Intent{Publication: &Publication{}}, Included: &Inclusion{External: true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var partial bool
+	testJournalCuts(t, func(m *Manager) error {
+		for n := range uint64(3) {
+			if err := m.db.Set(nonceKey(n), legacy, pebble.Sync); err != nil {
+				return err
+			}
+		}
+		return nil
+	}, func(m *Manager) error { return m.ConfigurePublication(true) }, func(m *Manager, _ bool) {
+		labels := func() int {
+			count := 0
+			for n := range uint64(3) {
+				r, e := m.Record(n)
+				if e != nil {
+					t.Fatal(e)
+				}
+				if r.PublicationSource == Explicit {
+					count++
+				}
+			}
+			return count
+		}
+		if n := labels(); n > 0 && n < 3 {
+			partial = true
+		}
+		if e := m.ConfigurePublication(false); e != nil || labels() != 3 {
+			t.Fatal("incomplete upgrade on restart", e)
+		}
+	})
+	if !partial {
+		t.Fatal("no durable progress before the end of the journal")
+	}
+}
+
+func TestPublicationSourceUpgrade(t *testing.T) {
+	db, e := pebble.Open(t.TempDir(), nil)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer func() { _ = db.Close() }()
+	m := Manager{db: db}
+	put := func(n uint64, r Record) {
+		b, e := json.Marshal(r)
+		if e != nil {
+			t.Fatal(e)
+		}
+		if e = db.Set(nonceKey(n), b, pebble.Sync); e != nil {
+			t.Fatal(e)
+		}
+	}
+	legacy := Record{Intent: Intent{Publication: &Publication{}}, Included: &Inclusion{External: true}}
+	put(0, legacy)
+	put(1, Record{Included: &Inclusion{External: true}})
+	if e = m.ConfigurePublication(true); e != nil {
+		t.Fatal(e)
+	}
+	put(2, legacy)
+	if e = m.ConfigurePublication(false); e != nil {
+		t.Fatal(e)
+	}
+	for n, want := range []string{Explicit, "", ""} {
+		r, e := m.Record(uint64(n))
+		if e != nil || r.PublicationSource != want {
+			t.Fatal(n, e, r.PublicationSource)
 		}
 	}
 }

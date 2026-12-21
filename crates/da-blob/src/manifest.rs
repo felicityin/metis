@@ -15,7 +15,8 @@ use tree_hash::TreeHash;
 
 const STREAM_EXTENT_BYTES: usize = 4;
 /// Maximum encoded or expanded batch size in bytes.
-pub const MAX_BATCH_BYTES: usize = 16 << 20;
+pub const MAX_BATCH_BYTES: usize = MAX_BATCH_BLOBS * CAPACITY;
+const MAX_BATCH_BLOBS: usize = 256;
 const MAX_SEGMENT_BYTES: usize = 16 << 20;
 const DICTIONARY_COUNT_BYTES: usize = 4;
 const DICTIONARY_ENTRY_HEADER_BYTES: usize = 2 + 32 + 4;
@@ -59,23 +60,34 @@ mod wire {
     }
 }
 
+pub const BLOBS_PER_GROUP: usize = 6;
+
 pub fn blob_hash_root(hashes: &[B256]) -> B256 {
-    let leaf = keccak256(b"METIS_BLOB_LEAF_V1");
-    let pad = keccak256(b"METIS_BLOB_PAD_V1");
+    if !(1..=MAX_BATCH_BLOBS).contains(&hashes.len()) {
+        return B256::ZERO;
+    }
+    let leaf = keccak256(b"METIS_BLOB_GROUP_V1");
     let node = keccak256(b"METIS_BLOB_NODE_V1");
-    let width = hashes.len().next_power_of_two();
-    let mut tree: Vec<_> = (0..width)
-        .map(|i| match hashes.get(i) {
-            Some(hash) => keccak256((leaf, i as u32, *hash).abi_encode_params()),
-            None => keccak256((pad, i as u32).abi_encode_params()),
+    let mut tree: Vec<_> = hashes
+        .chunks(BLOBS_PER_GROUP)
+        .enumerate()
+        .map(|(i, group)| {
+            let mut bytes = (leaf, i as u32).abi_encode_params();
+            for hash in group {
+                bytes.extend_from_slice(hash.as_slice());
+            }
+            keccak256(bytes)
         })
         .collect();
-    let mut size = width;
+    let mut size = tree.len();
     while size > 1 {
-        size /= 2;
-        for i in 0..size {
+        for i in 0..size / 2 {
             tree[i] = keccak256((node, tree[2 * i], tree[2 * i + 1]).abi_encode_params());
         }
+        if size % 2 == 1 {
+            tree[size / 2] = tree[size - 1];
+        }
+        size = size.div_ceil(2);
     }
     keccak256(
         (
@@ -185,8 +197,26 @@ impl BatchManifest {
         Ok(())
     }
 
+    pub fn metadata_commitment(&self) -> B256 {
+        let words = self.packed().abi_encode_params();
+        keccak256(
+            [
+                keccak256(b"METIS_BATCH_METADATA_V1").as_slice(),
+                &words[..224],
+            ]
+            .concat(),
+        )
+    }
+
     pub fn id(&self) -> B256 {
-        keccak256((keccak256(b"METIS_BATCH_V1"), self.packed()).abi_encode_params())
+        keccak256(
+            (
+                keccak256(b"METIS_BATCH_V2"),
+                self.metadata_commitment(),
+                self.blob_hashes_root,
+            )
+                .abi_encode_params(),
+        )
     }
 
     /// Expected public output of the DA relation. The Guest must also

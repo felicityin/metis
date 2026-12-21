@@ -34,7 +34,7 @@ In the tables, `+` denotes byte concatenation, double quotes enclose literal ASC
 | Key Bytes | Value Encoding and Use | Source Code |
 | --- | --- | --- |
 | `"genesis"` | `JSON(genesis.Commitments)`. Stores the Genesis dual roots, BlockID, and execution block hash for verification at startup. | [Genesis](../genesis/build.go) |
-| `StateKey` | 32-byte native SMT path `Keccak256(pad32("METIS_STATE_KEY") + NetworkInstanceID + LE16(namespace) + logicalKey)`. `pad32` pads with zeros on the right. The value is the SSZ preimage of its Genesis type. Genesis construction and verification read and write these values individually. | [Genesis Preimage](../genesis/native.go) / [Tree Path](../state/tree.go) / [Domain](../state/reward.go) |
+| `StateKey` | 32-byte native SMT path `Keccak256(pad32("METIS_STATE_KEY") + NetworkInstanceID + LE16(namespace) + logicalKey)`. `pad32` pads with zeros on the right. The value is the SSZ preimage of its Genesis type. Genesis construction and verification read and write these values individually. | [Genesis Preimage](../genesis/native.go) / [Tree Path and Domain](../state/tree.go) |
 | `"public-key/" + NetworkInstanceID + KeyID` | Raw canonical public key. Install authenticated keys from Genesis, admitted Sidecars, verified NORMAL, and authenticated snapshots. At read time the caller supplies the historical algorithm and the store recomputes the KeyID. | [Public-key store](public_keys.go) |
 | `"key-reveal-pop/" + NetworkInstanceID + LE64(sequence) + LE16(algorithm) + KeyID + PoPCommitment` | `LE64(H) + raw PoP`. A verified NORMAL appends the row to its CL archive batch. Reads check the exact PoP commitment and the published height. The PublicKeyStore supplies the matching key separately. | [PoP archive](public_keys.go) / [Archive batch](../node/node.go) |
 | `"common-head"` | `SSZ(protocol.Head)`, containing H, E, Time, BlockID, ConsensusRoot, ExecutionHash, and ExecutionRoot. Published during joint installation and verified at startup. | [Archive](archive.go) / [Head](../protocol/auction.go) |
@@ -108,6 +108,22 @@ The CL database also uses the delivery authorization key layout to retain authen
 | `"circuit/" + deliveryKey` | `SSZ(CircuitJudgment)`. Stores evidence of an empty window bound to the signing obligation, committed in the same batch as the empty receipt. | [Delivery Log](delivery.go) |
 | `"circuit-transmission/" + deliveryKey + gatewayBytes` | SSZ-encoded time of first transmission, counts of transmissions and interruptions, and latest `CircuitWindow`. Records transmission attempts per relay. | [Delivery Log](delivery.go) / [Timing Structure](../protocol/delivery_window.go) / [Relay Identifier](../p2p/delivery.go) |
 
+### Settlement observations
+
+The node opens Pebble at `<data-dir>/l1-settlement` with its approved route and Ethereum fork settings. The [publication index](../internal/l1sync/da_index.go) uses the following derived keys.
+
+| Key | Contents |
+| --- | --- |
+| `da/head` | Local Genesis, network, instance, complete installed Head and finalized execution observation or AcceptedID |
+| `da/work` | Prefix BlockID, candidate count, inclusive main cursor, fixed repair target, progress and optional BatchID lookup |
+| `da/batch/` + BatchID | Latest L1 discovery block while awaiting registration or a complete proof, plus the Manifest, proof work, authenticated coverage and matched local endpoint when available |
+
+The single worker commits changed rows, progress and Head in one batch and syncs before publication. Restart validates the domain and installed Head before serving. Missing work or a count mismatch discards the suffix and reopens the inclusive scan at the valid prefix. An invalid prefix also invalidates its cursors. A lower installation never truncates a prior Batch. A pending interval must match the installed lineage before reuse. Only candidates ending at or below the prefix can be removed solely on height.
+
+An interrupted publication retries the committed endpoint before further DA log or proof queries. A completed BatchID search can drop an unresolved lookup hint. A full repair sweep retires unresolved hints through its fixed target and keeps hints from later blocks. An authenticated zero bitmap retires a candidate once the proof covers its latest discovery block. Known nonzero partial publications remain available for later events or repair. A failed proof group persists its split into individual requests. Retry timers are process-local.
+
+This local cache is trusted after verification. It cannot supply an external proof. Rebuilding it preserves `route`, `final:`, `proof:` and finality conflict evidence. Retain the original DA archive and Settlement evidence independently.
+
 ### DA Preparation Archive / Directory Opened by `da.OpenArchive`
 
 | Key Bytes | Value Encoding and Use | Source Code |
@@ -130,7 +146,9 @@ Sync the Blobs and sealing intent first. A later batch publishes the batch metad
 
 The Builder and Publisher share the [target encoding](../spec/da-proven-replay.json). Join the decimal Ethereum chain ID, Ethereum genesis hash, checksummed Settlement proxy address and SettlementInstanceID with `/` to form `targetKey`. Use geth `Hex()` for the hashes and address. A new proof route or later schedule entry preserves the same target and the original BatchID.
 
-The [account journal](#executor-scheduling-database-and-transaction-log) owns the sender nonce across all targets. Each publication observation uses `publication/<network>/<targetKey>/<batchID>/<decimal blob index>` under `task/` and, while active, `watch/`. The [publication intent](../txmanager/policy.go) binds the authorization and the specific network, target, BatchID, index and Blob commitment. Check the frozen transaction and its sidecar before replay. [Publication observation](../internal/dapublisher/status.go) and [account recovery](../internal/dapublisher/account.go) reconcile canonical inclusion and nonce ownership independently.
+The [account journal](#executor-scheduling-database-and-transaction-log) owns the sender nonce across all targets. Each publication observation uses `publication/<network>/<targetKey>/<batchID>/group/<three-digit zero-padded decimal group index>` under `task/` and, while active, `watch/`. The shared `task/batch-index/<BatchID.Hex()>` record holds the immutable ordered hash array. Persist it before committing dependent watches. Each observation references the validated Batch index and tracks its group, carriers and local signing rounds. The [publication intent](../txmanager/policy.go) binds the authorization, network, target, BatchID, offset and ordered list of Blob commitments. The nonce record owns all signing requests, sidecars, reservations and charges for that interval.
+
+Persist provisional ownership of a group before signing. Adopt a nonce only for an exact match of the network, target, BatchID, derived offset and all ordered group hashes. Otherwise preserve the previous round. Retirement writes the detached group, watch, retired digests and nonce release atomically. One peer carrier must cover the complete group. Its inclusion alone never releases the local reservation. Check the frozen transaction and its sidecar before replay. [Publication observation](../internal/dapublisher/status.go) and [account recovery](../internal/dapublisher/account.go) reconcile canonical inclusion and nonce ownership independently.
 
 ### Executor Index Database / Directory Opened by `indexer.Open`
 
@@ -166,6 +184,7 @@ The scheduling database uses the account directory `<queue>/<Genesis.Hex()>/<dec
 | Transaction | `"domain"` | `JSON(txmanager.Domain)`, persisting the log identity including its chain, account, and initial nonce. | [Transaction Log](../txmanager/manager.go) |
 | Transaction | `"next"` | `BE64(nextNonce)`, updated in the same batch as the transaction log advances. | [Transaction Log](../txmanager/manager.go) |
 | Transaction | `"nonce/" + BE64(nonce)` | `JSON(txmanager.Record)`, containing transaction intent, signed versions, and inclusion facts, for recovery and replacement purposes. | [Transaction Log](../txmanager/manager.go) |
+| Transaction | `"publication-sources"` | Byte `1` after classifying legacy publications per nonce. Until completion read missing DA sources as Explicit. Resume by skipping labeled records. | [Source upgrade](../txmanager/manager.go) |
 | Transaction | `"orphan/" + transactionHash + blockHash` | `JSON(txmanager.Inclusion)` for every rolled-back external inclusion, including nonces with local versions. Both hashes are raw 32-byte values. The pair prevents duplicate cumulative charges when a block returns. | [Transaction Log](../txmanager/manager.go) |
 | Transaction | `"da-overrun/" + authorizationID + BE64(nonce)` | 32-byte hash of the included transaction. Records transactions whose DA spending exceeds the reservation under an authorization. | [Transaction Log](../txmanager/manager.go) / [Fee Authorization](../txmanager/fees.go) |
 | Transaction | `"ethereum-finalized"` | `BE64(ethereumNumber) + ethereumHash`, the Ethereum finalized checkpoint durably checked by the transaction log. | [Transaction Log](../txmanager/manager.go) |
@@ -178,24 +197,25 @@ The scheduling database uses the account directory `<queue>/<Genesis.Hex()>/<dec
 
 ### Executor Publication Ledger / `<index directory>.publication`
 
-Publication progress keys share the prefix `P`, defined as `hex(profile) + "/" + hex(tree) + "/" + dec(epoch) + "/"`. The ledger stores contiguous progress through complete Tiles and the exact widths of published partial Tiles separately. The static object specification defines public paths and the dual-replica discovery catalog. [Publication Cursor](../executor/publication/publish.go) / [Static Object Layout](../docs/design/executor/indexing.md#develop-static-object-encoding)
+Publication progress keys share the prefix `P`, defined as `hex(profile) + "/" + hex(tree) + "/" + dec(epoch) + "/"`. The ledger stores contiguous progress through complete Tiles and the exact widths of published partial Tiles separately. The static object specification defines public paths and the S3 discovery catalog. [Publication Cursor](../executor/publication/publish.go) / [Static Object Layout](../docs/design/executor/indexing.md#develop-static-object-encoding)
 
 | Key Bytes | Value Encoding and Use | Source Code |
 | --- | --- | --- |
-| `"stores"` | `JSON([2][2]string)`, binding the endpoint and bucket of both publication targets in order. | [Open Database](../internal/executorrun/publish.go) |
+| `"stores"` | `JSON(storeConfig)` binding the S3 region, endpoint and bucket. | [Open Database](../internal/executorrun/publish.go) |
+| `"catalog-page/" + digest` | Exact JSON bytes keyed by their 32-byte Keccak digest. Sync before uploading the page and verify the digest before repair. | [Catalog](../executor/publication/store.go) / [Repair](../executor/publication/repair.go) |
 | `"collect/" + hex(profile) + "/" + hex(tree) + "/" + dec20(epoch)` | `JSON(candidate)`, containing the mergeable Task and freeze deadline. | [Publication Queue](../executor/publication/queue.go) |
 | `"frozen/" + hex(rootRef)` | `JSON(Task)` for an exact, frozen RootRef awaiting processing. | [Publication Queue](../executor/publication/queue.go) |
-| `"done/" + hex(rootRef)` | `JSON(Task)`, persisted once discovery indexes are complete on both replicas. Used to skip completed jobs after restart and to rebuild publication. | [Publication Queue](../executor/publication/queue.go) / [Rebuild](../executor/publication/rebuild.go) |
+| `"done/" + hex(rootRef)` | `JSON(Task)`, persisted once discovery indexes are complete in S3. Used to skip completed jobs after restart and to rebuild publication. | [Publication Queue](../executor/publication/queue.go) / [Rebuild](../executor/publication/rebuild.go) |
 | `"live/" + hex(rootRef)` | JSON intent with observation block, AcceptedID, immutable task and readiness. Persist before PUT and recheck the branch on restart. | [Live publication](../internal/executorrun/live.go) |
 | `"material/" + hex(rootRef)` | JSON live intent with the original stage path and Accepted post-anchor, synced before uploading. Keep it after withdrawal for immutable object repair. | [Repair](../internal/executorrun/rebuild.go) |
 | `"live-upload/" + P + suffix` | Same envelope, level and exact partial-width counters as below. Live uploads use separate counters and never advance permanent coverage. | [Publication Cursor](../executor/publication/publish.go) |
 | `"live-staged/" + hex(acceptedID) + "/" + hex(domain)` | Next Epoch staged for this live observation, as BE64. | [Staging](../internal/executorrun/demands.go) |
 | `"first-cursor"`, `"first/" + hex(rootIdentityID)` | JSON scan point and the canonical 32-byte block hash followed by the 32-byte digest. Rebuild the branch associations after a reorg. | [First proofs](../internal/executorrun/live.go) |
-| `"first-bytes/" + hex(digest)` | Exact ABI proof from the first cache insertion. Sync it before uploading either copy and retain it after a branch change. | [First proofs](../internal/executorrun/live.go) |
+| `"first-bytes/" + hex(digest)` | Exact ABI proof from the first cache insertion. Sync it before uploading it and retain it after a branch change. | [First proofs](../internal/executorrun/live.go) |
 | `"native-staged/" + filename`, `"native-height/" + dec20(H)` | Verified AcceptedID per native opening staged and per authenticated height. A different independently verified ID at that height records `native-conflict` and stops publication. | [Endpoint verification](../internal/executorrun/demands.go) |
 | `"staged-epochs/" + sourceDomain` | `BE64(nextEpoch)` for permanent sealed Epoch staging. Discovery completion is tracked separately by RootRef. | [Staging](../internal/executorrun/demands.go) |
-| `P + "envelopes"` | `BE64(nextIndex)`, the contiguous prefix of replicated messages in this Epoch. | [Publication Cursor](../executor/publication/publish.go) |
-| `P + "level/" + dec(level)` | `BE64(nextTileIndex)`, the contiguous prefix of complete replicated Tiles at this level. | [Publication Cursor](../executor/publication/publish.go) |
+| `P + "envelopes"` | `BE64(nextIndex)`, the contiguous prefix of published messages in this Epoch. | [Publication Cursor](../executor/publication/publish.go) |
+| `P + "level/" + dec(level)` | `BE64(nextTileIndex)`, the contiguous prefix of complete published Tiles at this level. | [Publication Cursor](../executor/publication/publish.go) |
 | `P + "v1/tiles/" + hex(profile) + "/" + hex(tree) + "/" + dec(epoch) + "/" + dec(level) + "/" + dec(tileIndex) + ".p/" + dec(width)` | `BE64(width)`, the exact width of this partial Tile. The full object path follows `P`, so profile, tree, and Epoch each appear twice. | [Publication Cursor](../executor/publication/publish.go) / [Tile Path](../executor/imt/tiles.go) |
 
 

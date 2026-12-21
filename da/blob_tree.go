@@ -3,67 +3,119 @@ package da
 import (
 	"encoding/binary"
 	"errors"
+	"math/big"
+	"math/bits"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
 )
 
 var (
-	blobLeafDomain = crypto.Keccak256Hash([]byte("METIS_BLOB_LEAF_V1"))
-	blobPadDomain  = crypto.Keccak256Hash([]byte("METIS_BLOB_PAD_V1"))
+	blobLeafDomain = crypto.Keccak256Hash([]byte("METIS_BLOB_GROUP_V1"))
 	blobNodeDomain = crypto.Keccak256Hash([]byte("METIS_BLOB_NODE_V1"))
 	blobRootDomain = crypto.Keccak256Hash([]byte("METIS_BLOB_ROOT_V1"))
 )
 
-func blobTree(hashes []common.Hash) []common.Hash {
-	width := 1
-	for width < len(hashes) {
-		width <<= 1
+const (
+	BlobsPerGroup = 6
+	MaxGroups     = (MaxBatchBlobs + BlobsPerGroup - 1) / BlobsPerGroup
+)
+
+// GroupCount returns zero for invalid Batch sizes.
+func GroupCount(total int) int {
+	if total < 1 || total > MaxBatchBlobs {
+		return 0
 	}
-	tree := make([]common.Hash, width*2)
-	for i := range width {
-		var word common.Hash
-		binary.BigEndian.PutUint64(word[24:], uint64(i))
-		if i < len(hashes) {
-			tree[width+i] = crypto.Keccak256Hash(blobLeafDomain[:], word[:], hashes[i][:])
-		} else {
-			tree[width+i] = crypto.Keccak256Hash(blobPadDomain[:], word[:])
+	return (total + BlobsPerGroup - 1) / BlobsPerGroup
+}
+
+func GroupBounds(total, g int) (offset, count int, err error) {
+	if g < 0 || g >= GroupCount(total) {
+		return 0, 0, errors.New("invalid Blob group")
+	}
+	offset = g * BlobsPerGroup
+	return offset, min(BlobsPerGroup, total-offset), nil
+}
+
+func GroupMask(total, g int) (*big.Int, error) {
+	offset, count, err := GroupBounds(total, g)
+	if err != nil {
+		return nil, err
+	}
+	return new(big.Int).Lsh(big.NewInt((1<<count)-1), uint(offset)), nil
+}
+
+// ValidateBitmap rejects impossible intermediate states before any group is used.
+func ValidateBitmap(total int, bitmap *big.Int) error {
+	if GroupCount(total) == 0 || bitmap.Sign() < 0 || bitmap.BitLen() > total {
+		return errors.New("bitmap exceeds Blob count")
+	}
+	for g := range GroupCount(total) {
+		mask, _ := GroupMask(total, g)
+		bits := new(big.Int).And(mask, bitmap)
+		if bits.Sign() != 0 && bits.Cmp(mask) != 0 {
+			return errors.New("partial Blob group in bitmap")
 		}
 	}
-	for i := width - 1; i > 0; i-- {
-		tree[i] = crypto.Keccak256Hash(blobNodeDomain[:], tree[i*2][:], tree[i*2+1][:])
+	return nil
+}
+
+func DecodeGroupIndex(data []byte) (int, error) {
+	if len(data) != 32 || [28]byte(data) != [28]byte{} {
+		return 0, errors.New("invalid DAPublished word")
 	}
-	return tree
+	g := binary.BigEndian.Uint32(data[28:])
+	if g >= MaxGroups {
+		return 0, errors.New("invalid DAPublished group")
+	}
+	return int(g), nil
+}
+
+func blobGroupLeaf(hashes []common.Hash, g int) common.Hash {
+	offset, count, _ := GroupBounds(len(hashes), g)
+	var buf [32 * (2 + BlobsPerGroup)]byte
+	copy(buf[:], blobLeafDomain[:])
+	binary.BigEndian.PutUint64(buf[56:64], uint64(g)) // #nosec G115 -- group and extent are bounded by the 256-Blob Batch limit.
+	for i, h := range hashes[offset : offset+count] {
+		copy(buf[(i+2)*32:], h[:])
+	}
+	return crypto.Keccak256Hash(buf[:(2+count)*32])
+}
+
+// A split at the largest power of two below the width promotes odd tails.
+func blobSubtree(hashes []common.Hash, left, right int) common.Hash {
+	if right-left == 1 {
+		return blobGroupLeaf(hashes, left)
+	}
+	mid := left + 1<<(bits.Len(uint(right-left-1))-1)
+	a, b := blobSubtree(hashes, left, mid), blobSubtree(hashes, mid, right)
+	return crypto.Keccak256Hash(blobNodeDomain[:], a[:], b[:])
 }
 
 // BlobHashRoot commits to the number, positions and order of the Blob hashes.
+// Invalid counts return zero. Manifest validation checks the extent separately.
 func BlobHashRoot(hashes []common.Hash) common.Hash {
-	tree := blobTree(hashes)
+	if len(hashes) == 0 || len(hashes) > MaxBatchBlobs {
+		return common.Hash{}
+	}
+	tree := blobSubtree(hashes, 0, GroupCount(len(hashes)))
 	var count common.Hash
 	binary.BigEndian.PutUint64(count[24:], uint64(len(hashes)))
-	return crypto.Keccak256Hash(blobRootDomain[:], count[:], tree[1][:])
+	return crypto.Keccak256Hash(blobRootDomain[:], count[:], tree[:])
 }
 
-// BlobRangeProof returns the disjoint, all-real subtrees in left-to-right order.
-func BlobRangeProof(hashes []common.Hash, offset, count int) ([]common.Hash, error) {
-	if offset < 0 || offset >= len(hashes) || count <= 0 || count > len(hashes)-offset {
-		return nil, errors.New("invalid Blob proof range")
+// BlobGroupProof returns real siblings in ascending level order.
+func BlobGroupProof(hashes []common.Hash, g int) ([]common.Hash, error) {
+	width := GroupCount(len(hashes))
+	if g < 0 || g >= width {
+		return nil, errors.New("invalid Blob proof group")
 	}
-	tree := blobTree(hashes)
-	var proof []common.Hash
-	var walk func(node, left, right int)
-	walk = func(node, left, right int) {
-		if left >= len(hashes) || (offset <= left && right <= offset+count) {
-			return
+	proof := []common.Hash{}
+	for size := 1; size < width; size *= 2 {
+		left := ((g / size) ^ 1) * size
+		if left < width {
+			proof = append(proof, blobSubtree(hashes, left, min(width, left+size)))
 		}
-		if right <= len(hashes) && (right <= offset || left >= offset+count) {
-			proof = append(proof, tree[node])
-			return
-		}
-		mid := (left + right) / 2
-		walk(2*node, left, mid)
-		walk(2*node+1, mid, right)
 	}
-	walk(1, 0, len(tree)/2)
 	return proof, nil
 }

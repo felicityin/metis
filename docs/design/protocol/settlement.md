@@ -15,15 +15,20 @@ The detailed data protocol, Go DA Tool, Rust Stateless STF/Guest/Host, Solidity 
 #### 7.1.1 Range Continuity and Execution Sub-chain
 
 ```text
-range = one complete DA Batch
-range.start == previousAccepted.end + 1
-range.parentAnchor == previousAccepted.StateAnchor
-for each real committed H in range:
-    verify block and complete state transition
-    E += (result == NORMAL ? 1 : 0)
+require 1 <= len(batches) <= 64
+anchor = currentAnchor()  // Genesis before the first acceptance
+for batch in batches:  // use the submitted order
+    require batch.startHeight == anchor.consensusHeight + 1
+    require batch.parentBlockID == anchor.consensusBlockID
+    anchor = verifyCompleteBatch(batch, anchor)  // full post-anchor
+require anchor == claim.post
 ```
 
-Cover NORMAL, NO_REVEAL, and INVALID_PAYLOAD without gaps. The absence of a Bid, an Attempt, a RecoveryNotice, or a SAFETY_HALT does not create a virtual block. A consensus-only Range advances H and the CL Root while inheriting the execution anchor and Outbox. Competing or overlapping DA publications are allowed. Settlement atomically accepts a single complete Batch from the exact parent anchor. It cannot accept across Batches or settle a partial Batch. Split Batches at the first change of ProtocolVersion selected by T_exec. The first range starts at H=1. The current fresh settlement deployment starts at H=0/E=0. The native legacy Genesis can use a nonzero E, which is outside that deployment path.
+A settlement range contains **1–64 complete DA Batches** with distinct nonzero BatchIDs in height order. The [aggregate proof](../da-settlement/proof.md#ordered-settlement-commitments) establishes continuity in that order. The first Batch starts at `latestAcceptedHeight + 1` from the exact current StateAnchor. Each subsequent Batch inherits the preceding Batch’s full post-anchor. All Batches share one network, one ProtocolVersion selected by `T_exec` and one authenticated History checkpoint. End both the Batch and the range before a version change, including a CL-only activation.
+
+Verify every committed height exactly once. NORMAL advances H and E by one. NO_REVEAL and INVALID_PAYLOAD advance H and the CL state while inheriting the execution anchor and Outbox. A missing Bid, an Attempt, a RecoveryNotice or a SAFETY_HALT creates no virtual block. The first range starts at H=1. Fresh settlement starts at H=0/E=0. Native legacy Genesis may have nonzero E and requires a separate deployment path.
+
+Competing or repeated whole-group publications are allowed. An accepted range cannot contain gaps, overlaps or partial Batches. [`acceptRange`](../da-settlement/finality.md#112-acceptance-algorithm) verifies the aggregate against the current parent and ordered publication masks, advances the cursor atomically and writes one AcceptedRecord at the final height. Intermediate Batch boundaries receive no record. Failure leaves the cursor and records unchanged.
 
 #### 7.1.2 Complete Proofing Coverage List
 
@@ -64,7 +69,9 @@ V1 does not introduce generic cross-Batch deduplication or recursive references.
 
 #### 7.2.3 Relationship between preimage, posting, and proofing
 
-Canonical unsigned ReplayRecord bytes enter record-aligned Segments using NONE or a single dictionary-free Zstd frame. The framed segment stream spans Blobs at 31 payload bytes per field element. The Batch-local accumulator commits to the ordered unsigned records. The Manifest binds the network, codec, height range, first and last execution timestamps, parent and last BlockIDs, ReplayCommitment, AuthListCommitment, encoded length and positional Blob Merkle root. Reconstruct ProtocolVersion from each signed execution time using the approved schedule. Authorized publishers can perform immutable Publication based on the true L1 Blob transaction registration. Batches can be published across transactions, in disorder, as continuations, repeatedly, or competitively, without a on-chain shard assembly queue or DA height cursor. The complete Manifest is made publicly available for the first time; a check is required for a complete, ordered coverage. The DA Guest recomputes the standard Ethereum KZG commitment over each complete canonical Blob, checks hash positions and padding, and decodes those same bytes. [DA binding](../da-settlement/publication.md#6-blob-binding-and-da-guest) specifies the per-Batch statements, replay fold and full publication masks. Production approval requires the corresponding verified program and proof.
+Canonical unsigned ReplayRecord bytes enter record-aligned Segments using NONE or a single dictionary-free Zstd frame. The framed segment stream spans Blobs at 127 payload bytes per group of four 254-bit field elements. The Batch-local accumulator commits to the ordered unsigned records. The Manifest binds the network, codec, height range, first and last execution timestamps, parent and last BlockIDs, ReplayCommitment, AuthListCommitment, encoded length and ordered Blob group Merkle root. A publication opens group g, the six consecutive Blobs at offset 6g or all remaining Blobs for a short final group. Reconstruct ProtocolVersion from each signed execution time using the approved schedule. Authorized publishers can perform immutable Publication based on the true L1 Blob transaction registration. Batches can be published across transactions, in disorder, as continuations, repeatedly, or competitively, without a on-chain shard assembly queue or DA height cursor. The complete Manifest is made publicly available for the first time; a check is required for a complete, ordered coverage. The DA Guest recomputes the standard Ethereum KZG commitment over each complete canonical Blob, checks hash positions and padding, and decodes those same bytes. [DA binding](../da-settlement/publication.md#6-blob-binding-and-da-guest) specifies the per-Batch statements, replay fold and full publication masks. Production approval requires the corresponding verified program and proof.
+
+A node can independently observe [continuous finalized publication coverage](../da-settlement/finality.md#finalized-publication-coverage) before a proof is delivered. Only whole published Batches matching installed Replay and AuthList commitments extend this observation. Overlap is allowed for coverage. Settlement still requires the exact accepted parent, consecutive whole Batches and one authenticated record at the end of the range. Publication progress confers no signing, withdrawal, message execution, recovery or pruning authority.
 
 #### 7.2.4 Replay and Independent Recovery
 
@@ -96,13 +103,13 @@ Without an initial Anchor blocking core, if no new source is available, it can b
 
 #### 7.4.1 Official Submission Permissions
 
-The same L1Settlement Owner manages two independent multi-address collections: `authorizedDAPublishers` and `authorizedProvers`. The two-stage Owner transition follows §5.1. `publishDA` directly verifies the DA publishing rights of msg.sender; `acceptRange` directly verifies the formal submission rights of the Prover. Any entity can calculate or verify the Proof independently, but V1 formal acceptance is not Permissionless. The authorized wrapper can call in its own identity, but an unauthorized wrapper cannot impersonate. The identities of L2 OperationsVault Owner, Executor, or Prover are not automatically granted L1 rights. The management entries `setDAPublisher` and `setProver` respectively generate authorization events; the precise ABI and configuration is pending freezing.
+The same L1Settlement Owner manages two independent multi-address collections: `authorizedDAPublishers` and `authorizedProvers`. The two-stage Owner transition follows §5.1. Each publication method directly verifies the DA publishing rights of msg.sender; `acceptRange` directly verifies the formal submission rights of the Prover. Any entity can calculate or verify the Proof independently, but V1 formal acceptance is not Permissionless. The authorized wrapper can call in its own identity, but an unauthorized wrapper cannot impersonate. The identities of L2 OperationsVault Owner, Executor, or Prover are not automatically granted L1 rights. The management entries `setDAPublisher` and `setProver` respectively generate authorization events; the precise ABI and configuration is pending freezing.
 
 Historical legal publications remain valid even after the revocation; other authorized publishers may republish or continue publishing them. The Prover can use any valid official registration, without requiring a DA publishing license. Proof is not bound to future submitters, list versions, or calculators. The entry for historical fact verification in the Registry proxy is publicly available, and no new Accepted entries are created. P0 core, Verifier routing, and protocol-level emergency deactivation are protected; ordinary Owners cannot change roots, bypass the proof, or alter historical routing.
 
 #### 7.4.2 Accepted and finalized payments
 
-Both `publishDA` and `acceptRange` reject reversed or cross-version endpoint times. Proving those times against the actual records, checking every interior Open and carrying the preceding T_cons across batches require independent replay or the approved proof. `publishDA` derives BatchID from the Manifest, authenticates the transaction Blob hashes with the canonical range proof, and unions the positions into the Batch bitmap. `acceptRange` reads each current bitmap and verifies the aggregate over their range commitment, the ordered BatchCommitment, folded replay, exact prior anchor, checkpoint and approved program. Zero coverage fails immediately. A nonzero partial mask differs from the full mask derived by the Guest and invalidates the proof. Only the final height receives a record. Failure leaves the entire cursor unchanged. Acceptance may precede Safe and finalized observations.
+Initial registration and `acceptRange` reject reversed or cross-version endpoint times. Proving those times against the actual records, checking every interior Open and carrying the preceding T_cons across batches require independent replay or the approved proof. Each publication derives BatchID from the metadata commitment and reconstructed root, authenticates the complete ordered transaction Blob list with the group inclusion proof, and sets the group’s Blob positions in the Batch bitmap. `acceptRange` reads each current bitmap and verifies the aggregate over their range commitment, the ordered BatchCommitment, folded replay, exact prior anchor, checkpoint and approved program. Zero coverage fails immediately. A nonzero partial mask differs from the full mask derived by the Guest and invalidates the proof. Only the final height receives a record. Failure leaves the entire cursor unchanged. Acceptance may precede Safe and finalized observations.
 
 Accepted-finalized requires [native endpoint authentication](../da-settlement/finality.md#12-accepted-finality-verification). Authenticate the Registry proxy runtime, registration and checkpoint preimage first. Verify the historical path and Settlement record for that exact ID next. The node must match the complete installed anchor before exposing a finalized tag. Permanent publication, recovery and the first network release milestone require independent historical evidence. The milestone requires cumulative E greater than Genesis E.
 
@@ -124,14 +131,15 @@ Each settlement range covers one source protocol version. The full approved plan
 
 | Logical Entry | Input → Verifiable output / Reject |
 | --- | --- |
-| PublishDA / VerifyDAPublication | Current authorization, complete Manifest/BatchID, real Blob and Merkle range proof → authenticated bitmap positions and event |
+| PublishDA / VerifyDAPublication | Current authorization, complete registration or registered metadata commitment, entire group of actual transaction Blobs and group proof → authenticated bitmap positions and event |
 | AnnouncePreparedBatch / ListPreparedBatches / GetPreparedBatch / GetBlob | Fully durable frozen batch → Untrusted delivery, querying, and verifiable original objects; supports independent sources (DA/ZK §7.3) |
 | ResolvePreparedBatchInputs | Freeze Prepared Batch, original Blob, historical rules → Validate/decode unique specification Replay input; do not authenticate official Publication; unavailable without proper certification |
 | ResolveDAInputs | Official complete Batch and original Blob → Unique specification for Replay input; Invalid inputs are not valid, maintaining formal DA source semantics |
 | AdmitBatch / AuthenticateParentAnchor | Unreliable request, starting point and prior evidence → Local acceptance/condition dependence/waiting/rejection (DA/ZK §9.4) |
 | CheckSubmissionReadiness | Verified Proof, parent dependency, current inspection L1 View/Publication/History/Authorization → Can be submitted or categorized for pending/denied; not Accepted |
 | BuildTransitionWitness | Parent StateAnchor, range, and Record commitment → untrusted, independently authenticatable Witness |
-| RequestStateProof / VerifyStateProof | Complete Batch/Replay/Witness/History Facts → Signature/DA/State/History Aggregated Proof and Precise Public Output |
+| RequestStateProof / VerifyStateProof | Contiguous records within one Batch, authenticated parent, Witness and History facts → State proof with both anchors and the replay and authentication folds |
+| SettlementAggregation | Ordered State, DA and signature proofs for every complete Batch and one shared History proof → aggregate proof and exact Settlement public values |
 | AcceptRange | Current authorizedProvers, enabled P, ordered claim, current bitmaps, registered checkpoint, exact parent anchor and aggregate proof → one atomic endpoint |
 | RegisterFinalizedCheckpoint / VerifyHistoricalL1Source | Ethereum's true native authority, fixed Anchor, and verifiable Witness → Verified checkpoint/historical fact |
 | ObserveFinalization / VerifyAccepted | Actual finalized checkpoint and specific Accepted Storage proof → immutable authenticated fact for the AcceptedID. Local observation does not authorize payment. |

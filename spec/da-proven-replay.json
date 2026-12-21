@@ -1,8 +1,11 @@
 {
   "daCodecVersion": 1,
   "batchID": {
-    "domain": "METIS_BATCH_V1",
-    "encoding": "keccak256(abi.encode(keccak256(domain), manifest))"
+    "domain": "METIS_BATCH_V2",
+    "metadataDomain": "METIS_BATCH_METADATA_V1",
+    "metadataCommitment": "keccak256(keccak256(UTF8(metadataDomain)) || abi.encode(manifest)[0:224])",
+    "encoding": "keccak256(abi.encode(keccak256(UTF8(domain)), metadataCommitment, blobHashesRoot))",
+    "vector": "testvectors/da/manifest-abi.json"
   },
   "manifest": {
     "abiBytes": 256,
@@ -25,26 +28,60 @@
       "bytes": [[0, 8, "BE64(startHeight)"], [8, 16, "BE64(endHeight)"], [16, 24, "BE64(startExecutionTime)"], [24, 32, "BE64(endExecutionTime)"]]
     }
   },
+  "blobPacking": {
+    "codec": 1,
+    "fieldElementsPerGroup": 4,
+    "payloadBytesPerGroup": 127,
+    "encodedBytesPerGroup": 128,
+    "groupsPerBlob": 1024,
+    "vector": "testvectors/da/blob-packing.json",
+    "payloadBytesPerBlob": 130048,
+    "input": "Continuous BatchStream without a Blob header. In each group take 31 bytes, x, 31 bytes, y, 31 bytes, z, 31 bytes. Zero-extend the final logical group.",
+    "fieldPrefixes": ["x & 63", "((x & 192) >> 2) | (y & 15)", "z & 63", "((z & 192) >> 2) | (y >> 4)"],
+    "fields": "Prepend each prefix to the corresponding 31-byte tail. Reject either high bit in any prefix, including the first. All decoded bytes beyond encodedLength and all unused groups must be zero."
+  },
+  "daFinalized": {
+    "method": "metis_getSettlementHeads",
+    "requiredKey": "daFinalized",
+    "nullable": true,
+    "head": {"uint64": ["H", "E", "Time"], "bytes32": ["BlockID", "ConsensusRoot", "ExecutionHash", "ExecutionRoot"]},
+    "enabled": ["L1References", "History.SettlementRoute"],
+    "prefix": "Higher of validated local DA progress and installed Accepted-finalized including authenticated Snapshot. H0 returns null.",
+    "scan": "Inclusive from max(deployment, prefix CL Published L1Anchor execution number) through authenticated Ethereum finalized. Without prefix use deployment.",
+    "proof": "Verify proxy code, slots 5 and 6, and K(abi.encode(BatchID, uint256(10))) at one authenticated finalized state root. Require exact low blobCount bits.",
+    "coverage": "Union of complete locally matching Replay and AuthList ranges continuous from prefix. Never truncate to Local.H.",
+    "executionTag": false
+  },
   "blobCoverage": {
-    "count": "1 + (encodedLength - 1) / 126976, after checking 1 <= encodedLength <= 16777216",
-    "width": "nextPowerOfTwo(count)",
-    "leaf": "keccak256(abi.encode(keccak256(UTF8(METIS_BLOB_LEAF_V1)), uint32(position), versionedHash))",
-    "pad": "keccak256(abi.encode(keccak256(UTF8(METIS_BLOB_PAD_V1)), uint32(position)))",
+    "count": "1 + (encodedLength - 1) / 130048, after checking 1 <= encodedLength <= 33292288",
+    "tree": "G = ceil(N/6), N = count. Pair adjacent leaves in order and promote an odd tail unchanged until one node remains.",
+    "leaf": "keccak256(D(METIS_BLOB_GROUP_V1) || BE256(g) || H[6*g] || ... || H[min(N,6*g+6)-1]), 0 <= g < G",
     "node": "keccak256(abi.encode(keccak256(UTF8(METIS_BLOB_NODE_V1)), left, right))",
     "root": "keccak256(abi.encode(keccak256(UTF8(METIS_BLOB_ROOT_V1)), uint32(count), treeRoot))",
-    "rangeProof": "Depth-first left-to-right. Rebuild covered leaves from BLOBHASH and all padding locally. Consume one node per disjoint all-real subtree. Split mixed subtrees and consume the proof exactly.",
-    "maxProofNodes": 16,
+    "groupProof": "Real siblings only, leaf to root. Derive direction and skipped levels from g and G. Reject missing or unused nodes.",
+    "maxProofNodes": 6,
     "publish": "publishDA(BatchManifest,uint32,bytes32[])",
-    "countSource": "complete ordered BLOBHASH sequence from the current transaction with one zero terminator",
+    "publishSelector": "0xd1951ee2",
+    "compact": "publishDACompact(bytes32,uint64,bytes32[])",
+    "compactSelector": "0xcd12ea18",
+    "totalAndGroupIndex": "(uint64(N) << 32) | uint64(g), 1 <= N <= 256 and 0 <= g < ceil(N/6)",
+    "authorization": "authorizedDAPublishers[msg.sender] on both calls",
+    "registration": "Only full publication may transition from zero. Validate Manifest and versionAt both times, emit BatchRegistered before DAPublished. Both continuations require the same ID and skip version selection. Recheck at acceptRange.",
+    "compactAuthentication": "Derive BatchID from supplied metadataCommitment and reconstructed count-bound root. Reject zero bitmap at slot key keccak256(abi.encode(BatchID,uint256(10))).",
+    "countSource": "N and g determine count = min(6,N-6*g). Require exactly that many nonzero ordered BLOBHASH values starting at zero and BLOBHASH(count) = 0.",
     "bitmap": "OR the authenticated position mask into publishedBitmap[BatchID]",
-    "events": ["BatchRegistered(bytes32 indexed batchID,bytes manifest)", "DAPublished(bytes32 indexed batchID,uint32 offset,uint32 count)"]
+    "events": ["BatchRegistered(bytes32 indexed batchID,BatchManifest manifest)", "DAPublished(bytes32 indexed batchID,uint32 groupIndex)"]
   },
   "publicationTarget": {
     "fields": ["ChainID", "GenesisHash", "Address", "Instance"],
     "key": "Ethereum decimal chain ID / genesis hash / Settlement proxy address / SettlementInstanceID joined by slash without spaces, hashes and address as 0x-prefixed Go String() values",
     "preparedTask": "0x74 || BE64(startHeight) || UTF8(key) in the Metis network archive",
-    "intent": "keccak256(RLP([METIS_DA_TX_INTENT_V1, genesisHash, chainID, sender, nonce, publishDA, 0, authorization, proxy, 0, [network, key, batchID, index, blobVersionedHash]]))",
-    "check": "verify the pinned branch, proxy runtime CodeHash, network, instance, authorized destination and frozen publication content before signing or sending"
+    "intent": "keccak256(RLP([METIS_DA_TX_INTENT_V1, genesisHash, chainID, sender, nonce, publishDA, 0, authorization, proxy, 0, [network, key, batchID, offset, [blobVersionedHash_0, ..., blobVersionedHash_(count-1)]]]))",
+    "compactEligibility": "For new signatures require canonical nonzero plus either finalized nonzero or successful canonical lower-nonce full publication by this sender for this network, target and BatchID. Missing optional evidence or a lookup timeout selects full publication when required checks pass.",
+    "replacement": "Freeze the selector, calldata, gas limit, sidecar and ordered hashes. On zero canonical coverage resolve the lowest pending nonce first. If compact, wait for canonical registration without changing the frozen request.",
+    "intentRange": "The ordered hash list is exactly the frozen group starting at offset=6*g with min(6,N-offset) entries. Preserve it on replacement.",
+    "registrationBudget": "Reserve for first registration and scheduled forks before freezing a full request. Simulate frozen sends under current rules at the signed gas limit.",
+    "check": "refresh the authenticated view before signing and after archival. Reconcile a changed view and verify the branch, proxy runtime CodeHash, network, instance, authorized destination, fees and frozen publication content"
   },
   "historicalAccepted": {
     "trustedProxy": ["address", "runtimeCodeHash"],
@@ -61,10 +98,10 @@
     "event": "RangeAccepted(bytes32 indexed acceptedID,bytes32 indexed batchCommitment,uint64 start,uint64 end,StateAnchor parent,StateAnchor post,bytes32 proofConfigHash,bytes32[] batches)",
     "claim": ["bytes32[] batches","bytes32 range","bytes32 replayCommitment","bytes32 historyCheckpointID","StateAnchor post"],
     "range": "BE64(startHeight) || BE64(endHeight) || BE64(startExecutionTime) || BE64(endExecutionTime)",
-    "limits": {"minBatches":1,"maxBatches":64,"minHeights":"batches.length","maxHeights":"contiguous uint64 heights, at most floor((16777216-8)/(927+4)) = 18020 per V1 Batch before nonempty fields and enforce both actual encoded and expanded sizes","calldataBytes":"4 + 32 * (19 + batches.length + ceil(proofBytes/32))"},
+    "limits": {"minBatches":1,"maxBatches":64,"minHeights":"batches.length","maxHeights":"contiguous uint64 heights, at most floor((33292288-8)/(927+4)) = 35759 per V1 Batch (2288576 for 64 Batches) before nonempty fields and enforce both actual encoded and expanded sizes","calldataBytes":"4 + 32 * (19 + batches.length + ceil(proofBytes/32))"},
     "batchCommitment": "K(abi.encodePacked(K(METIS_BATCHES_V2), uint256(batches.length), batches)) for ordered unique nonzero IDs, including singleton lists",
     "replayCommitment": "Start with the first Manifest replay commitment. For each subsequent value r use K(abi.encode(K(METIS_REPLAYS_V1), prior, r)).",
-    "rangePublicationCommitment": "K(abi.encode(K(METIS_RANGE_PUBLICATION_V1), range, uint256[] bitmaps)). Array offset 96. L1 reads publishedBitmap in BatchID order and rejects zero. The Guest derives (1 << blobCount) - 1 independently for each Batch.",
+    "rangePublicationCommitment": "K(abi.encode(K(METIS_RANGE_PUBLICATION_V1), range, uint256[] bitmaps)). Array offset 96. L1 reads publishedBitmap in BatchID order and rejects zero. The Guest derives UINT256_MAX >> (256 - blobCount) independently for each Batch.",
     "availability": "For each ordered full Blob recompute the Ethereum KZG commitment and versioned hash. Check ordered positions, exact count, BlobHashesRoot, padding, extent, dictionary, records, time, Manifest, BatchID, replay and authorization accumulators. One protocol version, one history checkpoint and adjacent anchors throughout. Only the final endpoint receives a record.",
     "vectors": ["testvectors/da/settlement-ranges.json","testvectors/da/current-range.json","testvectors/da/accepted-range.json"],
     "proofConfigHash": {
@@ -132,11 +169,11 @@
     "budget": "both encoded and expanded sizes include the segment extent and the complete uncompressed dictionary",
     "segmentStreamLength": "uint32-le",
     "segmentCodecIDs": {"none": 0, "zstd": 1},
-    "maxEncodedBytes": 16777216,
-    "maxExpandedBytes": 16777216,
+    "maxEncodedBytes": 33292288,
+    "maxExpandedBytes": 33292288,
     "maxExpandedSegmentBytes": 16777216,
     "maxRecordBytes": 12582912,
-    "maxBlobs": 133
+    "maxBlobs": 256
   },
   "proverTask": {
     "kinds": ["reserved", "SignatureLeaf", "SignatureRecursive", "PublicSignatureRange", "State", "DataAvailability", "History", "SettlementAggregation"],

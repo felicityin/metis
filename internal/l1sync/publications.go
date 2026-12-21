@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 
 	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/common"
@@ -19,10 +20,8 @@ import (
 )
 
 var (
-	batchRegistered    = crypto.Keccak256Hash([]byte("BatchRegistered(bytes32,bytes)"))
-	daPublished        = crypto.Keccak256Hash([]byte("DAPublished(bytes32,uint32,uint32)"))
-	manifestLogArgs    = abiArgs("bytes")
-	publicationLogArgs = abiArgs("uint32", "uint32")
+	batchRegistered = crypto.Keccak256Hash([]byte("BatchRegistered(bytes32,(bytes32,uint96,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32))"))
+	daPublished     = crypto.Keccak256Hash([]byte("DAPublished(bytes32,uint32)"))
 )
 
 func abiArgs(names ...string) abi.Arguments {
@@ -40,6 +39,17 @@ func abiArgs(names ...string) abi.Arguments {
 // LogWindow bounds settlement log queries in blocks.
 const LogWindow = 2048
 
+// LogQueryTooLarge identifies provider limits that a shorter range can resolve.
+// Transport errors and unavailable history still need failover and backoff.
+func LogQueryTooLarge(err error) bool {
+	msg := strings.ToLower(err.Error())
+	rangeLimit := strings.Contains(msg, "block range") && (strings.Contains(msg, "limit") ||
+		strings.Contains(msg, "exceed") || strings.Contains(msg, "maximum") || strings.Contains(msg, "too large") || strings.Contains(msg, "too wide"))
+	return rangeLimit || strings.Contains(msg, "response size exceeded") ||
+		strings.Contains(msg, "response too large") || strings.Contains(msg, "too many results") ||
+		strings.Contains(msg, "query returned more than")
+}
+
 type batch struct {
 	id       common.Hash
 	manifest da.BatchManifest
@@ -49,11 +59,7 @@ func parseRegistered(log types.Log, r route) (*batch, error) {
 	if len(log.Topics) != 2 || log.Topics[0] != batchRegistered {
 		return nil, errors.New("invalid settlement log topics")
 	}
-	values, err := manifestLogArgs.Unpack(log.Data)
-	if err != nil {
-		return nil, err
-	}
-	m, err := da.DecodeManifest(values[0].([]byte))
+	m, err := da.DecodeManifest(log.Data)
 	if err != nil {
 		return nil, err
 	}
@@ -172,18 +178,18 @@ func verifyExecutionBlock(h *types.Header, opened executionBlock) error {
 }
 
 func (b *batch) publicationSlice(log types.Log) (offset, count int, err error) {
-	if len(log.Topics) != 2 || log.Topics[0] != daPublished || log.Topics[1] != b.id || len(log.Data) != 2*common.HashLength {
+	return publicationExtent(log, b.id, b.manifest.BlobCount())
+}
+
+func publicationExtent(log types.Log, id common.Hash, limit int) (offset, count int, err error) {
+	if len(log.Topics) != 2 || log.Topics[0] != daPublished || log.Topics[1] != id {
 		return 0, 0, errors.New("invalid DA publication log")
 	}
-	values, err := publicationLogArgs.Unpack(log.Data)
-	if err != nil {
+	g, err := da.DecodeGroupIndex(log.Data)
+	if err != nil || limit == 0 {
 		return 0, 0, err
 	}
-	start, size := values[0].(uint32), values[1].(uint32)
-	if size == 0 || int64(start)+int64(size) > int64(b.manifest.BlobCount()) {
-		return 0, 0, errors.New("DA publication is outside manifest positions")
-	}
-	return int(start), int(size), nil
+	return da.GroupBounds(limit, g)
 }
 
 type l1Event struct {

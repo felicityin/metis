@@ -3,13 +3,16 @@ package da
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
@@ -70,7 +73,7 @@ func TestProvenReplayExpandedBudget(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				value, err := batch.admit(record.Header.Height, raw, v1Schedule)
+				value, err := batch.admit(record.Header.Height, raw, v1Schedule, false)
 				admitted := value != nil
 				if err != nil || admitted != (i < heights-1 || extra == 0) {
 					t.Fatalf("collector admission at height %d: %t, %v", i+1, admitted, err)
@@ -105,6 +108,25 @@ func TestProvenReplayExpandedBudget(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			if heights == 16 {
+				name := []string{"expanded-limit.bin", "expanded-overflow.bin"}[extra]
+				checkSegmentVector(t, name, frame)
+			}
+			m, err := replayManifest(batch.records, v1Schedule)
+			if err != nil {
+				t.Fatal(err)
+			}
+			m.EncodedLength = uint64(len(frame))
+			matched, err := m.MatchPublication(t.Context(), v1Schedule, func(h uint64) (protocol.ReplayRecord, error) {
+				record, err := protocol.DecodeRecord(batch.records[h-1])
+				if err != nil {
+					return protocol.ReplayRecord{}, err
+				}
+				return record.ReplayInputs()
+			})
+			if err != nil || matched != (extra == 0) {
+				t.Fatal("DA expanded budget", matched, err)
+			}
 			got, err := DecodeProvenReplay(frame, v1Schedule)
 			if extra == 0 {
 				if err != nil || len(got) != heights || got[heights-1].Header.Height != uint64(heights) {
@@ -112,14 +134,12 @@ func TestProvenReplayExpandedBudget(t *testing.T) {
 				}
 			} else if err == nil || err.Error() != "batch expanded byte budget exceeded" {
 				t.Fatalf("one byte over expanded budget: %v", err)
+			} else {
+				checkOverflowSplit(t, batch.records)
 			}
 			if heights > 1024 {
 				// A complete settlement can exceed the standalone signature
 				// download limit even when all records fit in one Batch.
-				m, err := replayManifest(batch.records, v1Schedule)
-				if err != nil {
-					t.Fatal(err)
-				}
 				m, blobs, hashes, err := packManifest(m, batch.stream, batch.keys)
 				if err != nil {
 					t.Fatal(err)
@@ -132,6 +152,26 @@ func TestProvenReplayExpandedBudget(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// The first Record that exceeds the expanded budget must start the next Batch.
+func checkOverflowSplit(t *testing.T, records [][]byte) {
+	t.Helper()
+	a, err := OpenArchive(t.TempDir(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = a.Close() }()
+	load := func(_ context.Context, h uint64) ([]byte, error) { return records[h-1], nil }
+	policy := CollectionPolicy{Through: 16, MaxWait: time.Minute, Compress: true}
+	var parent protocol.Head
+	for _, span := range [][2]uint64{{1, 15}, {16, 16}} {
+		p, err := a.Collect(t.Context(), parent, SettlementTarget{}, v1Schedule, policy, load)
+		if err != nil || p.Manifest.StartHeight != span[0] || p.Manifest.EndHeight != span[1] || p.Manifest.ParentBlockID != parent.BlockID {
+			t.Fatalf("expected H%d–H%d, got H%d–H%d: %v", span[0], span[1], p.Manifest.StartHeight, p.Manifest.EndHeight, err)
+		}
+		parent = protocol.Head{H: span[1], Time: span[1], BlockID: p.Manifest.LastBlockID}
 	}
 }
 
@@ -210,19 +250,23 @@ func TestSegmentBlob(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	dir := os.Getenv("METIS_BLOB_INPUT")
 	files := map[string][]byte{"public.bin": public, "blob.bin": blobs[0][:], "manifest.json": append(fixture, '\n')}
 	for name, value := range files {
-		if dir != "" {
-			if err := os.WriteFile(filepath.Join(dir, name), value, 0600); err != nil {
-				t.Fatal(err)
-			}
-			continue
+		checkSegmentVector(t, name, value)
+	}
+}
+
+func checkSegmentVector(t *testing.T, name string, value []byte) {
+	t.Helper()
+	if dir := os.Getenv("METIS_BLOB_INPUT"); dir != "" {
+		if err := os.WriteFile(filepath.Join(dir, name), value, 0600); err != nil {
+			t.Fatal(err)
 		}
-		want, err := os.ReadFile("../spec/testvectors/da/segment/" + name)
-		if err != nil || !bytes.Equal(want, value) {
-			t.Fatalf("changed segment %s: %v", name, err)
-		}
+		return
+	}
+	want, err := os.ReadFile("../spec/testvectors/da/segment/" + name)
+	if err != nil || !bytes.Equal(want, value) {
+		t.Fatalf("changed segment %s: %v", name, err)
 	}
 }
 
@@ -338,4 +382,27 @@ func TestUncompressedRecordBudget(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Logf("uncompressed batch with maximum dictionary %d", total)
+}
+
+func TestDAPublicationRange(t *testing.T) {
+	_, schedule := upgradeFixture(t)
+	m := BatchManifest{StartHeight: 1, EndHeight: 2, StartExecutionTime: 999, EndExecutionTime: 1000, DACodecVersion: 1}
+	load := func(h uint64) (protocol.ReplayRecord, error) {
+		t.Fatalf("unexpected history read at %d", h)
+		return protocol.ReplayRecord{}, nil
+	}
+	if ok, err := m.MatchPublication(t.Context(), schedule, load); ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	m.EndExecutionTime = 999
+	m.EndHeight = 35760
+	if ok, err := m.MatchPublication(t.Context(), schedule, load); ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	m.EndHeight--
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if ok, err := m.MatchPublication(ctx, schedule, load); ok || !errors.Is(err, context.Canceled) {
+		t.Fatal(ok, err)
+	}
 }

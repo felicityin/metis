@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+# Build both snapshots with the same compiler settings and independent fork state.
+set -euo pipefail
+cd "$(dirname "$0")/../../../.."
+script="$PWD/tools/da/benchcoverage/publication"
+mkdir -p build
+work=${1:-$(mktemp -d "$PWD/build/publication.XXXXXX")}
+echo "Publication evidence in $work"
+mkdir -p "$work/batches"
+work=$(cd "$work" && pwd)
+if [[ -z $(ls -A "$work/batches") ]]; then
+  METIS_PUBLICATION_INPUTS="$work/batches" go test -count=1 -timeout 45m -run '^TestPublicationGasInputs$' ./node
+fi
+(cd "$work" && python3 "$script/summarize.py" --inputs)
+mkdir "$work"/{A,C,receipts}
+base=85ea9050772c55380c3045caeab86d2e68bde9d1
+sources=(go.mod go.sum da protocol contracts/contracts contracts/foundry.toml)
+git archive "$base" "${sources[@]}" | tar xf - -C "$work/A"
+tar cf - "${sources[@]}" | tar xf - -C "$work/C"
+cp "$script/adapter_legacy.go.in" "$work/A/adapter.go"
+cp "$script/adapter.go" "$work/C/adapter.go"
+{
+  echo "A $base"
+  echo "C checkout $(git rev-parse HEAD)"
+  # Identify the inputs even when the working tree contains uncommitted changes.
+  (
+    export GIT_INDEX_FILE="$work/source-index"
+    git read-tree --empty
+    git add -- "${sources[@]}" tools/da/benchcoverage/publication
+    echo "C input tree $(git write-tree)"
+  )
+  git status --short -- "${sources[@]}" tools/da/benchcoverage/publication
+  shasum -a 256 da/compact.go da/blob_tree.go contracts/contracts/l1/{BlobCoverage,L1Settlement}.sol "$script/main.go" "$script/adapter.go" "$script/adapter_legacy.go.in"
+  forge --version
+  go version
+} | tee "$work/build.txt"
+for scheme in A C; do
+  cp "$script/main.go" "$work/$scheme/"
+  (cd "$work/$scheme" && go build -o compare main.go adapter.go)
+  root="$work/$scheme/contracts"
+  ln -s "$PWD/contracts/dependencies" "$root/dependencies"
+  cat > "$root/contracts/PublicationFixture.sol" <<'SOL'
+// SPDX-License-Identifier: MIT
+pragma solidity 0.8.39;
+import {TransparentUpgradeableProxy} from "@openzeppelin/contracts/proxy/transparent/TransparentUpgradeableProxy.sol";
+contract PublicationFixture { function historyVersion() external pure returns (uint32) { return 1; } }
+SOL
+  for fork in osaka amsterdam; do
+    forge build "$root/contracts/l1/L1Settlement.sol" "$root/contracts/PublicationFixture.sol" --root "$root" --evm-version "$fork" --out "$root/$fork" --skip test --skip script --no-lint
+  done
+done
+cd "$work"
+pids=()
+urls=()
+trap 'kill "${pids[@]}" 2>/dev/null || true' EXIT
+for fork in osaka amsterdam; do
+  anvil --accounts 0 --host 127.0.0.1 --port 0 --hardfork "$fork" --gas-limit 60000000 --prune-history 64 > "$fork.log" 2>&1 &
+  pid=$!
+  pids+=("$pid")
+  until listen=$(sed -n 's/^Listening on //p' "$fork.log") && [[ -n "$listen" ]]; do
+    kill -0 "$pid"
+    sleep 0.1
+  done
+  urls+=("http://$listen")
+done
+BENCH_PUBLISHER=$(openssl rand -hex 32)
+BENCH_OTHER=$(openssl rand -hex 32)
+export BENCH_PUBLISHER BENCH_OTHER
+for scheme in C A; do
+  "$scheme/compare" "$scheme" "${urls[@]}" | tee "$scheme/publication.txt"
+done
+python3 "$script/summarize.py"

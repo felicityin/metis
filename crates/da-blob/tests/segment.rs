@@ -1,3 +1,5 @@
+mod common;
+
 use alloy_primitives::hex;
 use metis_da_blob::{BLOB_BYTES, SEGMENT_CONTEXT_BYTES, pair, segment_public_values};
 
@@ -38,7 +40,11 @@ fn published_segment_and_pair_match_go_blobs() -> anyhow::Result<()> {
     }
     let extent = u32::from_be_bytes(context[132..].try_into()?);
     let offset = usize::try_from(extent)?;
-    suffixed[offset / 31 * 32 + offset % 31 + 1] = 1;
+    let mut suffix = vec![0; offset + 1];
+    suffix[offset] = 1;
+    for (byte, mask) in suffixed.iter_mut().zip(common::pack_blob(&suffix)) {
+        *byte |= mask;
+    }
     context[132..].copy_from_slice(&(extent + 1).to_be_bytes());
     let hash = metis_da_blob::blob_versioned_hash(&suffixed)?;
     context[100..132].copy_from_slice(hash.as_slice());
@@ -167,21 +173,7 @@ fn maximum_signed_record_matches_geth_blobs() -> anyhow::Result<()> {
         raw_bytes += length as usize;
     }
     let pack = |stream: &[u8]| -> Vec<[u8; BLOB_BYTES]> {
-        stream
-            .chunks(CAPACITY)
-            .map(|chunk| {
-                let mut blob = [0; BLOB_BYTES];
-                for (field, data) in blob
-                    .as_chunks_mut::<32>()
-                    .0
-                    .iter_mut()
-                    .zip(chunk.chunks(31))
-                {
-                    field[1..1 + data.len()].copy_from_slice(data);
-                }
-                blob
-            })
-            .collect()
+        stream.chunks(CAPACITY).map(common::pack_blob).collect()
     };
     let mut dictionary = (keys.len() as u32).to_le_bytes().to_vec();
     for (id, (alg, key)) in &keys {
@@ -411,6 +403,27 @@ fn maximum_signed_record_matches_geth_blobs() -> anyhow::Result<()> {
 }
 
 #[test]
+fn expanded_batch_limit_across_segments() -> anyhow::Result<()> {
+    use metis_da_blob::manifest::visit_proven_stream;
+    use ssz::Encode;
+
+    let exact = include_bytes!("../../../spec/testvectors/da/segment/expanded-limit.bin");
+    let overflow = include_bytes!("../../../spec/testvectors/da/segment/expanded-overflow.bin");
+    // Account independently for both outer words and each record's length.
+    let mut expanded = 8;
+    let mut heights = 0;
+    visit_proven_stream(exact, usize::MAX, |record| {
+        expanded += 4 + record.ssz_bytes_len();
+        heights += 1;
+        Ok(())
+    })?;
+    assert_eq!((heights, expanded), (16, 33_292_288));
+    let err = visit_proven_stream(overflow, usize::MAX, |_| Ok(())).unwrap_err();
+    assert_eq!(err.to_string(), "batch raw byte budget exceeded");
+    Ok(())
+}
+
+#[test]
 fn ordered_blob_merkle_root() -> anyhow::Result<()> {
     use alloy_primitives::{B256, keccak256};
     use alloy_sol_types::SolValue;
@@ -418,55 +431,62 @@ fn ordered_blob_merkle_root() -> anyhow::Result<()> {
     #[derive(serde::Deserialize)]
     struct Vector {
         hashes: Vec<B256>,
-        boundaries: Vec<Boundary>,
-        #[serde(flatten)]
-        range: Boundary,
+        cases: Vec<Case>,
     }
     #[derive(serde::Deserialize)]
-    struct Boundary {
-        #[serde(default)]
+    #[serde(rename_all = "camelCase")]
+    struct Case {
         total: usize,
-        root: B256,
+        group_index: usize,
         offset: usize,
         count: usize,
+        leaf: B256,
+        root: B256,
         proof: Vec<B256>,
     }
     let v: Vector = serde_json::from_str(include_str!(
-        "../../../spec/testvectors/da/merkle-range.json"
+        "../../../spec/testvectors/da/merkle-group.json"
     ))?;
-    let leaf = keccak256(b"METIS_BLOB_LEAF_V1");
-    let node = keccak256(b"METIS_BLOB_NODE_V1");
-    for range in std::iter::once(v.range).chain(v.boundaries) {
-        let total = if range.total == 0 {
-            v.hashes.len()
-        } else {
-            range.total
-        };
-        let hashes: Vec<_> = (0..total).map(|i| v.hashes[i % 63]).collect();
-        assert_eq!(blob_hash_root(&hashes), range.root);
-
-        // Decompose the two disjoint real intervals into maximal aligned
-        // subtrees, independent of the depth-first verifier traversal.
-        let mut proof = Vec::new();
-        for (mut start, end) in [(0, range.offset), (range.offset + range.count, total)] {
-            while start < end {
-                let size = 1 << (end - start).ilog2().min(start.trailing_zeros());
-                let mut roots: Vec<_> = (start..start + size)
-                    .map(|i| keccak256((leaf, i as u32, hashes[i]).abi_encode_params()))
-                    .collect();
-                while roots.len() > 1 {
-                    roots = roots
-                        .as_chunks::<2>()
-                        .0
-                        .iter()
-                        .map(|pair| keccak256((node, pair[0], pair[1]).abi_encode_params()))
-                        .collect();
-                }
-                proof.push(roots[0]);
-                start += size;
-            }
+    fn tree(leaves: &[B256], g: usize, proof: &mut Vec<B256>) -> B256 {
+        if leaves.len() == 1 {
+            return leaves[0];
         }
-        assert_eq!(proof, range.proof);
+        let k = 1 << (leaves.len() - 1).ilog2();
+        let a = tree(&leaves[..k], g, proof);
+        let b = tree(&leaves[k..], g.checked_sub(k).unwrap_or(usize::MAX), proof);
+        if g < leaves.len() {
+            proof.push(if g < k { b } else { a });
+        }
+        keccak256((keccak256(b"METIS_BLOB_NODE_V1"), a, b).abi_encode_params())
+    }
+    assert_eq!(blob_hash_root(&[]), B256::ZERO);
+    assert_eq!(blob_hash_root(&[B256::ZERO; 257]), B256::ZERO);
+    for c in v.cases {
+        let hashes = &v.hashes[..c.total];
+        assert_eq!(c.offset, 6 * c.group_index);
+        assert_eq!(c.count, 6.min(c.total - c.offset));
+        let leaves: Vec<_> = hashes
+            .chunks(6)
+            .enumerate()
+            .map(|(i, group)| {
+                let mut bytes = (keccak256(b"METIS_BLOB_GROUP_V1"), i as u32).abi_encode_params();
+                for h in group {
+                    bytes.extend_from_slice(h.as_slice());
+                }
+                keccak256(bytes)
+            })
+            .collect();
+        assert_eq!(leaves[c.group_index], c.leaf);
+        let mut proof = Vec::new();
+        let inner = tree(&leaves, c.group_index, &mut proof);
+        assert_eq!(proof, c.proof);
+        assert_eq!(
+            keccak256(
+                (keccak256(b"METIS_BLOB_ROOT_V1"), c.total as u32, inner).abi_encode_params()
+            ),
+            c.root
+        );
+        assert_eq!(blob_hash_root(hashes), c.root);
     }
     Ok(())
 }
@@ -550,15 +570,14 @@ fn check_single_blob_range(json: &str, on_chain: bool) -> anyhow::Result<()> {
     );
     assert_eq!(values.replayCommitment, manifest.replay_commitment);
     assert_eq!(values.replayCommitment, hash("replayCommitment")?);
-    let mut blob = [0u8; BLOB_BYTES];
-    for (src, word) in bytes("stream")?
-        .chunks(31)
-        .zip(blob.as_chunks_mut::<32>().0)
-    {
-        word[1..1 + src.len()].copy_from_slice(src);
-    }
+    let blob = common::pack_blob(&bytes("stream")?);
     let hashes: Vec<B256> = serde_json::from_value(vector["blobVersionedHashes"].clone())?;
-    let result = manifest.bind_replay(manifest.id(), (&hashes, &[blob]), 16 << 20, |_| Ok(()))?;
+    let result = manifest.bind_replay(
+        manifest.id(),
+        (&hashes, &[blob]),
+        metis_da_blob::manifest::MAX_BATCH_BYTES,
+        |_| Ok(()),
+    )?;
     assert_eq!(result, manifest.statement());
     if on_chain {
         use alloy_sol_types::SolCall;

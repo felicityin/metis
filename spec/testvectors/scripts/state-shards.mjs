@@ -86,8 +86,9 @@ for (const [i, { Record, AuthStatementRoots: roots }] of Steps.entries()) {
 }
 assert.equal(hex(folds[6]), values.AuthListCommitment);
 
-// da.BuildBatch reproduces this pinned Blob root from the same six signed
-// records. The first and last execution times are LE64 in Open at [244,252).
+// OP v1.13.2 group encoding without headers and full KZG commitments give
+// this root for the 16 Blobs. TestStateShardConnection rebuilds it in Go.
+// The first and last execution times are LE64 in Open at [244,252).
 const time = (step) => be(raw(step.Record).readBigUInt64LE(244), 8);
 const manifest = Buffer.concat([
   network,
@@ -102,10 +103,14 @@ const manifest = Buffer.concat([
   blocks[0],
   blocks[2],
   replay[6],
-  raw("0x5869a780a1751e2479632bf4665363294b6ea842df27b00332cee6f37983e037"),
+  raw("0x2bf19eb1ea463eaef5d90aa48488494601ae591984892d3bee8e9e13b40d26a8"),
 ]);
 assert.equal(manifest.length, 256);
-const batch = hash(domain("METIS_BATCH_V1"), manifest);
+const batch = hash(
+  domain("METIS_BATCH_V2"),
+  hash(domain("METIS_BATCH_METADATA_V1"), manifest.subarray(0, 224)),
+  manifest.subarray(224),
+);
 
 // Anchor facts are supplied independently of the task statements. Reorder
 // and deduplicate equal slots before computing both shard and Batch digests.

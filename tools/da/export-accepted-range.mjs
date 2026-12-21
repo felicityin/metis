@@ -4,39 +4,41 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { decodeEventLog, decodeFunctionData, keccak256, size, sliceHex, toHex } from "viem";
 import { checkHistoryCheckpoint } from "../genesis/checkpoint.mjs";
+import { unpackBlob } from "./blob-packing.mjs";
 import { batchID, encodeManifest, packedManifest } from "./manifest.mjs";
 import { parseProtocolJSON, stringifyProtocolJSON } from "./protocol-json.mjs";
+import { readVerifiedInputs } from "./verified-inputs.mjs";
 
+import { checkedEvent, evidenceTransaction, compareLogs } from "./publication-events.mjs";
 const work = process.argv[2];
 const read = (file) => readFileSync(join(work, file));
 const json = (file) => parseProtocolJSON(read(file));
 const abi = JSON.parse(readFileSync("contracts/out/L1Settlement.sol/L1Settlement.json")).abi;
 const evidence = "publication-evidence-gloas/";
 const { Ranges } = json(evidence + "publications.json");
+const route = json("route.json");
 const recovered = json("recovered.json");
+assert.equal(recovered.Gap ?? null, null);
+assert.deepEqual(recovered.CommonHead, json("head.json"));
 assert.equal(recovered.VerifiedThrough, 5);
 assert.equal(recovered.TargetAcceptedID, json("gloas.accepted.json").acceptedID);
 assert.equal(Ranges.length, 2);
 
 function transaction(log) {
   const block = json(evidence + BigInt(log.blockNumber) + ".block.json");
-  const index = Number(BigInt(log.transactionIndex));
-  const tx = block.Transactions[index];
-  const receipt = block.Receipts[index];
-  assert.equal(tx.hash, log.transactionHash);
-  assert.equal(receipt.transactionHash, tx.hash);
-  assert.equal(receipt.status, "0x1");
-  return tx;
+  return evidenceTransaction(log, block).tx;
 }
 
 function verifyRange(name) {
+  const { inputs } = readVerifiedInputs(work, name, route.network);
+  assert.equal(inputs.Prepared.length, 1);
   const {
     Prepared: [Prepared],
     BatchCommitment,
     ReplayCommitment,
     Range,
     RangePublicationCommitment,
-  } = json(name + ".inputs.json");
+  } = inputs;
   const {
     acceptedID,
     publicValues,
@@ -48,21 +50,25 @@ function verifyRange(name) {
   assert.equal(historyCheckpoint.HistoryVersion, registeredHistoryVersion);
   checkHistoryCheckpoint(
     { id: checkpoint, registration: historyCheckpoint },
-    json("route.json"),
+    route,
     json("source/authority.json"),
   );
   assert.equal(sliceHex(publicValues, 224, 256), checkpoint);
   const {
-    Batches: [{ Register }],
+    Batches: [{ Register, Blobs }],
     Accept,
   } = Ranges.find(({ Accept }) => Accept.topics[1] === acceptedID);
-  const registration = decodeEventLog({ abi, data: Register.data, topics: Register.topics });
-  assert.equal(registration.eventName, "BatchRegistered");
-  const { manifest } = registration.args;
-  assert.equal(size(Register.data), 320);
+  const registration = checkedEvent(Register, route.address, Prepared.ID, "BatchRegistered");
+  const manifest = Register.data;
   assert.equal(manifest, encodeManifest(Prepared.Manifest));
   assert.equal(batchID(manifest), Prepared.ID);
-  assert.equal(registration.args.batchID, Prepared.ID);
+  assert.deepEqual(registration.manifest, packedManifest(Prepared.Manifest));
+  assert.equal(Blobs.length, 1);
+  const [log] = Blobs;
+  assert.equal(log.transactionHash, Register.transactionHash);
+  assert(compareLogs(Register, log) < 0 && compareLogs(log, Accept) < 0);
+  assert.equal(checkedEvent(log, route.address, Prepared.ID, "DAPublished", 1).groupIndex, 0);
+  transaction(log);
   const accepted = decodeEventLog({ abi, data: Accept.data, topics: Accept.topics });
   assert.equal(accepted.eventName, "RangeAccepted");
   assert.deepEqual(accepted.args.batches, [Prepared.ID]);
@@ -76,6 +82,8 @@ function verifyRange(name) {
   const carrier = transaction(Register);
   const publication = decodeFunctionData({ abi, data: carrier.input });
   assert.equal(publication.functionName, "publishDA");
+  assert.equal(publication.args[1], 0);
+  assert.deepEqual(publication.args[2], []);
   assert.deepEqual(publication.args[0], packedManifest(Prepared.Manifest));
   assert.deepEqual(carrier.blobVersionedHashes, Prepared.BlobVersionedHashes);
   assert.equal(Prepared.BlobVersionedHashes.length, 1);
@@ -114,19 +122,10 @@ const { Prepared } = fulu;
 assert.equal(Prepared.Manifest.startHeight, 1);
 assert.equal(Prepared.Manifest.endHeight, 2);
 
-const blob = read("fulu.blobs");
-assert.equal(blob.length, 4096 * 32);
-const payload = Buffer.alloc(4096 * 31);
-for (let i = 0; i < 4096; i++) {
-  assert.equal(blob[32 * i], 0);
-  blob.copy(payload, 31 * i, 32 * i + 1, 32 * i + 32);
-}
-const end = Prepared.Manifest.encodedLength;
-assert.ok(end > 0 && end <= payload.length);
-assert.ok(payload.subarray(end).every((value) => value === 0));
+const stream = unpackBlob(read("fulu.blobs"), Prepared.Manifest.encodedLength);
 const vector = {
   manifest: fulu.manifest,
-  stream: toHex(payload.subarray(0, end)),
+  stream: toHex(stream),
   batchID: Prepared.ID,
   blobVersionedHashes: Prepared.BlobVersionedHashes,
   batchCommitment: fulu.batchCommitment,

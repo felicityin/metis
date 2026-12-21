@@ -47,6 +47,7 @@ const tree = {
     db: { verify: null },
   },
   "metis-da": {
+    run: null,
     builder: { run: null, build: null },
     publisher: { publish: null, enqueue: null, run: null },
     tx,
@@ -189,6 +190,22 @@ for (const mode of ["safe", "finalized"]) {
 }
 execute("metis-node", ["history", "prune-signatures", "--from", "1"], /unknown flag/);
 execute("metis-node", ["history", "prune-signatures", "--datadir="], /--datadir is required/);
+const publish = [
+  "publication",
+  "publish",
+  "--db",
+  "index",
+  "--height",
+  "1",
+  "--stage",
+  "stage",
+  "--manifest",
+  "absent-manifest.json",
+  "--network",
+  "network",
+];
+execute("metis-executor", publish, /required.*origin-bucket/);
+execute("metis-executor", [...publish, "--origin-bucket", "proofs"], /open absent-manifest.json/);
 execute(
   "metis-executor",
   [
@@ -215,13 +232,41 @@ execute(
   /nonempty --datadir and --network must be provided together/,
 );
 execute("metis-node", ["proof", "import", "c", "j", "a"], /required.*datadir/);
+execute("metis-da", ["run"], /required.*config/);
 execute("metis-da", ["builder", "build", "--node", "n"], /unknown flag/);
 execute("metis-da", ["publisher", "publish", "b", "--archive", "a"], /unknown flag/);
 execute(
   "metis-da",
-  ["publisher", "publish", "b", "--config", "publisher.json", "--index", "0"],
+  ["publisher", "publish", "b", "--config", "publisher.json", "--group", "0"],
   /required.*permission/,
 );
+const publication = [
+  "publisher",
+  "publish",
+  "0x" + "12".repeat(32),
+  "--config",
+  "publisher.json",
+  "--permission",
+  "permit.json",
+];
+const enqueue = ["publisher", "enqueue", ...publication.slice(2, 5)];
+execute("metis-da", enqueue, /required.*group/);
+execute("metis-da", [...enqueue, "--all"], /unknown flag/);
+execute("metis-da", [...enqueue, "--group", "43"], /0\.\.42/);
+for (const args of [enqueue, publication])
+  execute("metis-da", [...args, "--group", "-1"], /invalid argument/);
+execute("metis-da", publication, /at least one/);
+execute("metis-da", [...publication, "--all=false"], /specify --all/);
+execute(
+  "metis-da",
+  [...publication, "--group", "0", "--timeout", "0s"],
+  /timeout must be positive/,
+);
+execute("metis-da", [...publication, "--group", "43"], /specify --all/);
+execute("metis-da", [...publication, "--all", "--group", "0"], /none of the others can be/);
+for (const flag of ["--index", "--count"])
+  execute("metis-da", [...publication, flag, "1"], /unknown flag/);
+execute("metis-da", [...publication, "--all", "--timeout", "0s"], /timeout must be positive/);
 for (const binary of ["metis-da", "metis-executor"]) {
   execute(binary, ["tx", "status"], /required.*status-file/);
   execute(binary, ["tx", "report", "--config", "account.json"], /required.*nonce/);
