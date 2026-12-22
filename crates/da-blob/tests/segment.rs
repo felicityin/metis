@@ -111,7 +111,7 @@ fn zstd_and_plain_record_share_replay_commitment() -> anyhow::Result<()> {
         .unwrap_err();
     assert_eq!(error.to_string(), "batch raw byte budget exceeded");
     let mut tampered = signed;
-    tampered.selection.signed_time += 1;
+    tampered.body.auction_mut().unwrap().selection.signed_time += 1;
     assert!(tampered.replay_inputs().verify_body_commitments().is_err());
     Ok(())
 }
@@ -136,6 +136,7 @@ fn maximum_signed_record_matches_geth_blobs() -> anyhow::Result<()> {
     let reframed_hashes: Vec<B256> =
         serde_json::from_value(vector["ReframedBlobVersionedHashes"].clone())?;
     let mut stream = Vec::new();
+    let mut changed_terminal = Vec::new();
     let mut raw_bytes = 0;
     let mut merged_body = Vec::new();
     let mut keys = std::collections::BTreeMap::new();
@@ -147,7 +148,7 @@ fn maximum_signed_record_matches_geth_blobs() -> anyhow::Result<()> {
         if unrelated_signer.is_none() {
             unrelated_signer = signed.signer_keys.first().map(|key| {
                 (
-                    key.id(signed.open.network_instance_id),
+                    key.id(signed.body.context.network_instance_id),
                     key.algorithm,
                     key.public_key.to_vec(),
                 )
@@ -161,13 +162,20 @@ fn maximum_signed_record_matches_geth_blobs() -> anyhow::Result<()> {
                 );
             }
         }
-        let record = signed.replay_inputs().as_ssz_bytes();
+        let mut inputs = signed.replay;
+        let record = inputs.as_ssz_bytes();
         let length = (record.len() + 4) as u64;
         stream.extend_from_slice(&0u16.to_le_bytes());
         stream.extend_from_slice(&1u32.to_le_bytes());
         stream.extend_from_slice(&length.to_le_bytes());
         stream.extend_from_slice(&length.to_le_bytes());
         stream.extend_from_slice(&(record.len() as u32).to_le_bytes());
+        if inputs.header.height == manifest.end_height {
+            // Keep the payload and parent chain valid through the final record.
+            inputs.header.consensus_root[0] ^= 1;
+            changed_terminal.clone_from(&stream);
+            inputs.ssz_append(&mut changed_terminal);
+        }
         stream.extend_from_slice(&record);
         merged_body.extend_from_slice(&stream[stream.len() - length as usize..]);
         raw_bytes += length as usize;
@@ -327,29 +335,34 @@ fn maximum_signed_record_matches_geth_blobs() -> anyhow::Result<()> {
         })
         .unwrap_err();
     assert!(err.to_string().contains("Blob KZG commitment"), "{err}");
-    // Even a coherently republished stream with new commitments and a new
-    // BatchID must reproduce the announced replay and terminal identities.
-    let new_hashes: Vec<_> = tampered
-        .iter()
-        .map(metis_da_blob::blob_versioned_hash)
-        .collect::<anyhow::Result<_>>()?;
-    let changed = BatchManifest {
-        blob_hashes_root: metis_da_blob::manifest::blob_hash_root(&new_hashes),
-        ..manifest.clone()
-    };
-    let err = changed
-        .bind_replay(
-            changed.id(),
-            (&new_hashes, &tampered),
-            expanded_bytes,
-            |_| Ok(()),
-        )
-        .unwrap_err();
-    assert!(
-        err.to_string()
-            .contains("batch replay commitment or terminal identity"),
-        "{err}"
-    );
+    // Republish both mutations with valid Blob commitments and BatchIDs.
+    // Only the header change should reach the final replay check.
+    for (carriers, reason) in [
+        (tampered, "unattributable reveal bytes"),
+        (
+            pack(&frame(&changed_terminal)),
+            "batch replay commitment or terminal identity mismatch",
+        ),
+    ] {
+        let new_hashes: Vec<_> = carriers
+            .iter()
+            .map(metis_da_blob::blob_versioned_hash)
+            .collect::<anyhow::Result<_>>()?;
+        let changed = BatchManifest {
+            blob_hashes_root: metis_da_blob::manifest::blob_hash_root(&new_hashes),
+            ..manifest.clone()
+        };
+        assert_ne!(changed.id(), id);
+        let err = changed
+            .bind_replay(
+                changed.id(),
+                (&new_hashes, &carriers),
+                expanded_bytes,
+                |_| Ok(()),
+            )
+            .unwrap_err();
+        assert_eq!(err.to_string(), reason);
+    }
     let mut swapped = blobs.clone();
     swapped.swap(0, 1);
     assert!(
@@ -655,20 +668,25 @@ fn backlog_ranges_bind_five_signed_records() -> anyhow::Result<()> {
             )?;
             let signed = ReplayRecord::decode_canonical(&record)?;
             assert_eq!(
-                signed.open.protocol_version,
+                signed.body.context.protocol_version,
                 metis_protocol::ProtocolVersion::V1
             );
             if h == first {
-                assert_eq!(manifest.start_execution_time, signed.open.execution_time);
+                assert_eq!(
+                    manifest.start_execution_time,
+                    signed.body.context.execution_time
+                );
             }
             if h == last {
-                assert_eq!(manifest.end_execution_time, signed.open.execution_time);
+                assert_eq!(
+                    manifest.end_execution_time,
+                    signed.body.context.execution_time
+                );
             }
             if h == 4 {
-                use tree_hash::TreeHash;
                 let mut changed = signed.replay_inputs();
-                changed.open.protocol_version.0 = 2;
-                changed.body.open_root = changed.open.tree_hash_root().0;
+                changed.body.context.protocol_version.0 = 2;
+                assert_ne!(changed.body.root(), changed.header.body_root);
                 changed.header.body_root = changed.body.root();
                 assert_eq!(
                     replay.push_replay(&changed).unwrap_err().to_string(),

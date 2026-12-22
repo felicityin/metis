@@ -50,6 +50,7 @@ pub struct Witness {
     #[serde(rename = "MaxBondBoostBPS")]
     max_bond_boost_bps: u64,
     last_sequencer_index: u64,
+    has_sequencer_index: bool,
     registered: Vec<u64>,
     members: Vec<Member>,
     #[serde(with = "hex::serde")]
@@ -134,7 +135,9 @@ pub fn execute(
     witness: Witness,
 ) -> Result<Statement> {
     let reg = registered_root(&witness.registered, witness.last_sequencer_index)?;
-    if witness.members.len() != witness.registered.len()
+    if !witness.has_sequencer_index
+        && (witness.last_sequencer_index != 0 || !witness.registered.is_empty())
+        || witness.members.len() != witness.registered.len()
         || witness.min_bond == 0
         || witness.max_bid == 0
         || witness.max_bond_gwei <= witness.min_bond
@@ -144,12 +147,17 @@ pub fn execute(
     }
     let mut active = Vec::new();
     let mut leaves = Vec::with_capacity(3 + 3 * witness.members.len());
+    let empty = empty_nodes(network);
     let mut add = |ns: u16, key: &[u8], value: Root| {
         let path = state_path(network, ns, key);
-        let leaf = hash(
-            b"METIS_STATE_LEAF",
-            &[&path, &ns.to_le_bytes(), &1u16.to_le_bytes(), &value],
-        );
+        let leaf = if ns == LAST_INDEX && !witness.has_sequencer_index {
+            empty[0]
+        } else {
+            hash(
+                b"METIS_STATE_LEAF",
+                &[&path, &ns.to_le_bytes(), &1u16.to_le_bytes(), &value],
+            )
+        };
         leaves.push(Leaf {
             path,
             before: leaf,
@@ -190,7 +198,7 @@ pub fn execute(
         hashes: &witness.helpers,
         index: 0,
     };
-    let (before, after) = roots(&leaves, 0, &empty_nodes(network), &mut helpers)?;
+    let (before, after) = roots(&leaves, 0, &empty, &mut helpers)?;
     let slots = helpers.index;
     if !helpers.hashes.is_empty()
         || helpers.bits.len() != slots.div_ceil(8)
@@ -214,12 +222,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn fresh_registration() -> Result<()> {
+        let raw =
+            include_str!("../../../spec/testvectors/origin-queue-minbond/fresh.qualification.json");
+        let sample: Interval = serde_json::from_str(raw).unwrap();
+        let p = sample.public;
+        let mut w = sample.witness;
+        assert!(!w.has_sequencer_index);
+        assert_eq!(w.last_sequencer_index, 0);
+        assert!(w.registered.is_empty() && w.members.is_empty());
+        assert!(p.active.is_empty());
+        assert_eq!(p.pre_root, p.post_root);
+        assert_eq!(execute(p.network, p.pre_root, p.open_time, w.clone())?, p);
+        // An allocated index zero and an absent last-index leaf commit differently.
+        w.has_sequencer_index = true;
+        assert_eq!(
+            execute(p.network, p.pre_root, p.open_time, w),
+            Err("incorrect qualification parent root")
+        );
+        Ok(())
+    }
+
+    #[test]
     fn empty_registration() -> Result<()> {
         let raw =
             include_str!("../../../spec/testvectors/origin-queue-minbond/empty.qualification.json");
         let sample: Interval = serde_json::from_str(raw).unwrap();
         let p = sample.public;
-        let w = sample.witness;
+        let mut w = sample.witness;
+        assert!(w.has_sequencer_index);
         assert_eq!(w.last_sequencer_index, 1);
         assert!(w.registered.is_empty() && w.members.is_empty());
         assert!(p.active.is_empty());
@@ -227,10 +258,16 @@ mod tests {
         let frontier = w.bitmap.len() + w.helpers.len();
         let bytes = serde_json::to_vec(&w).unwrap().len();
         let started = std::time::Instant::now();
-        assert_eq!(execute(p.network, p.pre_root, p.open_time, w)?, p);
+        assert_eq!(execute(p.network, p.pre_root, p.open_time, w.clone())?, p);
         eprintln!(
             "Empty Reg proof {:?}, Witness JSON {bytes} B, Frontier helpers and bitmap {frontier} B",
             started.elapsed()
+        );
+        w.has_sequencer_index = false;
+        w.last_sequencer_index = 0;
+        assert_eq!(
+            execute(p.network, p.pre_root, p.open_time, w),
+            Err("incorrect qualification parent root")
         );
         Ok(())
     }
@@ -251,7 +288,7 @@ mod tests {
     #[test]
     fn witness_hex_stays_unprefixed() {
         let encoded = serde_json::json!({
-            "MinBond":1, "MaxBid":1, "LastSequencerIndex":0,
+            "MinBond":1, "MaxBid":1, "HasSequencerIndex":false, "LastSequencerIndex":0,
             "MaxBondGwei":2, "MaxBondBoostBPS":0, "Registered":[], "Members":[],
             "Bitmap":"00ff", "Helpers":"ab10"
         });

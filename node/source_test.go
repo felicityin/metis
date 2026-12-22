@@ -90,7 +90,7 @@ func stageSourceFixture(t *testing.T, n, replica *Node, h *l1source.History) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	input := &protocol.Input{BidGwei: 1}
+	input := &protocol.Quote{BidGwei: 1}
 	inherit, err := n.PreExecuteNormal(t.Context(), &o, 0, input)
 	if err != nil {
 		t.Fatal(err)
@@ -231,7 +231,7 @@ func TestFinalizedReplayRetainsSource(t *testing.T) {
 		t.Fatal(err)
 	}
 	changed := input
-	changed.Body.SelectionRoot[0] ^= 1
+	changed.Selection.AuctionID[0] ^= 1
 	if err := n.ApplyAcceptedReplay(t.Context(), &changed); err == nil || n.Head().H != 0 {
 		t.Fatalf("installed replay with mismatched Selection commitment: %v", err)
 	}
@@ -713,12 +713,12 @@ func checkPublicationFees(t *testing.T, n *Node, signer *rolesigner.Signer, pare
 	if _, _, _, err := pool.PendingAccount(from); err != nil {
 		t.Fatal(err)
 	}
-	open, estimate, err := pool.Estimate(t.Context(), from, raw, now)
+	open, estimate, err := pool.Estimate(t.Context(), view, from, raw, now)
 	if err != nil {
 		t.Fatal(err)
 	}
 	want, err := n.open(now, protocol.FirstAttempt)
-	if err != nil || open != want || estimate.DAGasPrice != n.daPrice() {
+	if err != nil || open != want.Context() || estimate.DAGasPrice != n.daPrice() {
 		t.Fatalf("estimate after UPDATE: open %+v, price %d, want %+v, %d (%v)", open, estimate.DAGasPrice, want, n.daPrice(), err)
 	}
 	// A warm estimate uses the already opened source and projection.
@@ -730,7 +730,7 @@ func checkPublicationFees(t *testing.T, n *Node, signer *rolesigner.Signer, pare
 	if err = n.cl.Delete(key); err != nil {
 		t.Fatal(err)
 	}
-	again, quote, estimateErr := pool.Estimate(t.Context(), from, raw, now)
+	again, quote, estimateErr := pool.Estimate(t.Context(), n.InstalledView(), from, raw, now)
 	if err = n.cl.Put(key, record); err != nil {
 		t.Fatal(err)
 	}

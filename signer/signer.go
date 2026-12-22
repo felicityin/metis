@@ -93,12 +93,17 @@ type deadline struct {
 }
 
 func (s *Signer) SignOpen(ctx context.Context, o *protocol.Open, plan []byte) (protocol.NativeSignature, error) {
-	sig, _, err := seal(ctx, s, o.NetworkInstanceID, o, o.Parent.BlockID, o.Height, protocol.OpenSigning, o, nil, nil, func(_ storage.SigningSlot, _ []byte) ([]byte, error) {
+	sig, _, err := seal(ctx, s, o.NetworkInstanceID, o.Context(), o.Attempt, o.Parent.BlockID, o.Height, protocol.OpenSigning, o, nil, nil, func(_ storage.SigningSlot, _ []byte) ([]byte, error) {
 		// Under the same lock as reservation, only replay the Open of an
 		// existing height-wide duty, even for callers outside the coordinator.
 		duty, err := s.auctionDuty(o.Height, o.Attempt)
 		if err != nil {
 			return nil, err
+		}
+		if result, _, err := s.Intent(o.Height, protocol.ResultSigning); err != nil {
+			return nil, err
+		} else if result != nil && duty.Open == nil {
+			return nil, storage.ErrConflictingSigningIntent
 		}
 		if duty.Open != nil && *duty.Open != *o {
 			return nil, storage.ErrConflictingSigningIntent
@@ -106,6 +111,16 @@ func (s *Signer) SignOpen(ctx context.Context, o *protocol.Open, plan []byte) (p
 		// Time and rules belong to the Attempt. A retry cannot replace
 		// the authenticated parent or the original signing authority.
 		if o.Attempt > protocol.FirstAttempt {
+			previous, _, err := s.readOpen(o.Height, o.Attempt-1)
+			if err != nil {
+				return nil, err
+			}
+			if previous == nil {
+				return nil, storage.ErrConflictingSigningIntent
+			}
+			if previous.OpenTime > o.OpenTime {
+				return nil, errors.New("clock precedes previous attempt")
+			}
 			first, _, err := s.readOpen(o.Height, protocol.FirstAttempt)
 			if err != nil {
 				return nil, err
@@ -122,7 +137,7 @@ func (s *Signer) SignOpen(ctx context.Context, o *protocol.Open, plan []byte) (p
 
 func (s *Signer) SignBid(ctx context.Context, o *protocol.Open, plan []byte, b *protocol.Bid, original []byte, clock Clock) (protocol.NativeSignature, error) {
 	saved := &storage.BidOpen{Open: *o, Plan: plan}
-	sig, _, err := seal(ctx, s, o.NetworkInstanceID, o, o.Parent.BlockID, o.Height, protocol.BidSigning, b, saved, &deadline{clock, o.BidDeadline}, func(_ storage.SigningSlot, _ []byte) ([]byte, error) {
+	sig, _, err := seal(ctx, s, o.NetworkInstanceID, o.Context(), o.Attempt, o.Parent.BlockID, o.Height, protocol.BidSigning, b, saved, &deadline{clock, o.BidDeadline}, func(_ storage.SigningSlot, _ []byte) ([]byte, error) {
 		id, err := o.AuctionID()
 		if err != nil || id != b.AuctionID {
 			return nil, errors.Join(storage.ErrConflictingSigningIntent, err)
@@ -132,6 +147,10 @@ func (s *Signer) SignBid(ctx context.Context, o *protocol.Open, plan []byte, b *
 	return sig, err
 }
 
+// ErrUnsignedConflict requires reconciliation before any new signing.
+// An outstanding reservation alone does not prove conflicting signatures.
+var ErrUnsignedConflict = fmt.Errorf("unconfirmed signing intent: %w", storage.ErrConflictingSigningIntent)
+
 // ErrOpenRecovery identifies a conflicting Validator Open found while checking
 // pending duties, before the auction can inspect its Selection journal.
 var ErrOpenRecovery = errors.New("cannot recover stored Open")
@@ -139,7 +158,7 @@ var ErrOpenRecovery = errors.New("cannot recover stored Open")
 // Closing an Attempt permits a retry but does not erase the original signing
 // responsibility. Check all Validator and Sequencer Opens before resuming,
 // including intents that never received a signing response.
-func (s *Signer) checkPendingSchedule(height uint64) error {
+func (s *Signer) checkDutySchedule(height uint64) error {
 	if s.retirementVerified && height != 0 && s.checked.H == height-1 {
 		return nil // CheckHistory already checked this height under this immutable schedule.
 	}
@@ -161,6 +180,20 @@ func (s *Signer) checkPendingSchedule(height uint64) error {
 		if err := s.schedule.CheckOpen(&saved.Open); err != nil {
 			return errors.Join(storage.ErrConflictingSigningIntent, err)
 		}
+	}
+	// A self-built Result has no Open. Its frozen execution time remains
+	// binding even if signing was interrupted before the first response.
+	header, materials, err := s.Intent(height, protocol.ResultSigning)
+	if err != nil || header == nil {
+		return err
+	}
+	decision, err := DecodeResultMaterials(header, materials)
+	if err != nil {
+		return err
+	}
+	r := &decision.Record
+	if err := s.schedule.CheckProduction(r.BuildContext(), r.Open.Attempt); err != nil {
+		return errors.Join(storage.ErrConflictingSigningIntent, err)
 	}
 	return nil
 }
@@ -235,7 +268,7 @@ type AuctionDuty struct {
 func (s *Signer) AuctionDuty(height, attempt uint64) (AuctionDuty, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := s.checkPendingSchedule(height); err != nil {
+	if err := s.checkDutySchedule(height); err != nil {
 		return AuctionDuty{}, err
 	}
 	return s.auctionDuty(height, attempt)
@@ -318,7 +351,7 @@ func (s *Signer) readOpen(height, attempt uint64) (*protocol.Open, bool, error) 
 }
 
 func (s *Signer) SignSelection(ctx context.Context, o *protocol.Open, selected *protocol.Selection, materials []byte, clock Clock) (protocol.NativeSignature, bool, error) {
-	return seal(ctx, s, o.NetworkInstanceID, o, o.Parent.BlockID, o.Height, protocol.SelectionSigning, selected, nil, &deadline{clock, o.SelectionDeadline}, func(slot storage.SigningSlot, body []byte) ([]byte, error) {
+	return seal(ctx, s, o.NetworkInstanceID, o.Context(), o.Attempt, o.Parent.BlockID, o.Height, protocol.SelectionSigning, selected, nil, &deadline{clock, o.SelectionDeadline}, func(slot storage.SigningSlot, body []byte) ([]byte, error) {
 		duty, err := s.auctionDuty(o.Height, o.Attempt)
 		if err != nil {
 			return nil, err
@@ -368,7 +401,7 @@ type ResultMaterials struct {
 func (s *Signer) SignResult(ctx context.Context, r *protocol.Record, expectedRound uint64) (protocol.NativeSignature, error) {
 	ctx, end := telemetry.Start(ctx, "auction", "result_sign")
 	h := &r.Header
-	sig, fresh, err := seal(ctx, s, h.NetworkInstanceID, &r.Open, h.ParentID, h.Height, protocol.ResultSigning, h, nil, nil, func(slot storage.SigningSlot, body []byte) ([]byte, error) {
+	sig, fresh, err := seal(ctx, s, h.NetworkInstanceID, r.BuildContext(), r.Open.Attempt, h.ParentID, h.Height, protocol.ResultSigning, h, nil, nil, func(slot storage.SigningSlot, body []byte) ([]byte, error) {
 		return s.prepareResult(slot, body, r, expectedRound)
 	})
 	if t := telemetry.From(ctx); fresh && t != nil {
@@ -379,7 +412,7 @@ func (s *Signer) SignResult(ctx context.Context, r *protocol.Record, expectedRou
 }
 
 func (s *Signer) SignNotice(ctx context.Context, n *protocol.RecoveryNotice) (protocol.NativeSignature, error) {
-	sig, fresh, err := seal(ctx, s, common.Hash(n.NetworkInstanceID), nil, common.Hash(n.ParentConsensusBlockID), uint64(n.H), protocol.NoticeSigning, n, nil, nil, func(slot storage.SigningSlot, body []byte) ([]byte, error) {
+	sig, fresh, err := seal(ctx, s, common.Hash(n.NetworkInstanceID), protocol.BuildContext{}, 0, common.Hash(n.ParentConsensusBlockID), uint64(n.H), protocol.NoticeSigning, n, nil, nil, func(slot storage.SigningSlot, body []byte) ([]byte, error) {
 		return nil, s.prepareNotice(slot, body, n)
 	}, n.RecoveryRound)
 	if t := telemetry.From(ctx); fresh && t != nil {
@@ -391,7 +424,7 @@ func (s *Signer) SignNotice(ctx context.Context, n *protocol.RecoveryNotice) (pr
 
 // Scope distinguishes open attempts, bid revisions and authorized recovery rounds.
 // Selection and all result kinds share their respective height-wide responsibilities.
-func seal[T protocol.Open | protocol.Bid | protocol.Selection | protocol.ResultHeader | protocol.RecoveryNotice](ctx context.Context, s *Signer, instance common.Hash, open *protocol.Open, parent common.Hash, h uint64, p protocol.SigningPurpose, value *T, bid *storage.BidOpen, cutoff *deadline, prepare func(storage.SigningSlot, []byte) ([]byte, error), scope ...uint64) (sig protocol.NativeSignature, newlySigned bool, err error) {
+func seal[T protocol.Open | protocol.Bid | protocol.Selection | protocol.ResultHeader | protocol.RecoveryNotice](ctx context.Context, s *Signer, instance common.Hash, open protocol.BuildContext, attempt uint64, parent common.Hash, h uint64, p protocol.SigningPurpose, value *T, bid *storage.BidOpen, cutoff *deadline, prepare func(storage.SigningSlot, []byte) ([]byte, error), scope ...uint64) (sig protocol.NativeSignature, newlySigned bool, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.pendingRemote {
@@ -406,7 +439,7 @@ func seal[T protocol.Open | protocol.Bid | protocol.Selection | protocol.ResultH
 	if err := s.bindNetwork(instance); err != nil {
 		return nil, false, err
 	}
-	if err := s.checkPendingSchedule(h); err != nil {
+	if err := s.checkDutySchedule(h); err != nil {
 		return nil, false, err
 	}
 	if p == protocol.NoticeSigning {
@@ -414,9 +447,9 @@ func seal[T protocol.Open | protocol.Bid | protocol.Selection | protocol.ResultH
 		if err != nil {
 			return nil, false, err
 		}
-		open = &selected.Open
+		open, attempt = selected.Open.Context(), selected.Open.Attempt
 	}
-	if err := s.schedule.CheckOpen(open); err != nil {
+	if err := s.schedule.CheckProduction(open, attempt); err != nil {
 		return nil, false, errors.Join(storage.ErrConflictingSigningIntent, err)
 	}
 	policy := s.schedule.Rules(open.ProtocolVersion).Signing
@@ -657,7 +690,7 @@ func (s *Signer) CloseAttempt(height, attempt uint64) error {
 	if active != attempt {
 		return errors.New("closing inactive attempt")
 	}
-	if err := s.checkPendingSchedule(height); err != nil {
+	if err := s.checkDutySchedule(height); err != nil {
 		return err
 	}
 	if _, _, err := s.readOpen(height, attempt); err != nil {
@@ -833,29 +866,46 @@ func (s *Signer) CheckInstalledDecision(r *protocol.Record) error {
 	return s.checkReplayDecision(&replay, nil)
 }
 func (s *Signer) checkReplayDecision(r *protocol.ReplayRecord, rows ethdb.Batch) error {
-	h := r.Open.Height
+	h := r.BuildContext().Height
+	// The signer may have been offline while this height was installed.
+	// A release mismatch must pause reconciliation before any comparison
+	// can turn an old duty into evidence of conflicting signatures.
+	if err := s.checkDutySchedule(h); err != nil {
+		return err
+	}
 	active, err := storage.ActiveAttempt(s.db, h, protocol.FirstAttempt)
 	if err != nil {
 		return err
 	}
-	if active > r.Open.Attempt {
-		return decisionConflict{errors.New("installed result belongs to a locally closed attempt")}
+	if r.Validator == nil {
+		if active > r.Open.Attempt {
+			return decisionConflict{errors.New("installed result belongs to a locally closed attempt")}
+		}
+		// Identify a conflicting release before attributing a different Open
+		// to the Validator. Both can occur at the installed Attempt.
+		open, _, err := s.readOpenIntent(h, r.Open.Attempt)
+		if err != nil {
+			return err
+		}
+		if open != nil && *open != r.Open {
+			_, signed, err := s.readOpen(h, r.Open.Attempt)
+			if err != nil {
+				return err
+			}
+			if !signed {
+				return ErrUnsignedConflict
+			}
+			return decisionConflict{fmt.Errorf("installed history conflicts with %s intent at height %d", protocol.OpenSigning, h)}
+		}
+		if _, _, err := matchIntent(s, h, protocol.SelectionSigning, &r.Selection); err != nil {
+			return err
+		}
 	}
-	// Identify a conflicting release before attributing a different Open
-	// to the Validator. Both can occur at the installed Attempt.
-	open, _, err := s.readOpenIntent(h, r.Open.Attempt)
-	if err != nil {
-		return err
-	}
-	if open != nil && *open != r.Open {
-		return decisionConflict{fmt.Errorf("installed history conflicts with %s intent at height %d", protocol.OpenSigning, h)}
-	}
-	if _, _, err := matchIntent(s, h, protocol.SelectionSigning, &r.Selection); err != nil {
-		return err
-	}
-	header, materials, err := matchIntent(s, h, protocol.ResultSigning, &r.Header)
-	if err != nil {
-		return err
+	header, materials, intentErr := matchIntent(s, h, protocol.ResultSigning, &r.Header)
+	// An unfinished auction Result can coexist with a signed Open. Check
+	// that authorization before classifying a self build as merely pending.
+	if intentErr != nil && (r.Validator == nil || !errors.Is(intentErr, ErrUnsignedConflict)) {
+		return intentErr
 	}
 	// Replay records omit KeyReveal witnesses. A local Result binds both
 	// the authorized window and the required witness prefix in every round.
@@ -876,6 +926,9 @@ func (s *Signer) checkReplayDecision(r *protocol.ReplayRecord, rows ethdb.Batch)
 	if err := s.checkReplayAuthorization(r, sealed); err != nil {
 		return err
 	}
+	if intentErr != nil {
+		return intentErr
+	}
 	return s.checkRetiredMaterials(r, rows)
 }
 
@@ -889,6 +942,13 @@ func matchIntent[T any](s *Signer, h uint64, p protocol.SigningPurpose, object *
 		return nil, nil, err
 	}
 	if !bytes.Equal(saved, actual) {
+		signed, err := storage.NewSigningSlot(p, h).HasSignature(s.db)
+		if err != nil {
+			return nil, nil, err
+		}
+		if !signed {
+			return nil, nil, ErrUnsignedConflict
+		}
 		return nil, nil, decisionConflict{fmt.Errorf("installed history conflicts with %s intent at height %d", p.String(), h)}
 	}
 	return saved, materials, nil
@@ -908,7 +968,7 @@ func (s *Signer) CheckHistory(head protocol.Head, blockID func(uint64) (common.H
 		if err := storage.CheckSigningParent(s.db, head.H+1, head.BlockID); err != nil {
 			return err
 		}
-		if err := s.checkPendingSchedule(head.H + 1); err != nil {
+		if err := s.checkDutySchedule(head.H + 1); err != nil {
 			return err
 		}
 	}
@@ -935,7 +995,19 @@ func (s *Signer) CheckHistory(head protocol.Head, blockID func(uint64) (common.H
 			return err
 		}
 		if err := s.checkReplayDecision(&replay, nil); err != nil {
-			return err
+			conflict, confirmed := errors.AsType[decisionConflict](err)
+			if !confirmed {
+				return err
+			}
+			raw, encodeErr := protocol.MarshalSSZ(&replay)
+			if encodeErr != nil {
+				return errors.Join(err, encodeErr)
+			}
+			evidence, evidenceErr := s.decisionConflictEvidence(h, replay.Open.Attempt, raw)
+			if evidenceErr != nil {
+				return errors.Join(err, evidenceErr)
+			}
+			return &HistoryConflict{decisionConflict: conflict, Evidence: evidence}
 		}
 	}
 	s.checked = head
@@ -960,11 +1032,11 @@ func (s *Signer) CheckResultAuthorization(r *protocol.Record, isValidator bool, 
 	if s.pendingRemote {
 		return ErrSigningResponseUnknown
 	}
-	h := r.Open.Height
-	if err := s.checkPendingSchedule(h); err != nil {
+	h := r.BuildContext().Height
+	if err := s.checkDutySchedule(h); err != nil {
 		return err
 	}
-	latest, err := storage.LatestAuthorization(s.db, h)
+	latest, err := storage.LatestAuthorization(s.db, h, s.schedule)
 	if err != nil {
 		return err
 	}
@@ -985,7 +1057,11 @@ func (s *Signer) CheckResultAuthorization(r *protocol.Record, isValidator bool, 
 	if _, conflict := errors.AsType[decisionConflict](err); !conflict {
 		return err
 	}
-	evidence, evidenceErr := s.decisionConflictEvidence(r)
+	raw, encodeErr := protocol.MarshalSSZ(r)
+	if encodeErr != nil {
+		return errors.Join(err, encodeErr)
+	}
+	evidence, evidenceErr := s.decisionConflictEvidence(h, r.Open.Attempt, raw)
 	if evidenceErr != nil {
 		return errors.Join(err, evidenceErr)
 	}

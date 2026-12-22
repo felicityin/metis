@@ -7,9 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math/big"
 	"os"
 	"path/filepath"
-	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -331,7 +331,24 @@ func (n *Node) restore(ctx context.Context) error {
 	if header == nil {
 		return storage.ErrHeaderUnavailable
 	}
-	return execution.AuditHub(db, n.frozenExecution(), n.native, n.head.H, header.Time)
+	if err := execution.AuditHub(db, n.frozenExecution(), n.native, n.head.H, header.Time); err != nil {
+		return err
+	}
+	// Restore state at the verified tip without recounting old installations.
+	// CL-only heights carry forward the most recent execution queue.
+	if m := n.runtime.metrics; m != nil {
+		m.PendingPenalty.WithLabelValues().Set(float64(n.native.Custody.PendingPenaltyGwei))
+		exported, allocated, err := execution.ReadHubCursors(db, n.frozen.Hub)
+		if err != nil {
+			m.Logger.Warn("Hub metrics unavailable", "height", n.head.H, "error", err)
+		} else {
+			m.HubQueued.WithLabelValues().Set(float64(allocated - exported))
+			m.HubExported.WithLabelValues().Set(float64(exported))
+		}
+		count, expiry, err := n.native.PendingKeyWindow()
+		observePendingKeys(m, n.head.H, count, expiry, err)
+	}
+	return nil
 }
 
 func (n *Node) restorePending(ctx context.Context) error {
@@ -350,7 +367,7 @@ func (n *Node) rewindPendingPathState(ctx context.Context, data []byte) error {
 	if err != nil {
 		return err
 	}
-	if err := n.image.Schedule.CheckOpen(&record.Open); err != nil {
+	if err := n.image.Schedule.CheckProduction(record.BuildContext(), record.Open.Attempt); err != nil {
 		return err
 	}
 	durableRoot := n.durablePathRoot()
@@ -361,7 +378,7 @@ func (n *Node) rewindPendingPathState(ctx context.Context, data []byte) error {
 	if err != nil {
 		return err
 	}
-	if record.Open.Parent != n.head || !bytes.Equal(expected, durableRoot[:]) {
+	if record.BuildContext().Parent != n.head || !bytes.Equal(expected, durableRoot[:]) {
 		return errors.New("path state ahead of recoverable common head")
 	}
 	if err := storage.WaitPathHistory(ctx, n.trie); err != nil {
@@ -429,14 +446,8 @@ func (n *Node) importRecord(ctx context.Context, data []byte, r *protocol.Record
 	if err != nil {
 		return err
 	}
-	authorization, err := storage.LatestAuthorization(n.cl, r.Open.Height)
-	if err != nil {
+	if err := n.checkRetainedResult(r); err != nil {
 		return err
-	}
-	if authorization != nil {
-		if err := n.auction().CheckAuthorizedResult(authorization, r); err != nil {
-			return err
-		}
 	}
 	if check != nil {
 		if err := check(r, next.head); err != nil {
@@ -453,7 +464,7 @@ func (n *Node) importRecord(ctx context.Context, data []byte, r *protocol.Record
 			return err
 		}
 	}
-	plan := r.Open.PublicationPlan
+	plan := r.BuildContext().PublicationPlan
 	if err := n.prepareRecord(data, plan, next.head.ExecutionRoot); err != nil {
 		return err
 	}
@@ -465,6 +476,7 @@ func (n *Node) importRecord(ctx context.Context, data []byte, r *protocol.Record
 	}
 	telemetry.Height(ctx, next.head.H)
 	previousPublication := n.source.parentRoot
+	parentRoles := n.native
 	replay, err := r.ReplayInputs()
 	if err != nil {
 		return err
@@ -472,10 +484,9 @@ func (n *Node) importRecord(ctx context.Context, data []byte, r *protocol.Record
 	if err = n.publish(next, plan, &replay, r); err != nil {
 		return err
 	}
-	if metrics := telemetry.From(ctx); metrics != nil && r.Header.Kind == uint8(protocol.Normal) {
-		metrics.BidSpent.WithLabelValues(strconv.FormatUint(r.Winner.Bid.SequencerIndex, 10)).Add(float64(r.Winner.Bid.Amount))
+	if metrics := telemetry.From(ctx); metrics != nil {
+		sampleProduction(&replay, parentRoles, next, n.frozen.Escrow, previousPublication).publish(ctx, metrics)
 	}
-	telemetry.From(ctx).InstalledHead(ctx, &r.Header, next.head.E, n.source.parentRoot != previousPublication)
 	return nil
 }
 
@@ -768,7 +779,7 @@ func (n *History) Export(h uint64) (record, witness []byte, err error) {
 	return storage.ReadArchive(n.cl, h)
 }
 
-func (n *Node) PreExecuteNormal(ctx context.Context, o *protocol.Open, index uint64, input *protocol.Input, witnesses ...protocol.KeyRevealSidecar) (*consensus.CandidateTransition, error) {
+func (n *Node) PreExecuteNormal(ctx context.Context, o *protocol.Open, index uint64, input *protocol.Quote, witnesses ...protocol.KeyRevealSidecar) (*consensus.CandidateTransition, error) {
 	return n.round().PreExecuteNormal(ctx, o, index, input, witnesses...)
 }
 
@@ -790,7 +801,14 @@ func (n *Node) restoreHead() error {
 	if err = protocol.UnmarshalSSZ(&published, data); err != nil {
 		return err
 	}
-	if err = n.replayTo(context.Background(), published.H); err != nil {
+	// Eligibility belongs to the parent at OpenTime. The installed state
+	// may already have changed the roster or jailed the last member.
+	eligible := -1
+	if err = n.replayTo(context.Background(), published.H, func(r *protocol.ReplayRecord, next transition) {
+		if n.runtime.metrics != nil && next.head.H == published.H {
+			eligible = len(n.native.ActiveSequencerIndices(r.BuildContext().OpenTime))
+		}
+	}); err != nil {
 		return err
 	}
 	if err = n.checkInstalled(n.head); err != nil {
@@ -798,6 +816,9 @@ func (n *Node) restoreHead() error {
 	}
 	if n.head != published {
 		return errors.New("stored head differs from replay")
+	}
+	if eligible >= 0 {
+		n.runtime.metrics.LastEligible.WithLabelValues().Set(float64(eligible))
 	}
 	return nil
 }
@@ -810,16 +831,19 @@ func (n *Node) frozenExecution() execution.NormalContext {
 	return n.round().FrozenExecution()
 }
 
-func (n *Node) replayTo(ctx context.Context, height uint64) error {
+func (n *Node) replayTo(ctx context.Context, height uint64, observe func(*protocol.ReplayRecord, transition)) error {
 	for n.head.H < height {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		next, err := n.verifyStoredTransition(ctx, n.head.H+1)
+		next, r, err := n.verifyStoredTransition(ctx, n.head.H+1)
 		if err != nil {
 			return fmt.Errorf("restore height %d: %w", n.head.H+1, err)
 		}
 		next.native.Tree.EndTrace()
+		if observe != nil {
+			observe(r, next)
+		}
 		n.advance(next)
 	}
 	return nil
@@ -862,7 +886,7 @@ func (n *History) replayedNode(ctx context.Context, height uint64) (*Node, error
 		}
 		replay.useBase(n.base)
 	}
-	if err = replay.replayTo(ctx, height); err != nil {
+	if err = replay.replayTo(ctx, height, nil); err != nil {
 		return nil, err
 	}
 	return replay, nil
@@ -894,4 +918,93 @@ func (v *History) Records() chainview.Records {
 		base = &v.historyBase.Head
 	}
 	return chainview.NewRecords(v.head, v.image, base, v.cl, v.image.GenesisAnchorRoot(), v.GetHeaderByHash)
+}
+
+// Inspect only the installed copy after witness recording has ended.
+// A range retains only accounting values until the final CommonHead batch
+// succeeds. Candidates, receipts and native state can be released per height.
+type productionSample struct {
+	telemetry.Production
+	queued, exported, pendingKeys, expiry uint64
+	queueErr                              error
+	rejections                            []state.RejectionReason
+	refundable, claimed                   int
+}
+
+var keyRefundClaimed = crypto.Keccak256Hash([]byte("KeyRevealFeeRefundClaimed(uint64,address,uint256)"))
+
+func sampleProduction(r *protocol.ReplayRecord, parentRoles *state.BidState, next transition, escrow common.Address, previousPublication common.Hash) productionSample {
+	var priority, reveal float64
+	if r.Validator != nil {
+		c := next.candidate
+		var total, gas big.Int
+		for i, tx := range c.Block.Transactions() {
+			tip := tx.EffectiveGasTipValue(c.Header.BaseFee)
+			gas.SetUint64(c.Receipts[i].GasUsed)
+			total.Add(&total, gas.Mul(&gas, tip))
+		}
+		priority, _ = total.Float64()
+		reveal, _ = c.KeyRevealTipsWei.Float64()
+	}
+	openTime := r.BuildContext().OpenTime
+	p := productionSample{
+		Height: r.Header.Height, Time: r.Header.Time, OpenTime: openTime, Kind: r.Header.Kind,
+		ExecutionHeight: next.head.E, Updated: next.root != previousPublication,
+		Validator: r.Validator != nil, BidIndex: r.Winner.Bid.SequencerIndex, BidAmount: r.Winner.Bid.Amount,
+		Previous: parentRoles.Custody.PendingPenaltyGwei, Pending: next.native.Custody.PendingPenaltyGwei,
+		Priority: priority, Reveal: reveal, Eligible: len(parentRoles.ActiveSequencerIndices(openTime)),
+	}
+	if next.candidate == nil {
+		return p
+	}
+	next.native.Tree.EndTrace()
+	p.queued, p.exported = uint64(next.candidate.HubQueued), next.native.ConsumedSequence
+	for _, fee := range next.candidate.KeyFees {
+		if rec, ok := next.native.Request(fee.Sequence); ok && rec.Status == state.Rejected {
+			p.rejections = append(p.rejections, rec.RejectionReason)
+		}
+		if fee.Action == state.KeyRevealFeeReject || fee.Action == state.KeyRevealFeeRefundTip {
+			p.refundable++
+		}
+	}
+	for _, receipt := range next.candidate.Receipts {
+		for _, log := range receipt.Logs {
+			if log.Address == escrow && len(log.Topics) > 0 && log.Topics[0] == keyRefundClaimed {
+				p.claimed++
+			}
+		}
+	}
+	count, first, err := next.native.PendingKeyWindow()
+	p.pendingKeys, p.expiry, p.queueErr = uint64(count), first, err
+	return p
+}
+
+func (p productionSample) publish(ctx context.Context, m *telemetry.Node) {
+	m.InstalledProduction(ctx, p.Production)
+	if protocol.CommitResult(p.Kind) != protocol.Normal {
+		return
+	}
+	m.HubQueued.WithLabelValues().Set(float64(p.queued))
+	m.HubExported.WithLabelValues().Set(float64(p.exported))
+	for _, reason := range p.rejections {
+		m.KeyRejections.WithLabelValues(reason.String()).Inc()
+	}
+	m.KeyRefunds.WithLabelValues("refundable").Add(float64(p.refundable))
+	m.KeyRefunds.WithLabelValues("claimed").Add(float64(p.claimed))
+	observePendingKeys(m, p.Height, p.pendingKeys, p.expiry, p.queueErr)
+}
+
+func observePendingKeys(m *telemetry.Node, height, count, expiry uint64, err error) {
+	if err != nil {
+		m.Logger.Warn("pending key metrics unavailable", "height", height, "error", err)
+		m.PendingKeys.DeleteLabelValues()
+		m.EarliestKeyExpiry.DeleteLabelValues()
+		return
+	}
+	m.PendingKeys.WithLabelValues().Set(float64(count))
+	if expiry == 0 {
+		m.EarliestKeyExpiry.DeleteLabelValues()
+	} else {
+		m.EarliestKeyExpiry.WithLabelValues().Set(float64(expiry))
+	}
 }

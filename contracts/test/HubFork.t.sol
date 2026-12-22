@@ -17,7 +17,7 @@ contract HubForkTest is Test {
         hub.authorizeSequencerCreation(nextOwner);
         hub.transferOwnership(nextOwner);
         for (uint64 i; i < 128; ++i) {
-            hub.restoreSequencer(i);
+            hub.proposeKeyRevealTimeout(i);
         }
         HubForkV3 upgraded = HubForkV3(address(hub));
         vm.etch(address(hub), type(HubForkV2).runtimeCode);
@@ -57,7 +57,7 @@ contract HubForkTest is Test {
             }
         }
         vm.prank(nextOwner);
-        assertEq(hub.restoreSequencer(0), 129);
+        assertEq(hub.proposeKeyRevealTimeout(1), 129);
     }
 
     function testMissingAndRepeatedMigration() external {

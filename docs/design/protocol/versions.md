@@ -26,20 +26,22 @@ An announced version can be structurally valid yet unsupported. Reject new signi
 
 ## Auction and recovery
 
+The signed BuildContext fixes the source decision at `OpenTime` and selects rules at `ExecutionTime`. Both sources use the same version schedule and publication plan. Reconstruct Open, deadlines and Attempt only for the auction selector. A sealed Validator result retains its original context across a release boundary. A subsequent auction attempt after a safe close can select a later version. Split batches at changes in the selected version, including those crossed by CL-only heights.
+
 Authenticate both parents. Resolve the actual EL header by the parent execution hash, including after CL-only results. Use checked arithmetic.
 
 ```text
 T_open >= parent.Time
 T_exec = max(parentEL.Time + 1, T_open)
 T_exec <= T_open + 1
-Open.ProtocolVersion = VersionAt(T_exec)
+BuildContext.ProtocolVersion = VersionAt(T_exec)
 ResultHeader.ExecutionTime = T_exec
 ResultHeader.Time = T_cons >= T_exec
 T_cons > parent.Time
 next.T_open >= T_cons
 ```
 
-Each Attempt fixes its own time, version, publication plan and deadlines. A durable safe close before Selection permits a subsequent Attempt with the identical parent, roles and parameters. The signer first resolves outstanding remote operations. Selection and Result remain unique at H across versions. Recheck every retained Open at the pending height against the installed schedule on recovery. Include closed intermediate Attempts, unsigned reservations and Opens bound to Bids. A conflict stops signing and retirement for the affected height. Preserve the original intent, plan and any signature. Report the instance, H, Attempt, execution time and both versions. A compatible old Selection can finish, recover or incur penalties after activation under its original rules. Receipt and wall times never reclassify it.
+Each Attempt fixes its own time, version, publication plan and deadlines. A durable safe close before Selection permits a subsequent Attempt with the identical parent, roles and parameters. The signer first resolves outstanding remote operations. Selection and Result remain unique at H across versions. On recovery, recheck duties at the pending height and at heights installed while the signer was offline. Include closed intermediate Attempts, unsigned reservations, Opens bound to Bids, retained observations and delivery authorizations. Check each Open at its own execution time. A Validator build has no Open, so check its reserved or signed Result at the frozen BuildContext execution time. Perform these checks before comparing the duty with signed history or a verified suffix. A schedule mismatch stops signing, installation and retirement at that height. It cannot establish a conflicting signature or justify a persistent safety halt. Preserve the original intent, plan and any signature. Report the instance, H, Attempt, execution time and both versions. A compatible old Selection can finish, recover or incur penalties after activation under its original rules. Receipt and wall times never reclassify it.
 
 Revalidate a proposed UPDATE against the actual Attempt and bind its authentication identity at that time. Require a strictly advancing source. INHERIT retains the authenticated preimage. The current NORMAL applies the parent projection. A new projection first affects a subsequent NORMAL. Preserve the proof preimages of both the latest published and applied roots across pruning, snapshots and independent replay. When restoring an UPDATE from a History Witness, open the recorded PublicationPlan and verify its root against the original Attempt’s rules before installation.
 

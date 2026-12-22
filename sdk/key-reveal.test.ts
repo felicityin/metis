@@ -9,10 +9,12 @@ import {
   maxUint256,
   parseAbiParameters,
   toHex,
+  zeroAddress,
   zeroHash,
 } from "viem";
 import {
   getKeyRequestStatus,
+  getKeyUsage,
   getKeyRevealAdmission,
   getKeyRevealFee,
   getKeyRevealDAFee,
@@ -81,6 +83,8 @@ test("KeyReveal reads retain the requested height, CommonHead and full-width qua
         ID: keyID,
         Sequence: wireSequence,
         Kind: "0x2",
+        Entity: "0x0",
+        rejectionReason: "NONE",
         phase: "consumed",
         Status: "0x7",
         pendingSinceH: "0x3",
@@ -89,6 +93,16 @@ test("KeyReveal reads retain the requested height, CommonHead and full-width qua
         Recipient: refund,
         keyRevealFee: wireFee,
       },
+    },
+    {
+      method: "metis_getRequest",
+      params: [wireSequence],
+      result: { Kind: "0x2", keyRevealFee: { ...wireFee, status: "0x5", refundableWei: "0x0" } },
+    },
+    {
+      method: "metis_getKeyUsage",
+      params: [keyID, "0x7"],
+      result: { head, keyId: keyID, inUse: true, role: "sequencer", sequencerIndex: "0x0" },
     },
     {
       method: "metis_getKeyRevealAdmission",
@@ -126,6 +140,12 @@ test("KeyReveal reads retain the requested height, CommonHead and full-width qua
     id: keyID,
     sequence: maxUint64,
     kind: 2n,
+    entity: 0n,
+    rejectionReason: "NONE",
+    sequencerIndex: null,
+    depositStatus: null,
+    canClaimBond: false,
+    canClaimTip: false,
     phase: "consumed",
     status: 7n,
     pendingSinceH: 3n,
@@ -136,6 +156,8 @@ test("KeyReveal reads retain the requested height, CommonHead and full-width qua
     pendingKeyId: undefined,
     keyRevealFee: fee,
   });
+  assert.equal((await getKeyUsage(client, keyID, 7n)).sequencerIndex, 0n);
+  await assert.rejects(getKeyUsage(client, zeroHash), /nonzero/);
   assert.deepEqual(await getKeyRevealAdmission(client, beneficiary, 7n), {
     head,
     creationAuthorized: true,
@@ -161,25 +183,25 @@ test("create, rotate and appoint encode their payable ABI with separate Gwei bon
       tx: prepareSequencerCreation(hub, { daFeeWei, refund, beneficiary, keyID, bondGwei, tipWei }),
       to: hub,
       value: 3_000_000_000n + daFeeWei + tipWei,
-      selector: "0x9b9d012a",
-      layout: "address,address,bytes32,uint64,uint256",
-      args: [refund, beneficiary, keyID, bondGwei, tipWei],
+      selector: "0xe8accf44",
+      layout: "address,uint64,(bytes32,address,uint256)",
+      args: [beneficiary, bondGwei, [keyID, refund, tipWei]],
     },
     {
-      tx: prepareSequencerKeyRotation(hub, { daFeeWei, keyID, refund, entity: 7n, tipWei }),
+      tx: prepareSequencerKeyRotation(hub, { daFeeWei, keyID, refund, sequencerIndex: 7n, tipWei }),
       to: hub,
       value: daFeeWei + tipWei,
-      selector: "0x57f8702e",
-      layout: "uint64,bytes32,address,uint256",
-      args: [7n, keyID, refund, tipWei],
+      selector: "0xe8101033",
+      layout: "uint64,(bytes32,address,uint256)",
+      args: [7n, [keyID, refund, tipWei]],
     },
     {
       tx: prepareValidatorAppointment(hub, { daFeeWei, beneficiary, refund, keyID }),
       to: hub,
       value: daFeeWei,
-      selector: "0xcb68584a",
-      layout: "address,bytes32,address,uint256",
-      args: [beneficiary, keyID, refund, 0n],
+      selector: "0x2d3262c5",
+      layout: "address,(bytes32,address,uint256)",
+      args: [beneficiary, [keyID, refund, 0n]],
     },
   ];
   for (const { tx, to, value, selector, layout, args } of fixtures) {
@@ -220,12 +242,29 @@ test("transaction builders reject impossible amounts before signing", () => {
     /whole-Gwei bond/,
   );
   assert.throws(
-    () => prepareSequencerKeyRotation(hub, { daFeeWei, keyID, refund, entity: 1n, tipWei: maxUint256 }),
+    () =>
+      prepareSequencerKeyRotation(hub, {
+        daFeeWei,
+        keyID,
+        refund,
+        sequencerIndex: 1n,
+        tipWei: maxUint256,
+      }),
     /payment in Wei/,
   );
   assert.throws(
     () => prepareValidatorAppointment(hub, { daFeeWei, beneficiary, refund, keyID: zeroHash }),
     /nonzero KeyID/,
+  );
+  assert.throws(
+    () =>
+      prepareSequencerKeyRotation(hub, {
+        daFeeWei,
+        keyID,
+        refund: zeroAddress,
+        sequencerIndex: 1n,
+      }),
+    /nonzero refund/,
   );
   assert.throws(() => prepareKeyRevealTipIncrease(escrow, 1n, 0n), /positive KeyReveal tip/);
   assert.throws(() => prepareKeyRevealFeeRefund(escrow, 0n), /positive request sequence/);
@@ -240,8 +279,20 @@ test("Tip precheck pins fee and deadline reads to the same full-width CommonHead
   for (const sample of [
     { status: "0x1", deadline: undefined, cleanup: false, error: undefined },
     { status: "0x2", deadline: height + 2n, cleanup: false, error: undefined },
-    { status: "0x1", deadline: undefined, cleanup: false, error: /fee unavailable/, mismatchedFeeHead: true },
-    { status: "0x2", deadline: height + 2n, cleanup: false, error: /deadline unavailable/, mismatchedRequestHead: true },
+    {
+      status: "0x1",
+      deadline: undefined,
+      cleanup: false,
+      error: /fee unavailable/,
+      mismatchedFeeHead: true,
+    },
+    {
+      status: "0x2",
+      deadline: height + 2n,
+      cleanup: false,
+      error: /deadline unavailable/,
+      mismatchedRequestHead: true,
+    },
     { status: "0x2", deadline: height + 1n, cleanup: false, error: /deadline/ },
     { status: "0x2", deadline: height, cleanup: true, error: /deadline/ },
     { status: "0x2", deadline: undefined, cleanup: false, error: /unavailable/ },
@@ -257,13 +308,24 @@ test("Tip precheck pins fee and deadline reads to the same full-width CommonHead
           assert.deepEqual(params, pinned);
           if (method === "metis_getKeyRevealFee") {
             if (sample.status === null) return null;
-            return { head: sample.mismatchedFeeHead ? otherHead : head, status: sample.status, tipWei: "0x2", refundableWei: "0x0" };
+            return {
+              head: sample.mismatchedFeeHead ? otherHead : head,
+              status: sample.status,
+              tipWei: "0x2",
+              refundableWei: "0x0",
+            };
           }
           assert.equal(method, "metis_getRequest");
           assert.equal(sample.status, "0x2");
           return {
             Head: sample.mismatchedRequestHead ? otherHead : head,
-            Sequence: toHex(sequence), Kind: "0xc", phase: "consumed", Status: "0x5", pendingKeyId: keyID,
+            Sequence: toHex(sequence),
+            Kind: "0xc",
+            Entity: "0x0",
+            rejectionReason: "NONE",
+            phase: "consumed",
+            Status: "0x5",
+            pendingKeyId: keyID,
             pendingSinceH: toHex(height - 1n),
             expiresAtH: sample.deadline === undefined ? undefined : toHex(sample.deadline),
             awaitingExpiryCleanup: sample.cleanup,

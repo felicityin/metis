@@ -2,7 +2,6 @@ package node
 
 import (
 	"bytes"
-	"errors"
 	"math/big"
 	"os"
 	"path/filepath"
@@ -18,7 +17,6 @@ import (
 	"github.com/metisl2/metis/internal/testgenesis"
 	"github.com/metisl2/metis/internal/testkeys"
 	"github.com/metisl2/metis/protocol"
-	"github.com/metisl2/metis/signer"
 	chainsnapshot "github.com/metisl2/metis/snapshot"
 	"github.com/metisl2/metis/state"
 )
@@ -49,8 +47,8 @@ func TestWeightedWinnerGovernance(t *testing.T) {
 		t.Fatal("capacity or new bid budget")
 	}
 	recipient := common.HexToAddress("0xbabe")
-	f.normal(f.tx(40, hub, 0, "request", protocol.WithdrawPrincipal, uint64(50), recipient, uint64(1)),
-		f.tx(41, hub, 0, "request", protocol.WithdrawPrincipal, uint64(51), recipient, uint64(1)),
+	f.normal(f.tx(40, hub, 0, "withdrawBond", uint64(50), recipient, uint64(1)),
+		f.tx(41, hub, 0, "withdrawBond", uint64(51), recipient, uint64(1)),
 		f.tx(3, m.Sequencers[2].Owner, 30000000, ""), f.tx(3, m.Sequencers[17].Owner, 30000000, ""))
 	if len(f.n.native.Registered) != 64 || len(f.n.native.ActiveSequencerIndices(f.clock.Now())) != 62 {
 		t.Fatal("bond reduction freed a slot")
@@ -80,7 +78,7 @@ func TestWeightedWinnerGovernance(t *testing.T) {
 		reveals = append(reveals, f.reveal(uint64(23+i), key))
 	}
 	group := func(cap, boost uint64) []byte {
-		return f.tx(4, hub, 0, "setParameters", uint64(2), [5]uint64{1000, 200, 1, cap, boost})
+		return f.tx(4, hub, 0, "proposeAuctionParameters", hubAuctionParameters{1000, 200, 1, cap, boost})
 	}
 	f.withReveals(reveals, f.tx(40, f.n.frozen.Escrow, 0, "claimRefund", uint64(20)), f.tx(41, f.n.frozen.Escrow, 0, "claimRefund", uint64(22)),
 		f.tx(3, hub, 800, "topUp", uint64(0)), f.tx(102, hub, 2800, "topUp", uint64(2)), f.tx(117, hub, 4800, "topUp", uint64(17)), group(10000, 2000))
@@ -90,7 +88,7 @@ func TestWeightedWinnerGovernance(t *testing.T) {
 	if len(receipts) != 6 || receipts[0].Status != 0 || receipts[1].Status != 0 || len(f.n.native.Registered) != 64 || f.n.native.LastSequencerIndex != 65 || f.n.native.ValidateBid(64, 1) == nil {
 		t.Fatal("repeated refund, registration or bid budget")
 	}
-	f.normal(f.tx(80, hub, 200, "topUpBid", uint64(64)), f.tx(40, hub, 0, "request", protocol.WithdrawPrincipal, uint64(50), recipient, uint64(99)))
+	f.normal(f.tx(80, hub, 200, "topUpBid", uint64(64)), f.tx(40, hub, 0, "withdrawBond", uint64(50), recipient, uint64(99)))
 	var base chainsnapshot.Base
 	if err := base.CaptureNative(*f.replica.native); err != nil {
 		t.Fatal(err)
@@ -103,7 +101,7 @@ func TestWeightedWinnerGovernance(t *testing.T) {
 	if err != nil || !ok || retired.PendingGwei != 99 || !retired.Exiting {
 		t.Fatal("historical member", err)
 	}
-	offers := []consensus.Offer{{Index: 0, Signer: f.seq, Input: protocol.Input{BidGwei: 100}}}
+	offers := []consensus.Offer{{Index: 0, Signer: f.seq, Input: protocol.Quote{BidGwei: 100}}}
 	for i, index := range []uint64{2, 17, 64} {
 		signer := sequencerSigner(t, t.TempDir(), []byte{102, 117, 90}[i])
 		t.Cleanup(func() {
@@ -111,7 +109,7 @@ func TestWeightedWinnerGovernance(t *testing.T) {
 				t.Error(err)
 			}
 		})
-		offers = append(offers, consensus.Offer{Index: index, Signer: signer, Input: protocol.Input{BidGwei: []uint64{98, 95, 90}[i]}})
+		offers = append(offers, consensus.Offer{Index: index, Signer: signer, Input: protocol.Quote{BidGwei: []uint64{98, 95, 90}[i]}})
 	}
 	for j, index := range []uint64{64, 2, 0} {
 		if j < 2 {
@@ -142,30 +140,15 @@ func TestEmptyRegistration(t *testing.T) {
 	f := newRequestHistory(t, testgenesis.Approved(t))
 	hub := f.n.frozen.Hub
 	f.normal(f.tx(3, common.Address(f.n.native.Members[1].Owner), 30000000, ""),
-		f.tx(3, hub, 0, "request", protocol.Exit, uint64(0), common.Address{}, uint64(0)),
-		f.tx(9, hub, 0, "request", protocol.Exit, uint64(1), common.Address{}, uint64(0)))
+		f.tx(3, hub, 0, "exitSequencer", uint64(0)),
+		f.tx(9, hub, 0, "exitSequencer", uint64(1)))
+	f.selfBuild()
+	f.selfBuild()
 	parent := f.n.Head()
-	for range 2 {
-		if _, err := f.n.ProduceAuction(t.Context(), &f.clock, f.val, nil); !errors.Is(err, signer.ErrAttemptClosed) {
-			t.Fatal(err)
-		}
-		if f.n.Head() != parent || len(f.n.native.Registered) != 0 {
-			t.Fatal("retry changed the empty parent")
-		}
+	if len(f.n.native.Registered) != 0 || !f.n.native.HasSequencerIndex || f.n.native.LastSequencerIndex != 1 {
+		t.Fatal("lost exited members")
 	}
-	q, err := f.n.native.QualificationInterval(f.clock.Now())
-	if err != nil || len(q.Public.Active) != 0 || q.Public.PreRoot != q.Public.PostRoot {
-		t.Fatal(err)
-	}
-	const name = "empty.qualification.json"
-	data := mustResourceJSON(t, q)
-	if dir := os.Getenv("METIS_COMBINED_EXPORT"); dir != "" {
-		if err := os.WriteFile(filepath.Join(dir, name), data, 0600); err != nil {
-			t.Fatal(err)
-		}
-	} else if want, err := os.ReadFile(filepath.Join("../spec/testvectors/origin-queue-minbond", name)); err != nil || !bytes.Equal(want, data) {
-		t.Fatal("empty registration proof", err)
-	}
+	checkEmptyQualification(t, f, "empty.qualification.json")
 	var base chainsnapshot.Base
 	if err := base.CaptureNative(*f.n.native); err != nil {
 		t.Fatal(err)
@@ -184,22 +167,24 @@ func TestJailExpiryOpen(t *testing.T) {
 		t.Fatal(err)
 	}
 	hub := f.n.frozen.Hub
-	f.normal(f.tx(3, crypto.PubkeyToAddress(key.PublicKey), 40000000, ""), f.tx(4, hub, 0, "setParameters", uint64(3), [5]uint64{1, 600, 5}))
+	f.normal(f.tx(3, crypto.PubkeyToAddress(key.PublicKey), 40000000, ""), f.tx(4, hub, 0, "proposeRewardParameters", hubRewardParameters{1, 600, 5}))
 	f.outcome(protocol.NoReveal, 1, f.other)
 	deadline := f.n.native.Members[1].JailUntil
-	f.normal(f.tx(3, hub, 0, "request", protocol.Exit, uint64(0), common.Address{}, uint64(0)), f.tx(4, hub, 0, "authorizeSequencer", uint64(1), false), f.tx(4, hub, 0, "setParameters", uint64(3), [5]uint64{1, 1, 5}))
+	f.normal(f.tx(3, hub, 0, "exitSequencer", uint64(0)), f.tx(4, hub, 0, "authorizeSequencer", uint64(1), false), f.tx(4, hub, 0, "proposeRewardParameters", hubRewardParameters{1, 1, 5}))
 	parent := f.n.Head()
 	if requestAt(t, f.n.native, 3).Status != state.Rejected || len(f.n.native.ActiveSequencerIndices(deadline-1)) != 0 || f.n.native.Members[1].JailUntil != deadline || f.clock.Now() >= deadline {
 		t.Fatal("revoked or changed jail of last recoverable member")
 	}
-	if _, err := f.n.ProduceAuction(t.Context(), &f.clock, f.val, nil); !errors.Is(err, signer.ErrAttemptClosed) || f.n.Head() != parent {
-		t.Fatal("empty retry", err)
+	f.clock = testClock(deadline - 1)
+	if built := f.selfBuild(); built.BuildContext().OpenTime != deadline-1 || built.BuildContext().Parent != parent {
+		t.Fatal("incorrect jailed production")
 	}
+	parent = f.n.Head()
 	f.clock = testClock(deadline)
 	f.outcome(protocol.Normal, 1, f.other)
-	record, err := protocol.DecodeRecord(f.steps[3].Record)
-	if err != nil || record.Open.OpenTime != deadline || record.Open.Parent != parent || record.Open.Attempt != 2 || f.n.native.Members[1].JailUntil != deadline {
-		t.Fatal("signed retry at jail expiry", err)
+	record, err := protocol.DecodeRecord(f.steps[4].Record)
+	if err != nil || record.Open.OpenTime != deadline || record.Open.Parent != parent || record.Open.Attempt != 1 || f.n.native.Members[1].JailUntil != deadline {
+		t.Fatal("signed auction at jail expiry", err)
 	}
 }
 
@@ -225,7 +210,7 @@ func TestCreationMinBond(t *testing.T) {
 		value.Add(value, new(big.Int).SetUint64(bond*params.GWei))
 		txs = append(txs, f.tx(3, owner, 20000000+bond, ""),
 			f.tx(4, hub, 0, "authorizeSequencerCreation", owner),
-			f.txWei(byte(40+i), hub, value, "createSequencer", owner, owner, f.keyID(testkeys.PublicKey(operator)), bond, tip))
+			f.txWei(byte(40+i), hub, value, "createSequencer", owner, bond, hubKeyReveal{f.keyID(testkeys.PublicKey(operator)), owner, tip}))
 	}
 	f.normal(txs...)
 	for i, want := range []uint8{state.Rejected, state.PendingKey, state.PendingKey, state.PendingKey} {
@@ -234,7 +219,7 @@ func TestCreationMinBond(t *testing.T) {
 		}
 	}
 	reveals := f.creationReveals(2, 3)
-	f.withReveals(reveals[:2], f.tx(4, hub, 0, "setParameters", uint64(2), [5]uint64{102, 200, 1, 1000, 2000}))
+	f.withReveals(reveals[:2], f.tx(4, hub, 0, "proposeAuctionParameters", hubAuctionParameters{102, 200, 1, 1000, 2000}))
 	for _, i := range []uint64{2, 3} {
 		m := f.n.native.Members[i]
 		if m.ActiveGwei != 98+i || m.BidBalanceGwei != 0 || f.n.native.ValidateBid(i, 0) == nil || !f.n.native.IsRegistered(i) {
@@ -262,5 +247,21 @@ func TestCreationMinBond(t *testing.T) {
 	}
 	if db.GetBalance(escrow).CmpUint64(200*params.GWei+17) != 0 {
 		t.Fatal("creation liability")
+	}
+}
+
+func checkEmptyQualification(t *testing.T, f *requestHistory, name string) {
+	t.Helper()
+	q, err := f.n.native.QualificationInterval(f.clock.Now())
+	if err != nil || len(q.Public.Active) != 0 || q.Public.PreRoot != q.Public.PostRoot {
+		t.Fatal(err)
+	}
+	data := mustResourceJSON(t, q)
+	if dir := os.Getenv("METIS_COMBINED_EXPORT"); dir != "" {
+		if err := os.WriteFile(filepath.Join(dir, name), data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	} else if want, err := os.ReadFile(filepath.Join("../spec/testvectors/origin-queue-minbond", name)); err != nil || !bytes.Equal(want, data) {
+		t.Fatal("empty registration proof", err)
 	}
 }

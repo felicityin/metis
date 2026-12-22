@@ -14,42 +14,47 @@ Implementation entries: [execution/candidate.go](../../../execution/candidate.go
 
 Authenticate the parent execution header by hash and its state root against the same common head as the native configuration. Let G be that header's GasLimit and T the parent target. Reject unless `30_000_000 <= G <= T <= 2^63-1` and the [other limits](governance.md#execution-parameter-updates) are valid. The unique next NORMAL uses `G + min(T - G, floor(G / 1024) - 1)`. Base Fee derives from the unmodified parent. A CL-only decision keeps the last execution header. The current NORMAL always uses the prior policy, even if it accepts a new target.
 
-The candidate SSZ includes its 16 fixed bytes, four bytes per transaction offset, raw envelopes and 74 bytes per reveal commitment. Static limits are 65,536 transactions, 1 MiB per transaction, 16 commitments and 8 MiB overall. The parent may impose lower count and byte limits. Independently cap the assembled block at 8 MiB of canonical RLP, including the Header, transaction list, empty ommers and withdrawals. Legacy transactions are lists and typed envelopes are RLP strings. BAL, receipts, requests and sidecars are separate. Validate BAL and both Amsterdam gas dimensions using the derived limit. Reject transactions declaring more than 4,294,967,295 total gas. Before each transaction, the remaining execution budget must cover the lesser of its declared gas and 16,777,216, and the remaining state budget must cover its full declared gas. Reserving the sum of all declared gas during candidate selection is a local policy.
+The candidate SSZ includes two four-byte offsets (eight fixed bytes), four bytes per transaction offset, raw envelopes and 74 bytes per reveal commitment. Static limits are 65,536 transactions, 1 MiB per transaction, 16 commitments and 8 MiB overall. The parent may impose lower count and byte limits. Independently cap the assembled block at 8 MiB of canonical RLP, including the Header, transaction list, empty ommers and withdrawals. Legacy transactions are lists and typed envelopes are RLP strings. BAL, receipts, requests and sidecars are separate. Validate BAL and both Amsterdam gas dimensions using the derived limit. Reject transactions declaring more than 4,294,967,295 total gas. Before each transaction, the remaining execution budget must cover the lesser of its declared gas and 16,777,216, and the remaining state budget must cover its full declared gas. Reserving the sum of all declared gas during candidate selection is a local policy.
 
 On Metis, `block.prevrandao` is always zero. It provides no entropy. Hashing this constant cannot add entropy. Do not use it for randomness or Merge detection. Check any nonzero branch when porting contracts. Keep post-Merge rules active, with zero difficulty and an explicit zero randomness word. Ethereum L1 headers retain their authenticated values.
 
-Use the parent member’s RewardBeneficiary for COINBASE, address warming, priority fees and settled Reveal Tips. The Owner may change this address through ConfigurePayout. Selection and recovery use the authenticated parent of the original Open. A consensus-only outcome leaves the last execution header intact.
+For COINBASE, address warming, priority fees and settled Reveal Tips, use the winning Sequencer’s RewardBeneficiary for an auction and the Validator’s reward beneficiary for a Validator build. Resolve both from the authenticated parent of the frozen BuildContext. A Sequencer Owner may change its beneficiary through ConfigurePayout. A consensus-only outcome leaves the last execution header intact.
 
-NORMAL is the CL + EL conversion for the same candidate. The common Head is updated only after legal selection, full verification, signing, and joint installation. The following logical interface defines data ownership and phase boundaries, without fixing the Go API, field width, or serialization format.
+NORMAL is the CL + EL conversion for the same candidate. The common Head advances after verifying production eligibility, the winning Selection for an auction, the full transition and required signatures, and installing both layers together. The following logical interface defines data ownership and phase boundaries, without fixing the Go API, field width, or serialization format.
 
 | Object | Producer / Freezing Time | Must include or bind | Clearly not included |
 | --- | --- | --- | --- |
-| Parent context | Before first Open at H | Authenticated parent CL/EL, active roles, beneficiaries, native parameters and MinBond | Rules specific to the next Attempt |
-| BuildContext | Validator, before opening | References in this H context, parent CL/EL, T_open/T_exec, ProtocolVersion, common L1PublicationPlan (Anchor and actual specification input), resources and deadlines, P/Fence | Self AuctionID, Candidate Quotation/Transaction, Bid/Selection, Result Signature |
-| AuctionOpen | Validator | BuildContext, AuctionID, Attempt, Network Domain, and Historical Authorization Signature | Current Bid, Result |
-| CandidateInput | Sequencer, complete pre-execution fixation, commitment at Bid time | BidGwei, original ordered transactions and KeyReveal commitments | Current Bid signature, Selection or BidSet, T_cons |
+| Parent context | Before production at H | Authenticated parent CL/EL, active roles, beneficiaries, native parameters and MinBond | Rules specific to the next Attempt |
+| BuildContext | Validator, before building or opening an auction | ValidatorKeyID, NetworkInstanceID, ProtocolVersion, parent Head, height, T_open, T_exec, pacing, PublicationPlan commitment and MaxCandidateBytes | Attempt, auction deadlines, candidate, Bid, Selection or Result signature |
+| Signed Open | Validator, auction only | BuildContext, Attempt, Bid and Selection deadlines, RevealWindow and Open signature | Current Bid, Result |
+| CandidateInput | Producer, bound by the production payload | Original ordered transactions and KeyReveal commitments | Current Bid signature, Selection or BidSet, T_cons |
 | ExecutionResult | Pre-execution/Independent replay | EVM block/Header/Hash, StateRoot, transaction/Receipt/Withdrawal/requests commitments and actual system results | Current consensus result ID/Signature, Posterior T_cons |
 | ConsensusDraft | Same isolation pre-execution | Successor CL service status, common height conversion, candidate Bid/Reward, payment/request/funds, L1Anchor result publication, recovery materials | Formal winner ruling, current result signature, formal installed state |
 | SignedBid | Sequencer | Original candidate input commitments and real ExecutionBlockHash, quotes, identity, public L1PublicationPlan, and applicable historical context | Subsequent Selection, T_cons |
 | Selection / Reveal | Validator / Selected Sequencer | Unique winner from a single pass over the highest valid amount per Sequencer, frozen beneficiary identity, original hard deadline; Reveal provides the original specification input for the selected commitment | New quote/trade/payee after Selection, or new Plan |
 | RecoveryNotice | Original H Freeze Validator, sealed according to §2.9 durability requirements | Same H/Parent Identity/Auction/Selection and its original Open, monotonic rounds, signing time, window, and freeze/restore parameters | New Attempt/Winner/Candidate execution input, own ID/Signature or future results |
-| VerifiedResponsibility / VerifiedTransition | Validator or independent verifier | Live decision uses the current authenticated delivery authorization. Historical replay uses the signed window start, original Selection, attributable evidence and the Candidate transition. |
-| UnsignedConsensusResult / SignedBlock | Validator with Rights | Determine T_cons, native root and execution anchor. Commit the actual decision window start in the shared ResultBody and seal the header after SafeSigner checks the live authorization. |
+| VerifiedResponsibility / VerifiedTransition | Validator or independent verifier | For auctions, use the current authenticated delivery authorization. Historical auctions use the signed window start, original Selection and attributable evidence. A Validator build requires an empty eligible set and a complete NORMAL transition. | No new production decision during replay |
+| UnsignedConsensusResult / SignedBlock | Validator with Rights | Determine T_cons, native root and execution anchor. Bind the verified source and its payload. Only auctions include a decision window. Seal the header after checking the signing journal. | Additional auction authority for a Validator build |
 
-`CandidateTransition = (ExecutionResult, ConsensusDraft, recoverableInputs)` is a temporary joint output; since no selected candidate is chosen, there is no formal economic effect.
+The temporary joint output `CandidateTransition = (ExecutionResult, ConsensusDraft, recoverableInputs)` has no economic effect until installation.
 
 ```text
 parentContext = AuthenticateParent(parentCL, parentEL)
 T_exec = max(checkedAdd(parentEL.Time, 1), T_open)
 rules = schedule.RequireVersion(T_exec)
+eligible = AuthenticateAllRegisteredMembers(parentCL).EligibleAt(T_open)
+if eligible.empty:
+    build = FreezeBuildContext(parentContext, rules, T_open, T_exec, VerifyPublicationPlan(parent, rules, evidence))
+    transition = PreExecuteNormal(parentCL, parentEL, build, candidateInput, noBid)
+    return SealValidatorNormalAfterPacing(build, transition, candidateInput)
 open = PrepareAttempt(parentContext, VerifyPublicationPlan(parent, rules, evidence), T_open, T_exec, rules, resources)
 // Sequencer: both source verification (including independent L1 view) and
 // candidate pre-execution must succeed before signing; no state is committed.
 transition = PreExecuteNormal(parentCL, parentEL, open, candidateInput)
 RequireBidSigningGates(open, candidateInput, transition)
 bid = SignBid(open, candidateInput, transition.ExecutionResult)
-// Validator: close all timely complete admission tasks, keep one highest valid
-// bid per SequencerIndex, then sort by (-bidAmountGwei, tieScore, SequencerIndex), §2.2.
+// Validator: close all timely complete admission tasks and keep the highest
+// valid bid per SequencerIndex. Select the winner in one pass using §2.2.
 if no valid bid: CloseAttemptSafelyAndRetrySameHeight(); return
 selection = Select(open, frozenBidSet)  // durable intent, valid deadline, unique responsibility
 deliveryAuthorization = OriginalWindow(selection, open, rules)
@@ -70,7 +75,7 @@ VerifySignedResult(signedResult, verifiedTransition)
 CommitSignedResult(signedResult, verifiedTransition) -> installedHead
 ```
 
-Each pre-execution freezes the two parent beneficiary addresses and simulates the entire NORMAL settlement. The execution hash includes the direct reward writes. Discard the fork on failure or when another candidate wins.
+Each pre-execution uses the authenticated parent beneficiaries and simulates the entire NORMAL settlement. An auction credits the winning bid and funded fixed reward directly. A Validator build skips those credits. Both commit all execution writes in the execution hash. Discard the fork on failure or when another candidate wins.
 
 Every strict increase before Selection requires re-execution and a new signed commitment. The price affects both the Validator balance and the available principal for a bidding-balance withdrawal. Recovery after Selection retains the committed price and input.
 
@@ -108,26 +113,26 @@ Each protected CALL has a fixed caller/target/selector/code, a dedicated Gas Lim
 
 ### 3.5 NORMAL: Treasury Automatic Settlement
 
-All previous INVALID_PAYLOAD PendingTreasuryPenalties will be fully credited to the Treasury account during the first legitimate NORMAL BeginBlock (without callbacks or related to EIP-4895/regular claims):
+At BeginBlock, the next NORMAL credits Treasury with the full parent penalty balance before user transactions. This includes the winning prices from NO_REVEAL and INVALID_PAYLOAD and the bond penalties from INVALID_PAYLOAD. The credit executes no callback and creates no EIP-4895 withdrawal or claim.
 
 ```text
-p = parent.PendingTreasuryPenaltyGwei
+p = parent.Custody.PendingPenaltyGwei
 if p > 0:
-    CL.PendingTreasuryPenalty -= p
-    CL.ConsensusCustodyGwei -= p
     EVM.Balance(fixedTreasury) += p * 10^9 wei
+// EndBlock accounts for that credit in the same NORMAL transition.
+CL.Custody.PendingPenaltyGwei = 0
 ```
 
 Rollback required/unselected: stateless; retry within the same parent avoids duplicate payments. The BaseFee is a separate actual source and cannot be counted repeatedly.
 
-**Treasury self-balance withdrawal.** The `L2Treasury` Owner can call `withdraw(recipient, amountWei)` via standard EVM, checking the direct caller, a positive Wei value, a recipient that is neither zero nor itself, and the actual balance limit; the Treasury withdrawal entry shares reentrancy protection, ensures successful real value CALLs, and generates audit events, with no payment in case of failure or outer rollback. It allows withdrawal of actually recorded BaseFee, settled fines, and externally transferred funds, even the entire pool balance; it does not wait for L1 finality, does not use EIP-4895, and does not affect pending fines, Bonds, RewardPool, bridge funds, or other Vaults. The Owner can call the restricted `fundRewardPool(amountGwei)` to pay a real Wei balance of bounded positive integer `amountGwei × 10^9` through the public RequestHub deposit entry (§3.12.1), with the refund address fixed to Treasury; if rejected, refunds are returned to Treasury via the actual refund path, and Treasury must be able to accept such real native refunds. Withdrawals and funding share fund protection and cannot re-enter other withdrawal entries. This entry does not allow arbitrary specification of external targets/calldata, CALL/DELEGATECALL, or direct creation of CL credits; both regular withdrawals and funding are protected by P1 implementation.
+**Treasury self-balance withdrawal.** The `L2Treasury` Owner can call `withdraw(recipient, amountWei)` via standard EVM, checking the direct caller, a positive Wei value, a recipient that is neither zero nor itself, and the actual balance limit; the Treasury withdrawal entry shares reentrancy protection, ensures successful real value CALLs, and generates audit events, with no payment in case of failure or outer rollback. It allows withdrawal of actually recorded BaseFee, settled fines, and externally transferred funds, even the entire pool balance; it does not wait for L1 finality, does not use EIP-4895, and does not affect pending fines, Bonds, RewardPool, bridge funds, or other Vaults. The Owner can call `fundRewardPool(amountGwei)` to send a positive `amountGwei × 10^9` Wei from the Treasury to the Hub’s Treasury-only `fundRewards()` entry. Contributions are nonrefundable. The consuming NORMAL credits the pool after the current reward decision. Overflow invalidates the candidate. Withdrawals and funding share fund protection and cannot re-enter other withdrawal entries. This entry does not allow arbitrary specification of external targets/calldata, CALL/DELEGATECALL, or direct creation of CL credits; both regular withdrawals and funding are protected by P1 implementation.
 
 ### 3.6 State transition results, failure categories, and forced replay
 
 | Type | Processing |
 | --- | --- |
 | Objective, illegal, and causable | Real INVALID_PAYLOAD Evidence; Same as H Slash |
-| Selected and authorized items not yet delivered for arbitration | NO_REVEAL, Jail |
+| Selected and authorized items not yet delivered for arbitration | NO_REVEAL, winning price and Jail |
 | Missing requirements, local IO/timeout/panic, unclear signature responsibilities | Reject unsafe progression/waiting; no automatic Slash |
 | Legal regular transaction REVERT/OOG | Actual receipt, processed normally with DA fee settlement |
 | EL→CL business request fails to meet requirements | REJECTED; non-rollback transactions, no queue congestion |
@@ -197,11 +202,12 @@ Cost input proceeds with a valid UPDATE for a unique L1Anchor (§1.6); public UP
 #### 3.9.5 L1 Price Inheritance and Independent Fixed Rewards
 
 ```text
-fixedRewardGwei(H) = NORMAL && parent.RewardPoolGwei >= configuredFixedRewardGwei(H)
+fixedRewardGwei(H) = source == Auction && result == NORMAL
+                    && parent.RewardPoolGwei >= configuredFixedRewardGwei(H)
                     ? configuredFixedRewardGwei(H) : 0
 ```
 
-Reprice with the inherited L1 input and current parameters when no new anchor is supplied. Pay only from the parent pool. A shortfall pays zero and creates no debt. Anchor updates earn no separate payment.
+Reprice with the inherited L1 input and current parameters when no new anchor is supplied. Only an auction NORMAL can pay a fixed reward from the parent pool. A shortfall pays zero and creates no debt. Anchor updates earn no separate payment.
 
 ### 3.10 Cost-based approach, system operations, and operational responsibilities
 
@@ -215,7 +221,7 @@ The cost report is independent of pricing: actual expenses and reasonable costs 
 | MeterDA | Standardize transaction content, measurement version → billableDaGas |
 | ValidateAndChargeFees | Standard Input/DA Context → Balance Eligibility, Actual Charges, and Execution Results |
 | AcceptDAParameters / ParamsAtH | Hub manages real queue access permissions, request/atomic configuration groups/consumption sequence numbers → sequential subsequent configuration; the current H refers to the parent configuration |
-| EvaluateFixedReward | Legal NORMAL/Parent Pool/Fixed Gwei → Rewards |
+| EvaluateFixedReward | Production source, result kind, parent pool and configured fixed reward → reward in Gwei |
 | ReportCost | Expense receipts/Actual charges/Exchange rates → Operational report, no price adjustment permissions |
 | Vault.withdraw / availableBalance | current OperationsVault Owner, actual balance/recipient/amountWei → regular actual withdrawal or query (§4.9) |
 | Bridge.executeMessage(s) / FeeLedger.claimETH | §6.5/6.8 Solidity Proofs, Operations/Expenses, Historical Owner → Atomic Final State or Debt Collection/Mint |
@@ -233,7 +239,7 @@ Only formal path: Real source EVM business → NORMAL EndBlock system call → s
 | Hub Order Set | Validator appointment, membership and ownership, two principal types, Treasury funding and governance | Ordered prefix of at most 16 |
 | Outbox checkpoint | Fix the pair of `currentEpochRoot/globalCount`, independent request family, does not occupy Hub sequence number. |
 
-The Hub exclusively assigns `globalRequestSequence` and exports a bounded queue prefix. Members and creators submit payable requests directly to the Hub. Only the Treasury submits pool funding to the Hub, which records the actual caller and fixed refund address and calls the fixed Escrow to lock the exact principal and any KeyReveal Tip under that sequence. The Hub pays the fixed KeyReveal DA fee to the OperationsVault in the same transaction. If a lock or DA payment fails, the Hub request, sequence assignment, payments and any creation authorization consumed by the call roll back. The `requestId` is derived from the chain domain/Hub’s historical identity/global sequence number, excluding the current unknown BlockHash or signature. Each authentication entry includes necessary fields such as the original enqueue timestamp, stable Hub instance identity, original specification bytes, `opKind`, genuine caller, applicable entity/beneficiary identity/recipient/amount, complete configuration set, or nomination request sequence number. Management requests are directly authenticated by the actual Hub entry point for the Owner; topup requests are simultaneously authenticated by the actual source enqueueing H (using the SLOTNUM of the genuine execution environment, without accepting self-reported values from callers); CL verifies the genuine inspected output and historical entry semantics as well as sequential business constraints, without re-authenticating by the Hub Owner at the time of consumption. Entity self-management and principal requests are authenticated based on §5.2’s identity freezing and temporary status checks. Parameters must not fabricate payment fields; Events must not replace actual call outputs. Top-level type sorting does not alter the business order within the Hub.
+The Hub assigns `globalRequestSequence` and exports a bounded FIFO prefix. Each [typed submission](../contracts/system.md#411-typed-request-entry) emits `RequestQueued` with the sequence, caller and kind. Members pay for their own top-ups. Only the Treasury contributes to the reward pool. Creation locks Bond and Tip separately under one sequence and refund address. Each payable key submission locks its Tip in Escrow and pays the fixed DA fee to the OperationsVault. A failed lock or payment rolls back the sequence, member slot, payments, logs and any creation authorization consumed by the call. The `requestId` is derived from the chain domain/Hub’s historical identity/global sequence number, excluding the current unknown BlockHash or signature. Each authentication entry includes necessary fields such as the original enqueue timestamp, stable Hub instance identity, original specification bytes, `opKind`, genuine caller, applicable entity/beneficiary identity/recipient/amount, complete configuration set, or nomination request sequence number. Management requests are directly authenticated by the actual Hub entry point for the Owner; topup requests are simultaneously authenticated by the actual source enqueueing H (using the SLOTNUM of the genuine execution environment, without accepting self-reported values from callers); CL verifies the genuine inspected output and historical entry semantics as well as sequential business constraints, without re-authenticating by the Hub Owner at the time of consumption. Entity self-management and principal requests are authenticated based on §5.2’s identity freezing and temporary status checks. Parameters must not fabricate payment fields; Events must not replace actual call outputs. Top-level type sorting does not alter the business order within the Hub.
 
 #### 3.12.2 System Calls and Bounded Output
 
@@ -305,7 +311,7 @@ Family `0x70` carries the exported Hub prefix, `0x71` the enabled Outbox checkpo
 
 The Genesis manifest initializes the fixed Wei price in RequestHub through `KeyRevealDAFeeWei`. The Hub Owner can update it by EVM transaction. Each payable submission uses the price installed at its execution position and pays that amount through the Hub to the fixed OperationsVault. The ordinary transaction DA price still derives from the authenticated parent parameters and L1 anchor.
 
-CL produces up to 32 fee actions. The 16 parent slots can each produce one terminal action, and each of the 16 Hub prefix items can produce one action. Preserve CL transition order, including Admit followed by RefundTip for the same sequence when a later successful ownership acceptance or Exit automatically cancels the pending rotation in the same prefix. The authenticated Escrow runtime returns one uint256. Settle returns the actual Tip payout. Every other action returns zero. EL checks the output length, action and gross backing, and applies checked balance updates for distinct Escrow and Coinbase addresses. An aliased payout extinguishes the liability with zero net balance change. Balance changes join the block access list and Witness. Reject and RefundTip grant Tip pull refunds to the address fixed at enqueue. The submission fee stays in the OperationsVault. A legal Reveal settles the Tip even when activation fails a business rule. Consensus-only transitions inherit EL. [Fee actions and selectors](../../../spec/state/key-reveal.json)
+CL produces up to 80 fee actions. The 64 parent slots can each produce one terminal action, and each of the 16 Hub prefix items can produce one action. Preserve CL transition order, including Admit followed by RefundTip for the same sequence when a later successful ownership acceptance or Exit automatically cancels the pending rotation in the same prefix. The authenticated Escrow runtime returns one uint256. Settle returns the actual Tip payout. Every other action returns zero. EL checks the output length, action and gross backing, and applies checked balance updates for distinct Escrow and Coinbase addresses. An aliased payout extinguishes the liability with zero net balance change. Balance changes join the block access list and Witness. Reject and RefundTip grant Tip pull refunds to the address fixed at enqueue. The submission fee stays in the OperationsVault. A legal Reveal settles the Tip even when activation fails a business rule. Consensus-only transitions inherit EL. [Fee actions and selectors](../../../spec/state/key-reveal.json)
 
 
 ```text

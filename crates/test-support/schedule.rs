@@ -19,10 +19,10 @@ impl Release {
     pub fn witness_prefix(&self, genesis_time: u64, record: &ReplayRecord) -> Result<Schedule> {
         let initial = self.schedule.initial_version();
         let mut upgrades = vec![];
-        if record.open.protocol_version != initial {
+        if record.body.context.protocol_version != initial {
             upgrades.push(super::ProtocolUpgrade {
-                timestamp: record.open.execution_time,
-                version: record.open.protocol_version,
+                timestamp: record.body.context.execution_time,
+                version: record.body.context.protocol_version,
             });
         }
         Schedule::new(initial, genesis_time, upgrades)
@@ -81,8 +81,8 @@ pub fn predeploy_fork() -> Result<(Release, ForkCode)> {
     };
     let mut rules = Vec::new();
     for (i, hash) in [
-        b256!("f9ca729dd4ed0d933398237b847e1e88a16e6e3bd204a37823ecdd9530a6b87e"),
-        b256!("8e9bed7708191513aa1c60196ad521d6e4e915d649fb1729e036d083bf563020"),
+        b256!("f57a1b4c1740f4689565d93d6cdfdd7d7b03489bb6f41c4be96b9ec6ddbab1a0"),
+        b256!("f657893a43de3e5fea8fb765680cbc916b05d6ba5e13f6c8b28e64ae0e5a23fa"),
     ]
     .into_iter()
     .enumerate()
@@ -105,7 +105,9 @@ fn history(data: Value, rules: Vec<ProtocolRules>) -> Result<Release> {
     let genesis: Value = serde_json::from_str(include_str!("../../spec/genesis/manifest.json"))?;
     let steps = data["Steps"].as_array().unwrap().clone();
     let parent = ReplayRecord::decode_canonical(&bytes(&steps[0]["Record"])?)?
-        .open
+        .replay
+        .body
+        .context
         .parent;
     let approved: Value =
         serde_json::from_str(include_str!("../../spec/genesis/commitments.json"))?;
