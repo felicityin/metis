@@ -391,6 +391,9 @@ struct Profile {
     deposit_escrow_hash: B256,
     #[serde(rename = "SystemAddresses")]
     addresses: BTreeMap<String, Address>,
+    /// `L1Origin.CAPACITY`, the length of its record ring.
+    #[serde(rename = "OriginCapacity")]
+    origin_capacity: u64,
 }
 
 impl Profile {

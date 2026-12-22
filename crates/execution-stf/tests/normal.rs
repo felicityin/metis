@@ -2442,15 +2442,16 @@ fn source_resume() -> Result<()> {
         };
         // The parent has switched source but not yet projected it: its latest
         // L1Origin record is still the Genesis source.
+        let profile: serde_json::Value =
+            serde_json::from_str(include_str!("../../../genesis/profile.json"))?;
         let origin = replay::latest_origin(
             genesis.head().execution_root.into(),
             nodes.clone(),
-            serde_json::from_str::<serde_json::Value>(include_str!(
-                "../../../genesis/profile.json"
-            ))?["SystemAddresses"]["L1Origin"]
+            profile["SystemAddresses"]["L1Origin"]
                 .as_str()
                 .unwrap()
                 .parse()?,
+            profile["OriginCapacity"].as_u64().unwrap(),
         )?;
         assert_ne!(genesis.published(), &initial, "{sample}");
         assert_eq!(

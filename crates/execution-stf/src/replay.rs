@@ -506,6 +506,7 @@ impl RangeReplay {
             head.execution_root.into(),
             parent.origin_nodes,
             profile.addresses["L1Origin"],
+            profile.origin_capacity,
         )? == [
             U256::from(parent.published.number),
             U256::from(parent.published.time),
@@ -714,19 +715,21 @@ fn checked_profile(identity: &GenesisIdentity) -> Result<Profile> {
 /// ethereumNetworkIdentity, authenticationVersion)` in the execution state
 /// `root`, opened from `nodes`. Storage: slot 0 packs `latestSequence` (low 8 bytes) and
 /// `recordCount`; `records` is the mapping at slot 1, five slots per record,
-/// the first packing `blockNumber` (low 8 bytes) and `timestamp`.
+/// the first packing `blockNumber` (low 8 bytes) and `timestamp`. `capacity`
+/// is `L1Origin.CAPACITY`, the profile's `OriginCapacity`.
 pub fn latest_origin(
     root: B256,
     nodes: Vec<Bytes>,
     origin: alloy_primitives::Address,
+    capacity: u64,
 ) -> Result<[U256; 6]> {
-    // L1Origin.CAPACITY, the profile's OriginCapacity.
-    const CAPACITY: u64 = 16;
+    ensure!(capacity != 0, "L1Origin without capacity");
+
     let state = crate::State::open(root, nodes, vec![])?;
     let account = state.account(origin)?.context("missing L1Origin")?;
     let slot = |key: U256| state.storage_value(key, account.storage_root);
     let low64 = |word: U256| U256::from(word.as_limbs()[0]);
-    let latest = low64(slot(U256::ZERO)?).to::<u64>() % CAPACITY;
+    let latest = low64(slot(U256::ZERO)?).to::<u64>() % capacity;
     let base =
         U256::from_be_bytes(keccak256((U256::from(latest), U256::from(1)).abi_encode_params()).0);
     let packed = slot(base)?;
