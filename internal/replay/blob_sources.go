@@ -49,6 +49,7 @@ func (sources BlobSources) read(ctx context.Context, authority l1source.Authorit
 			}
 		}
 	}
+
 	message := fmt.Sprintf("batch %s Blob %d unavailable", batch.BatchID, i)
 	if failures != nil {
 		return kzg4844.Blob{}, fmt.Errorf("%s: %w", message, failures)

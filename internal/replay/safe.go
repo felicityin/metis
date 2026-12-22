@@ -22,6 +22,7 @@ func Safe(ctx context.Context, image *genesis.Image, history string, settlements
 		return protocol.Head{}, err
 	}
 	defer func() { err = errors.Join(err, stage.close()) }()
+
 	for _, settlement := range settlements {
 		if _, gap := replaySettlement(ctx, image, stage.node, history, settlement, sources); gap != nil {
 			return protocol.Head{}, gap

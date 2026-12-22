@@ -316,6 +316,7 @@ func (s *service) replayProvenArchiveHeight(ctx context.Context, id peer.ID, cur
 	}
 	var proof *protocol.ProofArtifact
 	var m da.SettledManifests
+
 	if page.FinalizedRange.Start != 0 {
 		m, err = s.host.FetchFinalizedManifest(ctx, id, page.FinalizedRange.ID)
 		if err != nil {

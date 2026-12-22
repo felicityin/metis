@@ -42,6 +42,7 @@ func TestReplayParentBeforeStoredOpening(t *testing.T) {
 	// member table and configuration only.
 	view := n.InstalledView()
 	heads := map[uint64]protocol.Head{}
+
 	for h := uint64(1); h < last; h++ {
 		head, err := view.InstalledHeadAt(h)
 		if err != nil {

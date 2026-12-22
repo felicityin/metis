@@ -44,6 +44,7 @@ func (s SettledManifests) Check() error {
 		return errors.New("settlement without a Batch manifest")
 	}
 	var prev *BatchManifest
+
 	for i := range s {
 		m := &s[i]
 		if m.StartHeight == 0 || m.StartHeight > m.EndHeight || m.DACodecVersion != DevelopmentCodecVersion {
@@ -54,6 +55,7 @@ func (s SettledManifests) Check() error {
 		}
 		prev = m
 	}
+
 	return nil
 }
 
@@ -62,6 +64,7 @@ func (s SettledManifests) Check() error {
 // them, also when there is one.
 func (s SettledManifests) ID() (common.Hash, error) {
 	ids := make([]common.Hash, len(s))
+
 	for i, m := range s {
 		id, err := m.ID()
 		if err != nil {
@@ -69,6 +72,7 @@ func (s SettledManifests) ID() (common.Hash, error) {
 		}
 		ids[i] = id
 	}
+
 	commitment, ok := BatchCommitment(ids)
 	if !ok {
 		return common.Hash{}, errors.New("settlement without a Batch manifest")
@@ -94,6 +98,7 @@ func (s SettledManifests) Equal(other SettledManifests) bool { return slices.Equ
 // ABIEncode concatenates the ABI manifests in order.
 func (s SettledManifests) ABIEncode() ([]byte, error) {
 	out := make([]byte, 0, len(s)*ManifestABIBytes)
+
 	for _, m := range s {
 		raw, err := m.ABIEncode()
 		if err != nil {
@@ -101,6 +106,7 @@ func (s SettledManifests) ABIEncode() ([]byte, error) {
 		}
 		out = append(out, raw...)
 	}
+
 	return out, nil
 }
 
@@ -110,6 +116,7 @@ func DecodeSettledManifests(data []byte) (SettledManifests, error) {
 		return nil, errors.New("invalid ABI batch manifest length")
 	}
 	s := make(SettledManifests, 0, len(data)/ManifestABIBytes)
+
 	for ; len(data) > 0; data = data[ManifestABIBytes:] {
 		m, err := DecodeManifest(data[:ManifestABIBytes])
 		if err != nil {
@@ -117,5 +124,6 @@ func DecodeSettledManifests(data []byte) (SettledManifests, error) {
 		}
 		s = append(s, m)
 	}
+
 	return s, s.Check()
 }

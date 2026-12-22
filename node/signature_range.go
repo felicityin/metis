@@ -176,6 +176,7 @@ func (n *Node) PrepareFinalizedHistory(ctx context.Context, s da.SettledManifest
 		return func() error { return n.InstallFinalizedRange(ctx, s, nil) }, nil
 	}
 	records := view.Records()
+
 	for _, m := range s {
 		derived, err := da.SummarizeReplayRange(m.StartHeight, m.EndHeight, func(h uint64) (protocol.ReplayRecord, error) {
 			if err := ctx.Err(); err != nil {
@@ -194,6 +195,7 @@ func (n *Node) PrepareFinalizedHistory(ctx context.Context, s da.SettledManifest
 			return nil, err
 		}
 	}
+
 	return func() error { return n.installFinalizedRange(ctx, s, nil, view) }, nil
 }
 func (n *Node) installFinalizedRange(ctx context.Context, s da.SettledManifests, load func(uint64) (EvidenceHeight, error), matched *History) error {
@@ -223,6 +225,7 @@ func (n *Node) installFinalizedRange(ctx context.Context, s da.SettledManifests,
 	}
 	first, last := s.First(), s.Last()
 	source, _ := n.image.ProfilesAt(first.StartHeight)
+
 	// The journal spans the settlement. Only one manifest has a list commitment
 	// for all of it; several are each compared with their own heights instead.
 	j := protocol.SignaturePublicValues{
@@ -236,6 +239,7 @@ func (n *Node) installFinalizedRange(ctx context.Context, s da.SettledManifests,
 	if len(s) == 1 {
 		j.AuthListCommitment = first.AuthListCommitment
 	}
+
 	if matched != nil {
 		if matched.cl != n.cl || last.EndHeight > n.head.H || first.NetworkInstanceID != n.profile.Instance || last.LastBlockID != end.Head.BlockID {
 			return errors.New("matched finalized history changed")
@@ -251,6 +255,7 @@ func (n *Node) installFinalizedRange(ctx context.Context, s da.SettledManifests,
 		}
 		return n.commitEvidenceRange(ctx, j, nil, rangeInstallIntent{Parent: n.head, Artifact: end.ID, Finalized: &finalizedRangeEvidence{view.Instance, *end, s}}, nil)
 	}
+
 	return n.installEvidenceRange(ctx, j, end.ID, nil, nil, &finalizedRangeEvidence{view.Instance, *end, s}, load)
 }
 
@@ -397,8 +402,10 @@ func checkEvidenceSummaries(ctx context.Context, j protocol.SignaturePublicValue
 				return err
 			}
 		}
+
 		return nil
 	}
+
 	if derived := summaries[0]; derived.StartHeight != j.StartHeight ||
 		derived.EndHeight != j.EndHeight ||
 		derived.NetworkInstanceID != j.NetworkInstanceID ||
@@ -415,6 +422,7 @@ func checkEvidenceSummaries(ctx context.Context, j protocol.SignaturePublicValue
 func summarizeSpans(j protocol.SignaturePublicValues, spans [][2]uint64, replay func(uint64) (protocol.ReplayRecord, error), domain protocol.BlockIDDomain, schedule da.ProfilesAt) ([]da.BatchManifest, error) {
 	summaries := make([]da.BatchManifest, 0, len(spans))
 	next := j.StartHeight
+
 	for _, span := range spans {
 		if span[0] != next || span[1] < span[0] || span[1] > j.EndHeight {
 			return nil, errors.New("evidence spans do not partition the range")
@@ -426,6 +434,7 @@ func summarizeSpans(j protocol.SignaturePublicValues, spans [][2]uint64, replay 
 		summaries = append(summaries, m)
 		next = span[1] + 1
 	}
+
 	if next != j.EndHeight+1 {
 		return nil, errors.New("evidence spans do not partition the range")
 	}

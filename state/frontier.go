@@ -188,6 +188,7 @@ func (s BidState) SnapshotProof(next *BidState, typed ...TypedKey) (Frontier, er
 	for _, k := range typed {
 		s.Tree.access[hash(keyDomain, s.Tree.network[:], le16(k.Namespace), k.Key)] = struct{}{}
 	}
+
 	if next != nil {
 		for p := range next.Tree.access {
 			s.Tree.access[p] = struct{}{}

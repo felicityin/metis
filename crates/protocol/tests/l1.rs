@@ -255,6 +255,7 @@ fn prysm_period_one_finality() {
             format!("0x{}", hex::encode(anchor.execution)),
             reference["executionHash"]
         );
+
         if authority.preset == BeaconPreset::Minimal {
             // Keep the original 32-signer signature: 22 reaches BLS verification, 21 cannot.
             for (mask, reason) in [
@@ -272,6 +273,7 @@ fn prysm_period_one_finality() {
                 );
             }
         }
+
         let mut wrong = authority.clone();
         wrong.preset = mismatch;
         assert!(authenticate(&wrong, &sample["evidence"]).is_err());

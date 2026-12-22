@@ -2304,6 +2304,7 @@ fn source_resume() -> Result<()> {
     use anyhow::Context;
     use metis_protocol::l1::Finality;
     use ssz::Encode;
+
     // Only an archive whose height after the parent publishes a new source
     // opens the parent's source leaf in its Witness. The other archives plan
     // a successor and return to the published source without installing it,
@@ -2351,6 +2352,7 @@ fn source_resume() -> Result<()> {
                 .transpose()?;
             Ok((raw, witness, header, history))
         };
+
         // The same replay with finality left to the caller: the evidence
         // holds no bootstrap, committee update or signature.
         let bare = |e: &serde_json::Value| {
@@ -2372,6 +2374,7 @@ fn source_resume() -> Result<()> {
         )?;
         assert_eq!(external.published(), &initial, "{sample}");
         let mut supplied = None;
+
         for h in 1..=parent {
             let (raw, witness, header, history) = inputs(h)?;
             genesis.advance(&raw, &witness, &header, &[], &[], history.as_ref())?;
@@ -2393,11 +2396,13 @@ fn source_resume() -> Result<()> {
                 supplied = history;
             }
         }
+
         let parent_record = ReplayRecord::from_ssz_bytes(&read(&format!("{parent}.ssz"))?).unwrap();
         let parent_header = parent_record.header.as_ssz_bytes();
         let next = read(&format!("{}.witness.rlp", parent + 1))?;
         let sections = metis_protocol::normal::WitnessSections::decode(&next)?;
         let execution = rlp_list(sections.execution)?;
+
         // The execution witness of the next height carries the execution
         // header the parent names, and the state nodes its block reads.
         let execution_header = rlp_list(execution[0])?
@@ -2440,6 +2445,7 @@ fn source_resume() -> Result<()> {
                 published,
             )
         };
+
         // The parent has switched source but not yet projected it: its latest
         // L1Origin record is still the Genesis source.
         let profile: serde_json::Value =
@@ -2468,6 +2474,7 @@ fn source_resume() -> Result<()> {
         let mut wrong = genesis.published().clone();
         wrong.number += 1;
         assert!(resume(wrong).is_err(), "{sample}: wrong source accepted");
+
         // So is an execution header other than the one the parent header
         // names, and a parent header of another network.
         let other = rlp_list(execution[0])?
@@ -2508,6 +2515,7 @@ fn source_resume() -> Result<()> {
             execution_header,
             genesis.published().clone(),
         )?;
+
         for h in parent + 1..=last {
             let (raw, witness, header, mut history) = inputs(h)?;
             genesis.advance(&raw, &witness, &header, &[], &[], history.as_ref())?;
@@ -2516,6 +2524,7 @@ fn source_resume() -> Result<()> {
                 history = supplied.take();
             }
             resumed.advance(&raw, &witness, &header, &[], &[], history.as_ref())?;
+
             for replay in [&mut external, &mut resumed_external] {
                 replay.advance(
                     &raw,
@@ -2528,9 +2537,11 @@ fn source_resume() -> Result<()> {
                 assert_eq!(replay.head(), genesis.head(), "{sample}: height {h}");
                 assert_eq!(replay.outbox(), genesis.outbox(), "{sample}: height {h}");
             }
+
             assert_eq!(resumed.head(), genesis.head(), "{sample}: height {h}");
             assert_eq!(resumed.outbox(), genesis.outbox(), "{sample}: height {h}");
         }
+
         assert_eq!(resumed.published(), genesis.published(), "{sample}");
         assert_eq!(external.published(), genesis.published(), "{sample}");
         assert_eq!(

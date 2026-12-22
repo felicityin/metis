@@ -130,6 +130,7 @@ contract SettlementProofConfigTest is Test {
             childProgramsCommitment(c), keccak256(abi.encode(ZIREN_CHILD_PROGRAMS_TAG, RANGE, DA, SIGNATURE, ROLLUP))
         );
         bytes32[5] memory values = [AGGREGATION, RANGE, DA, SIGNATURE, ROLLUP];
+
         for (uint256 i; i < values.length; ++i) {
             bytes32 kept = values[i];
             values[i] = 0;
@@ -138,6 +139,7 @@ contract SettlementProofConfigTest is Test {
             );
             values[i] = kept;
         }
+
         c.verifier = address(0);
         assertFalse(isValidProofConfig(c));
     }
@@ -209,6 +211,7 @@ contract SettlementProofConfigTest is Test {
             vm.expectRevert(L1Settlement.InvalidRange.selector);
             new TransparentUpgradeableProxy(address(implementation), UPGRADE_OWNER, init);
         }
+
         assertEq(registry.settlementProgram(), program(genesisConfig()));
         assertEq(abi.encode(registry.proofConfig()), abi.encode(genesisConfig()));
     }
@@ -221,6 +224,7 @@ contract SettlementProofConfigTest is Test {
         bytes32[] memory batches = new bytes32[](2);
         batches[0] = keccak256(abi.encode("first batch", height));
         batches[1] = keccak256(abi.encode("second batch", height));
+
         // Registered, as `publishDA` leaves a Batch: a nonzero bitmap.
         for (uint256 i; i < batches.length; ++i) {
             vm.store(
@@ -229,6 +233,7 @@ contract SettlementProofConfigTest is Test {
                 bytes32(uint256(1))
             );
         }
+
         return SettlementClaim(batches, keccak256(abi.encode("replays", height)), CHECKPOINT, post);
     }
 
@@ -332,15 +337,18 @@ contract SettlementProofConfigTest is Test {
     function testRangeProofBindsSettlementIdentityProgramKeysAndRollupConfig() public {
         SettlementClaim memory claim = claimAt(1);
         bytes memory values = registry.proofPublicValues(claim);
+
         // One word of each field the claim does not carry: network, instance, settlement, profile, rollup
         // configuration, range, DA and Signature keys, and the parent's consensus state root.
         uint8[9] memory words = [0, 1, 2, 3, 7, 8, 9, 10, 13];
+
         for (uint256 i; i < words.length; ++i) {
             bytes memory other = bytes.concat(values);
             other[uint256(words[i]) * 32 + 31] ^= 0x01;
             zkm.pin(AGGREGATION, other, hex"aa");
             reject(claim, hex"aa");
         }
+
         // The address is the proxy's, whose storage holds the publications the proof read; not the
         // implementation's.
         SettlementProofValues memory c = abi.decode(values, (SettlementProofValues));
@@ -408,6 +416,7 @@ contract SettlementProofConfigTest is Test {
             vm.expectRevert(L1Settlement.InvalidProofConfig.selector);
             onUpgradePath(abi.encodeCall(L1Settlement.setProofConfig, (config)));
         }
+
         assertEq(abi.encode(registry.proofConfig()), abi.encode(genesisConfig()));
 
         vm.expectEmit(address(registry));
@@ -430,6 +439,7 @@ contract SettlementProofConfigTest is Test {
     ///      the program commitment do not change, and the replaced verifier is no longer asked.
     function testVerifierIsSetWithTheProofConfiguration() public {
         assertEq(registry.rangeVerifier(), address(zkm));
+
         // A verifier is a contract.
         for (uint256 i; i < 2; ++i) {
             ProofConfig memory none = genesisConfig();
@@ -439,6 +449,7 @@ contract SettlementProofConfigTest is Test {
             vm.expectRevert(L1Settlement.InvalidProofConfig.selector);
             onUpgradePath(programKeys(none));
         }
+
         assertEq(abi.encode(registry.proofConfig()), abi.encode(genesisConfig()));
 
         // A proof the verifier in place accepts.
@@ -493,6 +504,7 @@ contract SettlementProofConfigTest is Test {
             vm.expectRevert(L1Settlement.InvalidProofConfig.selector);
             onUpgradePath(programKeys(zero));
         }
+
         assertEq(abi.encode(registry.proofConfig()), abi.encode(genesisConfig()));
 
         // The keys of the next configuration under the hash in place, not under its own.

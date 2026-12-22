@@ -89,23 +89,27 @@ func (n *View) ReplayInput(ctx context.Context, height uint64) (*ReplayInput, er
 		return nil, err
 	}
 	in := &ReplayInput{Head: head, Record: raw, Replay: replay, Witness: witness}
+
 	if protocol.CommitResult(r.Header.Kind) == protocol.Normal {
 		in.Header = rawdb.ReadHeaderRLP(n.el, head.ExecutionHash, head.E)
 		if len(in.Header) == 0 {
 			return nil, errors.New("missing installed execution header")
 		}
 	}
+
 	if protocol.CommitResult(r.Header.Kind) == protocol.InvalidPayload && r.Body.Predicate == consensus.InvalidExecutionHash {
 		if in.CandidateHeader, err = storage.ReadCandidateHeader(n.cl, height); err != nil {
 			return nil, err
 		}
 	}
+
 	if in.History, err = storage.ReadArchiveSource(n.cl, height); err != nil {
 		return nil, err
 	}
 	if in.Published, in.AnchorInput, err = n.installedSource(height); err != nil {
 		return nil, err
 	}
+
 	// A record only plans a source other than the installed one when it was
 	// archived with that source's History, which a NORMAL has not yet consumed.
 	if r.Open.PublicationPlan != in.Published.AnchorRoot {
@@ -114,6 +118,7 @@ func (n *View) ReplayInput(ctx context.Context, height uint64) (*ReplayInput, er
 		}
 		in.PendingHistory = in.History
 	}
+
 	return in, nil
 }
 
@@ -214,12 +219,14 @@ func originNodes(ctx context.Context, db *elstate.StateDB, root common.Hash) ([]
 		if err := t.Prove(crypto.Keccak256(key), &nodes); err != nil {
 			return err
 		}
+
 		for _, node := range nodes {
 			if _, ok := seen[string(node)]; !ok {
 				seen[string(node)] = struct{}{}
 				out = append(out, node)
 			}
 		}
+
 		return nil
 	}
 	accounts, err := db.Database().OpenTrie(root)
@@ -233,6 +240,7 @@ func originNodes(ctx context.Context, db *elstate.StateDB, root common.Hash) ([]
 	if err != nil {
 		return nil, err
 	}
+
 	// L1Origin: slot 0 packs latestSequence in its low 8 bytes; records is
 	// the mapping at slot 1 of five-slot records, keyed by sequence % CAPACITY.
 	var header common.Hash
@@ -242,6 +250,7 @@ func originNodes(ctx context.Context, db *elstate.StateDB, root common.Hash) ([]
 	for i := range int64(5) {
 		slots = append(slots, common.BigToHash(new(big.Int).Add(base, big.NewInt(i))))
 	}
+
 	for _, slot := range slots {
 		if err = context.Cause(ctx); err != nil {
 			return nil, err
@@ -250,6 +259,7 @@ func originNodes(ctx context.Context, db *elstate.StateDB, root common.Hash) ([]
 			return nil, err
 		}
 	}
+
 	return out, nil
 }
 
@@ -264,6 +274,7 @@ func (n *View) ReplayWitnessPart(ctx context.Context, height, offset, size uint6
 		return nil, err
 	}
 	segment, start, row := uint64(0), offset, single
+
 	if index.Length != 0 {
 		if offset >= index.Length {
 			return nil, ErrWitnessPartSpan
@@ -276,6 +287,7 @@ func (n *View) ReplayWitnessPart(ctx context.Context, height, offset, size uint6
 			return nil, errors.New("incomplete stored witness")
 		}
 	}
+
 	if start >= uint64(len(row)) || size == 0 {
 		return nil, ErrWitnessPartSpan
 	}
@@ -317,6 +329,7 @@ func (n *View) witnessRows(ctx context.Context, height uint64) (storage.WitnessI
 	if err != nil {
 		return index, nil, err
 	}
+
 	if !available {
 		through, err := n.backend.WitnessPrunedThrough()
 		if err == nil && height <= through {
@@ -324,6 +337,7 @@ func (n *View) witnessRows(ctx context.Context, height uint64) (storage.WitnessI
 		}
 		return index, nil, &execution.MissingHistory{Kind: "execution witness", Unit: "H", Height: height}
 	}
+
 	raw, err := storage.ReadWitnessPart(n.cl, height, 0)
 	if err == nil && len(raw) == 0 {
 		err = errors.New("empty stored witness")

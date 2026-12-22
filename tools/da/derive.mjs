@@ -269,13 +269,16 @@ async function derive(view) {
       workIndices.set(row.ID, row.BlobVersionedHashes);
     }
   }
+
   // The acceptance of each settled Batch. RangeAccepted names the Batches beside the commitment to their IDs,
   // which names none of them: the IDs must have the commitment.
   const accepted = new Map();
+
   for (const log of await client.getLogs({ ...query, event: event("RangeAccepted") })) {
     assert.equal(batchCommitment(log.args.batches), log.args.batchCommitment);
     for (const id of log.args.batches) accepted.set(id, log);
   }
+
   const registered = await client.getLogs({ ...query, event: event("BatchRegistered") });
   const published = await client.getLogs({ ...query, event: event("DAPublished") });
   const batches = new Map();

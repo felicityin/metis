@@ -122,6 +122,7 @@ mod tests {
         assert_eq!(batch_commitment(&[a]), Some(one));
         assert_eq!(batch_commitment(&[a, b]), Some(two));
         assert_eq!(batch_commitment(&[a, b, c]), Some(three));
+
         // The commitment to one Batch is not its ID, and no commitment
         // stands in a list for the Batches it commits to.
         assert_ne!(one, a);

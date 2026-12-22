@@ -69,6 +69,7 @@ func TestFinalizedSettlementOfSeveralBatches(t *testing.T) {
 	recovered := func(s ...da.BatchManifest) func(da.RecoveryArchive) (da.SettledManifests, error) {
 		return func(da.RecoveryArchive) (da.SettledManifests, error) { return s, nil }
 	}
+
 	for name, s := range map[string]da.SettledManifests{"none": nil, "first only": {first}, "second only": {second}, "reversed": {second, first}} {
 		if _, err := da.VerifyRecoveryPair(pair, f, recovered(s...)); err == nil {
 			t.Fatal("archive coverage issued for", name)
@@ -81,7 +82,9 @@ func TestFinalizedSettlementOfSeveralBatches(t *testing.T) {
 			t.Fatal("finalized history attached for", name)
 		}
 	}
+
 	calls := 0
+
 	if _, err := da.VerifyRecoveryPair(pair, f, func(da.RecoveryArchive) (da.SettledManifests, error) {
 		calls++
 		if calls == 2 {
@@ -133,12 +136,14 @@ func TestFinalizedSettlementOfSeveralBatches(t *testing.T) {
 	if err := n.InstallFinalizedRange(ctx, settled, nil); err != nil {
 		t.Fatal("repeated installation", err)
 	}
+
 	for h := uint64(1); h <= 2; h++ {
 		ref, err := n.evidenceRange(finalizedCoverageKey(h))
 		if err != nil || ref != (protocol.HistoryEvidenceRange{Start: 1, End: 2, ID: id}) {
 			t.Fatal("finalized coverage of height", h, ref, err)
 		}
 	}
+
 	raw, err := n.History().FinalizedManifest(id)
 	if err != nil {
 		t.Fatal(err)
@@ -146,6 +151,7 @@ func TestFinalizedSettlementOfSeveralBatches(t *testing.T) {
 	if served, err := da.DecodeSettledManifests(raw); err != nil || !served.Equal(settled) {
 		t.Fatal("stored manifests differ", err)
 	}
+
 	for _, single := range []common.Hash{firstID, secondID} {
 		if _, err := n.History().FinalizedManifest(single); err == nil {
 			t.Fatal("a Batch of the settlement is served alone")
@@ -169,11 +175,13 @@ func TestFinalizedSettlementOfSeveralBatches(t *testing.T) {
 			return EvidenceHeight{}, err
 		}
 		input := EvidenceHeight{Record: r, Witness: w, Source: source, Keys: map[protocol.Hash]protocol.SigningKey{}}
+
 		if protocol.CommitResult(r.Header.Kind) == protocol.Normal {
 			reveals, err := r.KeyRevealAuthStatements()
 			if err != nil {
 				return EvidenceHeight{}, err
 			}
+
 			for _, o := range reveals {
 				pub, err := n.PublicKey(protocol.KeyRecord{Algorithm: o.Algorithm, KeyID: o.Context.KeyID})
 				if err != nil {
@@ -182,6 +190,7 @@ func TestFinalizedSettlementOfSeveralBatches(t *testing.T) {
 				input.Keys[o.Context.KeyID] = protocol.SigningKey{Algorithm: o.Algorithm, PublicKey: pub}
 			}
 		}
+
 		return input, nil
 	}
 	if err := dst.PublishSettlement(view); err != nil {
@@ -210,11 +219,13 @@ func TestFinalizedSettlementOfSeveralBatches(t *testing.T) {
 	if err := n.PruneSignatureBatch(ctx, coverage, 1); err != nil {
 		t.Fatal(err)
 	}
+
 	for h := uint64(1); h <= 2; h++ {
 		if _, err := records.InstalledRecord(h); !errors.Is(err, storage.ErrSignedRecordUnavailable) {
 			t.Fatal("native signatures retained at height", h, err)
 		}
 	}
+
 	if _, err := records.InstalledRecord(3); err != nil {
 		t.Fatal("window lost", err)
 	}

@@ -49,6 +49,7 @@ func equalJSON(t *testing.T, what string, got, want []byte) {
 func readReplayWitness(t *testing.T, client *rpc.Client, h uint64, in *metisrpc.ReplayInput) []byte {
 	t.Helper()
 	var witness []byte
+
 	for part := range uint64(in.WitnessParts) {
 		var raw hexutil.Bytes
 		if err := client.CallContext(t.Context(), &raw, "metis_getReplayWitness", hexutil.Uint64(h), hexutil.Uint64(part)); err != nil {
@@ -59,6 +60,7 @@ func readReplayWitness(t *testing.T, client *rpc.Client, h uint64, in *metisrpc.
 		}
 		witness = append(witness, raw...)
 	}
+
 	if uint64(len(witness)) != uint64(in.WitnessLength) || crypto.Keccak256Hash(witness) != in.WitnessHash {
 		t.Fatalf("height %d witness parts differ from length and hash", h)
 	}
@@ -96,11 +98,13 @@ func checkReplayParent(t *testing.T, client *rpc.Client, instance common.Hash, h
 		t.Fatalf("height %d source frontier does not open the published source", head.H)
 	}
 	nodes := rawdb.NewMemoryDatabase()
+
 	for _, node := range resume.OriginNodes {
 		if err := nodes.Put(crypto.Keccak256(node), node); err != nil {
 			t.Fatal(err)
 		}
 	}
+
 	origin := genesis.OriginAddress()
 	raw, err := trie.VerifyProof(head.ExecutionRoot, crypto.Keccak256(origin[:]), nodes)
 	if err != nil || raw == nil {
@@ -120,6 +124,7 @@ func checkReplayParent(t *testing.T, client *rpc.Client, instance common.Hash, h
 	}
 	latest := common.BytesToHash(packed).Big().Uint64() % genesis.OriginCapacity()
 	base := crypto.Keccak256Hash(common.BigToHash(new(big.Int).SetUint64(latest)).Bytes(), common.BigToHash(big.NewInt(1)).Bytes()).Big()
+
 	for i := range int64(5) {
 		slot := common.BigToHash(new(big.Int).Add(base, big.NewInt(i)))
 		if _, err := trie.VerifyProof(account.Root, crypto.Keccak256(slot[:]), nodes); err != nil {
@@ -164,6 +169,7 @@ func TestReplayInputRPC(t *testing.T) {
 	if err := client.CallContext(t.Context(), &gotConfig, "metis_getReplayConfig"); err != nil {
 		t.Fatal(err)
 	}
+
 	for name, got := range map[string][]byte{"manifest.json": gotConfig.Manifest, "authority.json": gotConfig.Authority, "evidence.json": gotConfig.Evidence, "commitments.json": gotConfig.Commitments} {
 		if want := readArchiveFile(t, archive, name); len(want) == 0 || !bytes.Equal(got, want) {
 			t.Fatalf("%s differs from network directory", name)
@@ -173,6 +179,7 @@ func TestReplayInputRPC(t *testing.T) {
 	served := map[uint64]*metisrpc.ReplayInput{}
 	var instance common.Hash
 	var multipart, pending, normal, history bool
+
 	for h := uint64(1); h <= last; h++ {
 		if err := n.ReplayDirectory(t.Context(), archive.Name(), h, nil); err != nil {
 			t.Fatal(err)
@@ -243,6 +250,7 @@ func TestReplayInputRPC(t *testing.T) {
 		// plans it. A record that returns to the published source leaves
 		// nothing pending.
 		var wantPending []byte
+
 		for k := h; k >= 1 && r.Open.PublicationPlan != p.AnchorRoot; k-- {
 			raw := readArchiveFile(t, archive, itoa(k)+".history.json")
 			if raw == nil {
@@ -257,11 +265,13 @@ func TestReplayInputRPC(t *testing.T) {
 			}
 			break
 		}
+
 		equalJSON(t, "pending history "+itoa(h), in.PendingHistory, wantPending)
 		instance = r.Open.Instance
 		checkReplayParent(t, client, instance, in.Head, r.Header, p.AnchorRoot)
 		pending = pending || wantPending != nil
 	}
+
 	if !multipart || !pending || !normal || !history {
 		t.Fatalf("archive coverage: multipart %v pending %v normal %v history %v", multipart, pending, normal, history)
 	}
@@ -298,14 +308,17 @@ func TestReplayInputRPC(t *testing.T) {
 			t.Fatalf("%s %v: %v", tc.method, tc.args, err)
 		}
 	}
+
 	if err := n.PruneWitnesses(1, 2); err != nil {
 		t.Fatal(err)
 	}
+
 	for _, call := range [][]any{{"metis_getReplayInput", hexutil.Uint64(2)}, {"metis_getReplayWitness", hexutil.Uint64(1), hexutil.Uint64(0)}} {
 		if err := client.CallContext(t.Context(), nil, call[0].(string), call[1:]...); rpcCode(err) != -32001 {
 			t.Fatalf("pruned %v: %v", call, err)
 		}
 	}
+
 	if err := client.CallContext(t.Context(), new(metisrpc.ReplayInput), "metis_getReplayInput", hexutil.Uint64(3)); err != nil {
 		t.Fatal(err)
 	}
@@ -344,6 +357,7 @@ func TestReplayCandidateHeaderRPC(t *testing.T) {
 		t.Fatal(err)
 	}
 	rejected := false
+
 	for h := uint64(1); h <= last; h++ {
 		var in metisrpc.ReplayInput
 		if err := client.CallContext(t.Context(), &in, "metis_getReplayInput", hexutil.Uint64(h)); err != nil {
@@ -359,6 +373,7 @@ func TestReplayCandidateHeaderRPC(t *testing.T) {
 		}
 		rejected = rejected || want != nil
 	}
+
 	if !rejected {
 		t.Fatal("archive has no rejected candidate")
 	}

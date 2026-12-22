@@ -53,6 +53,7 @@ contract SetProofConfig is Script {
     ///         the call that sets it.
     function run() external {
         L1Settlement settlement = L1Settlement(vm.envAddress("METIS_SETTLEMENT"));
+
         // The document names no verifier. A new Ziren version gives one in `METIS_RANGE_VERIFIER`, and a new
         // program version alone keeps the one in place.
         address verifier = vm.envOr("METIS_RANGE_VERIFIER", settlement.rangeVerifier());
@@ -89,6 +90,7 @@ contract SetProofConfig is Script {
             vm.parseJsonBytes32(json, ".proofConfig.rollupConfigHash")
         );
         require(isValidProofConfig(p.config), "zero value in the proof configuration");
+
         // The fields read here and no other, as for the blob forks: a field this script does not know is not one
         // it has checked.
         require(vm.parseJsonKeys(json, "$").length == 2, "document fields");
@@ -203,6 +205,7 @@ contract SetProofConfig is Script {
             ),
             "blob forks"
         );
+
         for (uint256 i; i < L1_BLOB_FORKS; ++i) {
             string memory fork = string.concat(".rollupConfig.authority.blobForks[", vm.toString(i), "]");
             // The five fields read below and no other.

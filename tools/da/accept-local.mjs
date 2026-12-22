@@ -115,6 +115,7 @@ const valuesType = {
   ],
 };
 const publicValues = encodeAbiParameters([valuesType], [values]);
+
 // The proof commits the public values with the settlement's address and the configuration's rollup configuration
 // hash and child program key commitments.
 const config = await read("proofConfig");

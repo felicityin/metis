@@ -489,6 +489,7 @@ fn current_range_matches_native_blob_and_solidity_record() -> anyhow::Result<()>
     let raw = bytes("publicValues")?;
     let values = SettlementPublicValues::abi_decode_validate(&raw)?;
     assert_eq!(values.abi_encode(), raw);
+
     // The public values carry the commitment to the one settled Batch, not
     // its ID.
     assert_eq!(manifest.id(), hash("batchID")?);

@@ -209,6 +209,7 @@ func (s *Sync) safeAccepted(ctx context.Context, left *ethclient.Client, header 
 	var chosenID common.Hash
 	// Where to search the logs back from: the block of the settlement before.
 	from := at.Number
+
 	for height > 0 {
 		proof, impl, err := s.route.proofs(ctx, left, at.Hash, checkpoint.AcceptedProofSlots(height))
 		if err != nil {
@@ -226,6 +227,7 @@ func (s *Sync) safeAccepted(ctx context.Context, left *ethclient.Client, header 
 			chosen, chosenID = &record, id
 			break
 		}
+
 		start, block, err := s.route.settlementStart(ctx, left, from, id, record.BatchID, height)
 		if err != nil {
 			return nil, common.Hash{}, err

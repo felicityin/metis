@@ -134,6 +134,7 @@ func run(ctx context.Context, dir string, cfg MemberConfig, obs telemetry.Config
 		return err
 	}
 	s := &service{dataDir: dir, metrics: metrics, node: n, mu: n.Coordinator(), role: cfg.Role, observer: cfg.Role == ObserverRole, archives: archives, image: img, retention: retention, replayConfig: replayConfig, historyWake: make(chan struct{}, 1), signatureWake: make(chan struct{}, 1)}
+
 	if cfg.SignatureVerifier != "" {
 		var v *proofverify.SignatureVerifier
 		s.proofConfig, err = jsonfile.Read[proofverify.SignatureConfig](cfg.SignatureVerifier)
@@ -538,6 +539,7 @@ func openNodeImage(ctx context.Context, dir string, img *genesis.Image) (*metisn
 // verbatim; commitments.json must still match the authenticated image.
 func readReplayConfig(network string, img *genesis.Image) (metisrpc.ReplayConfig, error) {
 	var c metisrpc.ReplayConfig
+
 	for _, f := range []struct {
 		name string
 		dst  *hexutil.Bytes
@@ -548,6 +550,7 @@ func readReplayConfig(network string, img *genesis.Image) (metisrpc.ReplayConfig
 		}
 		*f.dst = raw
 	}
+
 	var commitments genesis.Commitments
 	if err := json.Unmarshal(c.Commitments, &commitments); err != nil {
 		return c, err

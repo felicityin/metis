@@ -49,6 +49,7 @@ func Finalized(ctx context.Context, out io.Writer, image *genesis.Image, dir, hi
 	if len(settlements) == 0 {
 		return errors.New("finalized publication evidence required")
 	}
+
 	for _, settlement := range settlements {
 		if !settlement.Finalized() {
 			return errors.New("unauthenticated finalized publication")
@@ -79,8 +80,10 @@ func Finalized(ctx context.Context, out io.Writer, image *genesis.Image, dir, hi
 		}
 	}
 	defer func() { err = errors.Join(err, json.NewEncoder(out).Encode(result)) }()
+
 	for _, settlement := range settlements {
 		head, gap := replayToCheckpoint(ctx, image, n, history, checkpointPath, settlement, sources)
+
 		if gap != nil {
 			result.Gap = gap
 			return gap
@@ -96,6 +99,7 @@ func Finalized(ctx context.Context, out io.Writer, image *genesis.Image, dir, hi
 		result.Gap = &replayGap{head.H, last.Accepted.BatchID, nil, fmt.Sprintf("missing registered public key %s", missing[0].KeyID)}
 		return result.Gap
 	}
+
 	if len(settlements) != 0 || snapshot != "" {
 		if err = stage.publish(ctx); err != nil && !stage.published {
 			return err
@@ -132,6 +136,7 @@ func resumeReplay(n *metisnode.Node, path string, settlements []l1sync.Settlemen
 	if err != nil {
 		return nil, 0, err
 	}
+
 	for i, settlement := range settlements {
 		if settlement.AcceptedID != saved.AcceptedID || settlement.Accepted.H != saved.Head.H {
 			continue
@@ -173,6 +178,7 @@ func replaySettlement(ctx context.Context, image *genesis.Image, n *metisnode.No
 	if len(settlement.Batches) == 0 {
 		return protocol.Head{}, &replayGap{settlement.Accepted.H, settlement.Accepted.BatchID, nil, "settlement names no Batch"}
 	}
+
 	// Nothing is replayed from a settlement whose Batches do not form one
 	// range that ends at its Accepted height. An already installed prefix
 	// would otherwise let Batches pass in another order.
@@ -182,15 +188,18 @@ func replaySettlement(ctx context.Context, image *genesis.Image, n *metisnode.No
 			return protocol.Head{}, &replayGap{m.StartHeight, batch.BatchID, nil, "settlement Batches are not contiguous"}
 		}
 	}
+
 	last := settlement.Batches[len(settlement.Batches)-1]
 	if last.Manifest.EndHeight != settlement.Accepted.H {
 		return protocol.Head{}, &replayGap{last.Manifest.EndHeight, last.BatchID, nil, "last Batch does not end at the Accepted height"}
 	}
+
 	for _, batch := range settlement.Batches {
 		if gap := replayBatch(ctx, image, n, history, batch, sources); gap != nil {
 			return protocol.Head{}, gap
 		}
 	}
+
 	head, err := installedReplayEndpoint(n, settlement)
 	if err != nil {
 		return protocol.Head{}, &replayGap{last.Manifest.EndHeight, last.BatchID, nil, err.Error()}
@@ -235,6 +244,7 @@ func replayBatch(ctx context.Context, image *genesis.Image, n *metisnode.Node, h
 			return bad(h, nil, err)
 		}
 	}
+
 	head, err := n.Records().InstalledHeadAt(m.EndHeight)
 	if err != nil || head.H != m.EndHeight || head.BlockID != m.LastBlockID {
 		return bad(m.EndHeight, nil, errors.Join(err, errors.New("replayed Batch differs from its registered last block")))

@@ -376,6 +376,7 @@ impl<'a> Schedule<'a> {
         );
         let duration = auth.slot_seconds;
         ensure!(matches!(duration, 2 | 3), "slot duration");
+
         if gloas_epoch != u64::MAX {
             let activation = gloas_epoch
                 .checked_mul(preset.slots_per_epoch * duration)
@@ -390,6 +391,7 @@ impl<'a> Schedule<'a> {
         } else {
             ensure!(config.amsterdam_time.is_none(), "Amsterdam without Gloas");
         }
+
         Ok(Self {
             auth,
             preset,
@@ -658,6 +660,7 @@ pub fn authenticate(auth: &Authority, e: &Value) -> Result<Anchor> {
 }
 fn blob_base_fee(config: &Chain, time: u64, excess: u64) -> Result<U256> {
     let mut schedule = None;
+
     for (activation, fork) in config.blob_forks() {
         if activation.is_some_and(|t| t <= time) && fork.is_some() {
             schedule = fork;

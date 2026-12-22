@@ -67,6 +67,7 @@ func TestPublicationEvidenceUsesPositionsBeforeAcceptance(t *testing.T) {
 
 func TestBatchCommitmentMatchesSettlementContract(t *testing.T) {
 	a, b, c := crypto.Keccak256Hash([]byte("a")), crypto.Keccak256Hash([]byte("b")), crypto.Keccak256Hash([]byte("c"))
+
 	// batchCommitment of keccak256("a"), keccak256("b") and keccak256("c") in
 	// SettlementRange.sol, also pinned in L1Settlement.t.sol.
 	one := common.HexToHash("0x5469d76be6d9a0e13088bf492ce06ccb1e5a996df35b4309ceaee9e16f0f23a2")
@@ -282,6 +283,7 @@ func TestSettlementOfSeveralBatches(t *testing.T) {
 			t.Fatalf("expected %q, got %v", reason, err)
 		}
 	}
+
 	// replaced returns the verified evidence of the three-Batch settlement
 	// with its members and acceptance replaced.
 	replaced := func(accept types.Log, members ...registeredTestBatch) []publicationRange {
@@ -311,6 +313,7 @@ func TestSettlementOfSeveralBatches(t *testing.T) {
 		if several.Accepted.BatchID != commitment || several.AcceptedID != second.Topics[1] || several.Accepted.H != 8 || several.Accepted.BlockID != f.anchor(8).ConsensusBlockID {
 			t.Fatalf("settlement endpoint differs from the event: %+v", several.Accepted)
 		}
+
 		for i, member := range []registeredTestBatch{b, c, d} {
 			got := several.Batches[i]
 			if !slices.Equal(got.BlobVersionedHashes, []common.Hash{member.hash}) || len(got.BeaconBlobs) != 1 ||
@@ -322,6 +325,7 @@ func TestSettlementOfSeveralBatches(t *testing.T) {
 		if !slices.Equal(batchIDs(last), []common.Hash{e.id}) || last.Accepted.BatchID != one(e.id) || last.AcceptedID != third.Topics[1] {
 			t.Fatalf("settlement after several Batches: %+v", last)
 		}
+
 		for _, settlement := range settlements {
 			if settlement.Finalized() {
 				t.Fatal("range verification alone marked a settlement finalized")
@@ -353,6 +357,7 @@ func TestSettlementOfSeveralBatches(t *testing.T) {
 			_, err := f.verify(second, replaced(second, order...))
 			wantRejected(t, err, "discontinuous Accepted history")
 		}
+
 		// An acceptance of the same Batches in another order names no
 		// contiguous registered history.
 		swapped, _ := da.BatchCommitment([]common.Hash{c.id, b.id, d.id})
@@ -387,11 +392,13 @@ func TestSettlementOfSeveralBatches(t *testing.T) {
 			_, err := f.resolve(second, prefix, logs, accepted)
 			wantRejected(t, err, "incomplete publication coverage for Batch "+uncovered.id.String())
 			ranges := replaced(second, b, c, d)
+
 			for i := range ranges[1].Members {
 				if ranges[1].Members[i].Register.BlockNumber == uncovered.register.BlockNumber {
 					ranges[1].Members[i].Blobs = nil
 				}
 			}
+
 			_, err = f.verify(second, ranges)
 			wantRejected(t, err, "invalid KZG versioned hash")
 		}
@@ -414,6 +421,7 @@ func TestSettlementOfSeveralBatches(t *testing.T) {
 	t.Run("registration after acceptance", func(t *testing.T) {
 		late := c
 		late.register.BlockNumber = second.BlockNumber + 1
+
 		// Its publication does not precede the registration, so the reader
 		// already finds the Batch uncovered.
 		_, err := f.resolve(second, prefix, b.logs(), late.logs(), d.logs(), accepted)
@@ -446,12 +454,14 @@ func TestSettlementIsResolvedByName(t *testing.T) {
 	const heights = 17
 	var logs []types.Log
 	var ids []common.Hash
+
 	for h := uint64(1); h <= heights; h++ {
 		settled, competing := f.batch(h, h, 0), f.batch(h, h, 1)
 		logs = append(logs, competing.logs()...)
 		logs = append(logs, settled.logs()...)
 		ids = append(ids, settled.id)
 	}
+
 	commitment, _ := da.BatchCommitment(ids)
 	accept := f.accept(f.anchor(0), f.anchor(heights), commitment)
 	ranges, err := f.resolve(accept, logs, []types.Log{f.named(accept, ids...)})
@@ -491,6 +501,7 @@ func TestSettlementStart(t *testing.T) {
 	if got, err := start(second, commit(b.id, c.id, d.id), 8, f.named(second, b.id, c.id, d.id)); err != nil || got != 3 {
 		t.Fatalf("settlement of three Batches: %d, %v", got, err)
 	}
+
 	for name, logs := range map[string][]types.Log{
 		"no acceptance":          {},
 		"no Batches named":       {second},

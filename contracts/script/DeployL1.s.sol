@@ -119,6 +119,7 @@ contract DeployL1 is Script {
                 keccak256("Metis.Dev.RollupConfigHash")
             );
         }
+
         return ProofConfig(
             range,
             configHash(".proofConfig.aggregationVkey"),

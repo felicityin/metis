@@ -224,6 +224,7 @@ contract L1Settlement is Ownable2StepUpgradeable {
         ) revert InvalidManifest();
         // Before the production check below calls the verifier: one without code is named as such.
         _setProofConfig(genesisProofConfig);
+
         if (settlementProgram != 0) {
             bytes32 verifierHash;
             // A contract that is no Ziren verifier is named as such too.

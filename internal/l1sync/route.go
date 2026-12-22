@@ -250,6 +250,7 @@ func (r route) settlementStart(ctx context.Context, el *ethclient.Client, from u
 		if err != nil {
 			return false
 		}
+
 		// The last Batch of a settlement ends at the Accepted height, and
 		// the first is the last only when it is the only one.
 		if last := batch.manifest.EndHeight; len(ids) == 1 && last != end || len(ids) > 1 && last >= end {
@@ -276,6 +277,7 @@ func (r route) findLog(ctx context.Context, el *ethclient.Client, from uint64, m
 	for i, topic := range topics {
 		filter[i] = []common.Hash{topic}
 	}
+
 	for last := from; last >= r.FromBlock; {
 		first := last - min(l1LogWindow-1, last-r.FromBlock)
 		query := ethereum.FilterQuery{
@@ -299,10 +301,12 @@ func (r route) findLog(ctx context.Context, el *ethclient.Client, from uint64, m
 				return log.BlockNumber, true, nil
 			}
 		}
+
 		if first == 0 {
 			break
 		}
 		last = first - 1
 	}
+
 	return 0, false, nil
 }

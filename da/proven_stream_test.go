@@ -149,6 +149,7 @@ func TestCurrentReplayRange(t *testing.T) {
 		return bytes.Join([][]byte{new(big.Int).SetUint64(h.H).FillBytes(make([]byte, 32)), h.BlockID[:], h.ConsensusRoot[:], new(big.Int).SetUint64(h.E).FillBytes(make([]byte, 32)), h.ExecutionHash[:], h.ExecutionRoot[:], make([]byte, 4*32)}, nil)
 	}
 	post := anchor(heads[2])
+
 	// The public values and the Accepted record carry the commitment to the
 	// one settled Batch, not its ID, and no opening digest.
 	batch, ok := BatchCommitment([]common.Hash{id})

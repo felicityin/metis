@@ -253,12 +253,14 @@ func TestReplaySettlementOfSeveralBatches(t *testing.T) {
 	}
 	defer func() { _ = signed.Close() }()
 	records := make([][]byte, len(history.Steps))
+
 	for i, step := range history.Steps {
 		records[i] = step.Record
 		if err := signed.Import(t.Context(), step.Record); err != nil {
 			t.Fatal(err)
 		}
 	}
+
 	if len(records) != 6 {
 		t.Fatalf("test history has %d records", len(records))
 	}
@@ -270,6 +272,7 @@ func TestReplaySettlementOfSeveralBatches(t *testing.T) {
 	domain := protocol.BlockIDDomain(image.ConsensusProfile().BlockDomain)
 	var batches []l1sync.BatchPublication
 	served := make(map[string][]hexutil.Bytes)
+
 	for i, bounds := range [][2]int{{0, 1}, {1, 2}, {2, 4}, {4, 6}} {
 		manifest, blobs, err := da.BuildBatch(records[bounds[0]:bounds[1]], domain)
 		if err != nil {
@@ -283,25 +286,31 @@ func TestReplaySettlementOfSeveralBatches(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+
 		// Each Batch has its own Beacon slot, so a Batch can only be
 		// recovered from its own publication.
 		slot := uint64(i + 1)
 		locations := make([][]l1sync.BeaconBlobLocation, len(blobs))
 		path := fmt.Sprintf("/eth/v1/beacon/blobs/%d", slot)
+
 		for j := range blobs {
 			locations[j] = []l1sync.BeaconBlobLocation{{Timestamp: authority.BeaconGenesis.Time + slot*authority.SlotSeconds, Index: j}}
 			served[path] = append(served[path], blobs[j][:])
 		}
+
 		batches = append(batches, l1sync.BatchPublication{BatchID: id, Manifest: manifest, BlobVersionedHashes: hashes, BeaconBlobs: locations})
 	}
+
 	var withheld atomic.Value
 	withheld.Store("")
 	beacon := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		blobs, ok := served[r.URL.Path]
+
 		if !ok || withheld.Load() == r.URL.Path {
 			http.NotFound(w, r)
 			return
 		}
+
 		_ = json.NewEncoder(w).Encode(map[string][]hexutil.Bytes{"data": blobs})
 	}))
 	defer beacon.Close()
@@ -335,6 +344,7 @@ func TestReplaySettlementOfSeveralBatches(t *testing.T) {
 	defer func() { _ = stage.close() }()
 	n := stage.node
 	cursor := filepath.Join(stage.dir, "genesis", replayCheckpointFile)
+
 	// The cursor must stay at the first settlement until the second one is
 	// completely replayed and matches its Accepted endpoint.
 	wantCursorAtFirst := func() {
@@ -361,6 +371,7 @@ func TestReplaySettlementOfSeveralBatches(t *testing.T) {
 	}
 	withheld.Store("")
 	wantCursorAtFirst()
+
 	// A cursor at the end of a Batch inside the settlement is not an Accepted
 	// endpoint, whatever AcceptedID it claims.
 	interior := filepath.Join(t.TempDir(), replayCheckpointFile)
@@ -377,6 +388,7 @@ func TestReplaySettlementOfSeveralBatches(t *testing.T) {
 		change(&changed)
 		return changed
 	}
+
 	for _, test := range []struct {
 		name       string
 		settlement l1sync.SettlementPublication

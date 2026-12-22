@@ -130,6 +130,7 @@ contract L1SettlementTest is Test {
         // Selector, offsets of the claim and the proof, 13 claim words, the length and the IDs of the Batches,
         // the length of the proof and the proof.
         SettlementClaim memory c;
+
         for (uint256 n = 1; n <= 3; ++n) {
             c.batches = new bytes32[](n);
             bytes memory callData = abi.encodeCall(L1Settlement.acceptRange, (c, new bytes(32)));
@@ -553,6 +554,7 @@ contract L1SettlementTest is Test {
         Range memory later = ranges[2];
         vm.expectRevert(L1Settlement.InvalidRange.selector);
         registry.acceptRange(claim(later), hex"01");
+
         for (uint256 i; i < ranges.length; ++i) {
             Range memory r = ranges[i];
             registry.acceptRange(claim(r), hex"01");
@@ -872,6 +874,7 @@ contract L1SettlementTest is Test {
         SettlementClaim memory other = SettlementClaim(swapped, v.replay, v.historyCheckpointID, v.post);
         vm.expectRevert(L1Settlement.InvalidRange.selector);
         registry.acceptRange(other, hex"bb");
+
         // The commitment binds the number of the IDs and each of them, so no value stands in the list for the
         // Batches it commits to: neither the commitment to the first two Batches in their place nor the whole
         // commitment as one ID commits to the same value. This does not depend on what is registered.
@@ -881,8 +884,10 @@ contract L1SettlementTest is Test {
         (collapsed[0], collapsed[1]) = (commit(firstTwo), ids[2]);
         assertTrue(commit(collapsed) != v.batch);
         assertTrue(commit(one(v.batch)) != v.batch);
+
         for (uint256 i; i < 2; ++i) {
             other.batches = i == 0 ? collapsed : one(v.batch);
+
             // Registered or not, the list has other public values, which the proof does not cover.
             for (uint256 k; k < other.batches.length; ++k) {
                 vm.store(
@@ -891,10 +896,12 @@ contract L1SettlementTest is Test {
                     bytes32(uint256(1))
                 );
             }
+
             assertTrue(keccak256(registry.proofPublicValues(other)) != keccak256(committed(v)));
             vm.expectRevert(L1Settlement.InvalidRange.selector);
             registry.acceptRange(other, hex"bb");
         }
+
         other.batches = new bytes32[](0);
         vm.expectRevert(L1Settlement.InvalidRange.selector);
         registry.acceptRange(other, hex"bb");
@@ -933,6 +940,7 @@ contract L1SettlementTest is Test {
     /// @dev A claim of `count` registered Batches that advances the consensus height by `heights`.
     function boundedClaim(uint256 count, uint64 heights) private returns (SettlementClaim memory c) {
         c.batches = new bytes32[](count);
+
         for (uint256 i; i < count; ++i) {
             c.batches[i] = keccak256(abi.encode("bounded batch", i));
             // Registered, as `publishDA` leaves a Batch: a nonzero bitmap.
@@ -942,6 +950,7 @@ contract L1SettlementTest is Test {
                 bytes32(uint256(1))
             );
         }
+
         c.replay = INSTANCE;
         c.historyCheckpointID = PROFILE;
         c.post = registry.currentAnchor();
@@ -1049,6 +1058,7 @@ contract L1SettlementTest is Test {
         assertEq(this.commitment(two), pair);
         bytes32 single = 0x5469d76be6d9a0e13088bf492ce06ccb1e5a996df35b4309ceaee9e16f0f23a2;
         assertEq(this.commitment(one(ids[0])), single);
+
         // The commitment to one Batch is not its ID, and no commitment stands in a list for the Batches it
         // commits to.
         assertTrue(single != ids[0]);

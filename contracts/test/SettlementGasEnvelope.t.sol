@@ -163,6 +163,7 @@ contract SettlementGasEnvelopeTest is SignedTransaction {
         if (path.postDomain != 0) post.outbox = OutboxCheckpoint(true, path.postDomain, EPOCH, path.increment ? 4 : 3);
         // A settlement of several Batches: the call names each by its ID.
         bytes32[] memory batches = new bytes32[](SETTLED_BATCHES);
+
         for (uint256 i; i < SETTLED_BATCHES; ++i) {
             batches[i] = keccak256(abi.encode("batch", i));
             // Registered, as `publishDA` leaves a Batch: a nonzero bitmap, read cold by the settlement.
@@ -172,6 +173,7 @@ contract SettlementGasEnvelopeTest is SignedTransaction {
                 bytes32(uint256(1))
             );
         }
+
         SettlementClaim memory claim = SettlementClaim(batches, INSTANCE, PROFILE, post);
         bytes memory values = registry.proofPublicValues(claim);
         bytes memory proof = abi.encode(keccak256(values));

@@ -170,6 +170,7 @@ function l1AuthorityHash(L1Authority memory a) pure returns (bytes32) {
             a.hasAmsterdam ? a.amsterdamTime : 0
         )
     );
+
     for (uint256 i; i < L1_BLOB_FORKS; ++i) {
         L1BlobFork memory f = a.blobForks[i];
         words = bytes.concat(
@@ -183,6 +184,7 @@ function l1AuthorityHash(L1Authority memory a) pure returns (bytes32) {
             )
         );
     }
+
     return keccak256(words);
 }
 

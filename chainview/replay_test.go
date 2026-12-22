@@ -19,6 +19,7 @@ import (
 func TestReplayInputRange(t *testing.T) {
 	base := protocol.Head{H: 5}
 	view := New(NewRecords(protocol.Head{H: 10}, nil, &base, nil, common.Hash{}, nil), execution.Chain{}, nil, nil, nil, nil, nil)
+
 	for _, tc := range []struct {
 		height uint64
 		want   error
@@ -27,6 +28,7 @@ func TestReplayInputRange(t *testing.T) {
 			t.Fatalf("height %d: %v", tc.height, err)
 		}
 	}
+
 	for _, height := range []uint64{1, 5} {
 		_, err := view.ReplayInput(t.Context(), height)
 		var unavailable rpc.Error
@@ -60,6 +62,7 @@ func TestReplayWitnessSegments(t *testing.T) {
 	}
 	const part = 4 << 20
 	var joined []byte
+
 	for offset := uint64(0); offset < got.Length; offset += part {
 		raw, err := view.ReplayWitnessPart(t.Context(), 3, offset, part)
 		if err != nil {
@@ -67,6 +70,7 @@ func TestReplayWitnessSegments(t *testing.T) {
 		}
 		joined = append(joined, raw...)
 	}
+
 	if !bytes.Equal(joined, witness) {
 		t.Fatal("segmented witness parts differ")
 	}

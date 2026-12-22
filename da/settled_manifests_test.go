@@ -12,6 +12,7 @@ func TestSettledManifests(t *testing.T) {
 	b := BatchManifest{NetworkInstanceID: instance, DACodecVersion: DevelopmentCodecVersion, StartHeight: 3, EndHeight: 3, ParentBlockID: a.LastBlockID, LastBlockID: common.Hash{4}}
 	c := BatchManifest{NetworkInstanceID: instance, DACodecVersion: DevelopmentCodecVersion, StartHeight: 4, EndHeight: 6, ParentBlockID: b.LastBlockID, LastBlockID: common.Hash{5}}
 	ids := make([]common.Hash, 3)
+
 	for i, m := range []BatchManifest{a, b, c} {
 		id, err := m.ID()
 		if err != nil {
@@ -46,6 +47,7 @@ func TestSettledManifests(t *testing.T) {
 	foreign.NetworkInstanceID = common.Hash{9}
 	codec.DACodecVersion++
 	empty.StartHeight = 0
+
 	for name, s := range map[string]SettledManifests{
 		"none": nil, "reversed": {b, a}, "repeated": {a, a}, "gap": {a, b, gap}, "another parent": {a, fork},
 		"another network": {a, foreign}, "another codec": {a, codec}, "height zero": {empty},
@@ -70,6 +72,7 @@ func TestSettledManifests(t *testing.T) {
 	if one, err := DecodeSettledManifests(single); err != nil || !one.Equal(SettledManifests{a}) {
 		t.Fatal("one manifest keeps its encoding", err)
 	}
+
 	for name, bad := range map[string][]byte{"empty": nil, "truncated": raw[:len(raw)-1], "trailing": append(append([]byte{}, raw...), 0)} {
 		if _, err := DecodeSettledManifests(bad); err == nil {
 			t.Fatal("decoded:", name)

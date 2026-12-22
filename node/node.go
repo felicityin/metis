@@ -663,6 +663,7 @@ func (n *Node) archiveTransition(next transition, plan common.Hash, replay *prot
 	if err != nil {
 		return err
 	}
+
 	// A candidate executed and rejected for its hash leaves no block; a
 	// replay outside the node needs its header.
 	if next.candidate != nil && next.head.E == n.head.E {
@@ -674,6 +675,7 @@ func (n *Node) archiveTransition(next transition, plan common.Hash, replay *prot
 			return err
 		}
 	}
+
 	if err = n.archiveRecordSource(rows, next, plan); err != nil {
 		return err
 	}
