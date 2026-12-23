@@ -690,8 +690,8 @@ func (n *Node) archiveTransition(next transition, plan common.Hash, replay *prot
 		return err
 	}
 
-	// A candidate executed and rejected for its hash leaves no block; a
-	// replay outside the node needs its header.
+	// A candidate executed and rejected, for its hash or its block size,
+	// leaves no block; a replay outside the node needs its header.
 	if next.candidate != nil && next.head.E == n.head.E {
 		header, err := rlp.EncodeToBytes(next.candidate.Block.Header())
 		if err != nil {

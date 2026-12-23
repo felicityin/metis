@@ -178,8 +178,9 @@ type TypedKey struct {
 	Key       []byte
 }
 
-// SnapshotProof also opens the typed leaves asked for. It adds the paths necessary to authenticate the bounded member
-// table and configuration. Dynamic ledger access comes from the actual replay.
+// SnapshotProof adds the paths necessary to authenticate the bounded member
+// table and configuration, and opens the typed leaves asked for. Dynamic
+// ledger access comes from the actual replay.
 func (s BidState) SnapshotProof(next *BidState, typed ...TypedKey) (Frontier, error) {
 	s.Tree.Track()
 	if err := s.RestoreCommitments(); err != nil {

@@ -425,7 +425,8 @@ func ReadArchiveSource(db ethdb.KeyValueReader, h uint64) ([]byte, error) {
 }
 
 // CandidateHeaderKey holds the execution header RLP of the candidate a height
-// rejected for its execution hash: the replay of that height executes it.
+// executed and rejected, for its execution hash or its block size: the replay
+// of that height executes it.
 func CandidateHeaderKey(h uint64) []byte {
 	return binary.BigEndian.AppendUint64([]byte("candidate-header/"), h)
 }

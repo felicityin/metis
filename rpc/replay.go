@@ -76,8 +76,9 @@ type ReplayInput struct {
 }
 
 // GetReplayInput returns the retained inputs of installed height h. The
-// candidate header is that of a candidate rejected for its execution hash;
-// it is null for other heights and for heights installed before it was kept.
+// candidate header is that of a candidate rejected for its execution hash or
+// its block size; it is null for other heights and for heights installed
+// before it was kept.
 func (a *nativeAPI) GetReplayInput(ctx context.Context, height hexutil.Uint64) (*ReplayInput, error) {
 	in, err := a.read().ReplayInput(ctx, uint64(height))
 	if err != nil {

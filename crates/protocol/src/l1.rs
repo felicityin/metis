@@ -532,16 +532,9 @@ pub fn external(auth: &Authority, e: &Value) -> Result<Anchor> {
 /// Verify the complete finalized Fulu association at the selected trusted checkpoint.
 pub fn authenticate(auth: &Authority, e: &Value) -> Result<Anchor> {
     let schedule = Schedule::new(auth)?;
-    let Schedule {
-        preset,
-        fork,
-        gloas_epoch: epoch,
-        ..
-    } = schedule;
+    let Schedule { preset, fork, .. } = schedule;
     let period_slots = preset.slots_per_epoch * preset.epochs_per_period;
     let fork_at = |slot: u64| schedule.fork_at(slot);
-    let supports_wire =
-        |wire: &Value, slot: u64| wire == fork_at(slot) || (wire == GLOAS && epoch != u64::MAX);
     let domain = |signature_slot: u64| -> Result<Root> {
         let version = if fork_at(signature_slot.checked_sub(1).context("signature slot")?) == GLOAS
         {
@@ -568,7 +561,7 @@ pub fn authenticate(auth: &Authority, e: &Value) -> Result<Anchor> {
     let start = &boot["header"]["beacon"];
     let checkpoint = beacon(start)?;
     ensure!(
-        supports_wire(&e["bootstrap"]["version"], num(&start["slot"])?)
+        schedule.supports_wire(&e["bootstrap"]["version"], num(&start["slot"])?)
             && fork_at(num(&start["slot"])?) == FULU
             && checkpoint == auth.light_client.checkpoint.0,
         "checkpoint"
@@ -592,7 +585,7 @@ pub fn authenticate(auth: &Authority, e: &Value) -> Result<Anchor> {
         let f = &u["finalized_header"]["beacon"];
         let historical = fork_at(num(&h["slot"])?);
         ensure!(
-            supports_wire(&wrapper["version"], num(&h["slot"])?),
+            schedule.supports_wire(&wrapper["version"], num(&h["slot"])?),
             "committee fork"
         );
         verify_committee_slots(
@@ -639,7 +632,7 @@ pub fn authenticate(auth: &Authority, e: &Value) -> Result<Anchor> {
     let observed = num(&h["beacon"]["slot"])?;
     let finalized = beacon(&f["beacon"])?;
     ensure!(
-        supports_wire(&e["light"]["version"], observed)
+        schedule.supports_wire(&e["light"]["version"], observed)
             && period == target / period_slots
             && target > observed
             && observed >= slot

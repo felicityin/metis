@@ -599,7 +599,8 @@ impl<'a> ReplayAccumulator<'a> {
             "record context differs from batch time, version or header"
         );
         // One call over the whole record: a Guest runs `keccak256` on its
-        // precompile, and the incremental hasher in software.
+        // precompile, and the incremental hasher in software. The domain,
+        // the height and the length come first: 32 + 8 + 4 bytes.
         let mut record = Vec::with_capacity(44 + inputs.len());
         record.extend_from_slice(self.record_domain.as_slice());
         record.extend_from_slice(&height.to_be_bytes());

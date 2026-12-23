@@ -13,9 +13,8 @@ import (
 	"github.com/ethereum/go-ethereum/rlp"
 	"github.com/ethereum/go-ethereum/trie/trienode"
 
-	"github.com/metisl2/metis/genesis"
-
 	"github.com/metisl2/metis/execution"
+	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/protocol"
 	"github.com/metisl2/metis/state"
 	"github.com/metisl2/metis/storage"
@@ -48,8 +47,8 @@ type ReplayInput struct {
 	// Header is the execution header RLP of a NORMAL, else nil.
 	Header []byte
 	// CandidateHeader is the execution header RLP of the candidate this
-	// height rejected for its execution hash, else nil. Heights installed
-	// before the node kept it have none.
+	// height rejected for its execution hash or its block size, else nil.
+	// Heights installed before the node kept it have none.
 	CandidateHeader []byte
 	// History is the l1source.History JSON archived with this record, if any.
 	History []byte

@@ -13,6 +13,8 @@ use metis_protocol::ReplaySchedule;
 use metis_protocol::l1::history::{HistoryFact, HistoryFacts};
 use metis_protocol::normal::{Bid, ReplayIdentity, ReplayInputs, ReplayRecord, WitnessSections};
 use metis_protocol::normal::{INVALID_EXECUTION_BLOCK_SIZE, INVALID_EXECUTION_HASH};
+use metis_protocol::{Hash, NetworkInstanceID};
+use ssz::Decode;
 
 /// Network inputs come from the authenticated genesis. Source inputs must come
 /// from the parent's authenticated History Facts and L1Origin cursor.
@@ -495,8 +497,6 @@ impl RangeReplay {
         finality: metis_protocol::l1::Finality,
         parent: ParentState<'_>,
     ) -> Result<Self> {
-        use metis_protocol::{Hash, NetworkInstanceID};
-        use ssz::Decode;
         let instance = schedule.network();
         ensure!(
             instance != B256::ZERO && chain_id != 0,
@@ -742,10 +742,11 @@ pub struct ParentState<'a> {
 
 /// The latest L1Origin record `(blockNumber, timestamp, blockHash, stateRoot,
 /// ethereumNetworkIdentity, authenticationVersion)` in the execution state
-/// `root`, opened from `nodes`. Storage: slot 0 packs `latestSequence` (low 8 bytes) and
-/// `recordCount`; `records` is the mapping at slot 1, five slots per record,
-/// the first packing `blockNumber` (low 8 bytes) and `timestamp`. `capacity`
-/// is `L1Origin.CAPACITY`, the protocol version's `OriginCapacity`.
+/// `root`, opened from `nodes`. Storage: slot 0 packs `latestSequence` (low
+/// 8 bytes) and `recordCount`; `records` is the mapping at slot 1, five slots
+/// per record, the first packing `blockNumber` (low 8 bytes) and `timestamp`.
+/// `capacity` is `L1Origin.CAPACITY`, the protocol version's
+/// `OriginCapacity`.
 pub fn latest_origin(
     root: B256,
     nodes: Vec<Bytes>,
