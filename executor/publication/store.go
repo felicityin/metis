@@ -4,7 +4,6 @@ package publication
 import (
 	"bytes"
 	"context"
-	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,6 +17,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
 
+	"github.com/metisl2/metis/executor/imt"
 	"github.com/metisl2/metis/protocol"
 )
 
@@ -75,10 +75,14 @@ func (s Store) put(ctx context.Context, key string, data []byte, match string, i
 	return err
 }
 
-// Immutable reconciles uncertain writes against exact readable bytes. A failed
+// immutable reconciles uncertain writes against exact readable bytes. A failed
 // compare never overwrites the object, even when its length and ETag look right.
-func (s Store) Immutable(ctx context.Context, key string, data []byte) error {
+func (s Store) immutable(ctx context.Context, key string, data []byte) error {
 	writeErr := s.put(ctx, key, data, "", true)
+	return s.verifyImmutable(ctx, key, data, writeErr)
+}
+
+func (s Store) verifyImmutable(ctx context.Context, key string, data []byte, writeErr error) error {
 	actual, _, err := s.read(ctx, key, int64(len(data)))
 	if err != nil {
 		return fmt.Errorf("verify %s: %w", key, errors.Join(writeErr, err))
@@ -107,11 +111,7 @@ type Manifest struct {
 }
 
 func (m Manifest) refBytes() []byte {
-	raw := make([]byte, 3*common.HashLength)
-	copy(raw, m.RootIdentity[:])
-	binary.BigEndian.PutUint32(raw[60:64], uint32(m.TileFormatVersion))
-	copy(raw[64:], m.Evidence[:])
-	return raw
+	return imt.RootRefBytes(m.RootIdentity, m.TileFormatVersion, m.Evidence)
 }
 
 type catalogHead struct {
@@ -126,7 +126,7 @@ const metadataLimit = 4096
 
 // update retries on a concurrent publisher. Other errors leave the task
 // replayable, including a response lost after a successful CAS.
-func (s Store) update(ctx context.Context, key string, change func([]byte) ([]byte, error)) error {
+func (s Store) update(ctx context.Context, ledger *pebble.DB, key string, change func([]byte) ([]byte, error)) error {
 	for {
 		raw, version, err := s.read(ctx, key, metadataLimit)
 		if err != nil && !code(err, "NoSuchKey", "NotFound") {
@@ -134,6 +134,9 @@ func (s Store) update(ctx context.Context, key string, change func([]byte) ([]by
 		}
 		next, err := change(raw)
 		if err != nil || next == nil {
+			return err
+		}
+		if err = CheckConflict(ledger); err != nil {
 			return err
 		}
 		err = s.put(ctx, key, next, version, false)
@@ -158,24 +161,24 @@ func (s Store) catalog(ctx context.Context, ledger *pebble.DB, dir string, ref c
 	if !code(err, "NoSuchKey", "NotFound") {
 		return err
 	}
-	err = s.update(ctx, dir+"/index.json", func(raw []byte) ([]byte, error) {
+	err = s.update(ctx, ledger, dir+"/index.json", func(raw []byte) ([]byte, error) {
 		return s.appendPage(ctx, ledger, dir, ref, raw)
 	})
 	if err != nil {
 		return err
 	}
-	return s.Immutable(ctx, memberKey, ref[:])
+	return s.immutable(ctx, memberKey, ref[:])
 }
 
 func catalogDirs(m Manifest) [2]string {
 	return [2]string{"v1/root-evidence/" + m.RootIdentity.Hex(), fmt.Sprintf("v1/trees/%s/epochs/%d/roots", m.Tree, m.Epoch)}
 }
 
-// Discover exposes verified dependencies. Only append operations
+// discover exposes verified dependencies. Only append operations
 // update history. An older task can fill history without replacing latest.
-func (s Store) Discover(ctx context.Context, ledger *pebble.DB, m Manifest) error {
+func (s Store) discover(ctx context.Context, ledger *pebble.DB, m Manifest) error {
 	epoch := fmt.Sprintf("v1/trees/%s/epochs/%d", m.Tree.Hex(), m.Epoch)
-	if err := s.Immutable(ctx, fmt.Sprintf("%s/counts/%d", epoch, m.Count), m.RootIdentity[:]); err != nil {
+	if err := s.immutable(ctx, fmt.Sprintf("%s/counts/%d", epoch, m.Count), m.RootIdentity[:]); err != nil {
 		return err
 	}
 	for _, dir := range catalogDirs(m) {
@@ -183,11 +186,11 @@ func (s Store) Discover(ctx context.Context, ledger *pebble.DB, m Manifest) erro
 			return err
 		}
 	}
-	return s.prefer(ctx, epoch, m)
+	return s.prefer(ctx, ledger, epoch, m)
 }
 
-func (s Store) prefer(ctx context.Context, epoch string, m Manifest) error {
-	return s.update(ctx, epoch+"/latest.json", func(raw []byte) ([]byte, error) {
+func (s Store) prefer(ctx context.Context, ledger *pebble.DB, epoch string, m Manifest) error {
+	return s.update(ctx, ledger, epoch+"/latest.json", func(raw []byte) ([]byte, error) {
 		if raw != nil {
 			var current Manifest
 			if err := json.Unmarshal(raw, &current); err != nil {
@@ -223,7 +226,7 @@ func (s Store) appendPage(ctx context.Context, ledger *pebble.DB, dir string, re
 		if !code(err, "PreconditionFailed", "ConditionalRequestConflict") {
 			return nil, err
 		}
-		applied, err := s.appendApplied(ctx, dir, begin, page.Previous, ref)
+		applied, err := s.appendApplied(ctx, ledger, dir, begin, page.Previous, ref)
 		if err != nil || applied {
 			return nil, err
 		}
@@ -242,7 +245,7 @@ func (s Store) writePage(ctx context.Context, ledger *pebble.DB, dir string, pag
 	if err = ledger.Set(pageKey(id), data, pebble.Sync); err != nil {
 		return nil, err
 	}
-	if err = s.Immutable(ctx, dir+"/pages/"+id.Hex()+".json", data); err != nil {
+	if err = s.immutable(ctx, dir+"/pages/"+id.Hex()+".json", data); err != nil {
 		return nil, err
 	}
 	return json.Marshal(catalogHead{id})
@@ -252,7 +255,7 @@ func pageKey(id common.Hash) []byte {
 	return append([]byte("catalog-page/"), id[:]...)
 }
 
-func (s Store) appendApplied(ctx context.Context, dir, begin string, at *common.Hash, ref common.Hash) (bool, error) {
+func (s Store) appendApplied(ctx context.Context, ledger *pebble.DB, dir, begin string, at *common.Hash, ref common.Hash) (bool, error) {
 	base, _, err := s.read(ctx, begin, common.HashLength)
 	if err != nil {
 		return false, err
@@ -261,53 +264,63 @@ func (s Store) appendApplied(ctx context.Context, dir, begin string, at *common.
 		return false, errors.New("invalid catalog append anchor")
 	}
 
+	applied := false
 	for at != nil && *at != common.Hash(base) {
-		data, _, err := s.read(ctx, dir+"/pages/"+at.Hex()+".json", metadataLimit)
+		// A previous CAS can be visible before the member marker. Restore
+		// every link back to the original anchor, including concurrent
+		// appends between our page and that anchor.
+		p, err := s.recoverPage(ctx, ledger, dir, *at)
 		if err != nil {
 			return false, err
 		}
-		if crypto.Keccak256Hash(data) != *at {
-			return false, errors.New("catalog page digest mismatch")
-		}
-		var p catalogPage
-		if err = json.Unmarshal(data, &p); err != nil {
-			return false, err
-		}
-		if p.RootRef == ref {
-			return true, nil
-		}
+		applied = applied || p.RootRef == ref
 		at = p.Previous
 	}
 	if at == nil && common.Hash(base) != (common.Hash{}) {
 		return false, errors.New("catalog lost append anchor")
 	}
-	return false, nil
+	return applied, nil
 }
 
 func livePath(m Manifest) string {
 	return fmt.Sprintf("v1/trees/%s/epochs/%d/live.json", m.Tree, m.Epoch)
 }
 
-// SetLive retries version races only after rechecking both pointer identity
-// and canonicality. A delayed withdrawal must not erase a replacement.
-func (s Store) SetLive(ctx context.Context, expected Manifest, next *Manifest, canonical func() error) error {
-	return s.setLive(ctx, expected, next, next == nil, canonical)
+// Reusing an acknowledged upload must never recreate a lost object.
+func (s Store) verifyLiveRef(ctx context.Context, m Manifest) error {
+	return s.verifyImmutable(ctx, fmt.Sprintf(rootRefObjectPath, m.RootRef), m.refBytes(), nil)
 }
 
-// ReplaceLive rolls back the displaced reference only, even across CAS retries.
-func (s Store) ReplaceLive(ctx context.Context, expected Manifest, next *Manifest, canonical func() error) error {
-	return s.setLive(ctx, expected, next, true, canonical)
+func (s Store) publishLive(ctx context.Context, ledger *pebble.DB, m Manifest, canonical func() error) error {
+	return s.updateLive(ctx, ledger, livePath(m), nil, func() (*Manifest, error) { return &m, nil }, canonical)
 }
 
-func (s Store) setLive(ctx context.Context, expected Manifest, next *Manifest, conditional bool, canonical func() error) error {
-	return s.update(ctx, livePath(expected), func(raw []byte) ([]byte, error) {
+var errMissingLivePointer = errors.New("missing live pointer")
+
+// A rewind may only replace one of its displaced references or an explicit
+// null left by a withdrawal. Recheck that condition on every CAS retry.
+func (s Store) updateLive(ctx context.Context, ledger *pebble.DB, path string, displaced map[common.Hash]bool, choose func() (*Manifest, error), canonical func() error) error {
+	var repair error
+	err := s.update(ctx, ledger, path, func(raw []byte) ([]byte, error) {
+		repair = nil
 		var prior *Manifest
-		if len(raw) > 0 {
+		if raw != nil {
 			if err := json.Unmarshal(raw, &prior); err != nil {
 				return nil, err
 			}
+		} else if displaced != nil {
+			return nil, errMissingLivePointer
 		}
-		if conditional && (prior == nil || prior.RootRef != expected.RootRef) {
+		if displaced != nil && prior != nil && !displaced[prior.RootRef] {
+			return nil, nil
+		}
+		next, fault := choose()
+		if fault != nil {
+			// Missing material must not keep a displaced reference live.
+			repair = fault
+			next = nil
+		}
+		if next == nil && prior == nil {
 			return nil, nil
 		}
 		if prior != nil && next != nil {
@@ -323,4 +336,9 @@ func (s Store) setLive(ctx context.Context, expected Manifest, next *Manifest, c
 		}
 		return json.Marshal(next)
 	})
+	// Only a completed withdrawal allows the new endpoint to proceed.
+	if err != nil || repair == nil {
+		return errors.Join(err, repair)
+	}
+	return fmt.Errorf("%w: %w", ErrLiveRepairPending, repair)
 }

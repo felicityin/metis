@@ -148,7 +148,7 @@ func TestConcurrentCommonHeadRPC(t *testing.T) {
 		installCtx, stop := context.WithCancel(ctx)
 		go func() {
 			defer close(done)
-			n.Coordinator().Lock()
+			n.runtime.coordinator.Lock()
 			n.afterSync = func(stage string) {
 				if slices.Contains(stages, stage) {
 					select {
@@ -163,7 +163,7 @@ func TestConcurrentCommonHeadRPC(t *testing.T) {
 			}
 			err := n.Import(installCtx, raw)
 			n.afterSync = nil
-			n.Coordinator().Unlock()
+			n.runtime.coordinator.Unlock()
 			result <- err
 		}()
 		t.Cleanup(func() { stop(); <-done })
@@ -235,7 +235,7 @@ func TestConcurrentCommonHeadRPC(t *testing.T) {
 		return value
 	}
 	var installedEvents []uint64
-	n.OnExecutionHead = func(height uint64) { installedEvents = append(installedEvents, height) }
+	n.OnExecutionHead = func(_ uint64, height uint64) { installedEvents = append(installedEvents, height) }
 	genesis := n.Head()
 	raw, first := produce(deployment, firstCall)
 	reached, release, installed := pauseImport(raw, "execution", "consensus")
@@ -521,11 +521,11 @@ func TestConcurrentCommonHeadRPC(t *testing.T) {
 
 	// A certified conflict in already installed history is detected while a
 	// CL-only import is paused. The halt serializes after that installation.
-	raw, err = n.ProduceBlock(ctx, &clock, validator, []consensus.Offer{{Index: 0, Signer: sequencer, Input: protocol.Quote{BidGwei: 10},
+	raw, err = n.ProduceBlock(ctx, &clock, validator, Production{Offers: []consensus.Offer{{Index: 0, Signer: sequencer, Input: protocol.Quote{BidGwei: 10},
 		Deliver: func(ctx context.Context, selection protocol.SignedSelection, _ protocol.DeliveryRecovery) (consensus.Delivery, error) {
 			return consensus.Delivery{WindowClosed: true}, clock.WaitUntil(ctx, selection.Selection.RevealDeadline)
 		},
-	}}, nil)
+	}}})
 
 	if err != nil {
 		t.Fatal(err)
@@ -536,15 +536,23 @@ func TestConcurrentCommonHeadRPC(t *testing.T) {
 	}
 	wrong := first
 	wrong.ExecutionRoot[0] ^= 1
-	settlement := protocol.SettlementView{
+	settlement := protocol.SettlementFacts{
 		Network: n.image.NetworkInstanceID(), Genesis: genesis.BlockID, Instance: common.Hash{1},
-		CanonicalView: common.Hash{2}, SafeView: common.Hash{3}, Safe: &first, SafeID: common.Hash{5},
-		Finalized: &first, FinalizedID: common.Hash{4},
+		CanonicalView: common.Hash{2}, SafeView: common.Hash{3}, Safe: new(first.BlockAnchor()), SafeID: common.Hash{5},
+		Finalized: new(first.BlockAnchor()), FinalizedID: common.Hash{4},
 	}
 	writeSettlement := func() {
 		t.Helper()
 		candidate := settlement
-		n.settlement.current.Store(&candidate)
+		// Simulate a new verifier result while the writer is deliberately
+		// paused. Only the diagnostic RPC below opens the injected conflict.
+		o := &settlementObservation{facts: candidate, tip: &first}
+		if candidate.Safe.H == first.H {
+			o.safe = &first
+		} else {
+			o.safe = &second
+		}
+		n.settlement.current.Store(o)
 	}
 	writeSettlement()
 	reached, release, installed = pauseImport(raw, "consensus")
@@ -556,7 +564,7 @@ func TestConcurrentCommonHeadRPC(t *testing.T) {
 		t.Fatalf("safe block while install paused: %+v (%v)", safe, err)
 	}
 	for _, safeAnchor := range []*protocol.Head{&first, &second} {
-		settlement.Safe = safeAnchor
+		settlement.Safe = new(safeAnchor.BlockAnchor())
 		writeSettlement()
 		for _, query := range []struct {
 			tag  string
@@ -581,9 +589,9 @@ func TestConcurrentCommonHeadRPC(t *testing.T) {
 			}
 		}
 	}
-	settlement.Finalized = &wrong
+	settlement.Finalized = new(wrong.BlockAnchor())
 	writeSettlement()
-	halt := async("eth_getBlockByNumber", "safe", false)
+	halt := async("metis_getSettlementHeads")
 	receiveRPCResult(t, ctx, conflict)
 	checkHead(second)
 	if found, err := storage.HasConflictEvidence(n.cl); err != nil || found {

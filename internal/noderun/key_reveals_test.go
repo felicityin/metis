@@ -24,10 +24,9 @@ import (
 )
 
 func TestKeyRevealPropagation(t *testing.T) {
-	t.Chdir("../..")
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
-	const genesisDir = "spec/genesis"
 	records := testarchive.Records(t, validatorRotationHistory)
 	rotated, err := protocol.DecodeRecord(records[1])
 	if err != nil {
@@ -45,14 +44,15 @@ func TestKeyRevealPropagation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	bad := serviceAtGenesis(t, genesisDir, "")
-	good := serviceAtGenesis(t, genesisDir, "")
+	bad := serviceAtGenesis(t, testGenesis, "")
+	good := serviceAtGenesis(t, testGenesis, "")
 	gateways := []peer.AddrInfo{{ID: bad.host.ID(), Addrs: bad.host.Addrs()}, {ID: good.host.ID(), Addrs: good.host.Addrs()}}
 	core := func() *service {
-		n, _, err := openNodeWithMaterials(ctx, t.TempDir(), genesisDir, developmentArtifacts)
+		nChain, _, err := openNodeWithMaterials(ctx, t.TempDir(), testGenesis, developmentArtifacts)
 		if err != nil {
 			t.Fatal(err)
 		}
+		n := nChain.node
 		t.Cleanup(func() { _ = n.Close() })
 		key, _, err := lpcrypto.GenerateEd25519Key(rand.Reader)
 		if err != nil {
@@ -63,7 +63,7 @@ func TestKeyRevealPropagation(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = h.Close() })
-		return &service{node: n, mu: n.Coordinator(), host: h}
+		return &service{liveChain: nChain, host: h}
 	}
 	a, b := core(), core()
 	install := func(s *service, step int) {
@@ -228,7 +228,7 @@ func TestKeyRevealPropagation(t *testing.T) {
 		t.Fatal("fixture H2 must first reveal the successor validator")
 	}
 	instance := protocol.NetworkInstanceID(rotated.Open.NetworkInstanceID)
-	image, err := genesis.BuildApproved(genesisDir, developmentArtifacts)
+	image, err := genesis.BuildApproved(testGenesis, developmentArtifacts)
 	if err != nil {
 		t.Fatal(err)
 	}

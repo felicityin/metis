@@ -5,12 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"slices"
 	"strconv"
 	"sync"
 	"time"
 
+	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 
 	"github.com/metisl2/metis/da"
@@ -30,11 +32,21 @@ var (
 	errPruneInterval      = errors.New("invalid installed witness interval")
 )
 
-func (s *service) configureArchives() error {
-	if slices.Contains(s.archives, s.host.ID()) {
-		return errors.New("local identity configured as an archive source")
+func archiveUnavailable(ctx context.Context, id peer.ID, err error) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
-	return nil
+	return fmt.Errorf("%w: %s: %w", errArchiveUnavailable, id, err)
+}
+
+// Classify transport failures at the fetch boundary, before local replay
+// and verification can return errors of their own.
+func archiveFetchError(ctx context.Context, id peer.ID, err error) error {
+	timeout, ok := errors.AsType[net.Error](err)
+	if p2p.HistoryInterrupted(err) || errors.Is(err, network.ErrNoConn) || (ok && timeout.Timeout()) {
+		return archiveUnavailable(ctx, id, err)
+	}
+	return err
 }
 
 func (s *service) verifiedWitnessArchives(height uint64) []peer.ID {
@@ -79,7 +91,7 @@ func (s *service) replayArchive(ctx context.Context, id peer.ID, cur metisnode.A
 			continue
 		}
 		if err != nil {
-			return cur, err
+			return cur, archiveFetchError(ctx, id, err)
 		}
 		if len(bundle.Record) == 0 {
 			cur, _, err = s.replayProvenArchiveHeight(ctx, id, cur, bundle)
@@ -121,7 +133,7 @@ func (s *service) installedArchiveHead(view *metisnode.History, base protocol.He
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := s.headerResult(s.node.CheckInstalledRecordHeader(r)); err != nil {
+	if err := s.revokeOnHalt(s.node.CheckInstalledRecordHeader(r)); err != nil {
 		return protocol.Head{}, err
 	}
 	return view.Records().InstalledHeadAt(height)
@@ -159,7 +171,7 @@ func (s *service) verifyArchives(ctx context.Context, progress metisnode.Witness
 	})
 	for i, id := range s.archives {
 		if err := s.mesh.ConnectArchive(ctx, s.host, id); err != nil {
-			return progress, fmt.Errorf("%w: %s: %w", errArchiveUnavailable, id, err)
+			return progress, archiveUnavailable(ctx, id, err)
 		}
 		cur, err := archiveCursor(view, previous, id)
 		if err != nil {
@@ -225,11 +237,7 @@ func (s *service) pruneWitnesses(ctx context.Context, from, to uint64) (protocol
 			err = s.node.PruneVerifiedWitnesses(from, to, progress)
 		}
 		if err == nil {
-			if current, e := s.node.WitnessPruneProgress(); e == nil {
-				s.statusMu.Lock()
-				s.ranges.WitnessPrunedThrough = current.Through
-				s.statusMu.Unlock()
-			}
+			s.refreshHistoryRanges()
 		}
 		return err
 	}
@@ -259,10 +267,10 @@ func (s *service) autoPruneWitnesses(ctx context.Context) {
 			}
 		}
 	}
-	s.mu.Lock()
 	finishMaintenance(ctx, "witness_prune", changed, err, end)
+	s.statusMu.Lock()
 	s.historyStatus.WitnessWaiting = errorText(err)
-	s.mu.Unlock()
+	s.statusMu.Unlock()
 }
 
 func (s *service) prune(w http.ResponseWriter, r *http.Request) {
@@ -305,23 +313,25 @@ func (s *service) replayProvenArchiveHeight(ctx context.Context, id peer.ID, cur
 	h := cur.Head.H + 1
 	page, err := s.host.HistoryAvailability(ctx, id, p2p.AvailabilityRequest{Height: h})
 	if err != nil {
-		return cur, nil, err
+		return cur, nil, archiveFetchError(ctx, id, err)
 	}
 	if page.Record.Height != h || page.Record.Parent != cur.Head.BlockID {
 		return cur, nil, errors.New("archive replay identity mismatch")
 	}
 	r, err := s.host.FetchReplayRecord(ctx, id, page.Record)
 	if err != nil {
-		return cur, nil, err
+		return cur, nil, archiveFetchError(ctx, id, err)
 	}
+	var end uint64
 	var proof *protocol.ProofArtifact
 	var m da.SettledManifests
 	if page.FinalizedRange.Start != 0 {
 		m, err = s.host.FetchFinalizedManifest(ctx, id, page.FinalizedRange.ID)
 		if err != nil {
-			return cur, nil, err
+			return cur, nil, archiveFetchError(ctx, id, err)
 		}
-		if m.First().StartHeight > h || m.Last().EndHeight < h {
+		end = m.Last().EndHeight
+		if m.First().StartHeight > h || end < h {
 			return cur, nil, errors.New("archive manifest excludes replay height")
 		}
 	} else {
@@ -330,41 +340,50 @@ func (s *service) replayProvenArchiveHeight(ctx context.Context, id peer.ID, cur
 		}
 		proof, err = s.host.FetchSignatureEvidence(ctx, id, h, s.proofConfig.MaxProofBytes(), maxSignatureSyncHeights, false)
 		if err != nil {
-			return cur, nil, err
+			return cur, nil, archiveFetchError(ctx, id, err)
 		}
 		j, err := protocol.ParseSignaturePublicValues(proof.PublicValues)
 		if err != nil || j.StartHeight > h || j.EndHeight < h {
 			return cur, nil, errors.New("archive proof excludes height")
 		}
+		end = j.EndHeight
 		if err := s.proofConfig.Approve(j, proof); err != nil {
 			return cur, nil, err
 		}
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if proof != nil {
-		err = s.node.InstallSignatureRange(ctx, s.proofVerifier, proof, nil)
-	} else {
-		err = s.node.InstallFinalizedRange(ctx, m, nil)
-	}
+	var next metisnode.ArchiveCursor
+	err = s.withWriter(func(w chainWriter) error {
+		_, err := w.installRange(ctx, end, proof, m, nil)
+		if err != nil {
+			return err
+		}
+		next, err = replayInstalledWitness(ctx, s.node.History(), cur, r, b)
+		return err
+	})
 	if err != nil {
 		return cur, nil, err
 	}
-	view := s.node.History()
+	return next, r, nil
+}
+
+// A range proof authorizes installation. The archive must also serve the
+// exact installed inputs and a witness that reproduces the same head.
+func replayInstalledWitness(ctx context.Context, view *metisnode.History, cur metisnode.ArchiveCursor, r *protocol.ReplayRecord, b storage.ReplayBundle) (metisnode.ArchiveCursor, error) {
+	h := cur.Head.H + 1
 	local, err := view.Records().InstalledReplay(h)
 	if err != nil {
-		return cur, nil, err
+		return cur, err
 	}
 	if !local.EqualInputs(r) {
-		return cur, nil, errors.New("archive canonical replay differs from installed evidence")
+		return cur, errors.New("archive canonical replay differs from installed evidence")
 	}
 	next, _, err := view.AdvanceProvenArchiveCursor(ctx, cur, r, b)
 	if err != nil {
-		return cur, nil, err
+		return cur, err
 	}
 	head, err := view.Records().InstalledHeadAt(h)
 	if err != nil || next.Head != head {
-		return cur, nil, errors.Join(err, errors.New("archive witness produced different installed state"))
+		return cur, errors.Join(err, errors.New("archive witness produced different installed state"))
 	}
-	return next, r, nil
+	return next, nil
 }

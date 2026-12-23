@@ -84,8 +84,8 @@ func TestPooledFees(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	openState := func() (metisrpc.InstalledView, func()) {
-		return read(), func() { releases.Add(1) }
+	openState := func(context.Context) (metisrpc.InstalledView, func(), error) {
+		return read(), func() { releases.Add(1) }, nil
 	}
 	server := rpc.NewServer()
 	if err := gethnode.RegisterApis(metisrpc.APIs(read, openState, p, &clock, nil), nil, server); err != nil {
@@ -388,8 +388,8 @@ func TestPoolRepricesAtCommonHead(t *testing.T) {
 	}
 	change := func(next uint64, parentPending hexutil.Uint64) {
 		prev := n.daPrice()
-		n.Coordinator().Lock()
-		defer n.Coordinator().Unlock()
+		n.runtime.coordinator.Lock()
+		defer n.runtime.coordinator.Unlock()
 		n.afterSync = func(stage string) {
 			if stage != "consensus" {
 				return

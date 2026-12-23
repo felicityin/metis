@@ -77,8 +77,8 @@ type publicationAnchor struct {
 	Outbox                                 protocol.OutboxCheckpoint
 }
 
-func (a publicationAnchor) head() protocol.Head {
-	return protocol.Head{H: a.ConsensusHeight, E: a.ExecutionHeight, BlockID: a.ConsensusBlockID, ConsensusRoot: a.ConsensusStateRoot, ExecutionHash: a.ExecutionBlockHash, ExecutionRoot: a.ExecutionStateRoot}
+func (a publicationAnchor) anchor() protocol.StateAnchor {
+	return protocol.StateAnchor{Outbox: a.Outbox, H: a.ConsensusHeight, E: a.ExecutionHeight, BlockID: a.ConsensusBlockID, ConsensusRoot: a.ConsensusStateRoot, ExecutionHash: a.ExecutionBlockHash, ExecutionRoot: a.ExecutionStateRoot}
 }
 
 type publicationIndex struct {
@@ -293,12 +293,12 @@ func publicationReferences(ctx context.Context, authority l1source.Authority, re
 	if err != nil {
 		return nil, nil, final, err
 	}
-	el, err := openExecution(ctx, independent)
+	el, err := independent.OpenExecution(ctx)
 	if err != nil {
 		return nil, nil, final, err
 	}
 
-	second, err := openExecution(ctx, ref)
+	second, err := ref.OpenExecution(ctx)
 	if err != nil {
 		el.Close()
 		return nil, nil, final, err
@@ -349,7 +349,7 @@ func readPublicationLogs(ctx context.Context, el *ethclient.Client, event abi.Ev
 		last := first + min(LogWindow-1, through-first)
 		query := ethereum.FilterQuery{FromBlock: new(big.Int).SetUint64(first), ToBlock: new(big.Int).SetUint64(last), Addresses: []common.Address{r.Address}, Topics: [][]common.Hash{{event.ID, batchRegistered, daPublished}}}
 		var logs []types.Log
-		err := request(ctx, func(ctx context.Context) error {
+		err := l1source.Request(ctx, func(ctx context.Context) error {
 			var err error
 			logs, err = el.FilterLogs(ctx, query)
 			return err
@@ -506,7 +506,7 @@ func archivePublicationBlocks(ctx context.Context, el *ethclient.Client, r route
 	}
 	expected := final.Execution
 	for number := final.Number; number >= r.FromBlock; number-- {
-		header, err := atNumber(ctx, el, number)
+		header, err := l1source.ExecutionHeader(ctx, el, number)
 		if err != nil {
 			return err
 		}
@@ -595,8 +595,7 @@ func verifyPublishedHistory(ctx context.Context, image *genesis.Image, routeFile
 
 func verifyPublicationRanges(image *genesis.Image, event abi.Event, r route, ranges []publicationRange, carriers map[l1Event]publicationCarrier, target checkpoint.VerifiedAccepted, id common.Hash) ([]SettlementPublication, error) {
 	gen := chainview.NewRecords(protocol.Head{}, image, nil, nil, common.Hash{}, nil).GenesisHead()
-	gen.Time = 0
-	parent := checkpoint.VerifiedAccepted{Head: gen}
+	parent := checkpoint.VerifiedAccepted{StateAnchor: gen.Anchor(protocol.OutboxCheckpoint{})}
 	var result []SettlementPublication
 	var prior types.Log
 	for _, entry := range ranges {
@@ -609,7 +608,7 @@ func verifyPublicationRanges(image *genesis.Image, event abi.Event, r route, ran
 			return nil, err
 		}
 		commitment := entry.Accept.Topics[2]
-		if before.head() != parent.Head || before.Outbox != parent.Outbox {
+		if before.anchor() != parent.StateAnchor {
 			return nil, fmt.Errorf("discontinuous Accepted history for Batches %s", commitment)
 		}
 		members, err := entry.settled(r, start, end, before, after)
@@ -632,7 +631,7 @@ func verifyPublicationRanges(image *genesis.Image, event abi.Event, r route, ran
 			settlement.Batches = append(settlement.Batches, BatchPublication{BatchID: b.id, Manifest: b.manifest, BlobVersionedHashes: hashes, BeaconBlobs: locations})
 		}
 		// Each authenticated event supplies the proof configuration actually used.
-		parent = checkpoint.VerifiedAccepted{Head: after.head(), BatchCommitment: commitment, ProofConfigHash: config, Outbox: after.Outbox}
+		parent = checkpoint.VerifiedAccepted{StateAnchor: after.anchor(), BatchCommitment: commitment, ProofConfigHash: config}
 		if err := parent.CheckID(r.AcceptedRoute, settlement.AcceptedID); err != nil {
 			return nil, fmt.Errorf("accepted H%d: %w", parent.H, err)
 		}

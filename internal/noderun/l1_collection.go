@@ -52,7 +52,7 @@ func (s *service) startL1Settlement(ctx context.Context, dir string) error {
 	for i := range s.retention.SignatureArchives {
 		s.retention.SignatureArchives[i].Root = path(s.retention.SignatureArchives[i].Root)
 	}
-	syncer, err := l1sync.Open(dir, s.retention.SettlementRoute, s.retention.FinalityEvidence, s.image, s.node, s.l1Archive, &s.stateGeneration, s.l1Primary, s.l1Independent)
+	syncer, err := l1sync.Open(dir, s.retention.SettlementRoute, s.retention.FinalityEvidence, s.image, s.node, s.l1Archive, s.pinnedHistory, s.l1Primary, s.l1Independent)
 	if err != nil {
 		return err
 	}

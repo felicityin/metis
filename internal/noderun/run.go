@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
-	ma "github.com/multiformats/go-multiaddr"
 
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/genesis"
@@ -56,39 +55,27 @@ type ArchiveReplay struct {
 }
 
 func RunMember(ctx context.Context, dir string, cfg MemberConfig, obs telemetry.Config) error {
-	if (cfg.Role == SequencerRole) != (cfg.OperatorIndex != nil) {
-		return errors.New("only sequencers must supply an explicit member index")
-	}
-	if len(cfg.Gateways) > 0 && (cfg.Role == GatewayRole || cfg.Role == ObserverRole) {
-		return errors.New("only a hidden core can configure a Gateways allowlist")
-	}
-	switch cfg.Role {
-	case ObserverRole:
-		if !cfg.Public {
-			return errors.New("observer requires public networking")
-		}
-		if err := cfg.validate(); err != nil {
-			return err
-		}
-	case GatewayRole:
-		if err := cfg.validateListeners(); err != nil {
-			return err
-		}
-	case ValidatorRole, SequencerRole:
-		if cfg.Listen != "" || cfg.Announce != "" || cfg.TCPListen != "" || cfg.TCPAnnounce != "" {
-			return errors.New("hidden core cannot configure a listener or announce an address")
-		}
-	default:
-		return errors.New("invalid node runtime role")
+	runtime, err := resolveRuntime(cfg)
+	if err != nil {
+		return err
 	}
 	img, err := genesis.BuildInstalled(cfg.Network, cfg.Artifacts)
 	if err != nil {
 		return err
 	}
-	return run(ctx, dir, cfg, obs, img)
+	return run(ctx, dir, runtime, obs, img)
 }
 
-func run(ctx context.Context, dir string, cfg MemberConfig, obs telemetry.Config, img *genesis.Image) error {
+func openSignatureVerifier(path string) (proofverify.SignatureRoutes, proofverify.Verifiers, error) {
+	routes, err := jsonfile.Read[proofverify.SignatureRoutes](path)
+	if err != nil {
+		return nil, nil, err
+	}
+	verifiers, err := routes.Open()
+	return routes, verifiers, err
+}
+
+func run(ctx context.Context, dir string, cfg *runtimeConfig, obs telemetry.Config, img *genesis.Image) error {
 	metrics, err := telemetry.New(ctx, obs, string(cfg.Role), os.Stderr)
 	if err != nil {
 		return err
@@ -99,28 +86,21 @@ func run(ctx context.Context, dir string, cfg MemberConfig, obs telemetry.Config
 
 	defer telemetry.Log(ctx, slog.LevelInfo, "node stopped")
 
-	archives, err := cfg.archiveIDs()
+	chain, err := openNodeImage(ctx, dir, img)
 	if err != nil {
 		return err
 	}
-	retention, err := cfg.retention()
-	if err != nil {
-		return err
-	}
-	n, err := openNodeImage(ctx, dir, img)
-	if err != nil {
-		return err
-	}
+	n := chain.node
 	defer func() { _ = n.Close() }()
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	s := &service{dataDir: dir, metrics: metrics, node: n, mu: n.Coordinator(), role: cfg.Role, observer: cfg.Role == ObserverRole, archives: archives, image: img, retention: retention, historyWake: make(chan struct{}, 1), signatureWake: make(chan struct{}, 1)}
+	s := &service{
+		dataDir: dir, metrics: metrics, liveChain: chain, image: img,
+		role: cfg.Role, observer: cfg.Role == ObserverRole, syncMode: cfg.syncMode(),
+		archives: cfg.archives, retention: cfg.retention, gateways: cfg.gateways,
+		historyWake: make(chan struct{}, 1), signatureWake: make(chan struct{}, 1),
+	}
 	if cfg.SignatureVerifier != "" {
 		var v proofverify.Verifiers
-		s.proofConfig, err = jsonfile.Read[proofverify.SignatureRoutes](cfg.SignatureVerifier)
-		if err == nil {
-			v, err = s.proofConfig.Open()
-		}
+		s.proofConfig, v, err = openSignatureVerifier(cfg.SignatureVerifier)
 		if err != nil {
 			telemetry.Log(ctx, slog.LevelWarn, "signature verifier unavailable", "error", err)
 		} else {
@@ -130,11 +110,13 @@ func run(ctx context.Context, dir string, cfg MemberConfig, obs telemetry.Config
 	if err := s.openHost(cfg, dir); err != nil {
 		return err
 	}
-	defer s.close()
-	if err := s.configureL1References(cfg, dir); err != nil {
+	ctx, cancel := context.WithCancel(ctx)
+	var closeListeners func()
+	defer func() { s.shutdown(cancel, closeListeners) }()
+	if err := s.configureL1References(cfg.MemberConfig, dir); err != nil {
 		return err
 	}
-	if err := s.configureArchives(); err != nil {
+	if err := validateArchiveSources(s.archives, s.host.ID()); err != nil {
 		return err
 	}
 	if err := s.openRole(ctx, cfg, dir, img); err != nil {
@@ -145,13 +127,7 @@ func run(ctx context.Context, dir string, cfg MemberConfig, obs telemetry.Config
 		s.workers.Go(func() { s.pool.MonitorCapacity(ctx) })
 	}
 	gateway := cfg.Role == GatewayRole
-	defer func() {
-		if s.mesh != nil {
-			_ = s.mesh.Routing.Close()
-		}
-	}()
-	defer func() { cancel(); s.workers.Wait() }()
-	if err = s.startExchange(ctx, cfg.Config, cfg.Public); err != nil {
+	if err = s.startExchange(ctx, cfg.exchange); err != nil {
 		return err
 	}
 	if err := s.startL1Collection(ctx); err != nil {
@@ -162,24 +138,19 @@ func run(ctx context.Context, dir string, cfg MemberConfig, obs telemetry.Config
 	}
 	s.handlers(ctx, gateway)
 	if gateway && !cfg.Public {
-		if err := s.startGatewayHistory(ctx, cfg.Seeds); err != nil {
-			return err
-		}
+		s.startGatewayHistory(ctx, cfg.exchange.seeds)
 	}
 	s.servePublicKeys(ctx, s.mesh != nil)
 	s.workers.Go(func() { s.recoverReplayPublicKeys(ctx) })
 	s.startKeyReveals(ctx, s.mesh != nil)
-	closeListeners, err := s.serveNodeListeners(ctx, dir, cfg.Config)
+	closeListeners, err = s.serveNodeListeners(ctx, dir, cfg)
 	if err != nil {
 		return err
 	}
-	defer closeListeners()
 	telemetry.Log(ctx, slog.LevelInfo, "node ready")
-	var historyWorkers sync.WaitGroup
-	historyWorkers.Go(func() { s.maintainHistory(ctx) })
-	historyWorkers.Go(func() { s.maintainSignatureHistory(ctx) })
+	s.workers.Go(func() { s.maintainHistory(ctx) })
+	s.workers.Go(func() { s.maintainSignatureHistory(ctx) })
 	s.signalHistory()
-	defer func() { cancel(); historyWorkers.Wait() }()
 	if cfg.Role == ObserverRole {
 		<-ctx.Done()
 		return nil
@@ -187,11 +158,11 @@ func run(ctx context.Context, dir string, cfg MemberConfig, obs telemetry.Config
 	return s.operate(ctx, gateway)
 }
 
-func (s *service) serveNodeListeners(ctx context.Context, dir string, cfg Config) (func(), error) {
+func (s *service) serveNodeListeners(ctx context.Context, dir string, cfg *runtimeConfig) (func(), error) {
 	closeRPC := func() {}
-	if s.pool != nil && s.role != ValidatorRole {
+	if cfg.rpc {
 		var err error
-		closeRPC, err = s.serveRPC(ctx, dir, cfg.RPC)
+		closeRPC, err = s.serveRPC(ctx, dir, cfg.RPC, cfg.keyReveal)
 		if err != nil {
 			return nil, err
 		}
@@ -204,61 +175,23 @@ func (s *service) serveNodeListeners(ctx context.Context, dir string, cfg Config
 	return func() { closeAdmin(); closeRPC() }, nil
 }
 
-func (s *service) openHost(cfg MemberConfig, dir string) error {
-	var listen ma.Multiaddr
-	var err error
-	if cfg.Listen != "" {
-		listen, err = ma.NewMultiaddr(cfg.Listen)
-		if err != nil {
-			return err
-		}
-	}
-	s.gateways, err = peerAddresses(cfg.Gateways)
-	if err != nil {
-		return err
-	}
-	if listen == nil && cfg.Public && len(s.gateways) != 2 {
-		return errors.New("public core requires two distinct gateways")
-	}
-	var tcpListen ma.Multiaddr
-	if cfg.TCPListen != "" {
-		tcpListen, err = ma.NewMultiaddr(cfg.TCPListen)
-		if err != nil {
-			return err
-		}
-	}
-	var announced []ma.Multiaddr
-	for _, raw := range []string{cfg.Announce, cfg.TCPAnnounce} {
-		if raw == "" {
-			continue
-		}
-		a, err := ma.NewMultiaddr(raw)
-		if err != nil {
-			return err
-		}
-		announced = append(announced, a)
-	}
+func (s *service) openHost(cfg *runtimeConfig, dir string) error {
 	key, err := networkKey(dir, false)
 	if err != nil {
 		return err
 	}
-	s.host, err = p2p.NewHost(key, s.node.RouteAuthority(), listen, tcpListen, s.gateways, cfg.Role == GatewayRole, announced...)
+	s.host, err = p2p.NewHost(key, s.node.RouteAuthority(), cfg.listen, cfg.tcpListen, cfg.gateways, cfg.Role == GatewayRole, cfg.announced...)
 	if err == nil {
 		s.host.SetTelemetry(s.metrics)
-		if cfg.ReplayWitnessBytes == 0 && s.retention.Mode == HistoryArchive {
-			cfg.ReplayWitnessBytes = p2p.ArchiveReplayWitnessBytes
-		}
-		s.host.ConfigureWitnessStore(filepath.Join(dir, "witness-transfer"), cfg.ReplayWitnessBytes)
+		s.host.ConfigureWitnessStore(filepath.Join(dir, "witness-transfer"), cfg.witnessBytes)
 	}
 	return err
 }
 
 func (s *service) bootstrap(ctx context.Context, sourceDir string, count uint64) error {
-	err := s.node.ReplayDirectory(ctx, sourceDir, count, s.signer)
-	if err == nil || errors.Is(err, consensus.ErrSafetyHalt) {
-		s.host.Update(s.node.RouteAuthority())
-	}
-	return err
+	return s.withWriter(func(w chainWriter) error {
+		return w.replayDirectory(ctx, sourceDir, count)
+	})
 }
 
 // The member's peer ID and role index are fixed for the lifetime of this service.
@@ -293,22 +226,27 @@ func (s *service) operate(ctx context.Context, gateway bool) error {
 	}
 	q := s.schedule()
 	for ctx.Err() == nil {
-		s.mu.Lock()
-		if s.role == ValidatorRole {
-			if err := s.restoreResult(ctx); err != nil && ctx.Err() == nil {
-				telemetry.Log(ctx, slog.LevelWarn, "result recovery failed", "result", telemetry.Result(err))
+		var auth consensus.RouteAuthority
+		recoverErr := s.withWriter(func(w chainWriter) error {
+			var err error
+			if s.role == ValidatorRole {
+				err = w.restoreResult(ctx)
 			}
+			auth = s.node.RouteAuthority()
+			return err
+		})
+		if recoverErr != nil && ctx.Err() == nil {
+			telemetry.Log(ctx, slog.LevelWarn, "result recovery failed", "result", telemetry.Result(recoverErr))
 		}
-		auth := s.node.RouteAuthority()
-		s.mu.Unlock()
 		var err error
 		r, err = s.operatorRoute(ctx, auth, r, wallClock{}.Now())
 		if err != nil {
 			if errors.Is(err, consensus.ErrRouteSignerUnauthorized) {
 				s.roleRoute.Store(nil)
-				s.reportGateways(ctx, 0)
+				s.reportGateways(ctx, auth.Head, 0, "inactive", "role not authorized at installed head")
 				s.reconcileRetired(ctx, q)
 			} else if ctx.Err() == nil {
+				s.setProduction(auth.Head, "blocked", "route signing failed")
 				telemetry.Log(ctx, slog.LevelWarn, "route signing failed", "result", telemetry.Result(err))
 			}
 			select {
@@ -334,24 +272,18 @@ func (s *service) operate(ctx context.Context, gateway bool) error {
 	return nil
 }
 func (s *service) reconcileRetired(ctx context.Context, q *syncSchedule) {
+	progress := syncProgress{State: waitingSource, Reason: "no connected gateway"}
 	for _, g := range s.gateways {
 		attempt, stop := context.WithTimeout(ctx, 3*time.Second)
 		if s.host.Connect(attempt, g) == nil {
-			_ = s.scheduledSync(attempt, g, s.role == ValidatorRole, q)
+			err := s.scheduledSync(attempt, g, s.role == ValidatorRole, q)
+			progress.recordSource(g.ID, err)
 		}
 		stop()
 	}
+	s.setProgress(progress)
 }
 
-func (s *service) reportGateways(ctx context.Context, usable int) {
-	if s.metrics != nil {
-		if usable != s.usableGateways {
-			telemetry.Log(ctx, slog.LevelInfo, "usable gateway count changed", "usable", usable)
-			s.usableGateways = usable
-		}
-		s.metrics.Usable.WithLabelValues().Set(float64(usable))
-	}
-}
 func (s *service) produce(ctx context.Context, r protocol.SignedRoute, q *syncSchedule) (retErr error) {
 	ctx, end := telemetry.Start(ctx, "node", "produce")
 	defer func() { end(telemetry.Result(retErr)) }()
@@ -359,6 +291,7 @@ func (s *service) produce(ctx context.Context, r protocol.SignedRoute, q *syncSc
 	s.mu.Lock()
 	auth, active := s.node.AuctionRoster(wallClock{}.Now())
 	s.mu.Unlock()
+	s.setProduction(auth.Head, "preparing_routes", "")
 	started := time.Now()
 	prepCtx, finish := telemetry.Start(ctx, "auction", "prepare")
 	s.routes.Roster(auth.Sequencers)
@@ -388,66 +321,84 @@ func (s *service) produce(ctx context.Context, r protocol.SignedRoute, q *syncSc
 	prepare.Wait()
 	finish(telemetry.Result(ctx.Err()))
 	telemetry.Log(ctx, slog.LevelInfo, "auction prepared", "targets", len(active), "slowest_us", slowest.Microseconds(), "elapsed_us", time.Since(started).Microseconds())
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.node.Head() != auth.Head {
-		return errors.New("auction parent changed during route discovery")
-	}
-	s.node.BeforeOpen = func() error {
-		if err := s.checkOpenProgress(q); err != nil {
+	return s.withWriter(func(w chainWriter) (retErr error) {
+		if s.node.Head() != auth.Head {
+			s.setProduction(auth.Head, "blocked", "auction parent changed during route discovery")
+			return errors.New("auction parent changed during route discovery")
+		}
+		s.setProduction(auth.Head, "checking_duties", "")
+		defer s.l1Offer.Store(nil)
+		height := s.node.Head().H + 1
+		telemetry.Height(ctx, height)
+		defer func() {
+			if retErr != nil && !errors.Is(retErr, errSyncing) && ctx.Err() == nil {
+				result := telemetry.Result(retErr)
+				if errors.Is(retErr, rolesigner.ErrAttemptClosed) {
+					result = "closed_without_selection"
+				}
+				s.reportDuty(auth.Head, s.pendingDuty(auth.Head), "blocked", result)
+				telemetry.Log(ctx, slog.LevelWarn, "production failed", "height", height, "result", result)
+			}
+		}()
+		err := w.produce(ctx, metisnode.Production{
+			Offers: offers, Pool: s.pool,
+			BeforeOpen:      func() error { return s.checkFreshOpen(q) },
+			OnRecovery:      s.reportRecovery,
+			OnPublicAuction: func(a protocol.PublicAuction) { s.offerAuction(a, r) },
+		})
+		if err != nil {
 			return err
 		}
-		return s.checkGatewayLease(q)
-	}
-	defer func() { s.node.BeforeOpen = nil }()
-	defer s.l1Offer.Store(nil)
-	s.node.OnPublicAuction = func(a protocol.PublicAuction) { s.offerAuction(a, r) }
-	height := s.node.Head().H + 1
-	telemetry.Height(ctx, height)
-	defer func() {
-		if errors.Is(retErr, consensus.ErrSafetyHalt) {
-			s.host.Update(s.node.RouteAuthority())
+		s.reportDuty(auth.Head, "", "installed", "")
+		return nil
+	})
+}
+
+func (w chainWriter) produce(ctx context.Context, auction metisnode.Production) error {
+	s := w.service
+	_, err := w.apply(func() error {
+		raw, err := s.node.ProduceBlock(ctx, wallClock{}, s.signer, auction)
+		if errors.Is(err, rolesigner.ErrAttemptClosed) && s.l1Archive != nil {
+			return errors.Join(err, s.l1Archive.ReconcilePins(s.node.Head().H, s.l1SigningIntent))
 		}
-		if retErr != nil && !errors.Is(retErr, errSyncing) && ctx.Err() == nil {
-			result := telemetry.Result(retErr)
-			if errors.Is(retErr, rolesigner.ErrAttemptClosed) {
-				result = "closed_without_selection"
-			}
-			telemetry.Log(ctx, slog.LevelWarn, "production failed", "height", height, "result", result)
+		if err != nil {
+			return err
 		}
-	}()
-	raw, err := s.node.ProduceBlock(ctx, wallClock{}, s.signer, offers, s.pool)
-	if errors.Is(err, rolesigner.ErrAttemptClosed) && s.l1Archive != nil {
-		return errors.Join(err, s.l1Archive.ReconcilePins(s.node.Head().H, s.l1SigningIntent))
-	}
-	if err != nil {
-		return err
-	}
-	return s.installResult(ctx, raw)
+		return s.node.Import(ctx, raw)
+	})
+	return err
 }
 
 // Called under the node coordinator before route discovery. Only a signed
 // Result can be recovered locally. Other auction duties still need routes.
-func (s *service) restoreResult(ctx context.Context) error {
-	raw, err := s.node.ResumeSignedResult(ctx, s.signer)
-	if err == nil && raw != nil {
-		err = s.installResult(ctx, raw)
+func (w chainWriter) restoreResult(ctx context.Context) error {
+	s := w.service
+	parent := s.node.Head()
+	raw, resumeErr := s.node.ResumeSignedResult(ctx, s.signer)
+	if resumeErr == nil && raw == nil {
+		return nil
 	}
-	if errors.Is(err, consensus.ErrSafetyHalt) {
-		s.host.Update(s.node.RouteAuthority())
-	}
-	return err
-}
-
-func (s *service) installResult(ctx context.Context, raw []byte) error {
-	if err := s.node.Import(ctx, raw); err != nil {
+	result, err := w.apply(func() error {
+		if resumeErr != nil {
+			return resumeErr
+		}
+		s.reportRecovery(protocol.ResultSigning)
+		return s.node.Import(ctx, raw)
+	})
+	if err != nil {
+		s.reportDuty(parent, s.pendingDuty(parent), "blocked", "signed result recovery failed")
 		return err
 	}
-	s.signalHistory()
-	s.active.Installed(s.node.Head().H)
-	s.host.Update(s.node.RouteAuthority())
+	if !result.advanced() {
+		return nil
+	}
+	s.statusMu.Lock()
+	defer s.statusMu.Unlock()
+	s.production.LastRecoveredResultH, s.production.Duty = result.After.H, ""
+	s.production.update(parent, "recovered_result", "")
 	return nil
 }
+
 func (s *service) offerAuction(a protocol.PublicAuction, route protocol.SignedRoute) {
 	if s.l1Archive != nil {
 		_, parent := s.node.PublishedL1Anchor()
@@ -465,19 +416,30 @@ func (s *service) offerAuction(a protocol.PublicAuction, route protocol.SignedRo
 	_ = s.auctionOut.Publish(ref, &p2p.AuctionEnvelope{Route: route, Auction: a})
 }
 
-func (s *service) close() {
+func (s *service) stopDownloads() {
+	s.mu.Lock()
+	s.stopping = true
+	s.syncer.stop()
+	s.mu.Unlock()
+	// Workers re-enter the coordinator to authenticate overlaps and finish.
+	s.syncer.workers.Wait()
+}
+
+// Stop new work and drain accepted requests and workers before releasing
+// the shared pool and signer. Startup can fail before listeners are bound.
+func (s *service) shutdown(cancel context.CancelFunc, closeListeners func()) {
+	cancel()
+	s.stopDownloads()
+	if closeListeners != nil {
+		closeListeners()
+	}
+	s.workers.Wait()
+	if s.mesh != nil {
+		_ = s.mesh.Routing.Close()
+	}
 	if s.settlement != nil {
 		_ = s.settlement.Close()
 	}
-	s.mu.Lock()
-	s.stopping = true
-	s.syncer.closed = true
-	if step := s.syncer.active; step != nil {
-		step.cancel()
-		s.syncer.active = nil
-	}
-	s.mu.Unlock()
-	s.syncer.workers.Wait()
 	s.routes.Close()
 	_ = s.host.Close()
 	if s.pool != nil {
@@ -489,19 +451,40 @@ func (s *service) close() {
 	s.roleKey = nil
 }
 
-func openNodeImage(ctx context.Context, dir string, img *genesis.Image) (*metisnode.Node, error) {
+var errMigrationGenesis = errors.New("install verified migration Genesis offline before startup")
+
+// Only fresh networks can initialize their own stores on first startup.
+func genesisInstalled(dir string, img *genesis.Image) (bool, error) {
+	_, err := fs.Lstat(os.DirFS(dir), "genesis")
+	if !errors.Is(err, os.ErrNotExist) {
+		return err == nil, err
+	}
+	if img.Commitments.MigrationManifestHash != (common.Hash{}) {
+		return false, errMigrationGenesis
+	}
+	return false, nil
+}
+
+func openNodeImage(ctx context.Context, dir string, img *genesis.Image) (*liveChain, error) {
 	if err := metisnode.ResumeSnapshot(dir, img); err != nil {
 		return nil, err
 	}
-	if _, err := fs.Stat(os.DirFS(dir), "genesis"); errors.Is(err, os.ErrNotExist) {
-		if img.Commitments.MigrationManifestHash != (common.Hash{}) {
-			return nil, errors.New("install verified migration Genesis offline before startup")
-		}
+	installed, err := genesisInstalled(dir, img)
+	if err != nil {
+		return nil, err
+	}
+	if !installed {
 		if err := img.Install(dir); err != nil {
 			return nil, err
 		}
 	}
-	return metisnode.OpenNodeContext(ctx, dir, img)
+	chain := &liveChain{stateGeneration: newStateGeneration()}
+	n, err := chain.mu.Open(ctx, dir, img)
+	if err != nil {
+		return nil, err
+	}
+	chain.node = n
+	return chain, nil
 }
 
 func (s *service) updateGateway(ctx context.Context) error {
@@ -519,44 +502,23 @@ func (s *service) updateGateway(ctx context.Context) error {
 	}
 }
 
-func (s *service) openRole(ctx context.Context, cfg MemberConfig, dir string, img *genesis.Image) error {
+func (s *service) openRole(ctx context.Context, cfg *runtimeConfig, dir string, img *genesis.Image) error {
 	var err error
-	if cfg.Role == ObserverRole || cfg.Role == GatewayRole {
-		if cfg.Public || cfg.Role == GatewayRole {
-			s.pool, err = txpool.NewConfigured(s.node.InstalledView, nil, cfg.TxPool)
-		}
-		return err
-	}
-	s.signer, err = s.openSigner(ctx, dir, cfg.Role, cfg.FinalizedHistory, img)
-	if err != nil {
-		return err
-	}
-	if cfg.Role == ValidatorRole {
-		s.pool, err = txpool.NewConfigured(s.node.InstalledView, nil, cfg.TxPool)
+	if cfg.signer {
+		s.signer, err = s.openSigner(ctx, dir, cfg.Role, cfg.FinalizedHistory, img)
 		if err != nil {
 			return err
 		}
-		if cfg.Replay != nil {
-			return s.bootstrap(ctx, cfg.Replay.Directory, cfg.Replay.Through)
-		}
-		return nil
 	}
-	s.index = *cfg.OperatorIndex
-	s.prices = consensus.DefaultPoolBidPrices()
-	if cfg.Sequencer.Bid != nil {
-		s.prices = *cfg.Sequencer.Bid
-	}
-	s.updates = cfg.Sequencer.BidUpdatesGwei
-	if uint64(len(s.updates)) >= rolesigner.MaxProposalChecksPerMember {
-		return errors.New("too many bid updates")
-	}
-	var prior uint64
-	for _, amount := range s.updates {
-		if amount <= prior || s.prices.Mode != "fixed" || s.prices.MaxBidGwei != 0 && amount > s.prices.MaxBidGwei {
-			return errors.New("bid updates require increasing fixed amounts within the local maximum")
-		}
-		prior = amount
+	if cfg.OperatorIndex != nil {
+		s.index, s.prices, s.updates = *cfg.OperatorIndex, cfg.prices, cfg.Sequencer.BidUpdatesGwei
 	}
 	s.pool, err = txpool.NewConfigured(s.node.InstalledView, cfg.OperatorIndex, cfg.TxPool)
-	return err
+	if err != nil {
+		return err
+	}
+	if cfg.Role == ValidatorRole && cfg.Replay != nil {
+		return s.bootstrap(ctx, cfg.Replay.Directory, cfg.Replay.Through)
+	}
+	return nil
 }

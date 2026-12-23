@@ -21,6 +21,7 @@ import (
 // it authenticates only the endpoint of the second: the manifests are installed,
 // recovered and released together, and neither is accepted alone.
 func TestFinalizedSettlementOfSeveralBatches(t *testing.T) {
+	t.Parallel()
 	src := archivedSourceDirectory(t)
 	img := testgenesis.ApprovedFrom(t, src)
 	path := t.TempDir()
@@ -65,8 +66,8 @@ func TestFinalizedSettlementOfSeveralBatches(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := protocol.FinalizedRange{Head: head, ID: common.Hash{1}, BatchCommitment: id, RegisteredID: common.Hash{2}, HistoryVersion: 1, Outbox: &box}
-	view := protocol.SettlementView{Network: n.image.NetworkInstanceID(), Genesis: img.Commitments.GenesisBlockID, Instance: common.Hash{3}, Finalized: &head, FinalizedID: f.ID, FinalizedRecords: []protocol.FinalizedRange{f}}
+	f := protocol.FinalizedRange{Head: head.BlockAnchor(), ID: common.Hash{1}, BatchCommitment: id, RegisteredID: common.Hash{2}, HistoryVersion: 1, Outbox: &box}
+	view := protocol.SettlementFacts{Network: n.image.NetworkInstanceID(), Genesis: img.Commitments.GenesisBlockID, Instance: common.Hash{3}, Finalized: new(head.BlockAnchor()), FinalizedID: f.ID, FinalizedRecords: []protocol.FinalizedRange{f}}
 	if err := n.PublishSettlement(view); err != nil {
 		t.Fatal(err)
 	}
@@ -334,7 +335,7 @@ func TestFinalizedSettlementOfSeveralBatches(t *testing.T) {
 		t.Fatal("receipt", receipt, err)
 	}
 	checkpoint, route, err := n.SignatureReleaseCheckpoint()
-	if err != nil || checkpoint.ID != f.ID || checkpoint.BatchCommitment != id || checkpoint.Head != head || route != view.Instance {
+	if err != nil || checkpoint.ID != f.ID || checkpoint.BatchCommitment != id || checkpoint.Head != head.BlockAnchor() || route != view.Instance {
 		t.Fatal("release checkpoint", checkpoint, err)
 	}
 	key, err := crypto.GenerateKey()

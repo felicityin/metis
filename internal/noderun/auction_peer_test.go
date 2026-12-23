@@ -41,12 +41,13 @@ func TestAuctionPeer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	n, img, err := openNode(dir, source)
+	nChain, img, err := openNode(dir, source)
 	if err != nil {
 		t.Fatal(err)
 	}
+	n := nChain.node
 	defer func() { _ = n.Close() }()
-	s := &service{node: n, image: img, mu: n.Coordinator(), role: cfg.Role, index: *cfg.OperatorIndex}
+	s := &service{image: img, liveChain: nChain, role: cfg.Role, gateways: cfg.gateways, index: *cfg.OperatorIndex}
 	s.metrics, err = telemetry.New(ctx, telemetry.Config{}, "sequencer", os.Stderr)
 	if err != nil {
 		t.Fatal(err)
@@ -55,22 +56,15 @@ func TestAuctionPeer(t *testing.T) {
 	if err = s.openHost(cfg, dir); err != nil {
 		t.Fatal(err)
 	}
-	defer s.close()
+	defer s.shutdown(stop, nil)
 	if err = s.openRole(ctx, cfg, dir, img); err != nil {
 		t.Fatal(err)
 	}
 	s.pool.Telemetry = s.metrics
 	if cfg.Public {
-		if err := s.startExchange(ctx, cfg.Config, true); err != nil {
+		if err := s.startExchange(ctx, cfg.exchange); err != nil {
 			t.Fatal(err)
 		}
-		defer func() {
-			stop()
-			s.workers.Wait()
-			if s.mesh != nil {
-				_ = s.mesh.Routing.Close()
-			}
-		}()
 	}
 	s.handlers(ctx, false)
 	marker := func(action string, h uint64) string { return filepath.Join(root, fmt.Sprintf("%s-%d", action, h)) }
@@ -200,7 +194,7 @@ func TestAuctionPeer(t *testing.T) {
 		return out, nil
 	})
 	if s.pool != nil {
-		rpc, err := s.serveRPC(ctx, dir, cfg.RPC)
+		rpc, err := s.serveRPC(ctx, dir, cfg.RPC, cfg.keyReveal)
 		if err != nil {
 			t.Fatal(err)
 		}

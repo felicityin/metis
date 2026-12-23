@@ -9,10 +9,10 @@ import (
 	"fmt"
 	"path/filepath"
 	"sync"
-	"time"
+
+	"github.com/metisl2/metis/internal/settlementview"
 
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/ethclient"
 	"github.com/ethereum/go-ethereum/ethdb/pebble"
 
 	"github.com/metisl2/metis/genesis"
@@ -21,17 +21,9 @@ import (
 	"github.com/metisl2/metis/protocol"
 )
 
-const requestTimeout = 20 * time.Second
-
-func request(ctx context.Context, fn func(context.Context) error) error {
-	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
-	defer cancel()
-	return fn(ctx)
-}
-
 type settlementNode interface {
 	History() *node.History
-	PublishSettlement(protocol.SettlementView) error
+	PublishSettlement(protocol.SettlementFacts) error
 	HaltSettlement([]byte) error
 }
 
@@ -45,9 +37,12 @@ type Sync struct {
 	openHistory          func() (*node.History, func())
 	db                   *pebble.Database
 
-	mu        sync.Mutex // serializes publication of the independent observations
-	view      protocol.SettlementView
-	finalized map[uint64]finalizedRecord // owned by PollSettlement after startup
+	mu   sync.Mutex // serializes publication of the independent observations
+	view protocol.SettlementFacts
+
+	// PollSettlement owns both after startup. Published slices are immutable.
+	finalized map[uint64]finalizedRecord
+	ordered   []protocol.FinalizedRange
 
 	safe      l1Point
 	safeLocal protocol.Head
@@ -55,7 +50,7 @@ type Sync struct {
 	da        daTracker // owned by PollDA after startup
 }
 
-func Open(dir, routeFile, evidence string, image *genesis.Image, n *node.Node, source *l1source.Archive, pin *sync.RWMutex, primary, independent l1source.Reference) (*Sync, error) {
+func Open(dir, routeFile, evidence string, image *genesis.Image, n *node.Node, source *l1source.Archive, openHistory func() (*node.History, func()), primary, independent l1source.Reference) (*Sync, error) {
 	r, err := readRoute(routeFile, image)
 	if err != nil {
 		return nil, err
@@ -71,21 +66,17 @@ func Open(dir, routeFile, evidence string, image *genesis.Image, n *node.Node, s
 	if err != nil {
 		return nil, err
 	}
-	openHistory := func() (*node.History, func()) {
-		pin.RLock()
-		return n.History(), pin.RUnlock
-	}
 	s := &Sync{
 		route: r, evidence: evidence, authority: image.SourceAuthority(), primary: primary, independent: independent,
 		source: source, node: n, openHistory: openHistory, db: db,
-		view:      protocol.SettlementView{Network: r.Network, Instance: r.Instance, Genesis: image.Commitments.GenesisBlockID},
+		view:      protocol.SettlementFacts{Network: r.Network, Instance: r.Instance, Genesis: image.Commitments.GenesisBlockID},
 		finalized: make(map[uint64]finalizedRecord),
 	}
 	if err := s.restore(); err != nil {
 		return nil, errors.Join(err, db.Close())
 	}
 	s.da.schedule = image.Schedule
-	if err := s.publish(func(v *protocol.SettlementView) { v.DATracking = true }); err != nil {
+	if err := s.publish(func(v *protocol.SettlementFacts) { v.DATracking = true }); err != nil {
 		return nil, errors.Join(err, db.Close())
 	}
 	if err := s.restoreDA(); err != nil {
@@ -103,10 +94,10 @@ func (s *Sync) restore() error {
 	// reinterpret earlier registrations. Pin the approved H1 rules here.
 	// Independently approved later versions do not change those rules.
 	type indexIdentity struct {
-		routeIdentity
+		settlementview.Identity
 		GloasEpoch, SlotsPerEpoch uint64
 	}
-	want := indexIdentity{s.route.routeIdentity, s.authority.GloasEpoch, s.authority.Preset.SlotsPerEpoch()}
+	want := indexIdentity{s.route.Identity, s.authority.GloasEpoch, s.authority.Preset.SlotsPerEpoch()}
 	key := []byte(approval)
 	has, err := s.db.Has(key)
 	if err != nil {
@@ -157,7 +148,7 @@ func (s *Sync) restore() error {
 		if record.Range.BatchCommitment == (common.Hash{}) {
 			return errors.New("missing Batch commitment in settlement index")
 		}
-		s.finalized[record.Range.Head.H] = record
+		s.indexFinalized(record)
 	}
 	if err := iter.Error(); err != nil {
 		return err
@@ -165,7 +156,7 @@ func (s *Sync) restore() error {
 	return s.publishFinalized()
 }
 
-func (s *Sync) publish(update func(*protocol.SettlementView)) error {
+func (s *Sync) publish(update func(*protocol.SettlementFacts)) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	current := s.view
@@ -189,14 +180,4 @@ func (s *Sync) finalizedAnchor() (l1source.Anchor, error) {
 		return tip, fmt.Errorf("%w: no authenticated L1 finalized observation", l1source.ErrReferencePending)
 	}
 	return tip, nil
-}
-
-func openExecution(ctx context.Context, r l1source.Reference) (*ethclient.Client, error) {
-	var el *ethclient.Client
-	err := request(ctx, func(ctx context.Context) error {
-		var err error
-		el, err = ethclient.DialContext(ctx, r.ExecutionURL)
-		return err
-	})
-	return el, err
 }

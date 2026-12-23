@@ -147,7 +147,7 @@ func runBridgeLiveStep(t *testing.T) {
 			return consensus.Delivery{WindowClosed: true}, clock.WaitUntil(ctx, deadline)
 		}
 	}
-	raw, err := n.ProduceBlock(t.Context(), &clock, open(1, val), []consensus.Offer{proposal}, nil)
+	raw, err := n.ProduceBlock(t.Context(), &clock, open(1, val), metisnode.Production{Offers: []consensus.Offer{proposal}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -225,13 +225,7 @@ func runBridgeLiveStep(t *testing.T) {
 		}
 	}
 	base := filepath.Join(work, "history", strconv.FormatUint(n.Head().H, 10))
-	var families [][]byte
-	if len(a.Header) != 0 {
-		families, err = n.InstalledView().ExecutionRequests(n.Head().ExecutionHash)
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
+	families := a.Requests
 	requests := make([]hexutil.Bytes, len(families))
 	for i := range families {
 		requests[i] = families[i]
@@ -297,19 +291,17 @@ func TestBridgeSnapshotContinuation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	proved := proof.Accepted.Head
-	proved.Time = tip.Time
-	if proved != tip {
+	if proof.Accepted.BlockAnchor != tip.BlockAnchor() {
 		t.Fatal("independent DA replay differs from the installed tip")
 	}
 	route, err := jsonfile.Read[struct{ Network, Instance common.Hash }](filepath.Join(work, "route.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	offline := protocol.SettlementView{
+	offline := protocol.SettlementFacts{
 		Network: route.Network, Instance: route.Instance, Genesis: n.Records().GenesisHead().BlockID,
-		Finalized: &tip, FinalizedID: proof.AcceptedID,
-		FinalizedRecords: []protocol.FinalizedRange{{Head: tip, ID: proof.AcceptedID, BatchCommitment: proof.Accepted.BatchCommitment, Outbox: &proof.Accepted.Outbox}},
+		Finalized: new(tip.BlockAnchor()), FinalizedID: proof.AcceptedID,
+		FinalizedRecords: []protocol.FinalizedRange{{Head: tip.BlockAnchor(), ID: proof.AcceptedID, BatchCommitment: proof.Accepted.BatchCommitment, Outbox: &proof.Accepted.Outbox}},
 	}
 
 	if err := n.PublishSettlement(offline); err != nil {

@@ -40,12 +40,13 @@ func TestLoadedGateway(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	n, img, err := openNode(dir, filepath.Join(root, "source"))
+	nChain, img, err := openNode(dir, filepath.Join(root, "source"))
 	if err != nil {
 		t.Fatal(err)
 	}
+	n := nChain.node
 	defer func() { _ = n.Close() }()
-	s := service{node: n, mu: n.Coordinator()}
+	s := service{liveChain: nChain}
 	s.metrics, err = telemetry.New(ctx, telemetry.Config{}, "gateway", os.Stderr)
 	if err != nil {
 		t.Fatal(err)
@@ -54,17 +55,16 @@ func TestLoadedGateway(t *testing.T) {
 	if err = s.openHost(cfg, dir); err != nil {
 		t.Fatal(err)
 	}
-	defer s.close()
+	defer s.shutdown(stop, nil)
 	if err = s.openRole(ctx, cfg, dir, img); err != nil {
 		t.Fatal(err)
 	}
 	if s.pool != nil {
 		s.pool.Telemetry = s.metrics
 	}
-	if err = s.startExchange(ctx, cfg.Config, true); err != nil {
+	if err = s.startExchange(ctx, cfg.exchange); err != nil {
 		t.Fatal(err)
 	}
-	defer func() { stop(); s.workers.Wait(); _ = s.mesh.Routing.Close() }()
 	s.handlers(ctx, true)
 	var clients []*p2p.Host
 	fixture := map[peer.ID]bool{}
@@ -103,7 +103,7 @@ func TestLoadedGateway(t *testing.T) {
 	}
 	s.host.Handle(p2p.SubmitTransaction, pause(s.submitTransaction))
 	if s.pool != nil {
-		rpc, err := s.serveRPC(ctx, dir, cfg.RPC)
+		rpc, err := s.serveRPC(ctx, dir, cfg.RPC, cfg.keyReveal)
 		if err != nil {
 			t.Fatal(err)
 		}

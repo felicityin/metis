@@ -99,7 +99,7 @@ func TestScheduledRevealRecovery(t *testing.T) {
 		t.Fatal("collector and batch builder disagree", err)
 	}
 	records, keys, err := da.RecoverBatchWithKeys(m, blobs, nil, img.Schedule)
-	if err != nil || len(records) != 1 || records[0].Open.ProtocolVersion != 2 || len(keys) != 1 {
+	if err != nil || len(records) != 1 || records[0].BuildContext().ProtocolVersion != 2 || len(keys) != 1 {
 		t.Fatal("wrong V2 dictionary", err)
 	}
 	input := EvidenceHeight{Record: records[0], Keys: keys}
@@ -139,6 +139,7 @@ func TestScheduledRevealRecovery(t *testing.T) {
 }
 
 func TestSignatureRangeAtomicRecovery(t *testing.T) {
+	t.Parallel()
 	src := archivedSourceDirectory(t)
 	img := testgenesis.ApprovedFrom(t, src)
 	native := installed(t, t.TempDir(), img)
@@ -161,6 +162,7 @@ func TestSignatureRangeAtomicRecovery(t *testing.T) {
 		return EvidenceHeight{Record: r, Witness: b.Witness, Source: b.Source}, err
 	}
 	t.Run("checkpoint prefix", func(t *testing.T) {
+		t.Parallel()
 		n := installed(t, t.TempDir(), img)
 		defer func() { _ = n.Close() }()
 		if err := n.ReplayDirectory(t.Context(), src, 2, nil); err != nil {
@@ -191,6 +193,7 @@ func TestSignatureRangeAtomicRecovery(t *testing.T) {
 		}
 	})
 	t.Run("replace retained proof", func(t *testing.T) {
+		t.Parallel()
 		path := t.TempDir()
 		n := installed(t, path, img)
 		defer func() {
@@ -272,8 +275,8 @@ func TestSignatureRangeAtomicRecovery(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		final := protocol.FinalizedRange{ID: common.Hash{7}, RegisteredID: common.Hash{8}, BatchCommitment: batch, Head: head, Outbox: &box}
-		if err := n.PublishSettlement(protocol.SettlementView{Network: j.NetworkInstanceID, Genesis: img.Commitments.GenesisBlockID, Instance: common.Hash{9}, Finalized: &head, FinalizedID: final.ID, FinalizedRecords: []protocol.FinalizedRange{final}}); err != nil {
+		final := protocol.FinalizedRange{ID: common.Hash{7}, RegisteredID: common.Hash{8}, BatchCommitment: batch, Head: head.BlockAnchor(), Outbox: &box}
+		if err := n.PublishSettlement(protocol.SettlementFacts{Network: j.NetworkInstanceID, Genesis: img.Commitments.GenesisBlockID, Instance: common.Hash{9}, Finalized: new(head.BlockAnchor()), FinalizedID: final.ID, FinalizedRecords: []protocol.FinalizedRange{final}}); err != nil {
 			t.Fatal(err)
 		}
 		if err := n.InstallFinalizedRange(t.Context(), da.SettledManifests{m}, nil); err != nil {
@@ -303,6 +306,7 @@ func TestSignatureRangeAtomicRecovery(t *testing.T) {
 		}
 	})
 	t.Run("retained dependency at startup", func(t *testing.T) {
+		t.Parallel()
 		for _, tc := range []struct {
 			name            string
 			native, corrupt bool
@@ -310,6 +314,7 @@ func TestSignatureRangeAtomicRecovery(t *testing.T) {
 			{"missing", false, false}, {"corrupt", false, true}, {"native fallback", true, false},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
 				path := t.TempDir()
 				n := installed(t, path, img)
 				if tc.native {
@@ -375,6 +380,13 @@ func TestSignatureRangeAtomicRecovery(t *testing.T) {
 				}
 			}
 			parent := n.Head()
+			var advances int
+			n.OnExecutionHead = func(previous, current uint64) {
+				advances++
+				if previous != parent.E || current != native.Head().E || n.History().Head() != native.Head() {
+					t.Fatalf("notified (%d, %d] before complete publication", previous, current)
+				}
+			}
 			bad := a
 			bad.Proof = []byte{2}
 			if err := n.InstallSignatureRange(t.Context(), testRangeVerifier{j}, &bad, load); err == nil || n.Head() != parent {
@@ -414,6 +426,15 @@ func TestSignatureRangeAtomicRecovery(t *testing.T) {
 			}()
 			if stopped != (stage != "complete") {
 				t.Fatal("missed interruption")
+			}
+			// In the source archive H2 and H3 both inherit E1. Finishing
+			// that suffix changes only H, while a stopped install exposes nothing.
+			want := 0
+			if !stopped && native.Head().E > parent.E {
+				want = 1
+			}
+			if advances != want {
+				t.Fatalf("%d notifications at %s for E%d to E%d, want %d", advances, stage, parent.E, native.Head().E, want)
 			}
 			if err := n.Close(); err != nil {
 				t.Fatal(err)

@@ -2,6 +2,7 @@ package noderun
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/json"
@@ -74,7 +75,7 @@ func auctionFixtureKey(t *testing.T, seed byte) testkeys.Key {
 
 func auctionImage(t *testing.T, count int, saturate bool) *genesis.Image {
 	t.Helper()
-	m, err := genesis.ReadManifest("../spec/genesis/manifest.json")
+	m, err := genesis.ReadManifest(testGenesis + "/manifest.json")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -102,18 +103,18 @@ func auctionImage(t *testing.T, count int, saturate bool) *genesis.Image {
 	if err = os.WriteFile(path, data, 0600); err != nil {
 		t.Fatal(err)
 	}
-	return testgenesis.FreshPackage(t, path)
+	return testgenesis.FreshPackageFrom(t, path, testGenesis, developmentArtifacts)
 }
 
 // Replace member 63 with 64 by ordinary signed transactions and a key
 // reveal. Both nodes replay the full history before opening live circuits.
-func sparseAuctionParent(t *testing.T, n *node.Node, replicas []*node.Node, v, seq *rolesigner.Signer) {
+func sparseAuctionParent(t *testing.T, n *node.Node, replicas []*liveChain, v, seq *rolesigner.Signer) {
 	t.Helper()
-	m, err := genesis.ReadManifest("../spec/genesis/manifest.json")
+	m, err := genesis.ReadManifest(testGenesis + "/manifest.json")
 	if err != nil {
 		t.Fatal(err)
 	}
-	data, err := os.ReadFile("../contracts/out/L2RequestHub.sol/L2RequestHub.json")
+	data, err := os.ReadFile(developmentArtifacts + "/L2RequestHub.sol/L2RequestHub.json")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -162,7 +163,8 @@ func sparseAuctionParent(t *testing.T, n *node.Node, replicas []*node.Node, v, s
 		if err = n.Import(t.Context(), raw); err != nil {
 			t.Fatal(err)
 		}
-		for _, replica := range replicas {
+		for _, chain := range replicas {
+			replica := chain.node
 			if err = replica.Import(t.Context(), raw); err != nil {
 				t.Fatal(err)
 			}
@@ -223,11 +225,9 @@ type auctionCase struct {
 }
 
 func TestWarmAuctionRoutes(t *testing.T) {
-	t.Chdir("..")
 	t.Run("D1_ten_sequencers", func(t *testing.T) { runRelayAuction(t, auctionCase{count: 10}) })
 }
 func TestRelayAuction(t *testing.T) {
-	t.Chdir("..")
 	for _, tc := range []auctionCase{
 		{name: "raise", count: 1},
 		{name: "concurrent", count: 64},
@@ -245,14 +245,19 @@ func runRelayAuction(t *testing.T, tc auctionCase) {
 	}
 	var img *genesis.Image
 	if tc.count == 1 {
-		img = testgenesis.Approved(t)
+		var err error
+		img, err = genesis.BuildApproved(cmp.Or(os.Getenv("METIS_GENESIS_SOURCE_DIR"), testGenesis), developmentArtifacts)
+		if err != nil {
+			t.Fatal(err)
+		}
 	} else {
 		img = auctionImage(t, tc.count, tc.saturate)
 	}
-	n, err := openNodeImage(t.Context(), t.TempDir(), img)
+	nChain, err := openNodeImage(t.Context(), t.TempDir(), img)
 	if err != nil {
 		t.Fatal(err)
 	}
+	n := nChain.node
 	t.Cleanup(func() { _ = n.Close() })
 	// Keep distinct signers, journals and circuits. Split every full
 	// roster across four replicas so a single test coordinator does not
@@ -261,14 +266,15 @@ func runRelayAuction(t *testing.T, tc auctionCase) {
 	if tc.count == 64 {
 		replicaCount = 4
 	}
-	replicas := make([]*node.Node, replicaCount)
+	replicas := make([]*liveChain, replicaCount)
 	for i := range replicas {
-		replica, err := openNodeImage(t.Context(), t.TempDir(), img)
+		replicaChain, err := openNodeImage(t.Context(), t.TempDir(), img)
 		if err != nil {
 			t.Fatal(err)
 		}
+		replica := replicaChain.node
 		t.Cleanup(func() { _ = replica.Close() })
-		replicas[i] = replica
+		replicas[i] = replicaChain
 	}
 	anchor := img.Anchor()
 	key := func(seed byte, dir string) *rolesigner.Signer {
@@ -335,7 +341,8 @@ func runRelayAuction(t *testing.T, tc auctionCase) {
 		if i == 63 {
 			index = 64
 		}
-		replica := replicas[i%len(replicas)]
+		replicaChain := replicas[i%len(replicas)]
+		replica := replicaChain.node
 		signer := key(byte(index+2), t.TempDir())
 		pool, err := txpool.New(replica.InstalledView, &index)
 		if err != nil {
@@ -343,7 +350,7 @@ func runRelayAuction(t *testing.T, tc auctionCase) {
 		}
 		t.Cleanup(func() { _ = pool.Close() })
 		h, r := core(signer, protocol.SequencerRoute(index))
-		s := &service{node: replica, mu: replica.Coordinator(), signer: signer, host: h, gateways: gateways, index: index, role: SequencerRole, pool: pool,
+		s := &service{liveChain: replicaChain, signer: signer, host: h, gateways: gateways, index: index, role: SequencerRole, pool: pool,
 			prices: consensus.PoolBidPrices{Mode: "fixed", Fixed: consensus.FixedBidPrices{EmptyGwei: 10, FundedGwei: 10}}}
 		s.roleRoute.Store(&r)
 		d := &measuredOffer{AuctionCircuit: &p2p.AuctionCircuit{Host: vh, Gateways: gateways, Route: route, Target: index}, notify: received}
@@ -411,7 +418,7 @@ func runRelayAuction(t *testing.T, tc auctionCase) {
 	}
 	wg.Wait()
 	if tc.count == 10 {
-		local := &service{host: vh, node: n, mu: n.Coordinator(), gateways: gateways}
+		local := &service{host: vh, liveChain: nChain, gateways: gateways}
 		q := newSyncSchedule()
 		for _, g := range gateways {
 			if err := local.scheduledSync(ctx, g, true, q); err != nil {
@@ -422,9 +429,7 @@ func runRelayAuction(t *testing.T, tc auctionCase) {
 		changed.Head.H++
 		relays[1].Update(changed)
 		awaitRemoteHead(t, vh, gateways[1].ID, changed.Head)
-		n.BeforeOpen = func() error { return local.checkOpenProgress(q) }
-		_, blocked := n.ProduceBlock(ctx, wallClock{}, v, offers, nil)
-		n.BeforeOpen = nil
+		_, blocked := n.ProduceBlock(ctx, wallClock{}, v, node.Production{Offers: offers, BeforeOpen: func() error { return local.checkOpenProgress(q) }})
 		duty, err := v.AuctionDuty(a.Head.H+1, protocol.FirstAttempt)
 		if !errors.Is(blocked, errSyncing) || err != nil || duty.Open != nil {
 			t.Fatal("warm preparation signed a stale Open", blocked, err)
@@ -452,11 +457,12 @@ func runRelayAuction(t *testing.T, tc auctionCase) {
 	defer metrics.Close()
 	ctx = metrics.Context(ctx)
 	var observed protocol.Open
+	p := node.Production{Offers: offers}
 	if tc.saturate {
-		n.OnPublicAuction = func(a protocol.PublicAuction) { observed = a.Open }
+		p.OnPublicAuction = func(a protocol.PublicAuction) { observed = a.Open }
 	}
 	started := time.Now()
-	raw, err := n.ProduceBlock(ctx, wallClock{}, v, offers, nil)
+	raw, err := n.ProduceBlock(ctx, wallClock{}, v, p)
 	var arrival, durable time.Time
 	for i, offer := range offers {
 		d := offer.Direct.(*measuredOffer)
@@ -528,6 +534,9 @@ func runRelayAuction(t *testing.T, tc auctionCase) {
 	if err != nil || provider != string(winner.host.ID()) {
 		t.Fatal("wrong reveal source", err)
 	}
+	if p := readLocalStatus(t, winner).Production; p.Duty != "bid" || p.Stage != "delivering" || p.ParentBlockID != r.Open.Parent.BlockID || p.FreshOpen != nil {
+		t.Fatalf("winning Sequencer did not report delivery: %+v", p)
+	}
 	_, input, err := winner.signer.Intent(r.Open.Height, protocol.BidSigning, r.Open.Attempt, uint64(12))
 	if err != nil {
 		t.Fatal(err)
@@ -540,7 +549,7 @@ func runRelayAuction(t *testing.T, tc auctionCase) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	replica := replicas[0]
+	replica := replicas[0].node
 	if err = errors.Join(n.Import(ctx, raw), replica.Import(ctx, raw)); err != nil {
 		t.Fatal(err)
 	}

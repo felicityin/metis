@@ -136,16 +136,22 @@ type Manager struct {
 	signSeconds        float64
 	signErrors         uint64
 	Policy             Policy
-	// BeforeBroadcast completes external publication work and returns the
-	// authenticated view against which the saved version must be reconciled.
+	OperationID        string
+	mu                 sync.Mutex
+	db                 *pebble.DB
+	domain             Domain
+	chain              Chain
+	backend            Backend
+}
+
+// Submission binds a business decision to one call. The account owns nonce
+// and budget history, never the policy or archive callback of the last job.
+type Submission struct {
+	*Manager
+	Authorize Authorize
+	// BeforeBroadcast finishes external work and supplies the view against
+	// which the saved version must be reconciled before sending.
 	BeforeBroadcast func(context.Context, *types.Transaction) (View, error)
-	OperationID     string
-	mu              sync.Mutex
-	db              *pebble.DB
-	domain          Domain
-	chain           Chain
-	backend         Backend
-	authorize       Authorize
 }
 
 func (d Domain) Directory(root string) string {
@@ -233,21 +239,21 @@ func setCursors(b *pebble.Batch, next uint64) error {
 	return b.Set(spendCursor, value, nil)
 }
 
-func Open(root string, d Domain, c Chain, backend Backend, authorize Authorize) (*Manager, error) {
-	if c == nil || (backend == nil) != (authorize == nil) || backend != nil && (backend.Address() != d.Sender || backend.KeyID() == "") {
+func Open(root string, d Domain, c Chain, backend Backend) (*Manager, error) {
+	if c == nil || backend != nil && (backend.Address() != d.Sender || backend.KeyID() == "") {
 		return nil, errors.New("incomplete transaction coordinator configuration")
 	}
-	return verifiedJournal(root, d, c, backend, authorize, false)
+	return verifiedJournal(root, d, c, backend, false)
 }
 
 func ReadOnly(root string, d Domain) (*Manager, error) {
-	return verifiedJournal(root, d, nil, nil, nil, true)
+	return verifiedJournal(root, d, nil, nil, true)
 }
 
 // Verify outstanding liabilities before making a restored account available.
 // Historical settled records are read on demand during canonical reconciliation.
-func verifiedJournal(root string, d Domain, c Chain, backend Backend, authorize Authorize, readonly bool) (*Manager, error) {
-	m, err := openJournal(root, d, c, backend, authorize, readonly)
+func verifiedJournal(root string, d Domain, c Chain, backend Backend, readonly bool) (*Manager, error) {
+	m, err := openJournal(root, d, c, backend, readonly)
 	if err != nil {
 		return nil, err
 	}
@@ -320,7 +326,7 @@ func (d Domain) validOutstanding(signer types.Signer, n uint64, r Record, j int,
 	return true
 }
 
-func openJournal(root string, d Domain, c Chain, backend Backend, authorize Authorize, readonly bool) (*Manager, error) {
+func openJournal(root string, d Domain, c Chain, backend Backend, readonly bool) (*Manager, error) {
 	if root == "" || d.Validate() != nil {
 		return nil, errors.New("missing journal root or invalid domain")
 	}
@@ -341,7 +347,7 @@ func openJournal(root string, d Domain, c Chain, backend Backend, authorize Auth
 		}
 		_ = closer.Close()
 	}
-	m := &Manager{readOnly: readonly, db: db, domain: actual, chain: c, backend: backend, authorize: authorize, Policy: Defaults(false)}
+	m := &Manager{readOnly: readonly, db: db, domain: actual, chain: c, backend: backend, Policy: Defaults(false)}
 	if err == nil {
 		next, e := m.nextNonce()
 		through, f := m.accountedThrough()
@@ -369,6 +375,25 @@ const (
 )
 
 func nonceKey(n uint64) []byte { return binary.BigEndian.AppendUint64([]byte(nonceRecordPrefix), n) }
+
+// NextPending reads the liability blocking the account, if any. A later
+// reservation above a gap cannot stand in for the journal's next nonce.
+func (m *Manager) NextPending() (*Record, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	n, err := m.nextNonce()
+	if err != nil {
+		return nil, err
+	}
+	r, err := m.Record(n)
+	if errors.Is(err, pebble.ErrNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &r, nil
+}
 
 func (m *Manager) Record(n uint64) (Record, error) {
 	v, c, err := m.db.Get(nonceKey(n))
@@ -978,7 +1003,7 @@ func (m *Manager) checkpoint(ctx context.Context, view View, final *types.Header
 // Submit reserves, signs and broadcasts a dynamic-fee call. Repeating the
 // exact request rebroadcasts the persisted bytes. An explicit replacement
 // can change fees, gas and proof after the authorization policy validates the frozen intent.
-func (m *Manager) Submit(ctx context.Context, view View, intent Intent, tx *types.Transaction, replace bool) (common.Hash, error) {
+func (m Submission) Submit(ctx context.Context, view View, intent Intent, tx *types.Transaction, replace bool) (common.Hash, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if intent.Purpose == CancelPurpose || intent.Cancels != (common.Hash{}) {
@@ -989,7 +1014,7 @@ func (m *Manager) Submit(ctx context.Context, view View, intent Intent, tx *type
 
 // RecoverPublicationSignature retries a lost signing response at the exact
 // journaled price. It never enters the archive or broadcast path.
-func (m *Manager) RecoverPublicationSignature(ctx context.Context, view View, nonce uint64) error {
+func (m Submission) RecoverPublicationSignature(ctx context.Context, view View, nonce uint64) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.backend == nil {
@@ -1023,7 +1048,7 @@ func (m *Manager) RecoverPublicationSignature(ctx context.Context, view View, no
 
 // Cancel retains all signed versions and the original intent. The only cancellation
 // transaction is a zero-value self-transfer at the same unresolved nonce.
-func (m *Manager) Cancel(ctx context.Context, view View, nonce uint64, original, authorization common.Hash, feeCap, tip *big.Int) (common.Hash, error) {
+func (m Submission) Cancel(ctx context.Context, view View, nonce uint64, original, authorization common.Hash, feeCap, tip *big.Int) (common.Hash, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	rec, err := m.Record(nonce)
@@ -1048,7 +1073,7 @@ func (m *Manager) CancellationRequest(rec Record, nonce uint64, authorization co
 	return cancel, tx
 }
 
-func (m *Manager) submit(ctx context.Context, view View, intent Intent, tx *types.Transaction, replace bool) (common.Hash, error) {
+func (m Submission) submit(ctx context.Context, view View, intent Intent, tx *types.Transaction, replace bool) (common.Hash, error) {
 	if m.backend == nil {
 		return common.Hash{}, errors.New("observation-only coordinator")
 	}
@@ -1111,7 +1136,7 @@ func (m *Manager) validateRequest(n uint64, intent Intent, tx *types.Transaction
 	return nil
 }
 
-func (m *Manager) broadcast(ctx context.Context, view View, intent Intent, tx *types.Transaction, rec Record, signer types.Signer) (common.Hash, error) {
+func (m Submission) broadcast(ctx context.Context, view View, intent Intent, tx *types.Transaction, rec Record, signer types.Signer) (common.Hash, error) {
 	n := tx.Nonce()
 	version := &rec.Versions[len(rec.Versions)-1]
 	var err error
@@ -1303,7 +1328,7 @@ func (m *Manager) stage(rec *Record, intent Intent, tx *types.Transaction, repla
 	return nil
 }
 
-func (m *Manager) sign(ctx context.Context, view View, n uint64, rec *Record, version *Version, intent Intent, tx *types.Transaction, signer types.Signer) error {
+func (m Submission) sign(ctx context.Context, view View, n uint64, rec *Record, version *Version, intent Intent, tx *types.Transaction, signer types.Signer) error {
 	if len(version.Raw) != 0 {
 		return nil
 	}
@@ -1391,7 +1416,7 @@ type approvedSpend struct {
 
 // A new quote cannot silently increase the operational reserve on an already
 // frozen signature. A newly authorized replacement has its own reservation.
-func (m *Manager) recheck(ctx context.Context, view View, intent Intent, tx *types.Transaction, v *Version) (approvedSpend, error) {
+func (m Submission) recheck(ctx context.Context, view View, intent Intent, tx *types.Transaction, v *Version) (approvedSpend, error) {
 	current, err := m.authorizedReservation(ctx, view, intent, tx, v.Reservation.OperatingTotalWei)
 	if err != nil {
 		return approvedSpend{}, err
@@ -1416,19 +1441,19 @@ func (m *Manager) nextNonce() (uint64, error) {
 	return next, nil
 }
 
-func (m *Manager) authorizedReservation(ctx context.Context, view View, intent Intent, tx *types.Transaction, frozen *big.Int) (approvedSpend, error) {
+func (m Submission) authorizedReservation(ctx context.Context, view View, intent Intent, tx *types.Transaction, frozen *big.Int) (approvedSpend, error) {
 	if f, e := m.Frozen(); e != nil {
 		return approvedSpend{}, e
 	} else if f != nil {
 		return approvedSpend{}, ErrBusy
 	}
-	if m.authorize == nil {
+	if m.Authorize == nil {
 		return approvedSpend{}, errors.New("observation only")
 	}
 	if err := m.checkSpending(intent.Authorization); err != nil {
 		return approvedSpend{}, err
 	}
-	q, err := m.authorize(ctx, view, intent, tx)
+	q, err := m.Authorize(ctx, view, intent, tx)
 	if err != nil {
 		return approvedSpend{}, err
 	}

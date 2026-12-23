@@ -1,7 +1,6 @@
 package l1sync
 
 import (
-	"cmp"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -59,7 +58,7 @@ func (s *Sync) PollSettlement(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	el, err := openExecution(ctx, s.primary)
+	el, err := s.primary.OpenExecution(ctx)
 	if err != nil {
 		return err
 	}
@@ -127,7 +126,7 @@ func (s *Sync) processEvidence(anchor l1source.Anchor, file string) error {
 		return nil
 	}
 	record := finalizedRecord{
-		Range:        protocol.FinalizedRange{ID: id, BatchCommitment: accepted.BatchCommitment, RegisteredID: registered, HistoryVersion: index.Registration.HistoryVersion, Head: accepted.Head, Outbox: &accepted.Outbox},
+		Range:        protocol.FinalizedRange{ID: id, BatchCommitment: accepted.BatchCommitment, RegisteredID: registered, HistoryVersion: index.Registration.HistoryVersion, Head: accepted.BlockAnchor, Outbox: &accepted.Outbox},
 		Registration: l1Point{final.Number, final.Execution}, BeaconSlot: index.Registration.Slot,
 	}
 	return s.retainFinalized(anchor, record, finalityProof{final, index.Registry, index.Registration, index.Target})
@@ -187,24 +186,38 @@ func (s *Sync) retainFinalized(anchor l1source.Anchor, r finalizedRecord, proof 
 		return errors.Join(l1source.ErrFinalityConflict, s.node.HaltSettlement(conflictEvidence))
 	}
 	if promote {
-		s.finalized[h] = r
+		s.indexFinalized(r)
 	}
 	return nil
 }
 
+// A newer registration for an existing height also changes the observation.
+func (s *Sync) indexFinalized(record finalizedRecord) {
+	s.finalized[record.Range.Head.H] = record
+	s.ordered = nil
+}
+
 func (s *Sync) publishFinalized() error {
-	return s.publish(func(v *protocol.SettlementView) {
-		v.FinalizedRecords = make([]protocol.FinalizedRange, 0, len(s.finalized))
-		v.Finalized, v.FinalizedID = nil, common.Hash{}
-		for _, r := range s.finalized {
-			v.FinalizedRecords = append(v.FinalizedRecords, r.Range)
-			if v.Finalized == nil || r.Range.Head.H > v.Finalized.H {
-				head := r.Range.Head
-				v.Finalized, v.FinalizedID = &head, r.Range.ID
-			}
+	// Order the heights before taking the publication lock. Unchanged polls
+	// still publish so the node can retry failed matches and recheck history.
+	if s.ordered == nil {
+		heights := make([]uint64, 0, len(s.finalized))
+		for h := range s.finalized {
+			heights = append(heights, h)
 		}
-		// State retention and diagnostics see a stable L2 order.
-		slices.SortFunc(v.FinalizedRecords, func(a, b protocol.FinalizedRange) int { return cmp.Compare(a.Head.H, b.Head.H) })
+		slices.Sort(heights)
+		s.ordered = make([]protocol.FinalizedRange, len(heights))
+		for i, h := range heights {
+			s.ordered[i] = s.finalized[h].Range
+		}
+	}
+	return s.publish(func(v *protocol.SettlementFacts) {
+		v.FinalizedRecords = s.ordered
+		v.Finalized, v.FinalizedID = nil, common.Hash{}
+		if len(s.ordered) != 0 {
+			tip := &s.ordered[len(s.ordered)-1]
+			v.Finalized, v.FinalizedID = &tip.Head, tip.ID
+		}
 	})
 }
 
@@ -234,15 +247,15 @@ func (s *Sync) pollAccepted(ctx context.Context, el *ethclient.Client, finalized
 	if at.Number < s.route.FromBlock {
 		return s.setAccepted(at, nil, common.Hash{})
 	}
-	genesis := s.node.History().Records().GenesisHead()
-	if err := s.route.verify(ctx, el, h, genesis); err != nil {
+	genesisAnchor := s.node.History().Records().GenesisHead().BlockAnchor()
+	if err := s.route.Verify(ctx, el, h, genesisAnchor); err != nil {
 		return errors.Join(err, s.discardOrphanedAccepted(ctx, el))
 	}
-	record, id, err := s.route.accepted(ctx, el, at.Hash)
+	record, id, err := s.route.Latest(ctx, el, at.Hash)
 	if err != nil {
 		return errors.Join(err, s.discardOrphanedAccepted(ctx, el))
 	}
-	end, err := atNumber(ctx, el, at.Number)
+	end, err := l1source.ExecutionHeader(ctx, el, at.Number)
 	if err != nil {
 		return err
 	}
@@ -280,7 +293,7 @@ func (s *Sync) canonicalHead(ctx context.Context, el *ethclient.Client, finalize
 	if h.Number.Uint64() < finalized.Number {
 		return nil, l1source.ErrReferencePending
 	}
-	base, err := atNumber(ctx, el, finalized.Number)
+	base, err := l1source.ExecutionHeader(ctx, el, finalized.Number)
 	if err != nil {
 		return nil, err
 	}
@@ -291,12 +304,12 @@ func (s *Sync) canonicalHead(ctx context.Context, el *ethclient.Client, finalize
 }
 
 func (s *Sync) setAccepted(at l1Point, record *checkpoint.VerifiedAccepted, id common.Hash) error {
-	var h *protocol.Head
+	var h *protocol.BlockAnchor
 	var outbox *protocol.OutboxCheckpoint
 	if record != nil {
-		h, outbox = &record.Head, &record.Outbox
+		h, outbox = &record.BlockAnchor, &record.Outbox
 	}
-	if err := s.publish(func(v *protocol.SettlementView) {
+	if err := s.publish(func(v *protocol.SettlementFacts) {
 		v.CanonicalView, v.Accepted, v.AcceptedID, v.AcceptedOutbox = at.Hash, h, id, outbox
 	}); err != nil {
 		return err

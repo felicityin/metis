@@ -29,7 +29,7 @@ type verifiedSource struct {
 	beaconOnly   bool
 }
 
-func (n *Node) verifySourceHistory(h *l1source.History, target common.Hash) (verifiedSource, error) {
+func (n *workingState) verifySourceHistory(h *l1source.History, target common.Hash, halt func(*l1source.History) error) (verifiedSource, error) {
 	if n.halted {
 		return verifiedSource{}, consensus.ErrSafetyHalt
 	}
@@ -46,7 +46,7 @@ func (n *Node) verifySourceHistory(h *l1source.History, target common.Hash) (ver
 		}
 	}
 	if errors.Is(err, l1source.ErrFinalityConflict) {
-		return verifiedSource{}, n.haltSource(h)
+		return verifiedSource{}, halt(h)
 	}
 	if err != nil {
 		return verifiedSource{}, err
@@ -63,7 +63,7 @@ func (n *Node) verifySourceHistory(h *l1source.History, target common.Hash) (ver
 	}
 	newest, err := n.preferredSource(root, child, h)
 	if errors.Is(err, l1source.ErrFinalityConflict) {
-		return verifiedSource{}, n.haltSource(h)
+		return verifiedSource{}, halt(h)
 	}
 	return verifiedSource{child, root, newest, sameExecution}, err
 }
@@ -76,14 +76,14 @@ func (n *Node) StageHistory(h *l1source.History) error {
 // StageReplayHistory opens the exact source commitment of a recorded block.
 // A precollected candidate may have used a different authentication version.
 func (n *Node) StageReplayHistory(h *l1source.History, r *protocol.ReplayRecord) error {
-	if err := n.image.Schedule.CheckProduction(r.BuildContext(), r.Open.Attempt); err != nil {
+	if err := n.image.Schedule.CheckProduction(r.BuildContext(), r.Attempt()); err != nil {
 		return err
 	}
 	return n.stageHistory(h, r.BuildContext().PublicationPlan)
 }
 
 func (n *Node) stageHistory(h *l1source.History, target common.Hash) error {
-	source, err := n.verifySourceHistory(h, target)
+	source, err := n.working().verifySourceHistory(h, target, n.haltSource)
 	if err != nil {
 		return err
 	}
@@ -105,7 +105,7 @@ func (n *Node) stageHistory(h *l1source.History, target common.Hash) error {
 }
 
 // A rejected forward observation may still contradict an authenticated staged endpoint.
-func (n *Node) checkStagedEndpoint(child l1source.Anchor) error {
+func (n *workingState) checkStagedEndpoint(child l1source.Anchor) error {
 	prior, exists, err := storage.LatestObservedSource(n.cl, n.source.parentRoot)
 	if err != nil || !exists {
 		return err
@@ -120,7 +120,7 @@ func (n *Node) checkStagedEndpoint(child l1source.Anchor) error {
 
 // An old observation is not an UPDATE, but it can contradict a published
 // interval. The first published endpoint at or after its slot covers that slot.
-func (n *Node) checkOlderSource(child l1source.Anchor) error {
+func (n *workingState) checkOlderSource(child l1source.Anchor) error {
 	order, err := child.CompareFinalized(n.image.Anchor())
 	if err != nil {
 		return err
@@ -143,7 +143,7 @@ func (n *Node) checkOlderSource(child l1source.Anchor) error {
 }
 
 // Compare finalized siblings proposed against the same published parent.
-func (n *Node) preferredSource(root common.Hash, child l1source.Anchor, h *l1source.History) (common.Hash, error) {
+func (n *workingState) preferredSource(root common.Hash, child l1source.Anchor, h *l1source.History) (common.Hash, error) {
 	prior, exists, err := storage.LatestObservedSource(n.cl, n.source.parentRoot)
 	if err != nil || !exists {
 		return root, err
@@ -174,7 +174,7 @@ func (n *Node) preferredSource(root common.Hash, child l1source.Anchor, h *l1sou
 // Resolve the interval for this plan. A carried reference points to an
 // authenticated interval starting before the current parent. Drop that prefix
 // and let Successor verify the remaining links against the actual parent.
-func (n *Node) sourceHistory(root common.Hash) (l1source.History, error) {
+func (n *workingState) sourceHistory(root common.Hash) (l1source.History, error) {
 	if source := n.replaySource; source != nil && source.root == root {
 		return source.history, nil
 	}
@@ -202,7 +202,7 @@ func (n *Node) sourceHistory(root common.Hash) (l1source.History, error) {
 	return h, nil
 }
 
-func (n *Node) observation(root common.Hash) (l1source.Anchor, error) {
+func (n *workingState) observation(root common.Hash) (l1source.Anchor, error) {
 	if root == n.source.parentRoot {
 		return n.source.parent, nil
 	}
@@ -229,7 +229,7 @@ func (n *Node) observation(root common.Hash) (l1source.Anchor, error) {
 	return a, nil
 }
 
-func (n *Node) planned(root common.Hash) (l1source.Anchor, error) {
+func (n *workingState) planned(root common.Hash) (l1source.Anchor, error) {
 	a, err := n.observation(root)
 	if err == nil && root != n.source.parentRoot && a.Number == n.source.parent.Number {
 		return l1source.Anchor{}, l1source.ErrNotSuccessor
@@ -240,7 +240,7 @@ func (n *Node) planned(root common.Hash) (l1source.Anchor, error) {
 // A frozen Open may publish an earlier point on the already authenticated
 // interval. Keep its remaining suffix as the reference for sibling checks
 // and new attempts, atomically with publication of the new common head.
-func (n *Node) carrySource(next transition, batch ethdb.Batch) error {
+func (n *installer) carrySource(next transition, batch ethdb.Batch) error {
 	if next.head.E == n.head.E || next.root == n.source.parentRoot {
 		return nil
 	}
@@ -250,10 +250,10 @@ func (n *Node) carrySource(next transition, batch ethdb.Batch) error {
 	return storage.IndexPublishedSource(n.cl, batch, n.source.parentRoot, next.root, next.anchor.BeaconSlot)
 }
 
-func (n *Node) advance(t transition) {
-	if t.head.E != n.head.E {
+func (n *workingState) advance(t transition) {
+	if c := t.effect.Block(); c != nil {
 		n.source.applied = n.source.parentRoot
-		n.frozen.OriginStorageRoot = t.candidate.OriginStorageRoot
+		n.frozen.OriginStorageRoot = c.OriginStorageRoot
 		if n.source.parentRoot != t.root {
 			clear(n.verified)
 		}
@@ -261,6 +261,7 @@ func (n *Node) advance(t transition) {
 		n.source.parentRoot = t.root
 	}
 	native := t.native
+	n.parentHead, n.parentLedger = n.head, n.native
 	n.head, n.native = t.head, &native
 }
 
@@ -272,7 +273,7 @@ func (n *Node) SourceInput(root common.Hash) ([]byte, error) {
 			return nil, err
 		}
 		if !has {
-			a, err := n.planned(root)
+			a, err := n.working().planned(root)
 			if err != nil {
 				return nil, err
 			}
@@ -297,7 +298,7 @@ func (n *Node) PublicPlan(root common.Hash) ([]byte, error) {
 }
 
 // New attempts may select a newly authenticated successor. Recovery uses the stored Open.
-func (n *Node) prepareBuild(ctx context.Context, clock consensus.Clock, s *rolesigner.Signer) (protocol.BuildContext, error) {
+func (n *Node) prepareBuild(ctx context.Context, clock consensus.Clock, s *rolesigner.Signer, beforeOpen func() error) (protocol.BuildContext, error) {
 	root := n.source.parentRoot
 	var proposed common.Hash
 	var has bool
@@ -312,7 +313,7 @@ func (n *Node) prepareBuild(ctx context.Context, clock consensus.Clock, s *roles
 	}
 	a := n.source.parent
 	if has {
-		observed, err := n.observation(proposed)
+		observed, err := n.working().observation(proposed)
 		if err != nil {
 			return protocol.BuildContext{}, err
 		}
@@ -330,8 +331,8 @@ func (n *Node) prepareBuild(ctx context.Context, clock consensus.Clock, s *roles
 				"candidate_age_seconds", now.Sub(seen).Seconds(), "candidate_maturity_seconds", n.l1AnchorMaturity.Seconds())
 		}
 	}
-	if n.BeforeOpen != nil {
-		if err := n.BeforeOpen(); err != nil {
+	if beforeOpen != nil {
+		if err := beforeOpen(); err != nil {
 			return protocol.BuildContext{}, err
 		}
 	}
@@ -341,7 +342,7 @@ func (n *Node) prepareBuild(ctx context.Context, clock consensus.Clock, s *roles
 	}
 	// Recheck the selected history under the rules of this Attempt before
 	// signing. Keep the old root available to already signed attempts.
-	h, err := n.sourceHistory(root)
+	h, err := n.working().sourceHistory(root)
 	if err != nil {
 		return protocol.BuildContext{}, err
 	}

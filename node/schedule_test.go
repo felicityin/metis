@@ -152,7 +152,7 @@ func TestValidatorUpdateReplay(t *testing.T) {
 	defer func() { _ = val.Close() }()
 	fixtureFor(val).source = archivedSource{Finalized: true, Canonical: true, ExecutionOptimistic: new(bool), ExecutionHash: child.Execution, ExecutionNumber: child.Number, BeaconRoot: child.Finality}
 	clock := testClock(img.Execution.Timestamp)
-	raw, err := n.ProduceBlock(t.Context(), &clock, val, nil, nil)
+	raw, err := n.ProduceBlock(t.Context(), &clock, val, Production{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -161,7 +161,7 @@ func TestValidatorUpdateReplay(t *testing.T) {
 	}
 	r, err := n.Records().InstalledReplay(1)
 	root, rootErr := img.AnchorRoot(child)
-	if err != nil || rootErr != nil || r.Validator == nil || n.source.parentRoot != root || root == img.GenesisAnchorRoot() {
+	if err != nil || rootErr != nil || !r.IsValidator() || n.source.parentRoot != root || root == img.GenesisAnchorRoot() {
 		t.Fatal("missing Validator UPDATE", err)
 	}
 	for _, signed := range []bool{true, false} {
@@ -301,7 +301,7 @@ func TestUpdateOnRetriedOpen(t *testing.T) {
 	if err = collectSnapshotSources(&snap, n.History(), n.head.H); err != nil {
 		t.Fatal(err)
 	}
-	base, err := replica.authenticateSnapshot(&snap, chainsnapshot.Trust{}, checkpoint.VerifiedAccepted{Head: replica.Head()}, false)
+	base, err := replica.authenticateSnapshot(&snap, chainsnapshot.Trust{}, checkpoint.VerifiedAccepted{StateAnchor: replica.Head().Anchor(protocol.OutboxCheckpoint{})}, false)
 	if err != nil || base.Source.applied != img.GenesisAnchorRoot() || base.Source.parentRoot != retry.PublicationPlan {
 		t.Fatal("snapshot lost historical authentication", err)
 	}
@@ -456,10 +456,11 @@ func TestClosedOpenScheduleRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	r, err := n.signingReplay(1)
-	if err != nil || r.Open.Attempt != 3 || r.Open.ProtocolVersion != 2 {
+	production, _ := r.Auction()
+	if err != nil || production.Open.Attempt != 3 || production.Open.ProtocolVersion != 2 {
 		t.Fatal("compatible V2 retry", err)
 	}
-	a := rolesigner.SigningRetirement{NetworkInstanceID: r.Open.NetworkInstanceID, KeyID: common.Hash(r.Open.ValidatorKeyID), Through: 1, LastBlockID: n.Head().BlockID, AcceptedID: common.Hash{1}}
+	a := rolesigner.SigningRetirement{NetworkInstanceID: production.Open.NetworkInstanceID, KeyID: common.Hash(production.Open.ValidatorKeyID), Through: 1, LastBlockID: n.Head().BlockID, AcceptedID: common.Hash{1}}
 	retire := func(operator *rolesigner.Signer) error {
 		return operator.ReconcileBatch(1, a, n.signingReplay, func(rolesigner.SigningRetirement) error { return nil }, true)
 	}
@@ -488,7 +489,7 @@ func TestClosedOpenScheduleRecovery(t *testing.T) {
 			}
 			_, err := v.AuctionDuty(1, 3)
 			conflict(err)
-			_, err = v.SignOpen(t.Context(), &r.Open, plan)
+			_, err = v.SignOpen(t.Context(), &production.Open, plan)
 			conflict(err)
 			conflict(v.CloseAttempt(1, 3))
 			conflict(v.CheckHistory(parent, nil, nil, nil))

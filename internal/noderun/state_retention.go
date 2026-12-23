@@ -6,10 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"math"
 	"path/filepath"
 	"slices"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	"golang.org/x/sync/semaphore"
 
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/l1source/checkpoint"
@@ -88,8 +91,7 @@ func (s *service) rotateFinalizedState(ctx context.Context, view *metisnode.Hist
 		}
 		trust := chainsnapshot.Trust{Route: route, RegisteredID: item.RegisteredID, HistoryVersion: item.HistoryVersion, AcceptedID: item.ID}
 		verified, err := view.VerifyStateCheckpoint(trust, reg, evidence)
-		h.Time = verified.Time
-		if err != nil || verified != h {
+		if err != nil || verified.BlockAnchor() != h {
 			blocked = errors.Join(err, errors.New("checkpoint differs from installed finalized record"))
 			continue
 		}
@@ -109,29 +111,50 @@ func (s *service) rotateFinalizedState(ctx context.Context, view *metisnode.Hist
 	return fmt.Errorf("%w: waiting for an eligible finalized checkpoint and dual-archive recovery coverage", errMaintenanceWaiting)
 }
 
-// openRPCState pins both the view and the state stores it reads until release.
-func (s *service) openRPCState() (metisrpc.InstalledView, func()) {
-	s.stateGeneration.RLock()
-	return s.node.InstalledView(), s.stateGeneration.RUnlock
+// A reader takes one unit. A writer takes the entire generation and
+// queues ahead of later readers, as with RWMutex, but waits are cancellable.
+const stateWriterWeight = math.MaxInt64
+
+func newStateGeneration() *semaphore.Weighted {
+	return semaphore.NewWeighted(stateWriterWeight)
+}
+
+func (c *liveChain) pin(ctx context.Context) (func(), error) {
+	if err := c.stateGeneration.Acquire(ctx, 1); err != nil {
+		return nil, err
+	}
+	return func() { c.stateGeneration.Release(1) }, nil
+}
+
+func (c *liveChain) openRPCState(ctx context.Context) (metisrpc.InstalledView, func(), error) {
+	release, err := c.pin(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	return c.node.InstalledView(), release, nil
+}
+
+func (c *liveChain) pinnedHistory() (*metisnode.History, func()) {
+	release, _ := c.pin(context.Background())
+	return c.node.History(), release
+}
+
+// Exclude state readers before entering the installation critical section.
+// A pinned reader may itself need the coordinator to publish a conflict.
+func (s *service) replaceState(ctx context.Context, operation string, fn func(chainWriter) error) error {
+	start := time.Now()
+	if err := s.stateGeneration.Acquire(ctx, stateWriterWeight); err != nil {
+		return err
+	}
+	defer s.stateGeneration.Release(stateWriterWeight)
+	if s.metrics != nil {
+		s.metrics.StateDrain.WithLabelValues(operation).Observe(time.Since(start).Seconds())
+	}
+	return s.withWriter(fn)
 }
 
 func (s *service) publishStateRotation(ctx context.Context, job *metisnode.StateRotation, target protocol.Head) error {
-	// Requests may acquire the coordinator. Drain them before acquiring it.
-	s.stateGeneration.Lock()
-	defer s.stateGeneration.Unlock()
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	current, err := s.node.History().Records().InstalledHeadAt(target.H)
-	if err != nil || current != target {
-		return errors.Join(err, errors.New("installed recovery target changed before state rotation"))
-	}
-	publish := func() (func() error, error) { return s.node.PublishStateRotation(ctx, job) }
-	if s.pool != nil {
-		return s.pool.SwitchState(publish)
-	}
-	cleanup, err := publish()
-	if cleanup != nil {
-		err = errors.Join(err, cleanup())
-	}
-	return err
+	return s.replaceState(ctx, "rotation", func(w chainWriter) error {
+		return w.rotateState(ctx, job, target)
+	})
 }

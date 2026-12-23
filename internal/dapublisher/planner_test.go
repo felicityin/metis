@@ -49,7 +49,7 @@ func TestPublicationReasons(t *testing.T) {
 func TestBranchPublicationLimit(t *testing.T) {
 	chain := *params.AllDevChainProtocolChanges
 	chain.BlobScheduleConfig = &params.BlobScheduleConfig{Prague: &params.BlobConfig{Target: 2, Max: 4, UpdateFraction: 1}}
-	a := account{view: settlementView{Chain: &chain, Head: &types.Header{}}}
+	a := publicationAction{publicationRound: &publicationRound{account: &account{}, view: settlementView{Chain: &chain, Head: &types.Header{}}}}
 	a.task = &publicationObservation{BatchHashes: make([]common.Hash, 9)}
 	if publicationReason(a.checkCapacity()) != "blob_capacity" {
 		t.Fatal("six Blobs exceed block limit")
@@ -185,7 +185,7 @@ func TestPublisherRanges(t *testing.T) {
 	task := Task{BatchID: id, GroupIndex: 1}
 	type fixture struct {
 		server  *rpc.Server
-		a       *account
+		a       *publicationRound
 		backend *rangeRPC
 		permit  Permission
 		root    string
@@ -217,12 +217,14 @@ func TestPublisherRanges(t *testing.T) {
 		view.GenesisHash, view.ChainID, view.Address, view.Instance = domain.Genesis, "777", common.Address{3}, common.Hash{17}
 		budget := big.NewInt(1e9)
 		cfg := Configuration{Domain: domain, DailyBudgetWei: budget, MinBalanceWei: new(big.Int), Prepared: api.URL, TaskDirectory: filepath.Join(root, "queue"), Network: "test", Route: "test"}
-		a := account{client: client, view: view, permit: filepath.Join(root, "permit"), Configuration: cfg}
+		a := publicationRound{account: &account{client: client, permit: filepath.Join(root, "permit"), Configuration: cfg}, view: view}
 		open := func() {
 			var e error
-			a.manager, e = txmanager.Open(root, domain, client, signer, a.authorize)
+			a.manager, e = txmanager.Open(root, domain, client, signer)
 			check(e)
-			a.manager.BeforeBroadcast = func(context.Context, *types.Transaction) (txmanager.View, error) { return v, txmanager.ErrArchive }
+			a.archive = func(*publicationAction, context.Context, *types.Transaction) (txmanager.View, error) {
+				return v, txmanager.ErrArchive
+			}
 		}
 		open()
 		t.Cleanup(func() { _ = a.manager.Close() })
@@ -240,6 +242,67 @@ func TestPublisherRanges(t *testing.T) {
 		}
 		t.Cleanup(func() { monitor.Close() })
 		return monitor
+	}
+	for _, reason := range []string{"no permit", "balance unavailable", "wrong permission mode", "rotation"} {
+		for _, pending := range []bool{false, true} {
+			t.Run(fmt.Sprintf("observe %s pending=%t", reason, pending), func(t *testing.T) {
+				f := setup(t)
+				a, ctx := f.a, t.Context()
+				f.write(a.permit, f.permit)
+				request := Task{BatchID: id}
+				if pending {
+					if err := a.process(ctx, request, 0, nil); !errors.Is(err, txmanager.ErrArchive) {
+						t.Fatal("expected a signed transaction blocked on archive", err)
+					}
+				}
+				before, err := a.manager.Snapshot(0, nil)
+				f.check(err)
+				prior := a.position(id, 0)
+				f.check(prior.load(a.manager))
+				f.check(a.manager.Close())
+				key := &openingHook{WorkingKey: signer, hook: func() { t.Error("observer opened signer") }}
+				a.manager, err = txmanager.Open(f.root, a.Domain, a.client, key)
+				f.check(err)
+				switch reason {
+				case "no permit":
+					a.permit = ""
+					f.check(a.process(ctx, request, 0, nil))
+				case "balance unavailable":
+					f.backend.balanceErr = errors.New(reason)
+					var after string
+					if err := a.round(ctx, &request, &after, newMonitor(t, f.root)); err == nil || !strings.Contains(err.Error(), reason) {
+						t.Fatal("balance error lost", err)
+					}
+				case "wrong permission mode":
+					f.permit.Indexed = true
+					f.write(a.permit, f.permit)
+					if err := a.process(ctx, request, 0, nil); !errors.Is(err, errPermission) {
+						t.Fatal("expected mode mismatch", err)
+					}
+				case "rotation":
+					f.check(a.watch(ctx, request, 0, nil))
+				}
+				f.check(a.manager.Close())
+				f.open()
+				o := a.position(id, 0)
+				f.check(o.load(a.manager))
+				next, err := a.manager.NextTask("")
+				f.check(err)
+				if next != o.key() || !o.LastCheckedAt.After(prior.LastCheckedAt) || !slices.Equal(o.BatchHashes, hashes) {
+					t.Fatal("observation did not survive restart", next, o.LastCheckedAt)
+				}
+				state, err := a.manager.Snapshot(0, nil)
+				f.check(err)
+				t.Logf("head=%s group=%d authority=%s versions=%v opens=%d signing=%d sends=%d pending=%d reserved=%s->%s wei",
+					a.view.Head.Hash(), o.GroupIndex, o.Authorization, o.SignedVersions, key.opens, key.calls, f.backend.broadcasts, state.Pending, before.ReservedWei, state.ReservedWei)
+				if o.Authorization != prior.Authorization || !slices.Equal(o.SignedVersions, prior.SignedVersions) {
+					t.Fatal("observation changed signing authority or versions", prior.Authorization, prior.SignedVersions)
+				}
+				if key.opens != 0 || key.calls != 0 || f.backend.broadcasts != 0 || state.Pending != before.Pending || state.ReservedWei != before.ReservedWei {
+					t.Fatal("observation changed exposure", key.opens, key.calls, f.backend.broadcasts, before, state)
+				}
+			})
+		}
 	}
 	for _, branch := range []string{"stable", "replacement", "fork until timeout", "fork until retry", "same round fork", "sparse", "cancel fork"} {
 		t.Run("all peer publications "+branch, func(t *testing.T) {
@@ -439,7 +502,7 @@ func TestPublisherRanges(t *testing.T) {
 		p.MaxNetworkFeeWei = big.NewInt(3*50000 + 4*2*131072)
 		f.write(a.permit, p)
 
-		if err := a.process(ctx, task, 0, nil, txmanager.Operation{}); !errors.Is(err, txmanager.ErrArchive) {
+		if err := a.process(ctx, task, 0, nil); !errors.Is(err, txmanager.ErrArchive) {
 			t.Fatal(err)
 		}
 		r, err := a.manager.Record(0)
@@ -462,10 +525,10 @@ func TestPublisherRanges(t *testing.T) {
 		f.open()
 		a.Prepared = ""
 		f.backend.mask.SetInt64(0)
-		if err := a.process(ctx, task, 0, nil, txmanager.Operation{}); !errors.Is(err, errRegistrationMissing) || a.task.RegistrationMissingSince.IsZero() {
+		if err := a.process(ctx, task, 0, nil); !errors.Is(err, errRegistrationMissing) || a.reported.RegistrationMissingSince.IsZero() {
 			t.Fatal("unreported registration loss", err)
 		}
-		since := a.task.RegistrationMissingSince
+		since := a.reported.RegistrationMissingSince
 		monitor := newMonitor(t, f.root)
 		var after string
 		blocked := a.round(ctx, &task, &after, monitor)
@@ -487,13 +550,13 @@ func TestPublisherRanges(t *testing.T) {
 			t.Fatal("changed blocked nonce")
 		}
 		f.backend.mask.SetInt64(63)
-		if err := a.process(ctx, task, 0, nil, txmanager.Operation{}); !errors.Is(err, txmanager.ErrArchive) || !a.task.RegistrationMissingSince.IsZero() {
+		if err := a.process(ctx, task, 0, nil); !errors.Is(err, txmanager.ErrArchive) || !a.reported.RegistrationMissingSince.IsZero() {
 			t.Fatal("failed to resume", err)
 		}
 		// Recovered registration permits a fee bump, never a method change.
 		p.MaxNetworkFeeWei = p.CumulativeBudgetWei
 		f.write(a.permit, p)
-		a.manager.BeforeBroadcast = func(context.Context, *types.Transaction) (txmanager.View, error) {
+		a.archive = func(*publicationAction, context.Context, *types.Transaction) (txmanager.View, error) {
 			return txmanager.View{Block: a.view.Head}, nil
 		}
 		op := txmanager.Operation{Action: txmanager.Replace, ExpectedHash: r.Versions[0].Hash, ID: "replace-compact", Apply: true}
@@ -539,7 +602,7 @@ func TestPublisherRanges(t *testing.T) {
 		f.backend.unfinalized = true
 		f.write(f.a.permit, f.permit)
 
-		if err := f.a.process(t.Context(), task, 0, nil, txmanager.Operation{}); !errors.Is(err, txmanager.ErrArchive) {
+		if err := f.a.process(t.Context(), task, 0, nil); !errors.Is(err, txmanager.ErrArchive) {
 			t.Fatal(err)
 		}
 		r, err := f.a.manager.Record(0)
@@ -614,6 +677,287 @@ func TestPublisherRanges(t *testing.T) {
 			backend.mask.SetBit(&backend.mask, int(i), 1)
 		}
 	}
+	t.Run("secondary carrier unavailable", func(t *testing.T) {
+		f := setup(t)
+		a, b, ctx := f.a, f.backend, t.Context()
+		f.write(a.permit, f.permit)
+		f.check(os.MkdirAll(a.TaskDirectory, 0700))
+		if err := a.process(ctx, Task{BatchID: id}, 0, nil); !errors.Is(err, txmanager.ErrArchive) {
+			t.Fatal(err)
+		}
+		// The other group's bitmap is set, but its carrier is not yet
+		// available from the RPC.
+		other := a.position(id, 1)
+		other.bindIndex(m, hashes, time.Now())
+		f.check(other.saveTracked(a.manager, true))
+		for i := 6; i < len(hashes); i++ {
+			b.mask.SetBit(&b.mask, i, 1)
+		}
+		monitor := newMonitor(t, f.root)
+		var after string
+		stale := f.permit
+		stale.Indexed = true
+		f.write(a.permit, stale)
+		a.watchAfter = a.position(id, 0).key()
+		err := a.round(ctx, nil, &after, monitor)
+		if !errors.Is(err, errPermission) || !errors.Is(err, errCarrierUnavailable) || a.statusReason(err) != "permission" {
+			t.Fatal("lost a simultaneous primary or observation failure", err)
+		}
+		// A peer now covers the signed but unsent group. Both the resident
+		// worker and --all must keep reporting its unresolved liability.
+		f.write(a.permit, f.permit)
+		peerCoverage(b, a.view, 0, 6)
+		a.watchAfter = a.position(id, 0).key()
+		for _, request := range []*Task{nil, {BatchID: id, All: true}} {
+			err := a.round(ctx, request, &after, monitor)
+			if !errors.Is(err, errCarrierUnavailable) {
+				t.Fatal("lost secondary carrier error", err)
+			}
+			f.check(a.publishStatus(monitor, err))
+			status, err := jsonfile.Read[struct {
+				CanSend   bool
+				LastError string
+				Task      publicationObservation
+			}](filepath.Join(f.root, "worker.json"))
+			f.check(err)
+			if status.CanSend || status.LastError != "operator_recovery_required" || b.broadcasts != 0 {
+				t.Fatalf("secondary error displaced the blocked primary for %+v: %s, sends=%d", request, status.LastError, b.broadcasts)
+			}
+			if request == nil {
+				if status.Task.GroupIndex != 0 || status.Task.Included == nil || status.Task.Included.TxHash != b.logs[0].TxHash {
+					t.Fatal("rotating watch displaced the nonce owner")
+				}
+			} else if len(a.result.Carriers) != 0 || a.result.Covered != 0 {
+				t.Fatal("reported partial coverage for an incomplete all-groups check")
+			}
+			out := httptest.NewRecorder()
+			monitor.ServeHTTP(out, httptest.NewRequestWithContext(ctx, "GET", "/metrics", nil))
+			if !strings.Contains(out.Body.String(), `metis_worker_blocked{service="publisher",reason="operator_recovery_required"} 1`) {
+				t.Fatal("missing recovery metric")
+			}
+		}
+		f.check(a.manager.Close())
+		f.open()
+		next, err := a.manager.NextTask(a.position(id, 0).key())
+		f.check(err)
+		f.check(other.load(a.manager))
+		if next != other.key() || !other.LastCheckedAt.IsZero() || other.Included != nil || other.Nonce != nil {
+			t.Fatal("unverified carrier must stay pending without a completed observation or nonce", next)
+		}
+		peerCoverage(b, a.view, 6, 3)
+		a.watchAfter = a.position(id, 0).key()
+		f.check(a.round(ctx, nil, &after, monitor))
+		f.check(other.load(a.manager))
+		if other.Included == nil || other.Included.TxHash != b.logs[1].TxHash || other.Nonce != nil || b.broadcasts != 0 {
+			t.Fatal("secondary coverage failed to recover after restart")
+		}
+	})
+	coverGroup := func(f fixture, index uint32) {
+		offset := index * da.BlobsPerGroup
+		peerCoverage(f.backend, f.a.view, offset, min(da.BlobsPerGroup, uint32(len(hashes))-offset))
+	}
+	for _, group := range []uint32{0, 1} {
+		t.Run(fmt.Sprintf("partial coverage with occupied nonce %d", group), func(t *testing.T) {
+			f := setup(t)
+			a, b, ctx := f.a, f.backend, t.Context()
+			b.unfinalized = true
+			f.write(a.permit, f.permit)
+			if err := a.process(ctx, Task{BatchID: id, GroupIndex: group}, 0, nil); !errors.Is(err, txmanager.ErrArchive) {
+				t.Fatal(err)
+			}
+			record, err := a.manager.Record(0)
+			f.check(err)
+			var signed types.Transaction
+			f.check(signed.UnmarshalBinary(record.Versions[0].Raw))
+			monitor := newMonitor(t, f.root)
+			var after string
+			other := Task{BatchID: id, GroupIndex: 1 - group}
+			coverGroup(f, other.GroupIndex)
+			peer := b.logs[0].TxHash
+			f.check(a.round(ctx, &other, &after, monitor))
+
+			// A replacement branch removes the other group's receipt.
+			// Its next request is blocked before it can enter process.
+			b.head = types.CopyHeader(a.view.Head)
+			b.head.Extra = []byte("replacement")
+			b.mask.SetInt64(0)
+			b.logs = nil
+			clear(b.receipts)
+			type report struct {
+				Task        publicationObservation
+				CanSend     bool
+				LastError   string
+				ReservedWei string
+			}
+			blocked := func(request Task) report {
+				t.Helper()
+				err := a.round(ctx, &request, &after, monitor)
+				if !errors.Is(err, txmanager.ErrBusy) || !slices.Equal(a.result.MissingGroups, []uint32{other.GroupIndex}) {
+					t.Fatalf("expected missing group %d: %+v, %v", other.GroupIndex, a.result, err)
+				}
+				f.check(a.publishStatus(monitor, err))
+				status, err := jsonfile.Read[report](filepath.Join(f.root, "worker.json"))
+				f.check(err)
+				if status.CanSend || status.ReservedWei != signed.Cost().String() || b.broadcasts != 0 {
+					t.Fatalf("blocked publication changed liability: %+v, sends=%d", status, b.broadcasts)
+				}
+				return status
+			}
+			reported := blocked(other).Task
+			saved := a.position(id, other.GroupIndex)
+			f.check(saved.load(a.manager))
+			for _, o := range []*publicationObservation{&reported, saved} {
+				if o.GroupIndex != other.GroupIndex || o.Included != nil || len(o.PastInclusions) != 1 || o.PastInclusions[0].TxHash != peer {
+					t.Fatalf("orphaned peer receipt: %+v", o)
+				}
+			}
+			// Only the signed, unsent group is now covered by a peer.
+			coverGroup(f, group)
+			if status := blocked(Task{BatchID: id, All: true}); status.LastError != "operator_recovery_required" {
+				t.Fatalf("hidden nonce recovery: %+v", status)
+			}
+		})
+		t.Run(fmt.Sprintf("peer coverage lost before secondary confirmation %d", group), func(t *testing.T) {
+			f := setup(t)
+			a, b, ctx := f.a, f.backend, t.Context()
+			f.write(a.permit, f.permit)
+			f.check(os.MkdirAll(a.TaskDirectory, 0700))
+			b.unfinalized = true
+			if err := a.process(ctx, Task{BatchID: id, GroupIndex: group}, 0, nil); !errors.Is(err, txmanager.ErrArchive) {
+				t.Fatal(err)
+			}
+			before, err := a.manager.Record(0)
+			f.check(err)
+			other := a.position(id, 1-group)
+			other.bindIndex(m, hashes, time.Now())
+			f.check(other.saveTracked(a.manager, true))
+			monitor := newMonitor(t, f.root)
+			var after string
+			coverGroup(f, group)
+			peer := b.logs[0].TxHash
+			remaining, err := da.GroupMask(len(hashes), int(other.GroupIndex))
+			f.check(err)
+			b.mask.Or(&b.mask, remaining)
+			a.watchAfter = a.position(id, group).key()
+			err = a.round(ctx, nil, &after, monitor)
+			if !errors.Is(err, errCarrierUnavailable) || a.statusReason(err) != "operator_recovery_required" {
+				t.Fatal("expected peer coverage of an unsent nonce", err)
+			}
+			f.check(a.manager.Close())
+			f.open()
+			// A partial bitmap cannot revoke the old observation.
+			b.head = types.CopyHeader(a.view.Head)
+			b.head.Extra = []byte("replacement")
+			b.mask.SetInt64(1)
+			b.logs = nil
+			clear(b.receipts)
+			all := &Task{BatchID: id, All: true}
+			if err = a.round(ctx, all, &after, monitor); err == nil || !strings.Contains(err.Error(), "partial Blob group") {
+				t.Fatal("expected an invalid bitmap", err)
+			}
+			owner := a.position(id, group)
+			f.check(owner.load(a.manager))
+			if owner.Included == nil || owner.Included.TxHash != peer || len(owner.PastInclusions) != 0 {
+				t.Fatal("revoked peer coverage without a valid observation")
+			}
+			// Only the unconfirmed other group is covered on the new branch.
+			b.mask.Set(remaining)
+			err = a.round(ctx, all, &after, monitor)
+			if !errors.Is(err, errCarrierUnavailable) {
+				t.Fatal(err)
+			}
+			f.check(a.publishStatus(monitor, err))
+			status, err := jsonfile.Read[struct {
+				CanSend     bool
+				LastError   string
+				ReservedWei string
+			}](filepath.Join(f.root, "worker.json"))
+			f.check(err)
+			var signed types.Transaction
+			f.check(signed.UnmarshalBinary(before.Versions[0].Raw))
+			if status.CanSend || status.LastError != "unavailable" || status.ReservedWei != signed.Cost().String() || b.broadcasts != 0 {
+				t.Fatalf("stale peer coverage after reorg: %+v, sends=%d", status, b.broadcasts)
+			}
+			f.check(owner.load(a.manager))
+			if owner.Included != nil || len(owner.PastInclusions) != 1 || owner.PastInclusions[0].TxHash != peer {
+				t.Fatal("lost the reorged inclusion history")
+			}
+			pending, err := a.manager.NextPending()
+			f.check(err)
+			if pending == nil || pending.ID != before.ID || pending.AutoReplacements != before.AutoReplacements ||
+				len(pending.Versions) != 1 || !bytes.Equal(pending.Versions[0].Raw, before.Versions[0].Raw) || pending.HasBroadcastAttempt() {
+				t.Fatal("changed the pending signed publication")
+			}
+			// Once the other carrier and archive return, send the original bytes.
+			coverGroup(f, other.GroupIndex)
+			a.archive = func(*publicationAction, context.Context, *types.Transaction) (txmanager.View, error) {
+				return txmanager.View{Block: b.head}, nil
+			}
+			f.check(a.round(ctx, all, &after, monitor))
+			if b.broadcasts != 1 || !bytes.Equal(b.raw, before.Versions[0].Raw) {
+				t.Fatal("did not recover the original signed publication")
+			}
+		})
+		t.Run(fmt.Sprintf("all groups pending %d", group), func(t *testing.T) {
+			f := setup(t)
+			a, b, ctx := f.a, f.backend, t.Context()
+			f.write(a.permit, f.permit)
+			if err := a.process(ctx, Task{BatchID: id, GroupIndex: group}, 0, nil); !errors.Is(err, txmanager.ErrArchive) {
+				t.Fatal(err)
+			}
+			prior, err := a.manager.Record(0)
+			f.check(err)
+			var signed types.Transaction
+			f.check(signed.UnmarshalBinary(prior.Versions[0].Raw))
+			monitor := newMonitor(t, f.root)
+			// The other group is before or after the blocked group in key
+			// order. Its first coverage must survive a primary error.
+			other := a.position(id, 1-group)
+			other.bindIndex(m, hashes, time.Now())
+			f.check(other.saveTracked(a.manager, true))
+			coverGroup(f, other.GroupIndex)
+			f.check(os.MkdirAll(a.TaskDirectory, 0700))
+			stale := f.permit
+			stale.Indexed = true
+			f.write(a.permit, stale)
+			a.watchAfter = a.position(id, group).key()
+			var after string
+			if err := a.round(ctx, nil, &after, monitor); !errors.Is(err, errPermission) || a.reported == nil || a.reported.GroupIndex != group {
+				t.Fatal("rotation displaced the blocked primary", a.reported, err)
+			}
+			f.check(other.load(a.manager))
+			if other.Included == nil || other.Included.TxHash != b.logs[0].TxHash || other.Nonce != nil || b.broadcasts != 0 {
+				t.Fatal("other group lost coverage or acquired a nonce", other.Included, other.Nonce)
+			}
+			f.write(a.permit, f.permit)
+			coverGroup(f, group)
+			all := Task{BatchID: id, All: true}
+			for attempt := range 2 {
+				if attempt == 1 {
+					f.check(a.manager.Close())
+					f.open()
+				}
+				var after string
+				f.check(a.round(ctx, &all, &after, monitor))
+				f.check(a.publishStatus(monitor, nil))
+				status, err := jsonfile.Read[struct {
+					CanSend     bool
+					LastError   string
+					ReservedWei string
+				}](filepath.Join(f.root, "worker.json"))
+				f.check(err)
+				var result bytes.Buffer
+				f.check(a.publishResult(&result, &all, nil))
+				var got publicationResult
+				f.check(json.Unmarshal(result.Bytes(), &got))
+				r, err := a.manager.Record(0)
+				f.check(err)
+				if status.CanSend || status.LastError != "operator_recovery_required" || !got.AccountPending || len(got.Carriers) != 2 || got.Covered != 9 || b.broadcasts != 0 || len(r.Versions) != 1 || r.Versions[0].SigningAttempts != 1 || !bytes.Equal(prior.Versions[0].Raw, r.Versions[0].Raw) || status.ReservedWei != signed.Cost().String() {
+					t.Fatalf("attempt %d: %+v result %+v broadcasts %d", attempt, status, got, b.broadcasts)
+				}
+			}
+		})
+	}
 	t.Run("Indexed-tail-reorg", func(t *testing.T) {
 		f := setup(t)
 		a, b := f.a, f.backend
@@ -647,7 +991,7 @@ func TestPublisherRanges(t *testing.T) {
 		b.mask.SetInt64(0)
 		b.logs = nil
 		clear(b.receipts)
-		a.manager.BeforeBroadcast = func(context.Context, *types.Transaction) (txmanager.View, error) {
+		a.archive = func(*publicationAction, context.Context, *types.Transaction) (txmanager.View, error) {
 			return txmanager.View{Block: b.head}, nil
 		}
 		*f.permit.FirstGroup, *f.permit.LastGroup = 0, 0
@@ -682,7 +1026,7 @@ func TestPublisherRanges(t *testing.T) {
 		monitor := newMonitor(t, f.root)
 		var after string
 		round := func() error { return a.round(ctx, nil, &after, monitor) }
-		a.manager.BeforeBroadcast = func(context.Context, *types.Transaction) (txmanager.View, error) {
+		a.archive = func(*publicationAction, context.Context, *types.Transaction) (txmanager.View, error) {
 			return txmanager.View{Block: a.view.Head}, nil
 		}
 		f.check(round())
@@ -879,7 +1223,7 @@ func TestPublisherRanges(t *testing.T) {
 		f := setup(t)
 		a := f.a
 		f.write(a.permit, f.permit)
-		if e := a.process(t.Context(), Task{BatchID: id}, 0, nil, txmanager.Operation{}); !errors.Is(e, txmanager.ErrArchive) {
+		if e := a.process(t.Context(), Task{BatchID: id}, 0, nil); !errors.Is(e, txmanager.ErrArchive) {
 			t.Fatal(e)
 		}
 		r, e := a.manager.Record(0)
@@ -1053,7 +1397,7 @@ func TestPublisherRanges(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()
 			monitor := newMonitor(t, f.root)
-			a.manager.BeforeBroadcast = func(context.Context, *types.Transaction) (txmanager.View, error) {
+			a.archive = func(*publicationAction, context.Context, *types.Transaction) (txmanager.View, error) {
 				cancel()
 				return txmanager.View{}, txmanager.ErrArchive
 			}
@@ -1079,7 +1423,7 @@ func TestPublisherRanges(t *testing.T) {
 			}
 		})
 	}
-	for _, scenario := range []string{"tail", "renew", "lost-broadcast", "revoke", "replace", "prefix", "archive-revoke", "archive-replace", "archive-prefix", "archive-both", "switch", "lost", "manual", "manual-uncovered"} {
+	for _, scenario := range []string{"tail", "renew", "lost-broadcast", "revoke", "replace", "budget", "prefix", "archive-revoke", "archive-replace", "archive-budget", "archive-prefix", "archive-both", "switch", "lost", "manual", "manual-uncovered"} {
 		t.Run("Indexed-"+scenario, func(t *testing.T) {
 			f := setup(t)
 			a, b, ctx := f.a, f.backend, t.Context()
@@ -1097,7 +1441,7 @@ func TestPublisherRanges(t *testing.T) {
 			}
 			backend := &openingHook{WorkingKey: signer}
 			var err error
-			a.manager, err = txmanager.Open(f.root, a.Domain, a.client, backend, a.authorize)
+			a.manager, err = txmanager.Open(f.root, a.Domain, a.client, backend)
 			f.check(err)
 			f.check(a.manager.ConfigurePublication(true))
 			permit := f.permit
@@ -1138,6 +1482,10 @@ func TestPublisherRanges(t *testing.T) {
 					f.check(os.Remove(a.permit))
 				case "replace", "archive-replace", "archive-both":
 					live.Invalidate()
+				case "budget", "archive-budget":
+					reduced := permit
+					reduced.CumulativeBudgetWei = big.NewInt(1)
+					f.write(a.permit, reduced)
 				}
 				if scenario == "prefix" || scenario == "archive-prefix" || scenario == "archive-both" {
 					b.priorHead.Extra = []byte("rollback")
@@ -1148,7 +1496,7 @@ func TestPublisherRanges(t *testing.T) {
 					change()
 				}
 			}
-			a.manager.BeforeBroadcast = func(context.Context, *types.Transaction) (txmanager.View, error) {
+			a.archive = func(*publicationAction, context.Context, *types.Transaction) (txmanager.View, error) {
 				if strings.HasPrefix(scenario, "archive") {
 					change()
 				}
@@ -1166,8 +1514,11 @@ func TestPublisherRanges(t *testing.T) {
 				t.Fatal("stale progress")
 			}
 			record, e := a.manager.Record(0)
+			if (scenario == "budget" || scenario == "archive-budget") && !errors.Is(err, txmanager.ErrBudget) {
+				t.Fatal("expected a reduced budget to prevent spending", err)
+			}
 			switch scenario {
-			case "revoke", "replace", "prefix":
+			case "revoke", "replace", "prefix", "budget":
 				if err == nil || !errors.Is(e, pebble.ErrNotFound) || b.broadcasts != 0 || backend.opens != 1 || backend.calls != 0 {
 					t.Fatal(err, e, b.broadcasts, backend.opens, backend.calls)
 				}
@@ -1187,6 +1538,18 @@ func TestPublisherRanges(t *testing.T) {
 			}
 			if e != nil || record.PublicationSource != txmanager.Indexed || record.Intent.Publication.Offset != 6 || record.Versions[0].SigningAttempts != 1 {
 				t.Fatal(e, err)
+			}
+			if scenario == "archive-revoke" || scenario == "archive-replace" || scenario == "archive-budget" {
+				state, err := a.manager.Snapshot(0, nil)
+				f.check(err)
+				v := record.Versions[0]
+				var signed types.Transaction
+				f.check(signed.UnmarshalBinary(v.Raw))
+				if backend.calls != 1 || record.HasBroadcastAttempt() || state.Pending != 1 || record.Intent.Authorization != permit.Authorization ||
+					v.Hash != signed.Hash() || signed.Nonce() != 0 || !slices.Equal(signed.BlobHashes(), hashes[6:]) || state.ReservedWei != signed.Cost().String() {
+					t.Fatal("lost signed liability during archive", v.Hash, backend.calls, state)
+				}
+				t.Logf("Indexed nonce=0 version=%s signing=%d sends=%d reserved=%s wei", v.Hash, backend.calls, b.broadcasts, state.ReservedWei)
 			}
 			if scenario == "lost-broadcast" || scenario == "renew" {
 				if b.broadcasts != 1 {
@@ -1245,7 +1608,7 @@ func TestPublisherRanges(t *testing.T) {
 					f.check(e)
 					snapshot, e = a.manager.Snapshot(0, nil)
 					f.check(e)
-					if original.ID != record.ID || original.Intent.Authorization != record.Intent.Authorization || original.PublicationSource != txmanager.Indexed || original.Included != nil || snapshot.NextNonce != 0 || snapshot.Counters.CanonicalFeeWei.Sign() != 0 || snapshot.Counters.Reorg != 1 || b.broadcasts != 1 || a.task.Nonce == nil || *a.task.Nonce != 0 {
+					if original.ID != record.ID || original.Intent.Authorization != record.Intent.Authorization || original.PublicationSource != txmanager.Indexed || original.Included != nil || snapshot.NextNonce != 0 || snapshot.Counters.CanonicalFeeWei.Sign() != 0 || snapshot.Counters.Reorg != 1 || b.broadcasts != 1 || a.reported.Nonce == nil || *a.reported.Nonce != 0 {
 						t.Fatal("reorg lost original liability", snapshot)
 					}
 				}
@@ -1352,7 +1715,7 @@ func TestPublisherRanges(t *testing.T) {
 				}
 				a.source, a.live, a.Prepared = nil, nil, ""
 				a.KeystoreFile, a.PasswordFile = signer.KeystoreFile, signer.PasswordFile
-				a.manager.BeforeBroadcast = func(context.Context, *types.Transaction) (txmanager.View, error) {
+				a.archive = func(*publicationAction, context.Context, *types.Transaction) (txmanager.View, error) {
 					return txmanager.View{Block: a.view.Head}, nil
 				}
 				original := record.Versions[0]
@@ -1386,8 +1749,11 @@ func TestPublisherRanges(t *testing.T) {
 						t.Fatal(action, "apply above budget", e, b.broadcasts)
 					}
 					f.write(a.permit, permit)
-					f.check(a.preview(ctx, io.Discard, op, r))
-					if a.duplicate || b.broadcasts != i {
+					var preview bytes.Buffer
+					f.check(a.preview(ctx, &preview, op, r))
+					var report struct{ DuplicateSpend *bool }
+					f.check(json.Unmarshal(preview.Bytes(), &report))
+					if report.DuplicateSpend == nil || *report.DuplicateSpend || b.broadcasts != i {
 						t.Fatal(action, "uncovered preview")
 					}
 					f.check(apply(permit, "allowed"))
@@ -1433,7 +1799,7 @@ func TestPublisherRanges(t *testing.T) {
 		f := setup(t)
 		a := f.a
 		f.write(a.permit, f.permit)
-		if e := a.process(t.Context(), task, 0, nil, txmanager.Operation{}); !errors.Is(e, txmanager.ErrArchive) {
+		if e := a.process(t.Context(), task, 0, nil); !errors.Is(e, txmanager.ErrArchive) {
 			t.Fatal(e)
 		}
 		prior, e := a.manager.Record(0)
@@ -1547,7 +1913,7 @@ func TestPublisherRanges(t *testing.T) {
 		b.head.ParentHash = previous.Hash()
 		f.check(a.manager.Close())
 		hook := &openingHook{WorkingKey: signer, hook: func() { b.priorHead.Extra = []byte("replaced coverage") }}
-		a.manager, e = txmanager.Open(f.root, a.Domain, a.client, hook, a.authorize)
+		a.manager, e = txmanager.Open(f.root, a.Domain, a.client, hook)
 		f.check(e)
 		f.check(a.manager.ConfigurePublication(true))
 		if e = round(); !errors.Is(e, errViewChanged) || hook.opens != 1 || hook.calls != 0 || a.progress.Known || b.broadcasts != 0 {
@@ -1579,7 +1945,7 @@ func TestPublisherRanges(t *testing.T) {
 			b.logs[i].BlockHash = b.head.Hash()
 		}
 		b.missing[refs[65].ID] = true
-		a.manager.BeforeBroadcast = func(context.Context, *types.Transaction) (txmanager.View, error) {
+		a.archive = func(*publicationAction, context.Context, *types.Transaction) (txmanager.View, error) {
 			return txmanager.View{Block: b.head}, nil
 		}
 		f.check(round())
@@ -1667,7 +2033,6 @@ func TestPublisherRanges(t *testing.T) {
 		a, ctx, permit, write := f.a, t.Context(), f.permit, f.write
 		check := f.check
 
-		a.resident = true
 		write(a.permit, permit)
 		file := filepath.Join(f.root, "config")
 		write(file, a.Configuration)
@@ -1702,7 +2067,7 @@ func TestPublisherRanges(t *testing.T) {
 				permit.MaxNetworkFeeWei = big.NewInt(3000000 + 4*2*131072)
 			case "queue", "reorg":
 				backend.unfinalized = true
-				a.resident = true
+
 				file := filepath.Join(f.root, "config")
 				write(file, a.Configuration)
 				for _, g := range []uint32{0, 1, 0} {
@@ -1712,12 +2077,12 @@ func TestPublisherRanges(t *testing.T) {
 			write(a.permit, permit)
 			var after string
 			var monitor *telemetry.Worker
-			if a.resident {
+			if scenario == "queue" || scenario == "reorg" {
 				monitor = newMonitor(t, f.root)
 				err = a.round(ctx, nil, &after, monitor)
 			} else {
 
-				err = a.process(ctx, task, 0, nil, txmanager.Operation{})
+				err = a.process(ctx, task, 0, nil)
 			}
 			if scenario == "budget" {
 				if !errors.Is(err, txmanager.ErrBudget) {
@@ -1726,7 +2091,7 @@ func TestPublisherRanges(t *testing.T) {
 				if _, err = a.manager.Record(0); !errors.Is(err, pebble.ErrNotFound) {
 					t.Fatal("budget allocated nonce")
 				}
-				if err = a.process(ctx, Task{BatchID: id, GroupIndex: 1}, 0, nil, txmanager.Operation{}); !errors.Is(err, txmanager.ErrArchive) {
+				if err = a.process(ctx, Task{BatchID: id, GroupIndex: 1}, 0, nil); !errors.Is(err, txmanager.ErrArchive) {
 					t.Fatal(err)
 				}
 				record, e := a.manager.Record(0)
@@ -1756,7 +2121,7 @@ func TestPublisherRanges(t *testing.T) {
 				if e := a.round(ctx, nil, &after, monitor); e != nil && !errors.Is(e, txmanager.ErrArchive) {
 					t.Fatal(e)
 				}
-				a.manager.BeforeBroadcast = func(context.Context, *types.Transaction) (txmanager.View, error) { return v, nil }
+				a.archive = func(*publicationAction, context.Context, *types.Transaction) (txmanager.View, error) { return v, nil }
 				op := txmanager.Operation{Action: txmanager.Replay, ExpectedHash: version.Hash, Apply: true, ID: "send-first"}
 				check(a.manager.Apply(op, permit.Authorization, io.Discard, func(out io.Writer) error { return a.applyTransaction(ctx, out, op) }))
 				backend.nonce = 1
@@ -1779,16 +2144,16 @@ func TestPublisherRanges(t *testing.T) {
 					t.Fatal("expected compact continuation")
 				}
 				if scenario == "queue" {
-					a.task = a.position(id, 1)
-					check(a.task.load(a.manager))
+					a.reported = a.position(id, 1)
+					check(a.reported.load(a.manager))
 					log := backend.receipts[version.Hash].Logs[0]
 					log.Data, e = event.Inputs.NonIndexed().Pack(uint32(1))
 					check(e)
-					if a.compactEvidence(ctx, 1, head, &backend.mask) {
+					if (&publicationAction{publicationRound: a, task: a.reported}).compactEvidence(ctx, 1, head, &backend.mask) {
 						t.Fatal("wrong group on the only local Full granted Compact eligibility")
 					}
 					backend.unfinalized = false
-					if !a.compactEvidence(ctx, 1, head, &backend.mask) {
+					if !(&publicationAction{publicationRound: a, task: a.reported}).compactEvidence(ctx, 1, head, &backend.mask) {
 						t.Fatal("failed to use independent finalized coverage")
 					}
 					backend.unfinalized = true
@@ -1803,10 +2168,10 @@ func TestPublisherRanges(t *testing.T) {
 					backend.head = types.CopyHeader(head)
 					backend.head.Extra = []byte("new branch")
 					delete(backend.receipts, version.Hash)
-					a.resident = false
+
 					high := Task{BatchID: id, GroupIndex: 1}
 					e = a.round(ctx, &high, &after, monitor)
-					if !errors.Is(e, txmanager.ErrBusy) || !strings.Contains(e.Error(), "resolve nonce 0 before compact nonce 1") || a.task != nil && !a.task.RegistrationMissingSince.IsZero() {
+					if !errors.Is(e, txmanager.ErrBusy) || !strings.Contains(e.Error(), "resolve nonce 0 before compact nonce 1") || a.reported != nil && !a.reported.RegistrationMissingSince.IsZero() {
 						t.Fatal("higher nonce misreported registration loss", e)
 					}
 					snap, e := a.manager.Snapshot(0, nil)
@@ -1833,7 +2198,7 @@ func TestPublisherRanges(t *testing.T) {
 				return
 			}
 			if scenario == "failure" || scenario == "success" || scenario == "compact failure" {
-				a.manager.BeforeBroadcast = func(context.Context, *types.Transaction) (txmanager.View, error) { return v, nil }
+				a.archive = func(*publicationAction, context.Context, *types.Transaction) (txmanager.View, error) { return v, nil }
 				op := txmanager.Operation{Action: txmanager.Replay, ExpectedHash: version.Hash, ID: "broadcast", Apply: true}
 				check(a.manager.Apply(op, permit.Authorization, io.Discard, func(out io.Writer) error { return a.applyTransaction(ctx, out, op) }))
 				backend.nonce = 1
@@ -1857,11 +2222,11 @@ func TestPublisherRanges(t *testing.T) {
 					receipt.BlockHash, receipt.BlockNumber = backend.head.Hash(), backend.head.Number
 				}
 				backend.receipts[version.Hash] = receipt
-				a.resident = true
+
 				for range 2 {
 					n, e := a.manager.Reconcile(ctx, v)
 					check(e)
-					e = a.process(ctx, task, n, nil, txmanager.Operation{})
+					e = a.process(ctx, task, n, nil)
 					if scenario == "success" {
 						check(e)
 					} else if e == nil {
@@ -1882,8 +2247,10 @@ func TestPublisherRanges(t *testing.T) {
 					permit.Authorization = common.Hash{2}
 					write(a.permit, permit)
 					a.Prepared = api.URL
-					a.manager.BeforeBroadcast = func(context.Context, *types.Transaction) (txmanager.View, error) { return v, txmanager.ErrArchive }
-					if e := a.process(ctx, task, 1, nil, txmanager.Operation{}); !errors.Is(e, txmanager.ErrArchive) {
+					a.archive = func(*publicationAction, context.Context, *types.Transaction) (txmanager.View, error) {
+						return v, txmanager.ErrArchive
+					}
+					if e := a.process(ctx, task, 1, nil); !errors.Is(e, txmanager.ErrArchive) {
 						t.Fatal("failed to renew compact position", e)
 					}
 					fresh, e := a.manager.Record(1)
@@ -1899,7 +2266,7 @@ func TestPublisherRanges(t *testing.T) {
 			addPeer := func(offset, count uint32) { peerCoverage(f.backend, view, offset, count) }
 			op := txmanager.Operation{Action: txmanager.ActionReconcile, RetireUnexposed: true, ExpectedHash: version.Hash}
 			backend.mask.SetInt64(4)
-			if e := a.process(ctx, task, 0, nil, txmanager.Operation{}); e == nil || backend.broadcasts != 0 {
+			if e := a.process(ctx, task, 0, nil); e == nil || backend.broadcasts != 0 {
 				t.Fatal("partial bitmap did not pause")
 			}
 			if err := a.retire(ctx, io.Discard, op, record); err == nil {
@@ -1927,8 +2294,8 @@ func TestPublisherRanges(t *testing.T) {
 			}
 			backend.mask.SetInt64(0)
 			addPeer(pub.Offset, uint32(want))
-			check(a.process(ctx, task, 0, nil, txmanager.Operation{}))
-			if !a.task.operatorRecoveryRequired || backend.broadcasts != 0 {
+			check(a.process(ctx, task, 0, nil))
+			if a.recoveryReason() != "operator_recovery_required" || backend.broadcasts != 0 {
 				t.Fatal("unexposed duplicate not paused")
 			}
 			if scenario == "retire" || scenario == "retire tail" {
@@ -1971,7 +2338,7 @@ func TestPublisherRanges(t *testing.T) {
 					t.Fatal(err)
 				}
 				check(saved.load(a.manager))
-				if saved.Included == nil || saved.Nonce != nil || len(saved.SignedVersions) != 0 {
+				if saved.Included == nil || saved.Nonce != nil || len(saved.SignedVersions) != 0 || a.recoveryReason() != "" {
 					t.Fatal("retirement did not detach group")
 				}
 				return
@@ -1996,8 +2363,8 @@ func TestPublisherRanges(t *testing.T) {
 			backend.mask.SetInt64(0)
 			backend.logs = nil
 			check(a.preview(ctx, io.Discard, op, record))
-			a.manager.BeforeBroadcast = func(context.Context, *types.Transaction) (txmanager.View, error) { return v, nil }
-			beforeReplacement, e := a.task.tracked(true)
+			a.archive = func(*publicationAction, context.Context, *types.Transaction) (txmanager.View, error) { return v, nil }
+			beforeReplacement, e := a.reported.tracked(true)
 			check(e)
 			op.Apply, op.ID = true, "replay-range"
 			check(a.manager.Apply(op, permit.Authorization, io.Discard, func(out io.Writer) error { return a.applyTransaction(ctx, out, op) }))

@@ -19,15 +19,15 @@ import (
 func (s *service) headerExchange() p2p.HeaderExchange {
 	return p2p.HeaderExchange{
 		Host: s.host, Head: s.commonHead, CheckOverlap: s.checkInstalledHeader,
-		Install: s.installPublicHeader, Gossip: s.acceptGossipHeader,
+		Gossip:          s.acceptGossipHeader,
 		InstalledHeadAt: s.InstalledHeadAt,
 		ObserveNext: func(h protocol.SignedHeader) error {
 			s.mu.Lock()
 			defer s.mu.Unlock()
 			if h.Header.Height <= s.node.Head().H {
-				return s.headerResult(s.node.CheckInstalledHeader(h))
+				return s.revokeOnHalt(s.node.CheckInstalledHeader(h))
 			}
-			return s.headerResult(s.observeNextHeader(h, nil))
+			return s.revokeOnHalt(s.observeNextHeader(h, nil))
 		},
 		Range: func(q p2p.HeaderRangeRequest) ([]byte, error) {
 			s.mu.Lock()
@@ -45,10 +45,7 @@ func (s *service) observeNextHeader(h protocol.SignedHeader, retain func() error
 		return err
 	}
 	if s.node.ObservedHeight() > previous {
-		select {
-		case s.headerWake <- struct{}{}:
-		default:
-		}
+		wake(s.headerWake)
 	}
 	return nil
 }
@@ -59,8 +56,9 @@ func (s *service) commonHead() protocol.Head {
 	return s.node.Head()
 }
 
-// A conflicting signed observation revokes the host's cached route authority.
-func (s *service) headerResult(err error) error {
+// Revoke cached routes before releasing the coordinator, even when a
+// conflict stopped a preflight check before an installation could begin.
+func (s *service) revokeOnHalt(err error) error {
 	if errors.Is(err, consensus.ErrSafetyHalt) {
 		s.host.Update(s.node.RouteAuthority())
 	}
@@ -70,7 +68,7 @@ func (s *service) headerResult(err error) error {
 func (s *service) checkInstalledHeader(h protocol.SignedHeader) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.headerResult(s.node.CheckInstalledHeader(h))
+	return s.revokeOnHalt(s.node.CheckInstalledHeader(h))
 }
 
 func (s *service) acceptGossipHeader(h protocol.SignedHeader, received time.Time) pubsub.ValidationResult {
@@ -98,7 +96,7 @@ func (s *service) acceptGossipHeader(h protocol.SignedHeader, received time.Time
 	default:
 		return pubsub.ValidationIgnore
 	}
-	if err = s.headerResult(err); err != nil {
+	if err = s.revokeOnHalt(err); err != nil {
 		if errors.Is(err, consensus.ErrInvalidSignedHeader) && !errors.Is(err, consensus.ErrSafetyHalt) {
 			return pubsub.ValidationReject
 		}
@@ -144,51 +142,36 @@ func (s *service) checkLiveHeader(h protocol.SignedHeader, first time.Time) erro
 }
 
 // The sync coordinator holds the node lock across installation and evidence publication.
-func (s *service) installPublicHeader(ctx context.Context, id peer.ID, h protocol.SignedHeader, b storage.SignedReplay) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := s.admitStep(ctx, h.Header.Height); err != nil {
-		return err
-	}
-	err := s.install(ctx, b, func(header protocol.ResultHeader) bool { return header == h.Header })
-	if err == nil {
-		if step, _ := ctx.Value(stepKey{}).(*historyStep); step != nil && s.syncer.active == step {
-			step.parent = s.node.Head()
-		}
-		if s.evidence.HistoryPeer != id.String() {
-			telemetry.Log(ctx, slog.LevelInfo, "history source changed", "height", h.Header.Height)
-		}
-		s.setProgress(syncProgress{syncingHistory, id, ""})
+func (s *service) installPublicHeader(ctx context.Context, step *historyStep, h protocol.SignedHeader, b storage.SignedReplay) error {
+	return s.withWriter(func(w chainWriter) error {
+		id := step.from
+		result, err := step.replay(ctx, w, h.Header.Height, b, func(header protocol.ResultHeader) bool { return header == h.Header })
+		if err == nil && result.advanced() {
+			if s.evidence.HistoryPeer != id.String() {
+				telemetry.Log(ctx, slog.LevelInfo, "history source changed", "height", h.Header.Height)
+			}
+			s.setProgress(syncProgress{syncingHistory, id, ""})
 
-		s.evidence.HistoryPeer = id.String()
-		if h.Header.Height == 1 {
-			s.evidence.FirstSource = id.String()
+			s.evidence.HistoryPeer = id.String()
+			if h.Header.Height == 1 {
+				s.evidence.FirstSource = id.String()
+			}
+			if s.evidence.FirstSource == id.String() && s.evidence.FirstSourceThrough+1 == h.Header.Height {
+				s.evidence.FirstSourceThrough = h.Header.Height
+			}
 		}
-		if s.evidence.FirstSource == id.String() && s.evidence.FirstSourceThrough+1 == h.Header.Height {
-			s.evidence.FirstSourceThrough = h.Header.Height
-		}
-	}
-	return err
+		return err
+	})
 }
 
-func (s *service) refreshPublicHistory(ctx context.Context, id peer.ID) (bool, error) {
-	before := s.commonHead().H
-	var evidenceErr error
-	if len(s.node.History().FinalizedCandidates(before)) > 0 {
-		evidenceErr = s.syncFinalizedRange(ctx, id)
-		if evidenceErr == nil || errors.Is(evidenceErr, consensus.ErrSafetyHalt) {
-			return evidenceErr == nil && s.commonHead().H > before, evidenceErr
-		}
+func (s *service) refreshPublicHistory(ctx context.Context, step *historyStep) error {
+	return s.download(ctx, step, func() error { return s.syncPage(ctx, step) })
+}
+
+func (s *service) syncPage(ctx context.Context, step *historyStep) error {
+	exchange := s.headerExchange()
+	exchange.Install = func(ctx context.Context, _ peer.ID, h protocol.SignedHeader, b storage.SignedReplay) error {
+		return s.installPublicHeader(ctx, step, h, b)
 	}
-	if s.proofVerifier != nil {
-		err := s.syncSignatureRange(ctx, id)
-		if err == nil || errors.Is(err, consensus.ErrSafetyHalt) {
-			return err == nil && s.commonHead().H > before, err
-		}
-		evidenceErr = errors.Join(evidenceErr, err)
-	}
-	if err := s.headerExchange().SyncPage(ctx, id); err != nil {
-		return false, errors.Join(err, evidenceErr)
-	}
-	return s.commonHead().H > before, nil
+	return exchange.SyncPage(ctx, step.from)
 }

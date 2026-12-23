@@ -11,6 +11,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 
 	"github.com/metisl2/metis/execution"
+	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/l1source/checkpoint"
 	"github.com/metisl2/metis/protocol"
@@ -22,6 +23,7 @@ import (
 const snapshotBaseKey = "metis/finalized-snapshot"
 
 type installedBase struct {
+	Header            protocol.ResultHeader
 	Head              protocol.Head
 	Native            state.BidState
 	Source            sourceState
@@ -59,7 +61,7 @@ func collectSnapshotSources(s *chainsnapshot.Base, n *History, through uint64) e
 	return nil
 }
 
-func (n *Node) authenticateSnapshot(s *chainsnapshot.Base, trust chainsnapshot.Trust, accepted checkpoint.VerifiedAccepted, indexSources bool) (*installedBase, error) {
+func (n *installer) authenticateSnapshot(s *chainsnapshot.Base, trust chainsnapshot.Trust, accepted checkpoint.VerifiedAccepted, indexSources bool) (*installedBase, error) {
 	verified, err := s.Authenticate(n.image, accepted, n.ExecutionChain(), func(hash common.Hash, height uint64) *types.Header {
 		return storage.ReadExecutionHeader(n.el, hash, height)
 	})
@@ -75,10 +77,10 @@ func (n *Node) authenticateSnapshot(s *chainsnapshot.Base, trust chainsnapshot.T
 			parent = source.Root
 		}
 	}
-	return &installedBase{verified.Head, verified.Native, sourceState{verified.Anchor, verified.Published, verified.Applied}, verified.OriginStorageRoot, trust, s.Sources}, nil
+	return &installedBase{s.Header, verified.Head, verified.Native, sourceState{verified.Anchor, verified.Published, verified.Applied}, verified.OriginStorageRoot, trust, s.Sources}, nil
 }
 
-func (n *Node) indexSnapshotSource(parent, childRoot common.Hash, child l1source.Anchor, history *l1source.History) error {
+func (n *installer) indexSnapshotSource(parent, childRoot common.Hash, child l1source.Anchor, history *l1source.History) error {
 	raw, err := json.Marshal(history)
 	if err != nil {
 		return err
@@ -145,16 +147,42 @@ func (n *Node) restoreSnapshotBase() error {
 		n.historyBase = base
 		return nil
 	}
-	h, err = earlier.Base.Accepted(n.image, earlier.Trust)
+	accepted, err := earlier.Base.Accepted(n.image, earlier.Trust)
 	if err != nil {
 		return err
 	}
-	if err := earlier.Base.VerifyHeader(n.image, h.Head); err != nil {
+	head, err := earlier.Base.OpenHead(n.image, accepted.StateAnchor)
+	if err != nil {
 		return err
 	}
-	h.Time = earlier.Base.Header.Time
-	n.historyBase = &installedBase{Head: h.Head, Trust: earlier.Trust}
+	// The old EL state has been reclaimed. Bind the original publication
+	// to its accepted CL root without reopening that EL generation.
+	root := n.image.GenesisAnchorRoot()
+	if sources := earlier.Base.Sources; len(sources) != 0 {
+		root = sources[len(sources)-1].Root
+	}
+	if _, err := earlier.Base.NativeState(n.image, root, head.ConsensusRoot, accepted.Outbox); err != nil {
+		return err
+	}
+	n.historyBase = &installedBase{Header: earlier.Base.Header, Head: head, Trust: earlier.Trust, Source: sourceState{parentRoot: root}}
 	return nil
+}
+
+func (s *durableSnapshot) head(image *genesis.Image) (protocol.Head, error) {
+	accepted, err := s.Base.Accepted(image, s.Trust)
+	if err != nil {
+		return protocol.Head{}, err
+	}
+	return s.Base.OpenHead(image, accepted.StateAnchor)
+}
+
+// InstalledResultHeader also opens the snapshot boundary, which has no replay record.
+func (n *History) InstalledResultHeader(height uint64) (protocol.ResultHeader, error) {
+	if n.historyBase != nil && n.historyBase.Head.H == height {
+		return n.historyBase.Header, nil
+	}
+	replay, err := n.Records().InstalledReplay(height)
+	return replay.Header, err
 }
 
 // SnapshotHead is the originally imported anchor, which bounds raw history.
@@ -179,8 +207,13 @@ func (n *History) EarliestExecutionState() uint64 {
 	}
 	return n.image.Execution.Number
 }
-func (n *Node) useBase(b *installedBase) {
+func (n *installer) useBase(b *installedBase) {
 	n.base = b
+	n.working().useBase(b)
+}
+
+func (n *workingState) useBase(b *installedBase) {
+	n.parentHead, n.parentLedger = protocol.Head{}, nil
 	native := b.Native
 	n.head, n.native, n.source = b.Head, &native, b.Source
 	n.frozen.OriginStorageRoot = b.OriginStorageRoot
@@ -193,7 +226,7 @@ type durableSnapshot struct {
 
 func (n *Node) installSnapshot(s *chainsnapshot.Snapshot, trust chainsnapshot.Trust) error {
 	accepted, err := s.Accepted(n.image, trust)
-	h := accepted.Head
+	h := accepted.StateAnchor
 	if err != nil {
 		return err
 	}
@@ -219,10 +252,6 @@ func (n *Node) installSnapshot(s *chainsnapshot.Snapshot, trust chainsnapshot.Tr
 	if err != nil {
 		return err
 	}
-	encoded, err := protocol.MarshalSSZ(&b.Head)
-	if err != nil {
-		return err
-	}
 	rows := n.cl.NewBatch()
 	defer rows.Close()
 	if n.frozen.OutboxDomain != (common.Hash{}) && h.E != n.image.Execution.Number {
@@ -233,12 +262,12 @@ func (n *Node) installSnapshot(s *chainsnapshot.Snapshot, trust chainsnapshot.Tr
 	if err = rows.Put([]byte(snapshotBaseKey), data); err != nil {
 		return err
 	}
-	if err = storage.PublishHead(n.cl, rows, encoded, h.H, h.BlockID, false); err != nil {
+	if err = storage.PublishRecord(n.cl, rows, b.Head); err != nil {
 		return err
 	}
 	n.useBase(b)
 	n.historyBase = b
-	err = n.publishInstalledView()
+	err = n.publishAdvance()
 	if n.afterSync != nil {
 		n.afterSync("published")
 	}
@@ -284,7 +313,7 @@ func (n *Node) restoreSnapshotPublicKeys(s *chainsnapshot.Snapshot) error {
 	return nil
 }
 
-func (n *Node) installExecutionSnapshot(h protocol.Head, s *chainsnapshot.Snapshot) error {
+func (n *Node) installExecutionSnapshot(h protocol.StateAnchor, s *chainsnapshot.Snapshot) error {
 	body, err := s.ExecutionBody(h, n.image.Execution.Number)
 	if err != nil {
 		return err

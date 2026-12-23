@@ -35,7 +35,7 @@ func (n *Node) ApplyAcceptedReplay(ctx context.Context, replay *protocol.ReplayR
 	if pending != nil {
 		return errors.New("pending native commit in accepted replay workspace")
 	}
-	next, err := n.verifyAcceptedReplay(ctx, replay)
+	next, err := n.working().verifyAcceptedReplay(ctx, replay)
 	if err != nil {
 		return err
 	}
@@ -45,17 +45,17 @@ func (n *Node) ApplyAcceptedReplay(ctx context.Context, replay *protocol.ReplayR
 	return n.publish(next, replay.BuildContext().PublicationPlan, replay, nil)
 }
 
-func (n *Node) verifyAcceptedReplay(ctx context.Context, r *protocol.ReplayRecord) (transition, error) {
-	result, err := n.verificationRound().ReplayAccepted(ctx, r)
+func (n *workingState) verifyAcceptedReplay(ctx context.Context, r *protocol.ReplayRecord) (transition, error) {
+	result, err := n.verificationRound().ReplayConditional(ctx, r)
 	if err != nil {
 		return transition{}, err
 	}
-	return n.verifiedTransition(r.BuildContext().PublicationPlan, result)
+	return n.transitionFrom(r.BuildContext().PublicationPlan, result)
 }
 
 // verifyStoredTransition opens a jointly committed height from its original
 // signed record or from its accepted replay identity.
-func (n *Node) verifyStoredTransition(ctx context.Context, height uint64) (transition, *protocol.ReplayRecord, error) {
+func (n *workingState) verifyStoredTransition(ctx context.Context, height uint64) (transition, *protocol.ReplayRecord, error) {
 	for kind, key := range [][]byte{storage.AuthenticatedReplayKey(height), storage.SignatureReplayKey(height), storage.FinalizedReplayKey(height)} {
 		has, err := n.cl.Has(key)
 		if err != nil {
@@ -108,7 +108,7 @@ func (n *Node) verifyStoredTransition(ctx context.Context, height uint64) (trans
 	if err != nil {
 		return transition{}, nil, err
 	}
-	next, err := n.verifiedTransition(r.BuildContext().PublicationPlan, result)
+	next, err := n.transitionFrom(r.BuildContext().PublicationPlan, result.Successor)
 	if err != nil {
 		return transition{}, nil, err
 	}
@@ -122,7 +122,7 @@ type retainedRange struct {
 	finalized  bool
 }
 
-func (n *Node) checkRetainedRange(height uint64, id common.Hash, finalized bool) error {
+func (n *workingState) checkRetainedRange(height uint64, id common.Hash, finalized bool) error {
 	r := n.replayEvidence
 	if r.id != id || r.finalized != finalized || r.start == 0 {
 		r = retainedRange{id: id, finalized: finalized}

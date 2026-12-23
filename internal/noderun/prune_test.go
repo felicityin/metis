@@ -3,8 +3,10 @@ package noderun
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"math/big"
 	"net/http"
@@ -12,10 +14,14 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	gethrpc "github.com/ethereum/go-ethereum/rpc"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
@@ -24,10 +30,13 @@ import (
 	"github.com/metisl2/metis/txpool"
 
 	"github.com/ethereum/go-ethereum/common/hexutil"
+	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 
+	"github.com/metisl2/metis/chainview"
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/internal/jsonfile"
+	"github.com/metisl2/metis/internal/telemetry"
 	"github.com/metisl2/metis/internal/testkeys"
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/node"
@@ -35,11 +44,26 @@ import (
 	"github.com/metisl2/metis/protocol"
 	metisrpc "github.com/metisl2/metis/rpc"
 	chainsnapshot "github.com/metisl2/metis/snapshot"
+	"github.com/metisl2/metis/state"
 	"github.com/metisl2/metis/storage"
 )
 
+func TestArchiveFetchInterruption(t *testing.T) {
+	t.Parallel()
+	expired, cancel := context.WithDeadline(t.Context(), time.Time{})
+	defer cancel()
+	for _, cause := range []error{network.ErrNoConn, os.ErrDeadlineExceeded} {
+		err := fmt.Errorf("archive request: %w", cause)
+		if got := archiveFetchError(t.Context(), "archive", err); !errors.Is(got, errArchiveUnavailable) || !errors.Is(got, cause) {
+			t.Errorf("archive interruption %v lost its retry status or cause: %v", cause, got)
+		}
+		if got := archiveFetchError(expired, "archive", err); !errors.Is(got, context.DeadlineExceeded) || errors.Is(got, errArchiveUnavailable) {
+			t.Errorf("caller deadline during %v reported as %v", cause, got)
+		}
+	}
+}
+
 func TestCheckedArchivePrune(t *testing.T) {
-	t.Chdir("../..")
 	peersAtHeightOne := archivedServices(t, "normal", "normal", "normal")
 	full := peersAtHeightOne[0]
 	full.observer = true
@@ -52,7 +76,7 @@ func TestCheckedArchivePrune(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// Prime the P2P cache before all three requests.
+	// Prime the P2P cache before the pruning attempts.
 	obj, err := full.history.Object(1)
 	if err != nil {
 		t.Fatal(err)
@@ -72,6 +96,10 @@ func TestCheckedArchivePrune(t *testing.T) {
 	server := httptest.NewServer(mux)
 	defer server.Close()
 	full.archives = []peer.ID{first.host.ID(), second.host.ID()}
+	before, err := full.node.WitnessPruneProgress()
+	if err != nil {
+		t.Fatal(err)
+	}
 	post := func(ctx context.Context, want int) {
 		t.Helper()
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, server.URL+"/prune/1/1", nil)
@@ -84,7 +112,13 @@ func TestCheckedArchivePrune(t *testing.T) {
 		}
 		defer func() { _ = res.Body.Close() }()
 		if res.StatusCode != want {
-			t.Fatalf("status %d, want %d", res.StatusCode, want)
+			body, _ := io.ReadAll(res.Body)
+			t.Fatalf("status %d, want %d: %s", res.StatusCode, want, body)
+		}
+		if want != http.StatusOK {
+			if progress, err := full.node.WitnessPruneProgress(); err != nil || progress != before {
+				t.Fatalf("failed prune changed progress: %+v %v", progress, err)
+			}
 		}
 	}
 	// A valid manifest and record cannot replace a missing witness.
@@ -146,7 +180,48 @@ func TestCheckedArchivePrune(t *testing.T) {
 		t.Fatal("interrupted verification removed local copy", err)
 	}
 	second.host.Handle(p2p.History, second.history.Manifest)
+	if _, err := full.pruneWitnesses(ctx, 1, 1); !errors.Is(err, context.Canceled) || errors.Is(err, errArchiveUnavailable) {
+		t.Fatalf("caller cancellation reported as archive failure: %v", err)
+	}
+	// A chunk that fails manifest verification is a conflict, even when
+	// a reset at the same point would be retryable.
+	second.host.Handle(p2p.Chunk, func(peer.ID, []byte) ([]byte, error) { return []byte{0}, nil })
+	post(t.Context(), http.StatusConflict)
+
+	// Interrupt the second Archive after its manifest, with the first
+	// Archive's replay already complete. Neither cursor may be committed.
+	var servedFirst, interruptedAfterFirst atomic.Bool
+	first.host.Handle(p2p.Chunk, func(id peer.ID, raw []byte) ([]byte, error) {
+		data, err := first.history.Chunk(id, raw)
+		servedFirst.Store(err == nil)
+		return data, err
+	})
+	second.host.Handle(p2p.Chunk, func(peer.ID, []byte) ([]byte, error) {
+		interruptedAfterFirst.Store(servedFirst.Load())
+		return nil, errors.New("interrupt archive chunk")
+	})
+	post(t.Context(), http.StatusServiceUnavailable)
+	if !interruptedAfterFirst.Load() {
+		t.Fatal("did not interrupt the second Archive after the first served H1")
+	}
+	if _, err := full.node.ExportBundle(1); err != nil {
+		t.Fatal("interrupted transfer removed local witness", err)
+	}
+	first.host.Handle(p2p.Chunk, first.history.Chunk)
+	second.host.Handle(p2p.Chunk, second.history.Chunk)
 	post(t.Context(), http.StatusOK)
+	progress, err := full.node.WitnessPruneProgress()
+	if err != nil || progress.Through != 1 {
+		t.Fatalf("retry did not prune H1: %+v %v", progress, err)
+	}
+	for i, archive := range progress.Archives {
+		if archive.Peer != full.archives[i] || archive.Cursor.Head != full.node.Head() {
+			t.Fatalf("retry did not verify H1 on Archive %d: %+v", i, archive)
+		}
+	}
+	if has, err := full.node.Records().HasWitness(1); err != nil || has {
+		t.Fatal("verified witness still present after retry", err)
+	}
 	if _, err := full.history.Chunk("", chunk); err == nil {
 		t.Fatal("served cached pruned witness")
 	}
@@ -195,7 +270,6 @@ func TestCheckedArchivePrune(t *testing.T) {
 }
 
 func TestArchivePruneSignedConflict(t *testing.T) {
-	t.Chdir("../..")
 	peersAtHeightOne := archivedServices(t, "normal", "consensus")
 	full := peersAtHeightOne[0]
 	full.observer = true
@@ -220,7 +294,6 @@ func TestArchivePruneSignedConflict(t *testing.T) {
 }
 
 func TestHistoryPageAfterWitnessPrune(t *testing.T) {
-	t.Chdir("../..")
 	v, err := jsonfile.Read[struct {
 		HistoryPage struct {
 			Start, Count     uint64
@@ -228,7 +301,7 @@ func TestHistoryPageAfterWitnessPrune(t *testing.T) {
 			FirstSSZ         hexutil.Bytes
 			HeadersOffsetSSZ hexutil.Bytes
 		}
-	}]("spec/testvectors/public-wire.json")
+	}](testVectors + "/public-wire.json")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -260,12 +333,11 @@ func TestHistoryPageAfterWitnessPrune(t *testing.T) {
 }
 
 func TestGatewayFullWitnessPrune(t *testing.T) {
-	t.Chdir("../..")
 	peers := archivedServices(t, "normal", "normal", "normal")
 	gateway, first, second := peers[0], peers[1], peers[2]
 	gateway.retention = historySettings{Mode: HistoryFull, Witness: 1}
 	gateway.archives = []peer.ID{first.host.ID(), gateway.host.ID()}
-	if err := gateway.configureArchives(); err == nil {
+	if err := validateArchiveSources(gateway.archives, gateway.host.ID()); err == nil {
 		t.Fatal("Gateway accepted its own archive identity")
 	}
 	gateway.archives[1] = second.host.ID()
@@ -304,7 +376,7 @@ func TestGatewayFullWitnessPrune(t *testing.T) {
 	if has, err := gateway.node.Records().HasWitness(1); err != nil || has {
 		t.Fatalf("Witness after Gateway pruning = %t, error %v", has, err)
 	}
-	client := serviceAtGenesis(t, "spec/genesis", "")
+	client := serviceAtGenesis(t, testGenesis, "")
 	addr := connect(t, client, gateway)
 	if err := client.synchronize(t.Context(), addr, false); err != nil || client.commonHead() != gateway.commonHead() {
 		t.Fatalf("core pull after Gateway pruning: %v", err)
@@ -312,10 +384,12 @@ func TestGatewayFullWitnessPrune(t *testing.T) {
 }
 
 func TestSigningNodeWitnessEviction(t *testing.T) {
-	t.Chdir("../..")
 	fixture := unpackHistory(t, "source")
 	s := serviceAtGenesis(t, fixture, "")
 	s.retention = historySettings{Mode: HistoryFull, Witness: 1}
+	s.mu.Lock()
+	s.refreshHistoryRanges()
+	s.mu.Unlock()
 	if err := s.bootstrap(t.Context(), fixture, 2); err != nil {
 		t.Fatal(err)
 	}
@@ -338,10 +412,13 @@ func TestSigningNodeWitnessEviction(t *testing.T) {
 	if s.historyStatus.WitnessWaiting != "" {
 		t.Fatal(s.historyStatus.WitnessWaiting)
 	}
+	if status := readLocalStatus(t, s); status.RangesAtH != before.H || status.Ranges.WitnessPrunedThrough != 1 {
+		t.Errorf("H%d prune reported H%d ranges through %d", before.H, status.RangesAtH, status.Ranges.WitnessPrunedThrough)
+	}
 	if err := s.node.Close(); err != nil {
 		t.Fatal(err)
 	}
-	reopened, err := node.OpenNode(s.dataDir, s.image)
+	reopened, err := s.mu.Open(t.Context(), s.dataDir, s.image)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -364,7 +441,7 @@ func TestSigningNodeWitnessEviction(t *testing.T) {
 	if err := reopened.CheckSigningHistory(s.signer); err != nil {
 		t.Fatalf("signer history after Witness eviction: %v", err)
 	}
-	s.node, s.mu = reopened, reopened.Coordinator()
+	s.node = reopened
 	if err := s.bootstrap(t.Context(), fixture, 3); err != nil {
 		t.Fatal(err)
 	}
@@ -375,7 +452,6 @@ func TestSigningNodeWitnessEviction(t *testing.T) {
 }
 
 func TestAutomaticWitnessPruneResumesEachArchive(t *testing.T) {
-	t.Chdir("../..")
 	peersAtHeightOne := archivedServices(t, "normal", "normal", "normal", "normal")
 	full := peersAtHeightOne[0]
 	full.observer = true
@@ -437,12 +513,121 @@ func TestAutomaticWitnessPruneResumesEachArchive(t *testing.T) {
 	}
 }
 
+func TestCancelStateGenerationWait(t *testing.T) {
+	full := serviceAtGenesis(t, testGenesis, HistoryFull)
+	synctest.Test(t, func(t *testing.T) {
+		if err := full.stateGeneration.Acquire(t.Context(), stateWriterWeight); err != nil {
+			t.Fatal(err)
+		}
+		releaseWriter := sync.OnceFunc(func() { full.stateGeneration.Release(stateWriterWeight) })
+		defer releaseWriter()
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan error, 1)
+		go func() {
+			_, release, err := full.openRPCState(ctx)
+			if err == nil {
+				release()
+			}
+			done <- err
+		}()
+		synctest.Wait()
+		cancel()
+		synctest.Wait()
+		select {
+		case err := <-done:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatal("state reader did not observe cancellation", err)
+			}
+		default:
+			t.Fatal("state reader still waiting for writer after cancellation")
+		}
+		releaseWriter()
+		if err := full.replaceState(t.Context(), "rotation", func(chainWriter) error { return nil }); err != nil {
+			t.Fatal("writer could not reenter after reader cancellation", err)
+		}
+	})
+}
+
+func TestStateGenerationQueue(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := &service{liveChain: &liveChain{stateGeneration: newStateGeneration()}}
+		unpin, err := s.pin(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		unpin = sync.OnceFunc(unpin)
+		defer unpin()
+		var calls int
+		write := func(chainWriter) error { calls++; return nil }
+		queue := func(ctx context.Context) <-chan error {
+			done := make(chan error, 1)
+			go func() { done <- s.replaceState(ctx, "rotation", write) }()
+			synctest.Wait()
+			if s.stateGeneration.TryAcquire(1) {
+				s.stateGeneration.Release(1)
+				t.Fatal("writer not queued behind the pinned reader")
+			}
+			if calls != 0 || !s.mu.TryLock() {
+				t.Fatal("writer entered the coordinator before draining readers")
+			}
+			s.mu.Unlock()
+			return done
+		}
+
+		ctx, cancel := context.WithCancel(t.Context())
+		cancelled := queue(ctx)
+		cancel()
+		if err := <-cancelled; !errors.Is(err, context.Canceled) || calls != 0 {
+			t.Fatalf("cancelled writer ran %d times: %v", calls, err)
+		}
+		if !s.stateGeneration.TryAcquire(1) {
+			t.Fatal("cancelled writer still excludes readers")
+		}
+		s.stateGeneration.Release(1)
+
+		done := queue(t.Context())
+		late := make(chan int, 1)
+		go func() {
+			release, err := s.pin(t.Context())
+			if err != nil {
+				late <- -1
+				return
+			}
+			late <- calls
+			release()
+		}()
+		synctest.Wait()
+		if len(late) != 0 {
+			t.Fatal("late reader overtook a queued writer")
+		}
+		unpin()
+		if err := <-done; err != nil || <-late != 1 || calls != 1 {
+			t.Fatalf("expected exactly one switch before the late reader: %v", err)
+		}
+	})
+}
+
+// Pause the first historical IPC request after the actual H1 replay and
+// before the RPC handler can release the retiring generation.
+type rotationReader struct {
+	metisrpc.InstalledView
+	afterReplay func()
+}
+
+func (r rotationReader) LedgerStateAt(ctx context.Context, h uint64) (protocol.Head, state.BidState, error) {
+	head, ledger, err := r.InstalledView.LedgerStateAt(ctx, h)
+	if h == 1 && err == nil {
+		r.afterReplay()
+	}
+	return head, ledger, err
+}
+
 func TestFinalizedAutomaticStateRotation(t *testing.T) {
 	run := os.Getenv("METIS_SNAPSHOT_RUN")
 	if run == "" {
 		t.Skip("requires settlement snapshot archive")
 	}
-	t.Chdir("../..")
+
 	work := filepath.Dir(run)
 	source := filepath.Join(work, "source")
 	fullDir := t.TempDir()
@@ -481,14 +666,14 @@ func TestFinalizedAutomaticStateRotation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	initial := protocol.SettlementView{Network: trust.Route.Network, Instance: trust.Route.Instance,
-		Genesis: full.node.Records().GenesisHead().BlockID, Finalized: &selected, FinalizedID: trust.AcceptedID,
-		FinalizedRecords: []protocol.FinalizedRange{{Head: selected, ID: trust.AcceptedID, RegisteredID: trust.RegisteredID, HistoryVersion: trust.HistoryVersion, Outbox: &outbox}}}
+	initial := protocol.SettlementFacts{Network: trust.Route.Network, Instance: trust.Route.Instance,
+		Genesis: full.node.Records().GenesisHead().BlockID, Finalized: new(selected.BlockAnchor()), FinalizedID: trust.AcceptedID,
+		FinalizedRecords: []protocol.FinalizedRange{{Head: selected.BlockAnchor(), ID: trust.AcceptedID, RegisteredID: trust.RegisteredID, HistoryVersion: trust.HistoryVersion, Outbox: &outbox}}}
 	if err := full.node.PublishSettlement(initial); err != nil {
 		t.Fatal(err)
 	}
-	if err := full.maintainState(t.Context()); err == nil || full.node.StateAnchor().H != 0 {
-		t.Fatal("state rotation proceeded without Archive snapshots", err)
+	if err := full.maintainState(t.Context()); !errors.Is(err, errArchiveUnavailable) || full.node.StateAnchor().H != 0 {
+		t.Fatal("state rotation did not wait for Archive snapshots", err)
 	}
 	for _, archive := range archives {
 		if err := archive.node.PublishSettlement(initial); err != nil {
@@ -508,9 +693,9 @@ func TestFinalizedAutomaticStateRotation(t *testing.T) {
 			t.Fatal(err)
 		}
 		view := initial
-		view.Finalized, view.FinalizedID = &head, tail.AcceptedID
+		view.Finalized, view.FinalizedID = new(head.BlockAnchor()), tail.AcceptedID
 		view.FinalizedRecords = append(view.FinalizedRecords,
-			protocol.FinalizedRange{Head: head, ID: tail.AcceptedID, RegisteredID: trust.RegisteredID, HistoryVersion: trust.HistoryVersion, Outbox: &tailOutbox})
+			protocol.FinalizedRange{Head: head.BlockAnchor(), ID: tail.AcceptedID, RegisteredID: trust.RegisteredID, HistoryVersion: trust.HistoryVersion, Outbox: &tailOutbox})
 		if err := archive.node.PublishSettlement(view); err != nil {
 			t.Fatal(err)
 		}
@@ -543,6 +728,53 @@ func TestFinalizedAutomaticStateRotation(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	t.Run("recheck prepared target after head advances", func(t *testing.T) {
+		ctx := t.Context()
+		s := serviceAtGenesis(t, source, HistoryFull)
+		history := filepath.Join(work, "history")
+		if err := s.bootstrap(ctx, history, head.H-1); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.node.PublishSettlement(initial); err != nil {
+			t.Fatal(err)
+		}
+		view := s.node.History()
+		target := view.Head()
+		if err := full.verifyRotationArchives(ctx, view, trust, selected, target); err != nil {
+			t.Fatal(err)
+		}
+		base, err := jsonfile.Read[chainsnapshot.Base](filepath.Join(run, "snapshot.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		job, err := view.PrepareStateRotation(ctx, trust, base.Registration, base.Evidence)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if err := job.Close(); err != nil {
+				t.Error(err)
+			}
+		}()
+		if err := s.bootstrap(ctx, history, head.H); err != nil {
+			t.Fatal(err)
+		}
+		wrong := target
+		wrong.BlockID[0] ^= 1
+		if err := s.publishStateRotation(ctx, job, wrong); err == nil || !strings.Contains(err.Error(), "installed recovery target changed") ||
+			s.node.History().Head() != head || s.node.StateAnchor().H != 0 {
+			t.Fatal("accepted a different recovery target at the same height", err)
+		}
+		if err := s.publishStateRotation(ctx, job, target); err != nil || s.node.History().Head() != head || s.node.StateAnchor() != selected {
+			t.Fatal("failed to replay the extension over the prepared target", err)
+		}
+		status := readLocalStatus(t, s)
+		if status.Head != head || status.RangesAtH != head.H || status.Ranges.CLStateFrom != selected.H ||
+			status.Ranges.ELStateFrom != selected.E || status.Ranges.FirstRecord != 1 ||
+			status.SettlementCheck == nil || status.SettlementCheck.LastH != selected.H || status.SettlementCheck.Error != "" {
+			t.Fatalf("status after rotation: %+v, check %+v", status.Ranges, status.SettlementCheck)
+		}
+	})
 	t.Run("Gateway", func(t *testing.T) {
 		gateway := serviceAtGenesis(t, source, "")
 		gateway.retention = full.retention
@@ -647,7 +879,29 @@ func TestFinalizedAutomaticStateRotation(t *testing.T) {
 		if err := node.InstallSnapshot(dir, archive.image, &snap, trust); err != nil {
 			t.Fatal(err)
 		}
+		if err := node.WithOfflineRecords(dir, archive.image, func(r chainview.Records) error {
+			got, err := r.InstalledHeadAt(selected.H)
+			if err != nil || got != selected {
+				t.Fatalf("offline snapshot parent %+v, want %+v: %v", got, selected, err)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
 		recovery := serviceAtDataDir(t, dir, source, HistoryFull)
+		for _, want := range []protocol.Head{recovery.node.Records().GenesisHead(), selected} {
+			req := httptest.NewRequestWithContext(t.Context(), "GET", "/committed/"+fmt.Sprint(want.H)+"?form=header", nil)
+			req.SetPathValue("height", fmt.Sprint(want.H))
+			resp := httptest.NewRecorder()
+			recovery.committed(resp, req)
+			var row struct {
+				Head         protocol.Head
+				ResultHeader *protocol.ResultHeader
+			}
+			if err := json.Unmarshal(resp.Body.Bytes(), &row); err != nil || row.Head != want || want.H != 0 && (row.ResultHeader == nil || *row.ResultHeader != snap.Header) {
+				t.Fatalf("committed H%d: %s", want.H, resp.Body)
+			}
+		}
 		if err := recovery.bootstrap(t.Context(), filepath.Join(work, "history"), 3); err != nil {
 			t.Fatal(err)
 		}
@@ -672,11 +926,17 @@ func TestFinalizedAutomaticStateRotation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := os.Remove(snapPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := full.maintainState(t.Context()); !errors.Is(err, errArchiveUnavailable) || full.node.StateAnchor().H != 0 || full.node.History().Head() != head {
+		t.Fatal("state rotation did not wait for the second Archive snapshot", err)
+	}
 	if err := os.WriteFile(snapPath, []byte("corrupt snapshot"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := full.maintainState(t.Context()); err == nil || full.node.StateAnchor().H != 0 {
-		t.Fatal("state rotation accepted a corrupt remote snapshot", err)
+	if err := full.maintainState(t.Context()); err == nil || errors.Is(err, errArchiveUnavailable) || full.node.StateAnchor().H != 0 {
+		t.Fatal("state rotation did not reject a corrupt remote snapshot", err)
 	}
 	if err := os.WriteFile(snapPath, original, 0600); err != nil {
 		t.Fatal(err)
@@ -692,7 +952,7 @@ func TestFinalizedAutomaticStateRotation(t *testing.T) {
 		}
 		return bundle, err
 	})
-	if err := full.maintainState(t.Context()); err == nil ||
+	if err := full.maintainState(t.Context()); err == nil || errors.Is(err, errArchiveUnavailable) ||
 		!strings.Contains(err.Error(), "replay height 2: rlp: too few elements") ||
 		full.node.StateAnchor().H != 0 {
 		t.Fatalf("expected Witness decoding at the unchanged rotation boundary: %v", err)
@@ -700,23 +960,60 @@ func TestFinalizedAutomaticStateRotation(t *testing.T) {
 	archives[1].host.Handle(p2p.History, archives[1].history.Manifest)
 	archives[1].host.Handle(p2p.WitnessPage, archives[1].history.WitnessPage)
 	archives[1].host.Handle(p2p.Chunk, archives[1].history.Chunk)
+	checkRotationRPC(t, full, archives[0], head, initial)
+	if err := full.host.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := full.node.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, archive := range archives {
+		recovery := serviceAtGenesis(t, source, HistoryFull)
+		if err := recovery.host.Connect(t.Context(), peer.AddrInfo{ID: archive.host.ID(), Addrs: archive.host.Addrs()}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := recovery.recoverArchiveRange(t.Context(), archive.host.ID(), trust, true, head); err != nil {
+			t.Fatalf("single-Archive recovery after rotation failed: %v", err)
+		}
+	}
+}
+
+func checkRotationRPC(t *testing.T, full, archive *service, head protocol.Head, index protocol.SettlementFacts) {
 	pool, err := txpool.New(full.node.InstalledView, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	full.pool = pool
-	t.Cleanup(func() { _ = pool.Close() })
+	defer func() { _ = pool.Close() }()
+	// Use the non-rotating Archive as the reference for the complete H1 reply.
+	old, ledger, err := archive.node.InstalledView().LedgerStateAt(t.Context(), 1)
+	if err != nil || old.H != 1 {
+		t.Fatal("missing Archive H1 ledger", err)
+	}
+	validator := common.Hash(ledger.ValidatorKey.KeyID)
 	// Keep an IPC subscription and repeated history queries live across the store swap.
 	rpcDir, err := os.MkdirTemp("/tmp", "metis-rotation-")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = os.RemoveAll(rpcDir) }()
-	stopRPC, err := full.serveRPC(t.Context(), rpcDir, DefaultRPCConfig())
+	full.metrics, err = telemetry.New(t.Context(), telemetry.Config{}, "full", io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer full.metrics.Close()
+	stopRPC, err := full.serveRPC(t.Context(), rpcDir, DefaultRPCConfig(), true)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer stopRPC()
+	// Count publications synchronously, before asynchronous IPC delivery.
+	var notifications atomic.Int32
+	publish := full.node.OnExecutionHead
+	full.node.OnExecutionHead = func(previous, current uint64) {
+		notifications.Add(1)
+		publish(previous, current)
+	}
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
 	client, err := gethrpc.DialIPC(ctx, filepath.Join(rpcDir, "metis.ipc"))
@@ -732,10 +1029,19 @@ func TestFinalizedAutomaticStateRotation(t *testing.T) {
 	defer sub.Unsubscribe()
 	// Block and receipt readers use the permanent stores even when the writer
 	// owns the state generation. This also checks the subscription stays idle.
-	full.stateGeneration.Lock()
+	if err := full.stateGeneration.Acquire(ctx, stateWriterWeight); err != nil {
+		t.Fatal(err)
+	}
 	var canonical types.Header
 	queryErr := client.CallContext(ctx, &canonical, "eth_getBlockByNumber", "latest", false)
-	full.stateGeneration.Unlock()
+	var logs []*types.Log
+	logErr := client.CallContext(ctx, &logs, "eth_getLogs", map[string]string{"fromBlock": "latest", "toBlock": "latest"})
+	var receipts []*types.Receipt
+	receiptErr := client.CallContext(ctx, &receipts, "eth_getBlockReceipts", "latest")
+	full.stateGeneration.Release(stateWriterWeight)
+	if err := errors.Join(logErr, receiptErr); err != nil || logs == nil || receipts == nil {
+		t.Fatalf("permanent execution history during rotation: logs=%v receipts=%v err=%v", logs, receipts, err)
+	}
 	if queryErr != nil || canonical.Hash() != head.ExecutionHash {
 		t.Fatalf("block lookup during exclusive state access: %v", queryErr)
 	}
@@ -756,8 +1062,26 @@ func TestFinalizedAutomaticStateRotation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	readHead := func() error {
-		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	keyID := common.Hash{1}
+	previous, err := full.node.Records().InstalledHeadAt(head.H - 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	readHistorical := func(parent context.Context, client *gethrpc.Client) (protocol.Head, error) {
+		ctx, cancel := context.WithTimeout(parent, time.Minute)
+		defer cancel()
+		var usage metisrpc.KeyUsage
+		err := client.CallContext(ctx, &usage, "metis_getKeyUsage", validator, "0x1")
+		if err == nil && (usage.KeyID != validator || !usage.InUse || usage.Role == nil || *usage.Role != "validator" || usage.SequencerIndex != nil) {
+			return protocol.Head{}, fmt.Errorf("H1 Validator binding differs from Archive: %+v", usage)
+		}
+		return usage.Head, err
+	}
+	if prior, err := readHistorical(ctx, client); err != nil || prior != old {
+		t.Fatal("H1 ledger before rotation differs from Archive", prior, err)
+	}
+	readHead := func(parent context.Context) error {
+		ctx, cancel := context.WithTimeout(parent, time.Minute)
 		defer cancel()
 		var got types.Header
 		if err := client.CallContext(ctx, &got, "eth_getBlockByNumber", "latest", false); err != nil {
@@ -765,6 +1089,13 @@ func TestFinalizedAutomaticStateRotation(t *testing.T) {
 		}
 		if got.Hash() != head.ExecutionHash {
 			return errors.New("RPC execution head changed during rotation")
+		}
+		var usage metisrpc.KeyUsage
+		if err := client.CallContext(ctx, &usage, "metis_getKeyUsage", keyID, hexutil.Uint64(previous.H)); err != nil {
+			return err
+		}
+		if usage.Head != previous {
+			return fmt.Errorf("predecessor changed across rotation: %+v", usage.Head)
 		}
 		var gotBalance hexutil.Big
 		if err := client.CallContext(ctx, &gotBalance, "eth_getBalance", from, head.ExecutionHash); err != nil {
@@ -783,29 +1114,41 @@ func TestFinalizedAutomaticStateRotation(t *testing.T) {
 		}
 		return nil
 	}
-	if err := readHead(); err != nil {
+	if err := readHead(ctx); err != nil {
 		t.Fatal(err)
 	}
-	finished := make(chan struct{})
-	reader := make(chan error, 1)
-	go func() {
-		for {
-			select {
-			case <-finished:
-				reader <- nil
-				return
-			default:
-			}
-			if err := readHead(); err != nil {
-				reader <- err
-				return
+	cancel()
+	rotateWithIPCReaders(t, full, rpcDir, old, readHistorical, readHead)
+	if err := readHead(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if got := notifications.Load(); got != 0 {
+		t.Fatalf("unchanged head triggered %d publications", got)
+	}
+	select {
+	case h := <-heads:
+		t.Fatalf("unchanged head generated newHeads: %v", h)
+	case err := <-sub.Err():
+		t.Fatal("subscription ended during rotation", err)
+	default:
+	}
+	samples, err := full.metrics.Registry.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var publications uint64
+	for _, family := range samples {
+		if family.GetName() == "metis_state_writer_wait_duration_seconds" {
+			for _, m := range family.Metric {
+				if m.Label[0].GetValue() == "rotation" {
+					publications += m.GetHistogram().GetSampleCount()
+					t.Logf("state writer waited %s with two IPC readers", time.Duration(m.GetHistogram().GetSampleSum()*float64(time.Second)))
+				}
 			}
 		}
-	}()
-	rotationErr := full.maintainState(t.Context())
-	close(finished)
-	if err := errors.Join(rotationErr, <-reader, readHead()); err != nil {
-		t.Fatal(err)
+	}
+	if publications != 1 {
+		t.Fatalf("expected one state rotation, observed %d writer waits", publications)
 	}
 
 	anchor := full.node.StateAnchor()
@@ -841,8 +1184,10 @@ func TestFinalizedAutomaticStateRotation(t *testing.T) {
 	if _, _, err := full.node.InstalledView().NativeStateAt(1); err == nil {
 		t.Fatal("old CL state remains readable after rotation")
 	}
-
-	index := initial
+	_, queryErr = readHistorical(t.Context(), client)
+	if e, ok := errors.AsType[gethrpc.Error](queryErr); !ok || e.ErrorCode() != storage.HistoryUnavailableCode {
+		t.Fatalf("pre-rotation H1 ledger should be unavailable, got %v", queryErr)
+	}
 
 	found := false
 	for i, row := range index.FinalizedRecords {
@@ -858,20 +1203,153 @@ func TestFinalizedAutomaticStateRotation(t *testing.T) {
 	if err := full.node.PublishSettlement(index); !errors.Is(err, consensus.ErrSafetyHalt) || !full.node.Halted() {
 		t.Fatal("rotation lost historical Accepted identity", err)
 	}
-	if err := full.host.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if err := full.node.Close(); err != nil {
-		t.Fatal(err)
-	}
-	for _, archive := range archives {
-		recovery := serviceAtGenesis(t, source, HistoryFull)
-		if err := recovery.host.Connect(t.Context(), peer.AddrInfo{ID: archive.host.ID(), Addrs: archive.host.Addrs()}); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := recovery.recoverArchiveRange(t.Context(), archive.host.ID(), trust, true, head); err != nil {
-			t.Fatalf("single-Archive recovery after rotation failed: %v", err)
-		}
-	}
+}
 
+func rotateWithIPCReaders(t *testing.T, full *service, rpcDir string, old protocol.Head,
+	readHistorical func(context.Context, *gethrpc.Client) (protocol.Head, error), readHead func(context.Context) error,
+) {
+	pinned, resume := make(chan struct{}), make(chan struct{})
+	unpin := sync.OnceFunc(func() { close(resume) })
+	pause := sync.OnceFunc(func() { close(pinned); <-resume })
+	open := func(ctx context.Context) (metisrpc.InstalledView, func(), error) {
+		view, release, err := full.openRPCState(ctx)
+		if err != nil {
+			return nil, nil, err
+		}
+		return rotationReader{view, pause}, release, nil
+	}
+	path := filepath.Join(rpcDir, "history.ipc")
+	listener, server, err := gethrpc.StartIPCEndpoint(path, metisrpc.APIs(full.node.InstalledView, open, full.pool, wallClock{}, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = listener.Close(); server.Stop() }()
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	historical, err := gethrpc.DialIPC(ctx, path)
+	cancel()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer historical.Close()
+	// Leave time to cancel outstanding IPC requests and drain the workers.
+	deadline, ok := t.Deadline()
+	if !ok {
+		deadline = time.Now().Add(10 * time.Minute)
+	}
+	job, stop := context.WithDeadline(t.Context(), deadline.Add(-30*time.Second))
+	defer stop()
+	group, work := errgroup.WithContext(job)
+	finished := make(chan struct{})
+	workers := make(map[string]<-chan struct{})
+	start := func(name string, run func() error) {
+		done := make(chan struct{})
+		workers[name] = done
+		group.Go(func() error {
+			defer close(done)
+			return run()
+		})
+	}
+	start("H1 history", func() error {
+		for {
+			prior, err := readHistorical(work, historical)
+			if e, ok := errors.AsType[gethrpc.Error](err); ok && e.ErrorCode() == storage.HistoryUnavailableCode && full.node.History().StateAnchor().H == 2 {
+				return nil
+			}
+			if err != nil {
+				return fmt.Errorf("H1 replay: %w", err)
+			}
+			if prior != old {
+				return fmt.Errorf("unexpected H1 during rotation: %+v", prior)
+			}
+			select {
+			case <-finished:
+				return nil
+			default:
+			}
+		}
+	})
+	phase := "pin H1"
+	defer func() {
+		unpin()
+		close(finished)
+		if t.Failed() {
+			stop()
+		}
+		done := make(chan error, 1)
+		go func() { done <- group.Wait() }()
+		var drainErr error
+		select {
+		case drainErr = <-done:
+		case <-time.After(20 * time.Second):
+			t.Errorf("rotation workers failed to drain during %s", phase)
+			for name, exited := range workers {
+				select {
+				case <-exited:
+				default:
+					t.Logf("still running: %s", name)
+				}
+			}
+			stop()
+			drainErr = <-done // Keep the RPC endpoints and node alive until every worker exits.
+		}
+		t.Log("IPC readers and state maintenance drained")
+		if drainErr != nil {
+			t.Fatalf("rotation during %s: %v", phase, drainErr)
+		}
+	}()
+	select {
+	case <-pinned:
+		t.Log("H1 history reader pinned")
+	case <-work.Done():
+		t.Fatalf("%s: %v", phase, context.Cause(work))
+	}
+	phase = "read head with H1 pinned"
+	if err := readHead(work); err != nil {
+		t.Fatalf("%s: %v", phase, err)
+	}
+	start("head queries", func() error {
+		for {
+			select {
+			case <-finished:
+				return nil
+			default:
+			}
+			if err := readHead(work); err != nil {
+				return fmt.Errorf("concurrent head query: %w", err)
+			}
+		}
+	})
+	phase = "verify archives and prepare state before writer queues"
+	started := time.Now()
+	rotated := make(chan struct{})
+	start("state maintenance", func() error {
+		if err := full.maintainState(work); err != nil {
+			return fmt.Errorf("maintain state: %w", err)
+		}
+		close(rotated)
+		return nil
+	})
+	// With H1 still pinned, refusal proves queuing rather than ownership.
+	tick := time.NewTicker(5 * time.Millisecond)
+	defer tick.Stop()
+	for full.stateGeneration.TryAcquire(1) {
+		full.stateGeneration.Release(1)
+		select {
+		case <-tick.C:
+		case <-rotated:
+			t.Fatalf("%s: rotation passed a pinned reader", phase)
+		case <-work.Done():
+			t.Fatalf("%s after %s: %v", phase, time.Since(started), context.Cause(work))
+		}
+	}
+	queued := time.Now()
+	t.Logf("maintenance started with H1 pinned, observed queued writer after %s", queued.Sub(started))
+	phase = "publish state after releasing H1"
+	unpin()
+	select {
+	case <-rotated:
+		t.Logf("state rotation completed %s after releasing H1", time.Since(queued))
+	case <-work.Done():
+		t.Fatalf("%s: %v", phase, context.Cause(work))
+	}
 }

@@ -2,6 +2,7 @@ package noderun
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -16,7 +17,7 @@ func TestPrepareObserverAddresses(t *testing.T) {
 	c := Config{
 		History: HistoryConfig{Mode: HistoryArchive}, Listen: "/ip6/::/udp/0/quic-v1",
 		Announce: "/dns4/node.example/udp/4100/quic-v1", TCPListen: "/ip4/127.0.0.1/tcp/0", TCPAnnounce: "/dns4/node.example/tcp/4200", AdminPort: 12345,
-		Network: "../../spec/genesis", Artifacts: "../../contracts/out",
+		Network: testGenesis, Artifacts: developmentArtifacts,
 	}
 	dir := filepath.Join(root, "archive")
 	o, err := PrepareObserver(dir, &c, false)
@@ -66,7 +67,7 @@ func TestPrepareObserverIdentity(t *testing.T) {
 	dir := t.TempDir()
 	cfg := Config{
 		Listen: "/ip4/127.0.0.1/udp/0/quic-v1", AdminPort: 24910,
-		Network: "../../spec/genesis", Artifacts: "../../contracts/out",
+		Network: testGenesis, Artifacts: developmentArtifacts,
 	}
 	invalid := cfg
 	invalid.Network = filepath.Join(dir, "missing")
@@ -133,5 +134,40 @@ func TestPrepareObserverIdentity(t *testing.T) {
 	}
 	if key, err := os.ReadFile(path); err != nil || !bytes.Equal(key, corrupt) {
 		t.Fatalf("overwrote corrupt identity: %v", err)
+	}
+}
+
+func TestCheckInstalledGenesis(t *testing.T) {
+	dir := t.TempDir()
+	cfg := Config{Listen: "/ip4/127.0.0.1/udp/0/quic-v1", AdminPort: 24910,
+		Network: testGenesis, Artifacts: developmentArtifacts, RPC: DefaultRPCConfig()}
+	o, err := PrepareObserver(dir, &cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(o.Image.Install(dir), o.Close()); err != nil {
+		t.Fatal(err)
+	}
+	if report, err := CheckObserver(dir, nil); err != nil || report.GenesisBlockID != o.Image.Commitments.GenesisBlockID {
+		t.Fatal("matching installed genesis", err)
+	}
+	saved, err := ReadObserverConfig(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved.Network = unpackHistory(t, "source")
+	data, err := json.Marshal(saved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "network.json")
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := CheckObserver(dir, nil); err == nil || !strings.Contains(err.Error(), "CL genesis commitments differ") {
+		t.Fatal("expected installed identity mismatch", err)
+	}
+	if after, err := os.ReadFile(path); err != nil || !bytes.Equal(after, data) {
+		t.Fatal("check modified the saved configuration", err)
 	}
 }

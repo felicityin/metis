@@ -152,6 +152,8 @@ try {
           "TestFullBlockStateInterval",
           "TestExecutionBlockSize",
           "TestExecutionHashArchive",
+          "TestPenaltyTransitionExport",
+          "TestScheduledHubBacklog",
         ].join("|") +
         ")$",
     ],
@@ -246,10 +248,16 @@ try {
   for (const file of generatedGenesisFiles) {
     copyFileSync(join(work, file), join(genesis, file));
   }
+  copyFileSync(
+    join(work, "outbox-execution.json"),
+    join(vectors, "bridge", "outbox-execution.json"),
+  );
   for (const file of [
     "oversized.json.gz",
     "oversized-wrong-hash.json.gz",
     "wrong-hash.json",
+    "penalty-transitions.json.gz",
+    "scheduled-backlog.json.gz",
     "stale-open.json.gz",
   ]) {
     copyFileSync(join(work, file), join(vectors, "execution-parameters", file));

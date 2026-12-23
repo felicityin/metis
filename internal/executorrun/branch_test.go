@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/metisl2/metis/internal/settlementview"
+
 	"github.com/cockroachdb/pebble/v2"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/ethclient"
@@ -14,7 +16,6 @@ import (
 	"github.com/metisl2/metis/executor/indexer"
 	"github.com/metisl2/metis/executor/publication"
 	"github.com/metisl2/metis/genesis"
-	"github.com/metisl2/metis/internal/l1sync"
 )
 
 // The execution fork selects the head explicitly. The live PoS gate exercises
@@ -49,7 +50,7 @@ func TestBranchDiscovery(t *testing.T) {
 		t.Fatal("fork moved", err)
 	}
 	route, _ := image.AcceptedRoute()
-	cut := l1sync.CanonicalSettlement{AcceptedRoute: route, ExecutionHead: head, FromBlock: state.From}
+	cut := settlementview.View{AcceptedRoute: route, ExecutionHead: head, FromBlock: state.From}
 	cut.Accepted, cut.AcceptedID, err = cut.Record(ctx, el, state.Tip)
 	if err != nil {
 		t.Fatal(err)
@@ -64,22 +65,27 @@ func TestBranchDiscovery(t *testing.T) {
 	if err = collectFirstProofs(ctx, cut, el, image, db, store); err != nil {
 		t.Fatal(err)
 	}
-	if err = reconcileLive(ctx, cut, el, db, store); err != nil {
-		t.Fatal(err)
-	}
 	idx, err := indexer.OpenReadOnly(filepath.Join(state.Work, "executor-db"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = idx.Close() }()
+	pub := publication.Publisher{Index: idx, Image: image, Ledger: db, Store: store}
+	live, err := pub.OpenLive(ctx, cut, el)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = reconcileLive(ctx, cut, el, db, live); err != nil {
+		t.Fatal(err)
+	}
 	if state.Repair {
-		if err = rebuildLedger(ctx, idx, db, store, image, state.Work); err != nil {
+		if err = pub.Rebuild(ctx, state.Work); err != nil {
 			t.Fatal(err)
 		}
 	}
 	if cut.AcceptedID == state.Original {
 		task := publication.Task{Manifest: state.Manifest, Height: state.Height, Stage: filepath.Join(state.Work, "static-stage")}
-		if err = publishLive(ctx, cut, task, el, image, idx, db, store); err != nil {
+		if err = live.Publish(ctx, task); err != nil {
 			t.Fatal(err)
 		}
 	}

@@ -71,9 +71,8 @@ func (n *History) VerifyStateCheckpoint(trust chainsnapshot.Trust, reg checkpoin
 	if err != nil {
 		return protocol.Head{}, err
 	}
-	h, err := n.Records().InstalledHeadAt(accepted.H)
-	accepted.Time = h.Time
-	if err != nil || h != accepted.Head {
+	h, match, err := n.MatchAnchor(accepted.StateAnchor)
+	if err != nil || match != AnchorMatched {
 		return protocol.Head{}, errors.Join(err, errors.New("finalized checkpoint differs from installed history"))
 	}
 	return h, nil
@@ -81,7 +80,7 @@ func (n *History) VerifyStateCheckpoint(trust chainsnapshot.Trust, reg checkpoin
 
 // StateRotation owns a private state pair until the coordinator publishes it.
 type StateRotation struct {
-	working  *Node
+	working  *installer
 	snapshot durableSnapshot
 	dir      string
 	parent   protocol.Head
@@ -113,7 +112,7 @@ func (n *History) PrepareStateRotation(ctx context.Context, trust chainsnapshot.
 	backend := *n.installedBackend
 	backend.stateDB, backend.trie, backend.stateDir = db, td, dir
 	backend.db = elstate.NewDatabase(td, n.code)
-	job.working = &Node{
+	job.working = &installer{
 		installedBackend: &backend,
 		frozen:           n.image.FrozenExecution(), verified: make(map[common.Hash]l1source.Anchor),
 	}
@@ -168,9 +167,9 @@ func (r *StateRotation) replay(ctx context.Context, target protocol.Head) error 
 	return n.stateDB.SyncKeyValue()
 }
 
-func (n *Node) replayStateRotationRecord(ctx context.Context) error {
+func (n *installer) replayStateRotationRecord(ctx context.Context) error {
 	h := n.head.H + 1
-	next, _, err := n.verifyStoredTransition(ctx, h)
+	next, _, err := n.working().verifyStoredTransition(ctx, h)
 	if err != nil {
 		return fmt.Errorf("state rotation at %d: %w", h, err)
 	}
@@ -178,8 +177,8 @@ func (n *Node) replayStateRotationRecord(ctx context.Context) error {
 	if err != nil || common.BytesToHash(id) != next.head.BlockID {
 		return fmt.Errorf("state rotation differs at height %d", h)
 	}
-	if next.head.E != n.head.E {
-		if err := n.commitExecutionState(next.candidate); err != nil {
+	if c := next.effect.Block(); c != nil {
+		if err := n.commitExecutionState(c); err != nil {
 			return err
 		}
 	}
@@ -187,7 +186,7 @@ func (n *Node) replayStateRotationRecord(ctx context.Context) error {
 		return err
 	}
 	next.native.Tree.EndTrace()
-	n.advance(next)
+	n.working().advance(next)
 	return nil
 }
 
@@ -238,6 +237,7 @@ func (n *Node) PublishStateRotation(ctx context.Context, r *StateRotation) (func
 	}
 	old := n.installedBackend
 	n.installedBackend = r.working.installedBackend
+	n.parentHead, n.parentLedger = r.working.parentHead, r.working.parentLedger
 	publishErr := n.publishInstalledView()
 	r.dir = ""
 	cleanup := func() error {
@@ -286,7 +286,7 @@ func (n *Node) verifyStateRotationCoverage(r *StateRotation) error {
 			continue
 		}
 		if record.ID != trust.AcceptedID {
-			return view.haltOnSettlementConflict(settlement)
+			return view.haltOnSettlementConflict(*view.settlement.facts())
 		}
 		covered = covered || (record.RegisteredID == trust.RegisteredID && record.HistoryVersion == trust.HistoryVersion)
 	}

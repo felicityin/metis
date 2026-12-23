@@ -190,6 +190,12 @@ async function discovery(head, tip, id, digest) {
   }
   return pointer?.rootRef ?? null;
 }
+async function assetFunds() {
+  return {
+    balance: await read("DevelopmentERC20", cfg.l1Token, "balanceOf", businessOwner.address),
+    liability: await read("L1BridgeEscrow", cfg.l1Escrow, "lockedPrincipal", cfg.l1Token),
+  };
+}
 async function check(label, id, paid) {
   const head = await publicClient.getBlock();
   const tip = await read("L1Settlement", settlement, "latestAcceptedHeight");
@@ -205,8 +211,7 @@ async function check(label, id, paid) {
   if (!paid) assert.equal(digest, zeroHash);
   let balance, liability;
   if (asset) {
-    balance = await read("DevelopmentERC20", cfg.l1Token, "balanceOf", businessOwner.address);
-    liability = await read("L1BridgeEscrow", cfg.l1Escrow, "lockedPrincipal", cfg.l1Token);
+    ({ balance, liability } = await assetFunds());
     if (states.length) {
       const delta = paid ? 4566n : 0n;
       assert.equal(balance, states[0].balance + delta);
@@ -300,11 +305,68 @@ await check("same-block", proof.acceptedID, true);
 await revert(base);
 base = await rpc("evm_snapshot");
 await wait(send(settlement, original.input, prover));
-const before = await rpc("evm_snapshot");
+const beforeDelivery = await rpc("evm_snapshot");
 await wait(send(dispatcher, delivery));
 await check("later-block", proof.acceptedID, true);
-await revert(before);
+await revert(beforeDelivery);
 await check("delivery-orphaned", proof.acceptedID, false);
+let assetBatch;
+if (asset) {
+  // Retain the receipts and all three outcomes before discarding this branch.
+  // The main chain keeps nonce 1 for the separate refund.
+  const snap = await rpc("evm_snapshot");
+  const plan = load("delivery-plan-asset-return");
+  const observe = async () => ({
+    ...(await assetFunds()),
+    status: await Promise.all(plan.ids.map((id) => atBridge("messageStatus", id))),
+  });
+  const before = await observe();
+  assert.deepEqual(before.status, [0, 0, 0]);
+  assert.equal(before.balance, states[0].balance);
+  assert.equal(before.liability, states[0].liability);
+  const receipt = await wait(send(dispatcher, plan.data));
+  const delivered = parseEventLogs({
+    abi: bridgeABI,
+    eventName: "MessageExecuted",
+    logs: receipt.logs,
+    strict: true,
+  });
+  const messageIDs = delivered.map((e) => e.args.messageID);
+  assert.deepEqual(messageIDs, plan.ids);
+  const after = await observe();
+  const released = 4566n + 127n + 1n;
+  assert.deepEqual(after.status, [1, 1, 1]);
+  assert.equal(after.balance, before.balance + released);
+  assert.equal(after.liability, before.liability - released);
+  const repeatReceipt = await wait(send(dispatcher, plan.data));
+  assert.equal(repeatReceipt.logs.length, 0);
+  const afterRepeat = await observe();
+  assert.deepEqual(afterRepeat, after);
+  // The transactions disappear with this branch. Receipts do not contain calldata.
+  const transactions = [];
+  for (const mined of [receipt, repeatReceipt]) {
+    const tx = await rpc("eth_getTransactionByHash", mined.transactionHash);
+    assert.equal(tx.hash, mined.transactionHash);
+    assert.equal(tx.blockHash, mined.blockHash);
+    assert.equal(tx.to.toLowerCase(), plan.to.toLowerCase());
+    assert.equal(tx.from.toLowerCase(), mined.from.toLowerCase());
+    assert.equal(tx.input, plan.data);
+    transactions.push(tx);
+  }
+  await revert(snap);
+  const afterRevert = await observe();
+  assert.deepEqual(afterRevert, before);
+  assetBatch = {
+    messageIDs,
+    transactions,
+    receipt,
+    repeatReceipt,
+    before,
+    after,
+    afterRepeat,
+    afterRevert,
+  };
+}
 // On a separate branch, activate V2 and V3 before the first use of the
 // already accepted V1 root. The original nine rollback observations below
 // remain on their unchanged schedule.
@@ -357,7 +419,7 @@ await check("replacement", replacement, true);
 assert.notEqual(states.at(-1).digest, states[1].digest);
 writeFileSync(
   join(work, range + "-branches.json"),
-  stringifyProtocolJSON({ root, message, schedule, states }),
+  stringifyProtocolJSON({ root, message, schedule, states, assetBatch }),
 );
 
 // Only the historical V1 proof has been pinned. The later development

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/gob"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -25,8 +26,8 @@ import (
 const maxSignatureSyncHeights = 1024
 const maxSignatureStageBytes = 512 << 20
 
-func (s *service) syncSignatureRange(ctx context.Context, from peer.ID) error {
-	parent := s.commonHead()
+func (s *service) syncSignatureRange(ctx context.Context, step *historyStep) error {
+	from, parent := step.from, step.parent
 	a, err := s.host.FetchSignatureEvidence(ctx, from, parent.H+1, s.proofConfig.MaxProofBytes(), maxSignatureSyncHeights, true)
 	if err != nil {
 		return err
@@ -38,7 +39,7 @@ func (s *service) syncSignatureRange(ctx context.Context, from peer.ID) error {
 	if err := s.proofConfig.Approve(j, a); err != nil {
 		return err
 	}
-	installErr := s.syncEvidenceSuffix(ctx, from, parent, j.StartHeight, j.EndHeight, a, nil)
+	installErr := s.syncEvidenceSuffix(ctx, step, j.StartHeight, j.EndHeight, a, nil)
 	if installErr == nil || errors.Is(installErr, consensus.ErrSafetyHalt) || j.StartHeight > parent.H {
 		return installErr
 	}
@@ -71,31 +72,42 @@ func (s *service) finalizedManifest(id common.Hash) ([]byte, error) {
 	return raw, nil
 }
 
-func (s *service) syncFinalizedRange(ctx context.Context, from peer.ID) error {
-	parent := s.commonHead()
-	for _, f := range s.node.History().FinalizedCandidates(parent.H) {
+func (s *service) syncFinalizedRange(ctx context.Context, step *historyStep, candidates []protocol.FinalizedRange) error {
+	from, parent := step.from, step.parent
+	last := p2p.ErrMissingHistory
+	for _, f := range candidates {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		var m da.SettledManifests
 		raw, err := s.finalizedManifest(f.BatchCommitment)
 		if err == nil {
 			m, err = da.DecodeSettledManifests(raw)
 		}
 		if err != nil {
+			// The peer client checks the requested commitment on receipt.
 			m, err = s.host.FetchFinalizedManifest(ctx, from, f.BatchCommitment)
+		} else if id, idErr := m.ID(); idErr != nil {
+			err = idErr
+		} else if id != f.BatchCommitment {
+			err = fmt.Errorf("commitment mismatch: got %s", id)
 		}
-		if err != nil {
-			continue
+		if err == nil {
+			start, end := m.First().StartHeight, m.Last().EndHeight
+			if start <= parent.H+1 && end == f.Head.H {
+				return s.syncEvidenceSuffix(ctx, step, start, end, nil, m)
+			}
+			err = fmt.Errorf("range H%d-H%d cannot extend H%d to H%d", start, end, parent.H, f.Head.H)
 		}
-		id, err := m.ID()
-		start, end := m.First().StartHeight, m.Last().EndHeight
-		if err != nil || id != f.BatchCommitment || start > parent.H+1 || end != f.Head.H {
-			continue
-		}
-		return s.syncEvidenceSuffix(ctx, from, parent, start, end, nil, m)
+		// Keep one candidate for diagnosis. Exhaustion is still a missing
+		// range, regardless of the candidate's transport or decoding error.
+		last = fmt.Errorf("%w (finalized H%d %s: %s)", p2p.ErrMissingHistory, f.Head.H, f.BatchCommitment, err.Error())
 	}
-	return p2p.ErrMissingHistory
+	return last
 }
 
-func (s *service) syncEvidenceSuffix(ctx context.Context, from peer.ID, parent protocol.Head, start, end uint64, a *protocol.ProofArtifact, m da.SettledManifests) error {
+func (s *service) syncEvidenceSuffix(ctx context.Context, step *historyStep, start, end uint64, a *protocol.ProofArtifact, m da.SettledManifests) error {
+	from, parent := step.from, step.parent
 	if !s.rangeDownload.TryLock() {
 		return errors.New("history range download already active")
 	}
@@ -127,7 +139,7 @@ func (s *service) syncEvidenceSuffix(ctx context.Context, from peer.ID, parent p
 		input.Source, input.Witness, input.Keys = row.Source, row.Witness, row.Keys
 		return input, nil
 	}
-	return s.installDownloadedHistory(ctx, from, parent, end, a, m, load)
+	return s.installDownloadedHistory(ctx, step, end, a, m, load)
 }
 
 type stagedHeight struct {
@@ -201,38 +213,45 @@ func (s *service) stageEvidenceSuffix(ctx context.Context, from peer.ID, parent 
 }
 
 // Serialize final admission and publication after all network reads have completed.
-func (s *service) installDownloadedHistory(ctx context.Context, from peer.ID, parent protocol.Head, end uint64, a *protocol.ProofArtifact, m da.SettledManifests, load func(uint64) (metisnode.EvidenceHeight, error)) error {
-	s.stateGeneration.Lock()
-	defer s.stateGeneration.Unlock()
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := s.admitStep(ctx, parent.H+1); err != nil {
+func (s *service) installDownloadedHistory(ctx context.Context, step *historyStep, end uint64, a *protocol.ProofArtifact, m da.SettledManifests, load func(uint64) (metisnode.EvidenceHeight, error)) error {
+	return s.replaceState(ctx, "range", func(w chainWriter) error {
+		from, parent := step.from, step.parent
+		if err := step.admit(ctx, s, parent.H+1); err != nil {
+			return err
+		}
+		if s.node.Head() != parent {
+			return errors.New("signature sync parent changed")
+		}
+		result, err := w.installRange(ctx, end, a, m, load)
+		if result.advanced() && step == s.syncer.active {
+			step.parent = result.After
+		}
+		if err == nil {
+			s.setProgress(syncProgress{syncingHistory, from, ""})
+		}
 		return err
-	}
-	if s.node.Head() != parent || s.stopping {
-		return errors.New("signature sync parent or signing role changed")
-	}
-	var err error
+	})
+}
+
+// Attaching coverage to installed history has no suffix. A download that
+// installs new heights must also exclude concurrent signing duties.
+func (w chainWriter) installRange(ctx context.Context, end uint64, a *protocol.ProofArtifact, m da.SettledManifests, load func(uint64) (metisnode.EvidenceHeight, error)) (installResult, error) {
+	s := w.service
 	install := func() error {
 		if m != nil {
 			return s.node.InstallFinalizedRange(ctx, m, load)
 		}
 		return s.node.InstallSignatureRange(ctx, s.proofVerifier, a, load)
 	}
-	if s.signer != nil {
+	return w.apply(func() error {
+		if load == nil || s.signer == nil {
+			return install()
+		}
 		if err := s.node.CheckSigningHistory(s.signer); err != nil {
 			return err
 		}
-		err = s.signer.InstallIdleRange(parent.H+1, end, install)
-	} else {
-		err = install()
-	}
-	s.host.Update(s.node.RouteAuthority())
-	if err == nil {
-		s.signalHistory()
-		s.setProgress(syncProgress{syncingHistory, from, ""})
-	}
-	return err
+		return s.signer.InstallIdleRange(s.node.Head().H+1, end, install)
+	})
 }
 
 // The record and auxiliary material may come from different peers. Header
@@ -302,15 +321,21 @@ func (s *service) fetchRangeKeys(ctx context.Context, view *metisnode.History, p
 		if _, err := view.PublicKey(ref); err == nil {
 			continue
 		}
+		var fetchErr error
 		for _, id := range peers {
 			openings, err := s.host.FetchPublicKeys(ctx, id, []protocol.KeyRecord{ref})
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			if err == nil && len(openings) == 1 {
 				keys[ref.KeyID] = protocol.SigningKey{Algorithm: ref.Algorithm, PublicKey: openings[0].PublicKey}
 				break
 			}
+			fetchErr = err
 		}
 		if _, ok := keys[ref.KeyID]; !ok {
-			return nil, protocol.ErrPublicKeyUnavailable
+			// Keep the last attempt's cause for single-Archive recovery.
+			return nil, errors.Join(protocol.ErrPublicKeyUnavailable, fetchErr)
 		}
 	}
 	return keys, nil
@@ -351,5 +376,5 @@ func (s *service) checkPeerSignatureConflict(ctx context.Context, from peer.ID, 
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.headerResult(s.node.CheckSignatureConflict(ctx, s.proofVerifier, a, records))
+	return s.revokeOnHalt(s.node.CheckSignatureConflict(ctx, s.proofVerifier, a, records))
 }

@@ -16,6 +16,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core"
+	elstate "github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/core/vm/runtime"
@@ -24,6 +25,7 @@ import (
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/ethereum/go-ethereum/trie"
 
+	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/execution"
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/jsonfile"
@@ -35,6 +37,15 @@ import (
 )
 
 var blake2F = common.BytesToAddress([]byte{9})
+
+func candidateState(t *testing.T, n *Node, c *execution.Candidate) *elstate.StateDB {
+	t.Helper()
+	db, err := c.StateFor(n.trie)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return db
+}
 
 func TestMixedIntervalReadOnlyWitness(t *testing.T) {
 	t.Parallel()
@@ -237,18 +248,19 @@ func testOriginRingCandidate(t *testing.T, f *requestHistory, combined bool) {
 	}
 	run := func(txs types.Transactions) (*execution.Candidate, *state.BidState, error) {
 		input := frozen
-		native, err := n.round().BeginNormal(&input, h, n.head.H+1, &protocol.Bid{SequencerIndex: 0, Amount: 1})
+		native, err := n.round().BeginNormal(t.Context(), &input, h, n.head.H+1, consensus.FixedBid(0, 1))
 		if err != nil {
 			return nil, nil, err
 		}
-		result, err := execution.ExecuteNormal(t.Context(), n, parent, db, h, txs, input, false)
+		result, err := execution.ExecuteNormal(t.Context(), n, parent, execution.ReplayFrom(func(common.Hash) (*elstate.StateDB, error) { return db, nil }), h, txs, input)
 		return result, native, err
 	}
 	candidate, control, err := run(nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg.State = candidate.State
+	controlState := candidateState(t, n, candidate)
+	cfg.State = controlState
 	if !bytes.Equal(call("latest()", nil), frozen.ParentProjection) || new(big.Int).SetBytes(call("recordCount()", nil)).Uint64() != capacity {
 		t.Fatal("wrong projection or ring count after eviction")
 	}
@@ -274,6 +286,7 @@ func testOriginRingCandidate(t *testing.T, f *requestHistory, combined bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	fullState := candidateState(t, n, full)
 	if full.OriginStorageRoot != candidate.OriginStorageRoot || full.Block.GasUsed() != h.GasLimit || len(full.Receipts) != len(txs) {
 		t.Fatal("full user block changed origin eviction or user gas budget")
 	}
@@ -286,7 +299,7 @@ func testOriginRingCandidate(t *testing.T, f *requestHistory, combined bool) {
 			t.Fatal("incorrect qualification witness", qualification.Public)
 		}
 		queueContext := frozen
-		if _, err := n.round().BeginNormal(&queueContext, h, n.head.H+1, &protocol.Bid{SequencerIndex: 0, Amount: 1}); err != nil {
+		if _, err := n.round().BeginNormal(t.Context(), &queueContext, h, n.head.H+1, consensus.FixedBid(0, 1)); err != nil {
 			t.Fatal(err)
 		}
 		queue, err := execution.QueueTransition(t.Context(), n, db.Copy(), parent, h, queueContext, txs)
@@ -306,7 +319,7 @@ func testOriginRingCandidate(t *testing.T, f *requestHistory, combined bool) {
 			checkVector(t, "METIS_COMBINED_EXPORT", "origin-queue-minbond", name, sample.value)
 		}
 		start := n.native.ConsumedSequence
-		if native.Tree.Root() != control.Tree.Root() || native.ConsumedSequence != start+protocol.MaxRequestPrefix || len(full.ExecutionRequests) != 1 || full.State.GetBalance(frozen.Escrow).CmpUint64(params.GWei) != 0 {
+		if native.Tree.Root() != control.Tree.Root() || native.ConsumedSequence != start+protocol.MaxRequestPrefix || len(full.ExecutionRequests) != 1 || fullState.GetBalance(frozen.Escrow).CmpUint64(params.GWei) != 0 {
 			t.Fatal("maximum prefix did not resolve exactly 16 deposits")
 		}
 		for seq := start + 1; seq <= native.ConsumedSequence; seq++ {
@@ -317,7 +330,7 @@ func testOriginRingCandidate(t *testing.T, f *requestHistory, combined bool) {
 		}
 		// Check the actual Hub cursor and the still-pending Escrow entry at the final EL root.
 		views := *cfg
-		views.State = full.State.Copy()
+		views.State = fullState.Copy()
 		for _, view := range []struct {
 			addr   common.Address
 			method string
@@ -347,7 +360,7 @@ func testOriginRingCandidate(t *testing.T, f *requestHistory, combined bool) {
 				t.Fatal("missing MinBond transition", index)
 			}
 		}
-		cfg.State = full.State
+		cfg.State = fullState
 		if !bytes.Equal(call("latest()", nil), frozen.ParentProjection) {
 			t.Fatal("combined candidate lost parent projection")
 		}
@@ -363,7 +376,7 @@ func testOriginRingCandidate(t *testing.T, f *requestHistory, combined bool) {
 	wantDA := new(big.Int).Mul(big.NewInt(4*128), frozen.Price.ToBig())
 	wantBase := new(big.Int).Mul(new(big.Int).SetUint64(cumulative), h.BaseFee)
 	for addr, want := range map[common.Address]*big.Int{frozen.OperationsVault: wantDA, frozen.Treasury: wantBase} {
-		delta := new(big.Int).Sub(full.State.GetBalance(addr).ToBig(), candidate.State.GetBalance(addr).ToBig())
+		delta := new(big.Int).Sub(fullState.GetBalance(addr).ToBig(), controlState.GetBalance(addr).ToBig())
 		if delta.Cmp(want) != 0 {
 			t.Fatalf("fee delta at %s: got %s want %s", addr, delta, want)
 		}
@@ -716,7 +729,7 @@ func checkStateGasBoundary(t *testing.T, f *requestHistory, open *protocol.Open,
 	c := run.Execution
 	block := c.Block
 	created := crypto.CreateAddress(fixtureAddress(f.other), nonce)
-	if c.Receipts[0].Status != types.ReceiptStatusSuccessful || c.State.GetCodeSize(created) != codeBytes ||
+	if c.Receipts[0].Status != types.ReceiptStatusSuccessful || candidateState(t, f.n, c).GetCodeSize(created) != codeBytes ||
 		len(block.Withdrawals()) != state.PaymentLimit || len(run.Native.Registered) != 2+state.PaymentLimit+protocol.MaxRequestPrefix ||
 		run.Native.Custody.PendingPenaltyGwei != 0 || run.Native.ConsumedSequence != 2*state.PaymentLimit+2*protocol.MaxRequestPrefix {
 		t.Fatal("state-bound candidate did not deploy code and complete system operations")
@@ -746,7 +759,7 @@ func checkStateGasBoundary(t *testing.T, f *requestHistory, open *protocol.Open,
 	binary.BigEndian.PutUint16(init[1:3], codeBytes+1)
 	larger := protocol.Quote{BidGwei: 1, KeyReveals: refs, Transactions: [][]byte{f.resourceTx(nonce, limit, nil, init)}}
 	over, err := f.n.PreExecuteNormal(t.Context(), open, 0, &larger, witnesses...)
-	if err != nil || over.Execution.Receipts[0].Status != types.ReceiptStatusFailed || over.Execution.State.GetCodeSize(created) != 0 {
+	if err != nil || over.Execution.Receipts[0].Status != types.ReceiptStatusFailed || candidateState(t, f.n, over.Execution).GetCodeSize(created) != 0 {
 		t.Fatalf("one more runtime byte: %v", err)
 	}
 

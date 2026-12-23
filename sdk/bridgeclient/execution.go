@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"net/url"
 
+	"github.com/metisl2/metis/internal/settlementview"
+
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/crypto"
@@ -15,14 +17,13 @@ import (
 	"github.com/ethereum/go-ethereum/rpc"
 
 	"github.com/metisl2/metis/genesis"
-	"github.com/metisl2/metis/internal/l1sync"
 	"github.com/metisl2/metis/protocol/bridge"
 )
 
 // ExecutionView pins all candidates in a discovery attempt to one CL/EL view.
 type ExecutionView struct {
 	image      *genesis.Image
-	cut        l1sync.CanonicalSettlement
+	cut        settlementview.View
 	el         *ethclient.Client
 	dispatcher common.Address
 }
@@ -49,7 +50,7 @@ func OpenExecutionView(ctx context.Context, image *genesis.Image, route string) 
 	if !ok {
 		return nil, errors.New("no approved bridge")
 	}
-	cut, err := l1sync.ReadCanonicalSettlement(ctx, route, image)
+	cut, err := settlementview.Read(ctx, route, image)
 	if err != nil {
 		return nil, err
 	}
@@ -66,18 +67,29 @@ func OpenExecutionView(ctx context.Context, image *genesis.Image, route string) 
 	return v, nil
 }
 
-// Prepare checks a BuildRange or DiscoverRange result against the target and
-// returns the direct call. A cache hit requires no evidence server.
-func (v *ExecutionView) Prepare(ctx context.Context, client *http.Client, origin *url.URL, p Proof) (Transaction, error) {
-	proof, err := v.opening(ctx, client, origin, p)
+// PrepareReference verifies an exact caller-selected immutable reference.
+// The CLI uses this path. PlanDelivery can combine references and simulate the whole call.
+func (v *ExecutionView) PrepareReference(ctx context.Context, client *http.Client, origin *url.URL, domain bridge.SourceDomain, ref common.Hash, nonce, width uint64, budget int64) (Proof, Transaction, error) {
+	p, err := BuildRange(ctx, client, origin, domain, ref, nonce, width, budget)
 	if err != nil {
-		return Transaction{}, err
+		return Proof{}, Transaction{}, err
 	}
-	data, err := proof.ExecutionCalldata(p.Identity, p.Envelopes, p.Aux)
+	if err = v.image.CheckOutboxIdentity(p.Identity); err != nil {
+		return Proof{}, Transaction{}, err
+	}
+	opening, err := v.opening(ctx, client, origin, p)
 	if err != nil {
-		return Transaction{}, err
+		return Proof{}, Transaction{}, err
 	}
-	return v.transaction(ctx, data)
+	data, err := opening.ExecutionCalldata(p.Identity, p.Envelopes, p.Aux)
+	if err != nil {
+		return Proof{}, Transaction{}, err
+	}
+	tx, err := v.transaction(ctx, data)
+	if err != nil {
+		return Proof{}, Transaction{}, err
+	}
+	return p, tx, nil
 }
 
 func (v *ExecutionView) transaction(ctx context.Context, data []byte) (Transaction, error) {
@@ -87,11 +99,10 @@ func (v *ExecutionView) transaction(ctx context.Context, data []byte) (Transacti
 	return Transaction{To: v.dispatcher, Data: data, BlockHash: v.cut.ExecutionHead.Hash()}, nil
 }
 
+// The range is already bound to the approved Outbox by CheckOutboxIdentity
+// or by discovery under the exact source descriptor and tree ID.
 func (v *ExecutionView) opening(ctx context.Context, client *http.Client, origin *url.URL, p Proof) (bridge.RootProof, error) {
 	var proof bridge.RootProof
-	if err := v.image.CheckOutboxIdentity(p.Identity); err != nil {
-		return proof, err
-	}
 	root, err := p.Identity.ID()
 	if err != nil {
 		return proof, err
@@ -105,6 +116,9 @@ func (v *ExecutionView) opening(ctx context.Context, client *http.Client, origin
 		return proof, err
 	}
 	if !authenticated {
+		if origin == nil {
+			return proof, errors.New("uncached root requires a static evidence mirror")
+		}
 		raw, err := readObject(ctx, client, origin, fmt.Sprintf("v1/root-evidence/%s/%s.bin", root, p.Evidence), 1<<20)
 		if err != nil {
 			return proof, err

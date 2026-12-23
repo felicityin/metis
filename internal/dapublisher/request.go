@@ -52,7 +52,7 @@ func (r *publicationResult) add(o *publicationObservation) {
 	r.Carriers = append(r.Carriers, carrier{span, o.GroupIndex, o.Included.TxHash, o.Included.BlockNumber, slices.Contains(o.SignedVersions, o.Included.TxHash)})
 }
 
-func (a *account) pending(out io.Writer, t Task) {
+func (a *publicationRound) pending(out io.Writer, t Task) {
 	if a.result == nil {
 		a.result = newResult(t)
 	}
@@ -65,9 +65,33 @@ func (a *account) pending(out io.Writer, t Task) {
 
 var errInvalidRange = errors.New("request exceeds frozen Batch")
 
+// Resolve the frozen batch before computing coverage. A single-group
+// request keeps its own watch and reports an invalid range durably.
+func (a *publicationRound) requestedPosition(ctx context.Context, t *Task) (*publicationObservation, error) {
+	first := a.position(t.BatchID, t.GroupIndex)
+	if !t.All {
+		a.reported = first
+	}
+	if err := first.load(a.manager); err != nil {
+		if errors.Is(err, errInvalidRange) {
+			err = errors.Join(err, first.saveTracked(a.manager, false))
+		}
+		return nil, err
+	}
+	if err := a.reader().loadIndex(ctx, first); err != nil {
+		if !t.All {
+			if e := first.saveTracked(a.manager, !errors.Is(err, errInvalidRange)); e != nil {
+				return nil, e
+			}
+		}
+		return nil, err
+	}
+	return first, nil
+}
+
 // Permission is checked for every missing group before any new watches
 // become eligible for the resident worker. Covered groups are read-only.
-func (a *account) nextRequested(ctx context.Context, t *Task, n uint64, reconcileErr error) (*Task, error) {
+func (a *publicationRound) nextRequested(ctx context.Context, t *Task, n uint64, reconcileErr error) (*Task, error) {
 	if reconcileErr != nil {
 		return nil, reconcileErr
 	}
@@ -83,22 +107,8 @@ func (a *account) nextRequested(ctx context.Context, t *Task, n uint64, reconcil
 			return nil, err
 		}
 	}
-	first := a.position(t.BatchID, t.GroupIndex)
-	if !t.All {
-		a.task = first
-	}
-	if err = first.load(a.manager); err != nil {
-		if errors.Is(err, errInvalidRange) {
-			err = errors.Join(err, first.saveTracked(a.manager, false))
-		}
-		return nil, err
-	}
-	if err = a.loadIndex(ctx, first); err != nil {
-		if !t.All {
-			if e := first.saveTracked(a.manager, !errors.Is(err, errInvalidRange)); e != nil {
-				return nil, e
-			}
-		}
+	first, err := a.requestedPosition(ctx, t)
+	if err != nil {
 		return nil, err
 	}
 	total := len(first.BatchHashes)
@@ -114,7 +124,7 @@ func (a *account) nextRequested(ctx context.Context, t *Task, n uint64, reconcil
 	for i := t.GroupIndex; i < end; i++ {
 		a.result.MissingGroups = append(a.result.MissingGroups, i)
 	}
-	mask, err := a.bitmap(ctx, first, a.view.Head)
+	mask, err := a.reader().bitmap(ctx, first, a.view.Head)
 	if err != nil {
 		return nil, err
 	}
@@ -122,7 +132,7 @@ func (a *account) nextRequested(ctx context.Context, t *Task, n uint64, reconcil
 	if err != nil {
 		return nil, err
 	}
-	if err = a.checkCanonical(ctx, a.view.Head.Number.Uint64(), a.view.Head.Hash()); err != nil {
+	if err = a.reader().checkCanonical(ctx, a.view.Head.Number.Uint64(), a.view.Head.Hash()); err != nil {
 		return nil, err
 	}
 	if err = first.saveIndex(a.manager); err != nil {
@@ -131,13 +141,21 @@ func (a *account) nextRequested(ctx context.Context, t *Task, n uint64, reconcil
 	if len(missing) > 0 {
 		for _, o := range missing {
 			o.Indexed = false
+			// This canonical bitmap already rules out the old inclusion,
+			// even if a different group's carrier cannot be confirmed.
+			o.reconcile(nil)
 		}
 		if err = savePositions(a.manager, missing, true); err != nil {
 			return nil, err
 		}
 	}
-	if err = a.confirmRequest(ctx, *t, end, mask); err != nil {
+	if covered, err := a.confirmRequest(ctx, *t, end, mask); err != nil {
+		if t.All {
+			return nil, &observationFailure{error: err}
+		}
 		return nil, err
+	} else if covered != nil {
+		a.reported = covered
 	}
 	if len(missing) == 0 {
 		if len(a.result.MissingGroups) == 0 {
@@ -145,18 +163,23 @@ func (a *account) nextRequested(ctx context.Context, t *Task, n uint64, reconcil
 		}
 		return nil, nil
 	}
-	return a.requestedNonce(t, n, missing[0].GroupIndex, end, mask)
+	return a.requestedNonce(t, first, n, missing[0].GroupIndex, end, mask)
 }
 
-func (a *account) missingGroups(first *publicationObservation, permit Permission, mask *big.Int) ([]*publicationObservation, error) {
+func (a *publicationRound) missingGroups(first *publicationObservation, permit Permission, mask *big.Int) ([]*publicationObservation, error) {
 	var missing []*publicationObservation
 	var denied []uint32
 	for _, g := range a.result.MissingGroups {
-		o := a.position(first.BatchID, g)
-		if err := o.load(a.manager); err != nil {
-			return nil, err
+		// A single-group request reports first even if nonce selection
+		// blocks processing. Reconcile that same observation on a reorg.
+		o := first
+		if g != first.GroupIndex {
+			o = a.position(first.BatchID, g)
+			if err := o.load(a.manager); err != nil {
+				return nil, err
+			}
+			o.bindIndex(first.Manifest, first.BatchHashes, first.PreparedAt)
 		}
-		o.bindIndex(first.Manifest, first.BatchHashes, first.PreparedAt)
 		if !o.covered(mask) {
 			if a.permit != "" && !permit.covers(g) {
 				denied = append(denied, g)
@@ -171,15 +194,15 @@ func (a *account) missingGroups(first *publicationObservation, permit Permission
 }
 
 // A pending nonce blocks every other group, even after peer coverage.
-func (a *account) requestedNonce(t *Task, n uint64, start, end uint32, mask *big.Int) (*Task, error) {
+func (a *publicationRound) requestedNonce(t *Task, first *publicationObservation, n uint64, start, end uint32, mask *big.Int) (*Task, error) {
 	if r, e := a.manager.Record(n); e == nil {
 		o, e := a.fromPublication(r.Intent.Publication)
 		if e != nil {
 			return nil, e
 		}
-		if o.BatchID != t.BatchID || o.GroupIndex < t.GroupIndex || o.GroupIndex >= end || o.covered(mask) {
-			if !t.All && a.task.Nonce != nil && *a.task.Nonce > n && mask.Sign() == 0 {
-				high, err := a.loadPositionForConfirmation(a.task)
+		if o.BatchID != t.BatchID || o.GroupIndex < t.GroupIndex || o.GroupIndex >= end {
+			if !t.All && first.Nonce != nil && *first.Nonce > n && mask.Sign() == 0 {
+				high, err := a.loadPositionForConfirmation(first)
 				if err != nil {
 					return nil, err
 				}
@@ -188,10 +211,15 @@ func (a *account) requestedNonce(t *Task, n uint64, start, end uint32, mask *big
 					return nil, err
 				}
 				if isCompact(tx) {
-					return nil, compactNonceGap(n, *a.task.Nonce)
+					return nil, compactNonceGap(n, *first.Nonce)
 				}
 			}
 			return nil, txmanager.ErrBusy
+		}
+		if o.covered(mask) {
+			// Other groups are missing, but this nonce still owns the
+			// account. Keep ErrBusy and report its recovery requirement.
+			return nil, &observationFailure{error: txmanager.ErrBusy}
 		}
 		start = o.GroupIndex
 	} else if !errors.Is(e, pebble.ErrNotFound) {
@@ -208,7 +236,7 @@ type confirmationProgress struct {
 	interrupted *publicationObservation
 }
 
-func (a *account) validateConfirmation(ctx context.Context, saved *confirmationProgress, mask *big.Int) error {
+func (a *publicationRound) validateConfirmation(ctx context.Context, saved *confirmationProgress, mask *big.Int) error {
 	if saved.head.Number.Cmp(a.view.Head.Number) > 0 {
 		return errViewChanged
 	}
@@ -234,12 +262,12 @@ func (a *account) validateConfirmation(ctx context.Context, saved *confirmationP
 	checks, checkCtx := errgroup.WithContext(ctx)
 	checks.SetLimit(8)
 	for height, hash := range blocks {
-		checks.Go(func() error { return a.checkCanonical(checkCtx, height, hash) })
+		checks.Go(func() error { return a.reader().checkCanonical(checkCtx, height, hash) })
 	}
 	return checks.Wait()
 }
 
-func (a *account) resumeConfirmation(ctx context.Context, mask *big.Int) (*confirmationProgress, error) {
+func (a *publicationRound) resumeConfirmation(ctx context.Context, mask *big.Int) (*confirmationProgress, error) {
 	progress := a.confirmation
 	if progress == nil {
 		return &confirmationProgress{head: a.view.Head}, nil
@@ -262,10 +290,10 @@ func (a *account) resumeConfirmation(ctx context.Context, mask *big.Int) (*confi
 	return progress, nil
 }
 
-func (a *account) confirmRequest(ctx context.Context, t Task, end uint32, mask *big.Int) error {
+func (a *publicationRound) confirmRequest(ctx context.Context, t Task, end uint32, mask *big.Int) (*publicationObservation, error) {
 	progress, err := a.resumeConfirmation(ctx, mask)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	for g := t.GroupIndex; g < end; g++ {
 		if progress.positions[g] != nil {
@@ -273,19 +301,18 @@ func (a *account) confirmRequest(ctx context.Context, t Task, end uint32, mask *
 		}
 		o := a.position(t.BatchID, g)
 		if err := o.load(a.manager); err != nil {
-			return err
+			return nil, err
 		}
 		if !o.covered(mask) {
 			continue
 		}
-		a.task = o
 		found, err := a.confirmGroup(ctx, o)
 		if err != nil {
 			if errors.Is(err, context.DeadlineExceeded) {
 				progress.interrupted = o
 				a.confirmation = progress
 			}
-			return err
+			return nil, err
 		}
 		if found {
 			progress.positions[g] = o
@@ -294,25 +321,27 @@ func (a *account) confirmRequest(ctx context.Context, t Task, end uint32, mask *
 	// Commit the report only after checking every source, including those
 	// read in this round. A timeout must never expose speculative carriers.
 	if err := a.validateConfirmation(ctx, progress, mask); err != nil {
-		return err
+		return nil, err
 	}
-	if err := a.checkCanonical(ctx, a.view.Head.Number.Uint64(), a.view.Head.Hash()); err != nil {
-		return err
+	if err := a.reader().checkCanonical(ctx, a.view.Head.Number.Uint64(), a.view.Head.Hash()); err != nil {
+		return nil, err
 	}
+	var confirmed *publicationObservation
 	for _, o := range progress.positions {
 		if o != nil {
+			confirmed = o
 			a.result.add(o)
 		}
 	}
-	return nil
+	return confirmed, nil
 }
 
-func (a *account) confirmGroup(ctx context.Context, o *publicationObservation) (bool, error) {
+func (a *publicationRound) confirmGroup(ctx context.Context, o *publicationObservation) (bool, error) {
 	r, err := a.loadPositionForConfirmation(o)
 	if err != nil {
 		return false, err
 	}
-	receipt, err := a.lookupCarrier(ctx, o, a.view.Head)
+	receipt, err := a.reader().lookupCarrier(ctx, o, a.view.Head)
 	if err != nil {
 		return false, errors.Join(err, o.save(a.manager))
 	}
@@ -320,18 +349,19 @@ func (a *account) confirmGroup(ctx context.Context, o *publicationObservation) (
 		return false, nil
 	}
 	o.reconcile(receipt)
+	check := positionCheck{a.reader(), o, primary}
 	if o.Nonce != nil && r.Included == nil {
-		if _, err = a.observePending(ctx, *o.Nonce, r); err != nil {
+		if _, err = check.observePending(ctx, *o.Nonce, r); err != nil {
 			return false, err
 		}
 	}
-	if err = a.verifyLocalCoverage(ctx, r); err != nil {
+	if err = check.verifyLocalCoverage(ctx, r); err != nil {
 		return false, err
 	}
 	return true, o.save(a.manager)
 }
 
-func (a *account) loadPositionForConfirmation(o *publicationObservation) (txmanager.Record, error) {
+func (a *publicationRound) loadPositionForConfirmation(o *publicationObservation) (txmanager.Record, error) {
 	if o.Nonce == nil {
 		return txmanager.Record{}, nil
 	}

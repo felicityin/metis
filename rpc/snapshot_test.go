@@ -18,6 +18,11 @@ type missingHeaders struct{ execution.PublishedHeaders }
 func (missingHeaders) ExecutionHeight() uint64                { return 300 }
 func (missingHeaders) GetHeaderByNumber(uint64) *types.Header { return nil }
 
+func (m missingHeaders) ExecutionAnchors() (protocol.ExecutionAnchors, error) {
+	v, err := m.SettlementView()
+	return v.ExecutionAnchors(), err
+}
+
 func (missingHeaders) SettlementView() (protocol.SettlementView, error) {
 	return protocol.SettlementView{Finalized: &protocol.Head{H: 45, E: 44}}, nil
 }
@@ -27,7 +32,7 @@ func TestUnavailableHistoricalHeader(t *testing.T) {
 		height      gethrpc.BlockNumber
 		unavailable bool
 	}{{44, true}, {301, false}, {gethrpc.EarliestBlockNumber, true}, {gethrpc.FinalizedBlockNumber, true}, {gethrpc.SafeBlockNumber, true}} {
-		header, err := rpcHeader(chain, gethrpc.BlockNumberOrHashWithNumber(tc.height))
+		header, err := rpcHeader(chain.History, gethrpc.BlockNumberOrHashWithNumber(tc.height))
 		if header != nil || (err != nil) != tc.unavailable {
 			t.Fatalf("height %d: header %v, error %v", tc.height, header, err)
 		}

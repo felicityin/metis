@@ -15,21 +15,62 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/cockroachdb/pebble/v2"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/ethclient"
 	gethrpc "github.com/ethereum/go-ethereum/rpc"
+
+	"github.com/ethereum/go-ethereum/common/hexutil"
 
 	"github.com/metisl2/metis/executor/indexer"
 	"github.com/metisl2/metis/executor/publication"
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/jsonfile"
+	"github.com/metisl2/metis/internal/l1sync"
+	"github.com/metisl2/metis/internal/settlementview"
 	"github.com/metisl2/metis/l1source"
-	"github.com/metisl2/metis/l1source/checkpoint"
 	metisnode "github.com/metisl2/metis/node"
+	"github.com/metisl2/metis/protocol"
 	metisrpc "github.com/metisl2/metis/rpc"
 	"github.com/metisl2/metis/txpool"
 )
+
+// Change one response from the archive while retaining the genuine finality
+// evidence. Corrupting a copy of the verified record can no longer drive sync.
+type alteredArchive struct {
+	source *gethrpc.Client
+	height uint64
+	change string
+}
+
+func (a alteredArchive) GetOutboxHistoryHeader(ctx context.Context, height hexutil.Uint64) (*protocol.ResultHeader, error) {
+	var h *protocol.ResultHeader
+	err := a.source.CallContext(ctx, &h, "metis_getOutboxHistoryHeader", height)
+	if err == nil && h != nil && uint64(height) == a.height && a.change == "ancestry" {
+		h.BodyRoot[0] ^= 1
+	}
+	return h, err
+}
+
+func (a alteredArchive) GetOutboxBlock(ctx context.Context, height hexutil.Uint64) (*metisrpc.OutboxBlock, error) {
+	var b *metisrpc.OutboxBlock
+	err := a.source.CallContext(ctx, &b, "metis_getOutboxBlock", height)
+	if err == nil && b != nil && uint64(height) == a.height {
+		switch a.change {
+		case "time":
+			b.Head.Time++
+		case "execution height":
+			b.Head.E++
+		case "execution root":
+			b.Head.ExecutionRoot[0] ^= 1
+		case "checkpoint":
+			b.Requests = append(b.Requests, []byte{protocol.OutboxRequestType, 0})
+		}
+	}
+	return b, err
+}
 
 // Exercise the actual retained Accepted evidence and two independent installed nodes.
 func TestAcceptedAbovePrimary(t *testing.T) {
@@ -50,7 +91,7 @@ func TestAcceptedAbovePrimary(t *testing.T) {
 		t.Fatal(err)
 	}
 	var d readyEvidence
-	var target checkpoint.VerifiedAccepted
+	var final l1sync.FinalizedAccepted
 	for _, p := range files {
 		names := strings.Split(filepath.Base(p), ".")
 		data, err := jsonfile.Read[struct{ Height uint64 }](p)
@@ -62,10 +103,11 @@ func TestAcceptedAbovePrimary(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got.Outbox.Count > 0 && got.H > d.Height {
-			d, target = next, got
+		if got.Record().Outbox.Count > 0 && got.Record().H > d.Height {
+			d, final = next, got
 		}
 	}
+	target := final.Record()
 	if target.H == 0 {
 		t.Fatal("missing nonempty Accepted record")
 	}
@@ -123,38 +165,59 @@ func TestAcceptedAbovePrimary(t *testing.T) {
 	if ready, err := installedForLive(x, target); err != nil || ready {
 		t.Fatal("live Accepted crossed uninstalled history", ready, err)
 	}
-	wrong := target
-	wrong.BlockID[0] ^= 1
-	if _, err = x.SyncAccepted(t.Context(), image, archive, wrong); err == nil || errors.Is(err, l1source.ErrFinalityConflict) {
-		t.Fatal("unauthenticated ancestry must fail without freezing publication", err)
+	// The last parent can be NORMAL or CL-only. Check its EL fields
+	// independently of the final Accepted anchor.
+	parent := target.H - 1
+	for _, tc := range []struct {
+		change string
+		height uint64
+	}{
+		{"ancestry", target.H},
+		{"time", parent},
+		{"execution height", parent},
+		{"execution root", parent},
+		{"time", target.H},
+		{"execution height", target.H},
+		{"execution root", target.H},
+		{"checkpoint", target.H},
+	} {
+		if tc.height <= lagHead {
+			continue // A single-block gap has no intermediate height.
+		}
+		server := gethrpc.NewServer()
+		if err := server.RegisterName("metis", alteredArchive{archive, tc.height, tc.change}); err != nil {
+			t.Fatal(err)
+		}
+		client := gethrpc.DialInProc(server)
+		_, err := x.SyncAccepted(t.Context(), client, final)
+		client.Close()
+		server.Stop()
+		if err == nil || errors.Is(err, l1source.ErrFinalityConflict) {
+			t.Fatalf("H%d %s mismatch must fail without freezing publication: %v", tc.height, tc.change, err)
+		}
+		missing := tc.height
+		if tc.change == "ancestry" {
+			missing = lagHead + 1
+		}
+		if _, err = x.At(missing); !errors.Is(err, pebble.ErrNotFound) {
+			t.Fatalf("%s: installed unauthenticated height %d: %v", tc.change, missing, err)
+		}
 	}
-	if _, err = x.At(lagHead + 1); !errors.Is(err, pebble.ErrNotFound) {
-		t.Fatal("unverified archive mutated cursor", err)
-	}
-	wrong = target
-	wrong.ExecutionRoot[0] ^= 1
-	if _, err = x.SyncAccepted(t.Context(), image, archive, wrong); err == nil {
-		t.Fatal("accepted wrong postAnchor")
-	}
-	wrongCheckpoint := target
-	wrongCheckpoint.Outbox.Root[0] ^= 1
-	if _, err = x.SyncAccepted(t.Context(), image, archive, wrongCheckpoint); err == nil || errors.Is(err, l1source.ErrFinalityConflict) {
-		t.Fatal("archive mismatch must reject the endpoint before installation", err)
-	}
-	if _, err = x.At(target.H); !errors.Is(err, pebble.ErrNotFound) {
-		t.Fatal("archive installed a mismatched Accepted checkpoint", err)
-	}
-	got, err := x.SyncAccepted(t.Context(), image, archive, target)
+	got, err := x.SyncAccepted(t.Context(), archive, final)
 	if err != nil || got.MatchAccepted(target) != nil {
 		t.Fatal(got, err)
 	}
 	if ready, err := installedForLive(x, target); err != nil || !ready {
 		t.Fatal("verified Archive prefix did not make the endpoint eligible", err)
 	}
+	wrong := target
+	wrong.ExecutionRoot[0] ^= 1
 	if ready, e := installedForLive(x, wrong); ready || e == nil || errors.Is(e, l1source.ErrFinalityConflict) {
 		t.Errorf("live mismatch must wait without halting native publication: %t %v", ready, e)
 	}
-	if _, e := demandSnapshot(t.Context(), proofConfig{}, image, x, wrong); !errors.Is(e, l1source.ErrFinalityConflict) {
+	different := got
+	different.Head.ExecutionRoot[0] ^= 1
+	if e := different.MatchFinalized(final); !errors.Is(e, l1source.ErrFinalityConflict) {
 		t.Errorf("native mismatch did not stop publication: %v", e)
 	}
 	if _, err = x.Envelope(target.Outbox.Identity, 0); err != nil {
@@ -241,12 +304,92 @@ func verifyFirstProofPublication(t *testing.T, work string, image *genesis.Image
 	if err != nil || len(paths) != 2 {
 		t.Fatal("expected live tasks for both epochs", paths, err)
 	}
+	var last publication.Task
 	for _, path := range paths {
 		task, err := jsonfile.Read[publication.Task](path)
 		if err != nil {
 			t.Fatal(err)
 		}
 		verifyLivePromotion(t, work, image, idx, db, store, r, scratch, task)
+		if task.Manifest.Epoch == 1 {
+			last = task
+		}
+	}
+	cut, err := settlementview.Read(ctx, filepath.Join(scratch, "route.json"), image)
+	if err != nil {
+		t.Fatal(err)
+	}
+	el, err := ethclient.DialContext(ctx, cut.Execution)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer el.Close()
+	c.Store = r
+	verifyLiveRetry(t, c, image, idx, cut, el, last)
+}
+
+// Interrupt staging between the two epochs while an earlier publication
+// is withdrawn. On restart the sealed proof is no longer available.
+func verifyLiveRetry(t *testing.T, c proofConfig, image *genesis.Image, idx *indexer.Index, cut settlementview.View, el *ethclient.Client, last publication.Task) {
+	t.Helper()
+	ctx := t.Context()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	c.Database, c.EvidenceWork = filepath.Join(t.TempDir(), "retry"), t.TempDir()
+	store, db, err := c.Store.open(ctx, c.Database)
+	check(err)
+	defer func() {
+		if db != nil {
+			_ = db.Close()
+		}
+	}()
+	pub := publication.Publisher{Image: image, Index: idx, Ledger: db, Store: store}
+	live, err := pub.OpenLive(ctx, cut, el)
+	check(err)
+	check(live.Publish(ctx, last))
+	m := last.Manifest
+	key := fmt.Sprintf("v1/trees/%s/epochs/%d/live.json", m.Tree, m.Epoch)
+	head, err := store.Client.HeadObject(ctx, &s3.HeadObjectInput{Bucket: &store.Bucket, Key: &key})
+	check(err)
+	_, err = store.Client.PutObject(ctx, &s3.PutObjectInput{
+		Bucket: &store.Bucket, Key: &key, IfMatch: head.ETag, Body: strings.NewReader("null"),
+	})
+	check(err)
+	// Both directories are private to the test. Keep the predecessor's
+	// stage separate from the new endpoint's partially staged inbox.
+	ref := m.RootRef.Hex()
+	check(os.Remove(filepath.Join(last.Stage, "v1/rootrefs", ref+".bin")))
+	blocked := filepath.Join(c.EvidenceWork, "executor-live", cut.AcceptedID.Hex(), ref+".json")
+	check(os.MkdirAll(blocked, 0700))
+	var monitor proofMonitor
+	err = publishLiveView(ctx, c, pub, cut, el)
+	check(monitor.write(c, idx, err))
+	status, err := jsonfile.Read[proofMonitor](c.Database + ".status.json")
+	check(err)
+	if !strings.Contains(status.LastError, "restore live "+ref) || !strings.Contains(status.LastError, blocked) {
+		t.Fatal("expected both predecessor and inbox errors", status.LastError)
+	}
+	check(db.Close())
+	check(os.Remove(blocked))
+	store, db, err = c.Store.open(ctx, c.Database)
+	check(err)
+	pub.Store, pub.Ledger = store, db
+	c.RPC, c.ArchiveRPC = "", ""
+	if err := publishLiveView(ctx, c, pub, cut, el); !errors.Is(err, publication.ErrLiveRepairPending) {
+		t.Fatal("missing predecessor diagnostic before replacement", err)
+	}
+	check(publishLiveView(ctx, c, pub, cut, el))
+	obj, err := store.Client.GetObject(ctx, &s3.GetObjectInput{Bucket: &store.Bucket, Key: &key})
+	check(err)
+	defer func() { _ = obj.Body.Close() }()
+	var got publication.Manifest
+	check(json.NewDecoder(obj.Body).Decode(&got))
+	if got != m {
+		t.Fatal("failed to resume at the second epoch", got)
 	}
 }
 
@@ -282,7 +425,8 @@ func verifyLivePromotion(t *testing.T, work string, image *genesis.Image, idx *i
 	}
 	epoch := fmt.Sprintf("trees/%s/epochs/%d/", m.Tree, m.Epoch)
 	publish := func(dir string) error {
-		return publication.Publish(ctx, idx, task.Height, task.Stage, m, db, store, false, frozenRoute(dir, image))
+		pub := publication.Publisher{Index: idx, Image: image, Ledger: db, Store: store}
+		return pub.PublishPermanent(ctx, dir, task)
 	}
 	if err = publish(scratch); err == nil || !strings.Contains(err.Error(), "missing authenticated Accepted evidence") {
 		t.Fatal("missing history allowed publication", err)
@@ -335,40 +479,7 @@ func TestNativePublicationRestart(t *testing.T) {
 	}
 	db := open()
 	defer func() { _ = db.Close() }()
-	now := time.Unix(100, 0)
-	a := publication.Task{Height: 10, Stage: "objects", FinalEpoch: true, Manifest: publication.Manifest{Count: 1, RootIdentity: common.Hash{1}, RootRef: common.Hash{2}}}
-	b := a
-	b.Height, b.Manifest.RootRef = 11, common.Hash{3}
-	if err := publication.Observe(db, a, now, 0); err != nil {
-		t.Fatal(err)
-	}
-	intent := liveIntent{Task: b, Accepted: common.Hash{4}}
-	if err := intent.save(db); err != nil {
-		t.Fatal(err)
-	}
-	drain := func(want publication.Task) {
-		t.Helper()
-		if err := promoteLive(db); err != nil {
-			t.Fatal(err)
-		}
-		var published []publication.Task
-		if err := publication.Drain(t.Context(), db, now, func(_ context.Context, task publication.Task) error {
-			published = append(published, task)
-			return nil
-		}); err != nil || len(published) != 1 || published[0] != want {
-			t.Fatal("unexpected archive tasks", published, err)
-		}
-	}
-	drain(a)
-	if err := db.Close(); err != nil {
-		t.Fatal(err)
-	}
-	db = open()
-	if err := db.Set(nativeHeightKey(b.Height), intent.Accepted[:], pebble.Sync); err != nil {
-		t.Fatal(err)
-	}
-	drain(b)
-	if err := stopPublication(db, "verified-pair", l1source.ErrFinalityConflict); !errors.Is(err, l1source.ErrFinalityConflict) {
+	if err := publication.Stop(db, "verified-pair", l1source.ErrFinalityConflict); !errors.Is(err, l1source.ErrFinalityConflict) {
 		t.Fatal(err)
 	}
 	if err := db.Close(); err != nil {

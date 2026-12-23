@@ -63,6 +63,468 @@ fn execution_vector(name: &str) -> Result<serde_json::Value> {
     )
 }
 
+#[test]
+#[ignore = "requires the two Prepared Batches from settlement-live.sh snapshot"]
+fn exported_snapshot_batches() -> Result<()> {
+    use metis_protocol::{ProtocolVersion, ReplaySchedule};
+    use std::io::{BufRead, BufReader};
+    let run = std::path::PathBuf::from(std::env::var("METIS_SNAPSHOT_RUN")?);
+    let read = |file: &str| -> Result<serde_json::Value> {
+        Ok(serde_json::from_slice(&std::fs::read(run.join(file))?)?)
+    };
+    let authority = read("authority.json")?;
+    let evidence = read("evidence.json")?;
+    let initial = metis_protocol::l1::authenticate(&authority, &evidence)?;
+    let identity: replay::GenesisIdentity = serde_json::from_value(read("manifest.json")?)?;
+    let inputs = read("both.json")?;
+    let version = ProtocolVersion::V1;
+    let schedule = ReplaySchedule::client(identity.instance);
+    // This is the authenticated Go snapshot, independent of the H0 replay.
+    let snapshot = read("approved-parent.json")?;
+    let hash = |key: &str| serde_json::from_value::<B256>(snapshot[key].clone());
+    let approved = replay::ParentState {
+        instance: identity.instance,
+        chain_id: identity.chain_id,
+        execution_genesis: 0,
+        outbox_domain: None,
+        authority: authority.clone(),
+        head: common_head(&snapshot["Head"])?,
+        published: hash("Published")?.0,
+        applied: hash("Applied")?.0,
+        published_auth_version: version.rules()?.auth_version.0,
+        origin_storage_root: Some(hash("OriginStorageRoot")?),
+        outbox: None,
+    };
+    assert_eq!((approved.head.h, approved.head.e), (2, 1));
+    let reopen = |state: replay::ParentState| -> Result<_> {
+        let h = state.head.h;
+        let el = if h < 4 { 1 } else { 4 };
+        let signed = ReplayRecord::decode_canonical(&std::fs::read(run.join(format!("{h}.ssz")))?)?;
+        let opening = replay::ParentOpening {
+            consensus: signed.header.clone(),
+            execution: decode_exact(&std::fs::read(run.join(format!("{el}.header.rlp")))?)?,
+            published: metis_protocol::l1::authenticate(&authority, &evidence)?,
+        };
+        replay::StateParent::from_approved(schedule, state, opening)
+    };
+    let mut wrong = approved.clone();
+    wrong.head.time += 1;
+    assert!(reopen(wrong).is_err());
+    let mut wrong = approved.clone();
+    wrong.instance.0[0] ^= 1;
+    assert!(reopen(wrong).is_err());
+    let mut cold = reopen(approved.clone())?.batch(version, 5)?;
+    let mut parent = replay::RangeReplay::from_genesis(
+        genesis_head(&read("commitments.json")?, initial.time)?,
+        identity,
+        None,
+        authority.clone(),
+        &evidence,
+    )?
+    .into_state();
+    let mut lines = BufReader::new(std::fs::File::open(run.join("both.jsonl"))?).lines();
+    let mut facts = HistoryFacts::default();
+    let batches = inputs["Prepared"].as_array().unwrap();
+    assert_eq!(batches.len(), 2);
+    for (i, p) in batches.iter().enumerate() {
+        let m = &p["Manifest"];
+        let end = m["endHeight"].as_u64().unwrap();
+        let mut batch = parent.batch(version, end)?;
+        assert_eq!(batch.head(), &common_head(&p["Parent"])?);
+        let mut parts = HistoryFacts::default();
+        let mut last = None;
+        for h in m["startHeight"].as_u64().unwrap()..=end {
+            let line = lines.next().context("missing transition")??;
+            let out = batch
+                .advance_export(line.as_bytes())
+                .with_context(|| format!("H{h}"))?;
+            assert_eq!(out.head.h, h);
+            if i == 1 {
+                if h == 5 {
+                    let mut missing: serde_json::Value = serde_json::from_str(&line)?;
+                    missing["Header"] = "0x".into();
+                    assert!(cold.advance_export(&serde_json::to_vec(&missing)?).is_err());
+                    assert_eq!(cold.head().h, 4);
+                }
+                let step = cold.advance_export(line.as_bytes())?;
+                assert_eq!(step.head, out.head);
+                assert_eq!(step.block, out.block);
+                assert_eq!(step.auth_roots, out.auth_roots);
+                let shard = cold.seal_shard()?;
+                parts.extend(shard.facts.iter())?;
+                if h < end {
+                    let mut wrong = shard.post.clone();
+                    wrong.applied[0] ^= 1;
+                    assert!(reopen(wrong)?.resume(&shard).is_err());
+                    cold = reopen(shard.post.clone())?.resume(&shard)?;
+                }
+                last = Some(shard);
+            }
+        }
+        let shard = batch.seal_shard()?;
+        assert_eq!(
+            shard.cumulative.replay,
+            serde_json::from_value::<B256>(m["replayCommitment"].clone())?
+        );
+        assert_eq!(
+            shard.cumulative.auth,
+            serde_json::from_value::<B256>(m["authListCommitment"].clone())?
+        );
+        assert_eq!(
+            B256::from(shard.post.head.block_id),
+            serde_json::from_value::<B256>(m["lastBlockId"].clone())?
+        );
+        facts.extend(shard.facts.iter())?;
+        if i == 0 {
+            assert_eq!(shard.post, approved);
+        } else {
+            let last = last.context("missing snapshot suffix")?;
+            assert_eq!(last.cumulative, shard.cumulative);
+            assert_eq!(last.post, shard.post);
+            assert_eq!(parts, shard.facts);
+            assert_eq!(shard.post.head, common_head(&inputs["Post"])?);
+        }
+        parent = batch.finish_batch()?;
+    }
+    cold.finish_batch()?;
+    assert!(lines.next().is_none());
+    assert!(facts.iter().eq(serde_json::from_value::<Vec<HistoryFact>>(
+        inputs["Facts"].clone()
+    )?));
+    Ok(())
+}
+
+#[test]
+fn scheduled_hub_backlog() -> Result<()> {
+    use metis_protocol::{ProtocolVersion, ReplaySchedule, Schedule, normal::ReplayInputs};
+    let v = execution_vector("scheduled-backlog.json.gz")?;
+    let rows = &v["Rows"];
+    let authority = serde_json::from_str(include_str!("../../../spec/genesis/authority.json"))?;
+    let evidence = serde_json::from_str(include_str!("../../../spec/genesis/evidence.json"))?;
+    let identity: replay::GenesisIdentity =
+        serde_json::from_str(include_str!("../../../spec/genesis/manifest.json"))?;
+    let initial = || metis_protocol::l1::authenticate(&authority, &evidence);
+    let genesis = genesis_head(
+        &serde_json::from_str(include_str!("../../../spec/genesis/commitments.json"))?,
+        initial()?.time,
+    )?;
+    let upgrades: Vec<metis_protocol::ProtocolUpgrade> =
+        serde_json::from_value(v["Upgrades"].clone())?;
+    let field = |i: usize, key: &str| serde_json::from_value::<Bytes>(rows[i][key].clone());
+    let reopen = |state: &replay::ParentState| -> Result<_> {
+        let index = state.head.h as usize - 1;
+        let cl = ReplayInputs::from_ssz_bytes(&field(index, "Replay")?).unwrap();
+        // H2 and H3 advanced CL only. Both retain the V1 execution header.
+        Ok(replay::ParentOpening {
+            consensus: cl.header,
+            execution: decode_exact(&field(if index < 3 { 0 } else { index }, "Header")?)?,
+            published: initial()?,
+        })
+    };
+    let mut post = None;
+    for (i, end) in [1, 2, 5].into_iter().enumerate() {
+        let version = ProtocolVersion(i as u32 + 1);
+        let plan = Schedule::new(
+            identity.protocol_version,
+            genesis.time,
+            upgrades[..i].to_vec(),
+        )?;
+        let prefix: B256 = serde_json::from_value(v["Prefixes"][i].clone())?;
+        let verify = |hash| ReplaySchedule::from_witness(identity.instance, version, hash, &plan);
+        assert!(verify(B256::ZERO).is_err());
+        let schedule = verify(prefix)?;
+        let parent = match post.take() {
+            None => replay::StateParent::from_witness_genesis(
+                schedule,
+                genesis.block_id.into(),
+                genesis.clone(),
+                identity,
+                None,
+                authority.clone(),
+                &evidence,
+            )?,
+            Some(state) => {
+                let opening = reopen(&state)?;
+                replay::StateParent::from_approved(schedule, state, opening)?
+            }
+        };
+        // A verified prefix cannot supply a release the client lacks.
+        #[cfg(not(metis_test_versions))]
+        if version == ProtocolVersion(2) {
+            let error = parent.batch(version, end).err().context("accepted V2")?;
+            assert_eq!(error.to_string(), "unsupported protocol version 2");
+            return Ok(());
+        }
+        let mut batch = parent.batch(version, end)?;
+        for h in (i as u64 + 1)..=end {
+            let j = h as usize - 1;
+            if h == 4 {
+                let mixed: Bytes = serde_json::from_value(rows[j]["Requests"][0].clone())?;
+                assert_eq!(mixed[0], 0x70);
+                let items = metis_protocol::hub::decode_prefix_with(&mixed[1..], |_| schedule)?;
+                assert_eq!(items.len(), 2);
+                for (item, (seq, height, amount, ver)) in
+                    items.iter().zip([(17, 1, 1, 1), (18, 4, 2, 3)])
+                {
+                    assert_eq!(
+                        (item.sequence, item.enqueuedHeight, item.amount),
+                        (seq, height, amount)
+                    );
+                    assert_eq!(
+                        plan.version_at(item.enqueuedExecutionTime),
+                        ProtocolVersion(ver)
+                    );
+                }
+            }
+            let step = batch.advance_export(&serde_json::to_vec(&rows[j])?)?;
+            assert_eq!(step.head, common_head(&v["Heads"][j])?);
+            assert_eq!(step.block.is_some(), matches!(h, 1 | 4 | 5));
+            let shard = batch.seal_shard()?;
+            if h < end {
+                let opening = reopen(&shard.post)?;
+                batch = replay::StateParent::from_approved(schedule, shard.post.clone(), opening)?
+                    .resume(&shard)?;
+            } else {
+                let manifest = &v["Batches"][i];
+                assert_eq!(
+                    shard.cumulative.replay,
+                    serde_json::from_value::<B256>(manifest["replayCommitment"].clone())?
+                );
+                assert_eq!(
+                    shard.cumulative.auth,
+                    serde_json::from_value::<B256>(manifest["authListCommitment"].clone())?
+                );
+                post = Some(shard.post);
+            }
+        }
+        batch.finish_batch()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn outbox_execution_checkpoints() -> Result<()> {
+    let v = execution_vector("penalty-transitions.json.gz")?;
+    let expected: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../spec/testvectors/bridge/outbox-execution.json"
+    ))?;
+    let field = |object: &serde_json::Value, key: &str| {
+        serde_json::from_value::<Bytes>(object[key].clone())
+    };
+    let disabled = &v["Disabled"];
+    let raw = field(disabled, "Record")?;
+    let record = ReplayRecord::decode_canonical(&raw)?;
+    let context = |publication_plan| -> Result<_> {
+        Ok(replay::ReplayContext {
+            schedule: metis_protocol::ReplaySchedule::client(
+                record.header.network_instance_id.into(),
+            ),
+            chain_id: expected["Source"]["SourceChainId"].as_u64().unwrap(),
+            execution_genesis: 0,
+            outbox_domain: Some(serde_json::from_value(v["Domain"].clone())?),
+            publication_plan,
+            updated_source: None,
+            projection: None,
+            origin_storage_root: None,
+            da_price: serde_json::from_value(v["Price"].clone())?,
+        })
+    };
+    assert!(field(&expected, "Disabled")?.is_empty());
+    assert!(disabled["Requests"].is_null());
+    let (_, block) = replay::verify(
+        &record.body.context.parent,
+        context(record.body.context.publication_plan.into())?,
+        &raw,
+        &field(disabled, "Witness")?,
+        &field(disabled, "Header")?,
+        &[],
+    )?;
+    assert!(block.is_some());
+    // This separate enabled parent uses the same deployment. Replay the
+    // unchanged H1 directly. The shard below replays the H2 pause and UPDATE.
+    let row = &v["Rows"][0];
+    let input =
+        metis_protocol::normal::ReplayInputs::from_ssz_bytes(&field(row, "Replay")?).unwrap();
+    let requests = [field(&expected, "Unchanged")?];
+    assert_eq!(serde_json::to_value(&requests)?, row["Requests"]);
+    assert_eq!(
+        v["Rows"][1]["Requests"],
+        serde_json::json!([expected["Paused"]])
+    );
+    let verified = replay::verify_unsigned(
+        &input.body.context.parent.clone(),
+        context(input.body.context.publication_plan.into())?,
+        input,
+        &field(row, "Witness")?,
+        &field(row, "Header")?,
+        &requests,
+    )?;
+    assert_eq!(verified.head, common_head(&v["Parent"])?);
+    Ok(())
+}
+
+#[test]
+fn exported_penalty_shards() -> Result<()> {
+    use metis_protocol::{ProtocolVersion, ReplaySchedule, normal::ReplayInputs};
+    use ssz::Encode;
+    let v = execution_vector("penalty-transitions.json.gz")?;
+    let archive = Fixture::open(
+        Path::new("../../spec/testvectors/source-history.tar.gz").to_path_buf(),
+        None,
+    )?;
+    let authority = serde_json::from_slice(&archive.read("authority.json")?)?;
+    let evidence = serde_json::from_slice(&archive.read("evidence.json")?)?;
+    let genesis = || metis_protocol::l1::authenticate(&authority, &evidence);
+    let field = |object: &serde_json::Value, field: &str| {
+        serde_json::from_value::<Bytes>(object[field].clone())
+    };
+    let rows = v["Rows"].as_array().unwrap();
+    let row = |i: usize| serde_json::to_vec(&rows[i]);
+    let parent = ReplayInputs::from_ssz_bytes(&field(&rows[0], "Replay")?).unwrap();
+    let domain: B256 = serde_json::from_value(v["Domain"].clone())?;
+    let version = ProtocolVersion::V1;
+    let auth_version = version.rules()?.auth_version.0;
+    let checkpoint = |r: &serde_json::Value| -> Result<_> {
+        let requests: Vec<Bytes> = serde_json::from_value(r["Requests"].clone())?;
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0][0], 0x71);
+        metis_protocol::bridge::checkpoint(domain, &requests[0][1..])
+    };
+    let approved = replay::ParentState {
+        instance: parent.header.network_instance_id.into(),
+        chain_id: 761001,
+        execution_genesis: 0,
+        outbox_domain: Some(domain),
+        authority: authority.clone(),
+        head: common_head(&v["Parent"])?,
+        published: genesis()?.value_root(&authority, auth_version)?,
+        published_auth_version: auth_version,
+        applied: serde_json::from_value::<B256>(v["Applied"].clone())?.0,
+        origin_storage_root: Some(serde_json::from_value(v["OriginStorageRoot"].clone())?),
+        outbox: checkpoint(&rows[0])?,
+    };
+    let open = || -> Result<_> {
+        replay::RangeReplay::from_approved(
+            approved.clone(),
+            replay::ParentOpening {
+                consensus: parent.header.clone(),
+                execution: decode_exact(&field(&rows[0], "Header")?)?,
+                published: genesis()?,
+            },
+        )
+    };
+    let mut signed = open()?;
+    let mut full = open()?.into_state().batch(version, 3)?;
+    let mut split = open()?.into_state().batch(version, 3)?;
+    let mut facts = HistoryFacts::default();
+    for i in 1..=2 {
+        let step = &v["Signed"][i - 1];
+        let raw = field(step, "Record")?;
+        let r = ReplayRecord::decode_canonical(&raw)?;
+        let source = rows[i].get("Source");
+        let (header, req) = match r.header.kind {
+            1 => (
+                field(step, "Header")?,
+                serde_json::from_value::<Vec<Bytes>>(step["Requests"].clone())?,
+            ),
+            3 => (
+                field(step, "CandidateHeader")?,
+                serde_json::from_value(step["CandidateRequests"].clone())?,
+            ),
+            _ => anyhow::bail!("unexpected signed result"),
+        };
+        assert_eq!(header, field(&rows[i], "Header")?);
+        assert_eq!(serde_json::to_value(&req)?, rows[i]["Requests"]);
+        assert_eq!(r.replay_inputs().as_ssz_bytes(), field(&rows[i], "Replay")?);
+        let block = signed.advance(&raw, &field(step, "Witness")?, &header, &req, source)?;
+        let original = full.advance_export(&row(i)?)?;
+        assert_eq!(original.head, *signed.head());
+        assert_eq!(original.block, block);
+        if i == 1 {
+            // Pause suppresses new sends, not the unchanged checkpoint.
+            assert_eq!(rows[0]["Requests"], rows[1]["Requests"]);
+            assert_eq!(checkpoint(&rows[1])?, approved.outbox);
+            assert!(split.advance_export(&row(2)?).is_err());
+            for key in ["Source", "BAL", "Witness"] {
+                let mut bad = rows[i].clone();
+                bad.as_object_mut().unwrap().remove(key);
+                assert!(
+                    split.advance_export(&serde_json::to_vec(&bad)?).is_err(),
+                    "{key}"
+                );
+            }
+            assert_eq!(split.head(), &approved.head);
+        } else {
+            assert_eq!((req[0][0], req[1][0]), (0x70, 0x71));
+            assert_eq!(r.body.predicate(), INVALID_EXECUTION_HASH);
+            assert!(block.is_none());
+            let before = split.head().clone();
+            for key in ["Header", "Requests"] {
+                let mut bad = rows[i].clone();
+                bad.as_object_mut().unwrap().remove(key);
+                let err = split
+                    .advance_export(&serde_json::to_vec(&bad)?)
+                    .unwrap_err();
+                assert!(
+                    err.to_string().contains(&format!("missing field `{key}`")),
+                    "{err}"
+                );
+                assert_eq!(split.head(), &before);
+            }
+            for (wrong, reason) in [
+                (serde_json::json!([]), "request opening mismatch"),
+                (serde_json::json!([req[1]]), "request opening mismatch"),
+                (
+                    serde_json::json!([req[1], req[0]]),
+                    "invalid request family order",
+                ),
+                (
+                    serde_json::json!([req[0], "0x7101"]),
+                    "request opening mismatch",
+                ),
+            ] {
+                let mut bad = rows[i].clone();
+                bad["Requests"] = wrong;
+                let err = split
+                    .advance_export(&serde_json::to_vec(&bad)?)
+                    .unwrap_err();
+                assert_eq!(err.to_string(), reason);
+                assert_eq!(split.head(), &before);
+            }
+        }
+        let out = split.advance_export(&row(i)?)?;
+        assert_eq!(out.head, original.head);
+        assert_eq!(out.auth_roots, original.auth_roots);
+        assert_eq!(out.block, original.block);
+        let shard = split.seal_shard()?;
+        facts.extend(shard.facts.iter())?;
+        assert_eq!(shard.post, signed.parent_state()?);
+        if i == 1 {
+            let opening = replay::ParentOpening {
+                consensus: r.header.clone(),
+                execution: decode_exact(&header)?,
+                published: metis_protocol::l1::successor(&authority, &genesis()?, source.unwrap())?,
+            };
+            split = replay::StateParent::from_approved(
+                ReplaySchedule::client(approved.instance),
+                shard.post.clone(),
+                opening,
+            )?
+            .resume(&shard)?;
+        } else {
+            let whole = full.seal_shard()?;
+            assert_eq!(shard.cumulative, whole.cumulative);
+            assert_eq!(shard.post, whole.post);
+            assert!(facts.iter().eq(whole.facts.iter()));
+            assert!(facts.iter().eq(signed.take_history_facts().iter()));
+            assert_eq!(shard.post.head, common_head(&v["Head"])?);
+            assert_eq!(shard.post.outbox, approved.outbox);
+        }
+    }
+    split.finish_batch()?;
+    Ok(())
+}
+
 fn check_execution_penalty(name: &str, predicate: u8, hash_matches: bool) -> Result<()> {
     use metis_protocol::normal::ReplayInputs;
     use ssz::Encode;
@@ -736,7 +1198,7 @@ fn request_histories() -> Result<()> {
             serde_json::from_str(include_str!("../../../spec/genesis/evidence.json"))?;
         let manifest: serde_json::Value =
             serde_json::from_str(include_str!("../../../spec/genesis/manifest.json"))?;
-        let identity: replay::GenesisIdentity = serde_json::from_value(manifest)?;
+        let identity: replay::GenesisIdentity = serde_json::from_value(manifest.clone())?;
         let start = metis_protocol::l1::authenticate(&authority, &evidence)?;
         let mut head = genesis_head(&history["Genesis"], start.time)?;
         let execution_genesis = history["ExecutionGenesis"].as_u64().unwrap_or(0);
@@ -787,25 +1249,44 @@ fn request_histories() -> Result<()> {
             serde_json::from_value(config["prefixes"][0]["scheduleCommitment"].clone())?,
             &plan,
         )?;
-        let mut unsigned = replay::RangeReplay::from_genesis(
-            head.clone(),
-            identity,
-            None,
-            authority.clone(),
-            &evidence,
-        )?;
+        let steps = history["Steps"].as_array().context("missing steps")?;
+        let end = steps.len() as u64;
+        let start_batch = || {
+            replay::StateParent::from_witness_genesis(
+                schedule,
+                head.block_id.into(),
+                head.clone(),
+                identity,
+                None,
+                authority.clone(),
+                &evidence,
+            )?
+            .batch(identity.protocol_version, end)
+        };
+        let mut unsigned = start_batch()?;
+        let mut split = matches!(
+            name,
+            "TestHubBacklogAcrossConsensusOnlyResults"
+                | "TestKeyRevealFeeLifecycle"
+                | "TestInvalidKeyReveal"
+                | "TestRecommittedBeneficiary"
+        )
+        .then(start_batch)
+        .transpose()?;
+        let mut suffix: Option<replay::StateReplay<'_>> = None;
+        let mut facts = HistoryFacts::default();
         let mut range =
             replay::RangeReplay::from_genesis(head, identity, None, authority, &evidence)
                 .with_context(|| format!("{} Genesis", path.display()))?;
         let key_reveal_history = name == "TestInvalidKeyReveal";
-        for step in history["Steps"].as_array().context("missing steps")? {
+        for step in steps {
             let raw =
                 |key: &str| -> Result<Bytes> { Ok(serde_json::from_value(step[key].clone())?) };
             let record = raw("Record")?;
             let r = ReplayRecord::from_ssz_bytes(&record).unwrap();
             let witness = raw("Witness")?;
-            let recommitted = name == "TestRecommittedBeneficiary" && r.header.height == 2;
-            let (header, requests) = if recommitted {
+            let recommitted = !step["FalseNormal"].is_null();
+            if recommitted {
                 use ssz::Encode;
                 let parent = range.head().clone();
                 let false_normal = raw("FalseNormal")?;
@@ -844,15 +1325,26 @@ fn request_histories() -> Result<()> {
                     (r.header.kind, r.body.predicate()),
                     (3, metis_protocol::normal::INVALID_EXECUTION_HASH)
                 );
-                (actual, vec![])
-            } else if r.header.kind == 1 {
-                (
-                    raw("Header")?,
-                    serde_json::from_value::<Option<Vec<Bytes>>>(step["Requests"].clone())?
+                assert!(
+                    unsigned
+                        .advance(r.replay_inputs(), &witness, &[], &[], None)
+                        .is_err()
+                );
+                assert_eq!(unsigned.head(), &parent);
+            }
+            let requests_for = |field: &str| -> Result<Vec<Bytes>> {
+                Ok(
+                    serde_json::from_value::<Option<Vec<Bytes>>>(step[field].clone())?
                         .unwrap_or_default(),
                 )
-            } else {
-                (Bytes::new(), vec![])
+            };
+            let (header, requests) = match (r.header.kind, r.body.predicate()) {
+                (1, _) => (raw("Header")?, requests_for("Requests")?),
+                (3, INVALID_EXECUTION_HASH | INVALID_EXECUTION_BLOCK_SIZE) => (
+                    raw("CandidateHeader")?,
+                    serde_json::from_value(step["CandidateRequests"].clone())?,
+                ),
+                _ => (Bytes::new(), vec![]),
             };
             if key_reveal_history && r.header.height == 3 {
                 assert_eq!(
@@ -1253,14 +1745,41 @@ fn request_histories() -> Result<()> {
                     leaves
                 );
             }
-            if name == "TestEndBlockRaisedBid" && r.header.height == 2 {
+            if name == "TestEndBlockRaisedBid" {
                 let effects = native_effects(&r, &witness, &requests)?;
-                assert!(signed.as_ref().unwrap().results.is_empty());
-                assert!(requests.is_empty() && effects.withdrawals.is_empty());
-                assert!(effects.deposit_outcomes.is_empty() && effects.key_reveal_fees.is_empty());
+                // H1 commits the raised bid. The competing withdrawal would
+                // fit at 10 Gwei, but not at 12. H2 is a real zero-price win.
+                let zero_price = r.header.height == 2;
+                let bid = if zero_price { 0 } else { 12 };
+                assert_eq!(r.body.auction().unwrap().bid.amount, bid);
                 assert_eq!(
                     (effects.rewards.fixed_gwei, effects.rewards.bid_gwei),
-                    (1, 0)
+                    (1, bid)
+                );
+                assert!(effects.withdrawals.is_empty());
+                if zero_price {
+                    assert!(signed.as_ref().unwrap().results.is_empty());
+                    assert!(requests.is_empty());
+                    assert!(
+                        effects.deposit_outcomes.is_empty() && effects.key_reveal_fees.is_empty()
+                    );
+                }
+            }
+            if name == "TestEndBlockBeneficiaryChange" {
+                let effects = native_effects(&r, &witness, &requests)?;
+                let original: alloy_primitives::Address =
+                    serde_json::from_value(manifest["Sequencers"][0]["Beneficiary"].clone())?;
+                // H1 and H6 update the payout. Both still pay the old
+                // beneficiary, including the block with the ownership change.
+                let recipient = if (2..=6).contains(&r.header.height) {
+                    alloy_primitives::address!("00000000000000000000000000000000000000ac")
+                } else {
+                    original
+                };
+                assert_eq!(effects.rewards.coinbase, recipient.into_array());
+                assert_eq!(
+                    (effects.rewards.fixed_gwei, effects.rewards.bid_gwei),
+                    (1, 1)
                 );
             }
             if name == "TestWeightedWinnerGovernance" && r.header.height == 7 {
@@ -1328,16 +1847,56 @@ fn request_histories() -> Result<()> {
                 assert_eq!(head.execution_hash, parent.execution_hash);
                 assert_eq!(head.execution_root, parent.execution_root);
             }
-            let (result, roots) = unsigned.advance_unsigned(
-                schedule,
-                r.replay_inputs(),
-                &witness,
-                &header,
-                &requests,
-                None,
-            )?;
+            let replay::UnsignedResult {
+                block: result,
+                auth_roots: roots,
+                ..
+            } = unsigned.advance(r.replay_inputs(), &witness, &header, &requests, None)?;
             assert_eq!(result, signed);
             assert_eq!(unsigned.head(), range.head());
+            if let Some(cursor) = &mut split {
+                // A new Batch after H1 and a resumed shard have different fold
+                // domains, but must yield the same results and obligations.
+                for replay in std::iter::once(&mut *cursor).chain(suffix.iter_mut()) {
+                    let step =
+                        replay.advance(r.replay_inputs(), &witness, &header, &requests, None)?;
+                    assert_eq!(&step.head, range.head());
+                    assert_eq!(step.block, signed);
+                    assert_eq!(step.auth_roots, roots);
+                }
+                let shard = cursor.seal_shard()?;
+                facts.extend(shard.facts.iter())?;
+                let parent = range.parent_state()?;
+                assert_eq!(shard.post, parent);
+                if r.header.height < end {
+                    // Header always describes the installed E, including after
+                    // NO_REVEAL and INVALID. These fixtures keep Genesis L1.
+                    let reopen = || {
+                        let opening = replay::ParentOpening {
+                            consensus: r.header.clone(),
+                            execution: decode_exact(&raw("Header")?)?,
+                            published: metis_protocol::l1::authenticate(
+                                &parent.authority,
+                                &evidence,
+                            )?,
+                        };
+                        replay::StateParent::from_approved(schedule, parent.clone(), opening)
+                    };
+                    if r.header.height == 1 {
+                        suffix = Some(reopen()?.batch(identity.protocol_version, end)?);
+                    }
+                    *cursor = reopen()?.resume(&shard)?;
+                } else {
+                    let all = unsigned.seal_shard()?;
+                    assert_eq!(all.post, parent);
+                    assert_eq!(all.cumulative, shard.cumulative);
+                    assert!(facts.iter().eq(all.facts.iter()));
+                    assert!(facts.iter().eq(range.take_history_facts().iter()));
+                    let mut tail = suffix.take().context("missing nonzero parent")?;
+                    assert_eq!(tail.seal_shard()?.post, parent);
+                    tail.finish_batch()?;
+                }
+            }
             if check_go_auth_roots {
                 let expected = match r.header.height {
                     h if cold => [1, 1, 1, 2, 2][h as usize - 1],
@@ -1580,7 +2139,7 @@ fn unsigned_state_replays_and_binds_historical_roles() -> Result<()> {
         &plan,
     )?;
     let start = |expected| {
-        replay::RangeReplay::from_witness_genesis(
+        replay::StateParent::from_witness_genesis(
             schedule,
             expected,
             genesis_head(&history["Genesis"], initial.time)?,
@@ -1593,7 +2152,24 @@ fn unsigned_state_replays_and_binds_historical_roles() -> Result<()> {
     let mut wrong_parent = journal.parent_block_id;
     wrong_parent[0] ^= 1;
     assert!(start(wrong_parent).is_err());
-    let mut range = start(journal.parent_block_id)?;
+    let mut range =
+        start(journal.parent_block_id)?.batch(journal.protocol_version, journal.end_height)?;
+    let mut uninterrupted =
+        start(journal.parent_block_id)?.batch(journal.protocol_version, journal.end_height)?;
+    let mut union = HistoryFacts::default();
+    let mut from_middle: Option<replay::StateReplay<'_>> = None;
+    assert!(range.seal_shard().is_err());
+    assert!(
+        start(journal.parent_block_id)?
+            .batch(journal.protocol_version, 0)
+            .is_err()
+    );
+    assert!(
+        start(journal.parent_block_id)?
+            .batch(journal.protocol_version, journal.end_height)?
+            .finish_batch()
+            .is_err()
+    );
     let mut auth = initial_auth_list_commitment(
         journal.network_instance_id,
         journal.protocol_version,
@@ -1621,7 +2197,7 @@ fn unsigned_state_replays_and_binds_historical_roles() -> Result<()> {
             let parent = range.head().clone();
             assert_eq!(
                 range
-                    .advance_unsigned(schedule, wrong, &witness, &header, &requests, None)
+                    .advance(wrong, &witness, &header, &requests, None)
                     .unwrap_err()
                     .to_string(),
                 "bid KeyID differs from parent binding"
@@ -1636,7 +2212,7 @@ fn unsigned_state_replays_and_binds_historical_roles() -> Result<()> {
                 - 1;
             assert_eq!(
                 range
-                    .advance_unsigned(schedule, too_early, &witness, &header, &requests, None)
+                    .advance(too_early, &witness, &header, &requests, None)
                     .unwrap_err()
                     .to_string(),
                 "result before authorized window"
@@ -1650,7 +2226,7 @@ fn unsigned_state_replays_and_binds_historical_roles() -> Result<()> {
             illegal_window.header.body_root = illegal_window.body.root();
             assert_eq!(
                 range
-                    .advance_unsigned(schedule, illegal_window, &witness, &header, &requests, None)
+                    .advance(illegal_window, &witness, &header, &requests, None)
                     .unwrap_err()
                     .to_string(),
                 "invalid recovery window"
@@ -1658,8 +2234,57 @@ fn unsigned_state_replays_and_binds_historical_roles() -> Result<()> {
             assert_eq!(range.head(), &parent);
         }
         let input = ReplayInputs::from_ssz_bytes(&r.replay_inputs().as_ssz_bytes()).unwrap();
-        let (_, roots) =
-            range.advance_unsigned(schedule, input, &witness, &header, &requests, None)?;
+        let out = range.advance(input, &witness, &header, &requests, None)?;
+        let full = uninterrupted.advance(r.replay_inputs(), &witness, &header, &requests, None)?;
+        assert_eq!(out.block, full.block);
+        assert_eq!(out.head, full.head);
+        assert_eq!(out.auth_roots, full.auth_roots);
+        let roots = out.auth_roots;
+        if let Some(mid) = &mut from_middle {
+            let cold = mid.advance(r.replay_inputs(), &witness, &header, &requests, None)?;
+            assert_eq!(cold.head, full.head);
+            assert_eq!(cold.block, full.block);
+            assert_eq!(cold.auth_roots, full.auth_roots);
+        }
+        if i == 0 {
+            let mut shard = range.seal_shard()?;
+            union.extend(shard.facts.iter())?;
+            let opening = || -> Result<replay::ParentOpening> {
+                Ok(replay::ParentOpening {
+                    consensus: r.header.clone(),
+                    execution: decode_exact(&header)?,
+                    published: metis_protocol::l1::authenticate(&authority, &evidence)?,
+                })
+            };
+            let reopen =
+                || replay::StateParent::from_approved(schedule, shard.post.clone(), opening()?);
+            let mut bad = opening()?;
+            bad.consensus.time += 1;
+            assert!(replay::StateParent::from_approved(schedule, shard.post.clone(), bad).is_err());
+            let mut bad = opening()?;
+            bad.execution.number += 1;
+            assert!(replay::StateParent::from_approved(schedule, shard.post.clone(), bad).is_err());
+            let mut bad = shard.post.clone();
+            bad.published[0] ^= 1;
+            assert!(replay::StateParent::from_approved(schedule, bad, opening()?).is_err());
+            let mut bad = shard.post.clone();
+            bad.applied[0] ^= 1;
+            assert!(
+                replay::StateParent::from_approved(schedule, bad, opening()?)?
+                    .resume(&shard)
+                    .is_err()
+            );
+            shard.batch.schedule_commitment[0] ^= 1;
+            assert!(reopen()?.resume(&shard).is_err());
+            shard.batch.schedule_commitment[0] ^= 1;
+            range = reopen()?.resume(&shard)?;
+            from_middle = Some(reopen()?.batch(journal.protocol_version, journal.end_height)?);
+            assert!(
+                range
+                    .advance(r.replay_inputs(), &witness, &header, &requests, None)
+                    .is_err()
+            );
+        }
         let expected: Vec<B256> = serde_json::from_value(step["AuthStatementRoots"].clone())?;
         assert!(roots.iter().copied().map(B256::from).eq(expected));
         if let Some(next) = steps.get(i + 1) {
@@ -1678,6 +2303,23 @@ fn unsigned_state_replays_and_binds_historical_roles() -> Result<()> {
     assert_eq!(range.head().h, journal.end_height);
     assert_eq!(B256::from(range.head().block_id), journal.last_block_id);
     assert_eq!(auth, journal.auth_list_commitment);
+    let last = range.seal_shard()?;
+    let full = uninterrupted.seal_shard()?;
+    let cold = from_middle.context("no cold range")?.seal_shard()?;
+    union.extend(last.facts.iter())?;
+    assert_eq!(union, full.facts);
+    assert_eq!(last.facts, cold.facts);
+    assert_eq!(last.post, full.post);
+    assert_eq!(last.post, cold.post);
+    assert_eq!(last.batch, full.batch);
+    assert_eq!(last.cumulative, full.cumulative);
+    assert_ne!(last.initial, cold.initial);
+    assert_eq!(last.cumulative.auth, journal.auth_list_commitment);
+    assert_eq!(
+        last.cumulative.replay,
+        serde_json::from_value::<B256>(state["replayCommitment"].clone())?
+    );
+    range.finish_batch()?;
     Ok(())
 }
 
@@ -2136,7 +2778,8 @@ fn maximum_recovery_settlement() -> Result<()> {
         let prepared = json(&format!("{name}.batch.json"))?;
         assert_eq!(prepared, data["Prepared"][0]);
         assert_eq!(
-            range_anchor(&range).abi_encode(),
+            metis_da_blob::settlement::StateAnchor::from_head(range.head(), range.outbox())
+                .abi_encode(),
             public.parent.abi_encode()
         );
         assert_eq!(
@@ -2187,7 +2830,11 @@ fn maximum_recovery_settlement() -> Result<()> {
         assert_eq!(range.head(), &common_head(&data["Post"])?);
         assert_eq!(statement, batch.statement());
         check_replayed_facts(&mut range, &data)?;
-        assert_eq!(range_anchor(&range).abi_encode(), public.post.abi_encode());
+        assert_eq!(
+            metis_da_blob::settlement::StateAnchor::from_head(range.head(), range.outbox())
+                .abi_encode(),
+            public.post.abi_encode()
+        );
     }
     Ok(())
 }
@@ -2251,7 +2898,8 @@ fn check_capacity(history: Fixture, ranges: &[(&str, &[usize])]) -> Result<()> {
         } = check_accepted_range(&history, name, &data, &initial, &route, chain_id, &plan)?;
         assert_eq!(range.head(), &common_head(&data["Parent"])?);
         assert_eq!(
-            range_anchor(&range).abi_encode(),
+            metis_da_blob::settlement::StateAnchor::from_head(range.head(), range.outbox())
+                .abi_encode(),
             public.parent.abi_encode()
         );
         assert!(
@@ -2304,7 +2952,11 @@ fn check_capacity(history: Fixture, ranges: &[(&str, &[usize])]) -> Result<()> {
         }
         assert!(blobs.is_empty());
         assert_eq!(range.head(), &common_head(&data["Post"])?);
-        assert_eq!(range_anchor(&range).abi_encode(), public.post.abi_encode());
+        assert_eq!(
+            metis_da_blob::settlement::StateAnchor::from_head(range.head(), range.outbox())
+                .abi_encode(),
+            public.post.abi_encode()
+        );
         check_replayed_facts(&mut range, &data)?;
     }
     Ok(())
@@ -2375,9 +3027,12 @@ fn source_replay(sample: &str, fees: Option<&serde_json::Value>) -> Result<()> {
         )
     };
     let mut range = start()?;
-    let mut unsigned = start()?;
+    let mut unsigned = start()?
+        .into_state()
+        .batch(metis_protocol::ProtocolVersion::V1, 5)?;
     let mut published = initial;
     let mut pending = None;
+    let mut retry: Option<replay::StateReplay<'_>> = None;
     let mut vault_balance = None;
     let bytes = |v: &serde_json::Value, key: &str| -> Result<Bytes> {
         Ok(serde_json::from_value(v[key].clone())?)
@@ -2397,7 +3052,9 @@ fn source_replay(sample: &str, fees: Option<&serde_json::Value>) -> Result<()> {
         let header = match (successor, r.header.kind, r.body.predicate()) {
             (Some(v), 1, _) => bytes(v, "Header")?.to_vec(),
             (_, 1, _) => read(&format!("{h}.header.rlp"))?,
-            (_, 3, 2) => read(&format!("{h}.candidate-header.rlp"))?,
+            (_, 3, INVALID_EXECUTION_HASH | INVALID_EXECUTION_BLOCK_SIZE) => {
+                read(&format!("{h}.candidate-header.rlp"))?
+            }
             _ => vec![],
         };
         let source = if h <= 2 {
@@ -2419,15 +3076,8 @@ fn source_replay(sample: &str, fees: Option<&serde_json::Value>) -> Result<()> {
             _ => r.replay_inputs(),
         };
         let public = range.advance(&raw, &witness, &header, &[], source.as_ref())?;
-        let (recovered, _) = unsigned.advance_unsigned(
-            metis_protocol::ReplaySchedule::client(r.body.context.network_instance_id.into()),
-            inputs,
-            &witness,
-            &header,
-            &[],
-            source.as_ref(),
-        )?;
-        assert_eq!(public, recovered);
+        let recovered = unsigned.advance(inputs, &witness, &header, &[], source.as_ref())?;
+        assert_eq!(public, recovered.block);
         assert_eq!(unsigned.head(), range.head());
         if let Some(source) = &source {
             pending = Some(metis_protocol::l1::successor(
@@ -2439,7 +3089,53 @@ fn source_replay(sample: &str, fees: Option<&serde_json::Value>) -> Result<()> {
             expected.push(HistoryFact::from(update));
         }
         let used = range.take_history_facts();
-        assert_eq!(used, unsigned.take_history_facts());
+        let shard = unsigned.seal_shard()?;
+        assert_eq!(used, shard.facts);
+        assert_eq!(shard.post, range.parent_state()?);
+        if let Some(mut cold) = retry.take() {
+            // The signed and warm cursors remember the H2 UPDATE. A cold
+            // continuation after a CL-only result must open it again.
+            let before = cold.head().clone();
+            assert_eq!(
+                cold.advance(r.replay_inputs(), &witness, &header, &[], None)
+                    .err()
+                    .context("reused an absent UPDATE")?
+                    .to_string(),
+                "missing authenticated publication"
+            );
+            assert_eq!(cold.head(), &before);
+            let next = cold.advance(
+                r.replay_inputs(),
+                &witness,
+                &header,
+                &[],
+                Some(&json("2.history.json")?),
+            )?;
+            assert_eq!(next.block, public);
+            let resumed = cold.seal_shard()?;
+            assert_eq!(resumed.post, shard.post);
+            assert_eq!(resumed.cumulative, shard.cumulative);
+            assert_eq!(resumed.facts, shard.facts);
+        }
+        if matches!(h, 2 | 3) {
+            let opening = replay::ParentOpening {
+                consensus: r.header.clone(),
+                execution: decode_exact(&read("1.header.rlp")?)?,
+                published: metis_protocol::l1::successor(
+                    &authority,
+                    &metis_protocol::l1::authenticate(&authority, &evidence)?,
+                    &json("1.history.json")?,
+                )?,
+            };
+            retry = Some(
+                replay::StateParent::from_approved(
+                    metis_protocol::ReplaySchedule::client(shard.post.instance),
+                    shard.post.clone(),
+                    opening,
+                )?
+                .resume(&shard)?,
+            );
+        }
         assert_eq!(
             used.iter().collect::<Vec<_>>(),
             expected,
@@ -2581,26 +3277,6 @@ fn genesis_head(v: &serde_json::Value, time: u64) -> Result<metis_protocol::norm
     )
 }
 
-fn range_anchor(range: &replay::RangeReplay) -> metis_da_blob::settlement::StateAnchor {
-    use metis_da_blob::settlement::{OutboxCheckpoint, StateAnchor};
-    let h = range.head();
-    let outbox = range.outbox();
-    StateAnchor {
-        consensusHeight: h.h,
-        consensusBlockID: h.block_id.into(),
-        consensusStateRoot: h.consensus_root.into(),
-        executionHeight: h.e,
-        executionBlockHash: h.execution_hash.into(),
-        executionStateRoot: h.execution_root.into(),
-        outbox: OutboxCheckpoint {
-            present: outbox.is_some(),
-            identity: outbox.map_or(B256::ZERO, |c| c.identity),
-            root: outbox.map_or(B256::ZERO, |c| c.root),
-            count: outbox.map_or(0, |c| c.count),
-        },
-    }
-}
-
 #[test]
 #[ignore = "requires the controlled bridge archive with finalized settlement ranges"]
 fn bridge_ranges() -> Result<()> {
@@ -2644,13 +3320,20 @@ fn bridge_ranges() -> Result<()> {
         direction: 1,
     };
     let domain = source.hash()?;
-    let mut range = replay::RangeReplay::from_genesis(
-        genesis_head(&json("source/commitments.json")?, initial.time)?,
-        serde_json::from_value(m)?,
-        Some(domain),
-        auth,
-        &proof,
-    )?;
+    let identity: replay::GenesisIdentity = serde_json::from_value(m)?;
+    let start = || {
+        replay::RangeReplay::from_genesis(
+            genesis_head(&json("source/commitments.json")?, initial.time)?,
+            identity,
+            Some(domain),
+            auth.clone(),
+            &proof,
+        )
+    };
+    let mut range = start()?;
+    let mut state = start()?.into_state();
+    let mut updates = Vec::new();
+    let mut execution = Vec::new();
     let generic = [
         ("fulu", None),
         ("enabled", Some(1)),
@@ -2687,35 +3370,97 @@ fn bridge_ranges() -> Result<()> {
             .collect::<Result<_, _>>()?;
         public.claim(&manifests)?;
         assert_eq!(
-            range_anchor(&range).abi_encode(),
+            metis_da_blob::settlement::StateAnchor::from_head(range.head(), range.outbox())
+                .abi_encode(),
             public.parent.abi_encode()
         );
-        for h in range.head().h + 1..=public.post.consensusHeight {
-            let base = dir.join(format!("history/{h}"));
-            let read = |ext: &str| std::fs::read(base.with_extension(ext));
-            let history = if base.with_extension("history.json").is_file() {
-                Some(serde_json::from_slice(&read("history.json")?)?)
-            } else {
-                None
-            };
-            let req: Vec<Bytes> = serde_json::from_slice(&read("requests.json")?)?;
-            let raw = read("ssz")?;
-            let signed = ReplayRecord::from_ssz_bytes(&raw).unwrap();
-            let parent = range.outbox();
-            let header = if signed.header.kind == 1 {
-                read("header.rlp")?
-            } else {
-                ensure!(signed.header.kind == 2, "expected NO_REVEAL");
-                Vec::new()
-            };
-            range.advance(&raw, &read("witness.rlp")?, &header, &req, history.as_ref())?;
-            if signed.header.kind == 2 {
-                assert_eq!(range.outbox(), parent);
+        let mut facts = HistoryFacts::default();
+        for manifest in &manifests {
+            assert_eq!(manifest.start_height, range.head().h + 1);
+            let mut batch = state.batch(identity.protocol_version, manifest.end_height)?;
+            let mut next = None;
+            for h in manifest.start_height..=manifest.end_height {
+                let base = dir.join(format!("history/{h}"));
+                let read = |ext: &str| std::fs::read(base.with_extension(ext));
+                let history = if base.with_extension("history.json").is_file() {
+                    Some(serde_json::from_slice(&read("history.json")?)?)
+                } else {
+                    None
+                };
+                let req: Vec<Bytes> = serde_json::from_slice(&read("requests.json")?)?;
+                let raw = read("ssz")?;
+                let signed = ReplayRecord::decode_canonical(&raw)?;
+                let parent = range.outbox();
+                let header = if signed.header.kind == 1 {
+                    execution = read("header.rlp")?;
+                    &execution[..]
+                } else {
+                    ensure!(signed.header.kind == 2, "expected NO_REVEAL");
+                    &[]
+                };
+                let witness = read("witness.rlp")?;
+                let block = range.advance(&raw, &witness, header, &req, history.as_ref())?;
+                let step = batch.advance(
+                    signed.replay_inputs(),
+                    &witness,
+                    header,
+                    &req,
+                    history.as_ref(),
+                )?;
+                assert_eq!(step.block, block);
+                if signed.header.kind == 2 {
+                    assert_eq!(range.outbox(), parent);
+                } else if let Some(history) = history {
+                    updates.push(history);
+                }
+                let shard = batch.seal_shard()?;
+                assert_eq!(shard.post, range.parent_state()?);
+                facts.extend(shard.facts.iter())?;
+                if h == manifest.end_height {
+                    assert_eq!(shard.cumulative.replay, manifest.replay_commitment);
+                    assert_eq!(shard.cumulative.auth, manifest.auth_list_commitment);
+                }
+                // Reopen active Outboxes at Batch boundaries, including the
+                // CL-only parent of a send, and inside a multi-height Batch.
+                if shard.post.outbox.is_some()
+                    && (h == manifest.start_height || h == manifest.end_height)
+                {
+                    let published = updates
+                        .iter()
+                        .try_fold(metis_protocol::l1::authenticate(&auth, &proof)?, |p, u| {
+                            metis_protocol::l1::successor(&auth, &p, u)
+                        })?;
+                    let opening = replay::ParentOpening {
+                        consensus: signed.header.clone(),
+                        execution: decode_exact(&execution)?,
+                        published,
+                    };
+                    let schedule = metis_protocol::ReplaySchedule::client(instance);
+                    let cold = replay::StateParent::from_approved(
+                        schedule,
+                        range.parent_state()?,
+                        opening,
+                    )?;
+                    if h == manifest.end_height {
+                        next = Some(cold);
+                    } else {
+                        batch = cold.resume(&shard)?;
+                    }
+                }
             }
+            let finished = batch.finish_batch()?;
+            state = next.unwrap_or(finished);
         }
+        assert!(facts.iter().eq(serde_json::from_value::<Vec<HistoryFact>>(
+            inputs["Facts"].clone()
+        )?));
         assert_eq!(range.head(), &common_head(&inputs["Post"])?);
         check_replayed_facts(&mut range, &inputs)?;
-        assert_eq!(range_anchor(&range).abi_encode(), public.post.abi_encode());
+        assert_eq!(
+            metis_da_blob::settlement::StateAnchor::from_head(range.head(), range.outbox())
+                .abi_encode(),
+            public.post.abi_encode()
+        );
         assert_eq!(
             range.outbox().map(|c| (c.identity, c.count)),
             count.map(|n| (domain, n))

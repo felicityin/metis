@@ -1,29 +1,212 @@
 package node
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"slices"
+	"sort"
 	"sync/atomic"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 
-	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/protocol"
 )
 
 type settlementBackend struct {
-	current    *atomic.Pointer[protocol.SettlementView]
+	current    *atomic.Pointer[settlementObservation]
+	check      *atomic.Pointer[SettlementCheck]
 	onConflict func([]byte) error
 }
 
+// Pebble records the cumulative logical WAL input for each open store.
+// Writes outside verified append operations invalidate match reuse. These
+// counters never authenticate records or survive a reopen.
+type historyWrites struct{ cl, el uint64 }
+
+// One atomic publication joins the verifier observation to its matched
+// prefix. A pinned reader may see newer observations, never a newer Local.
+type settlementObservation struct {
+	facts     protocol.SettlementFacts
+	safe, tip *protocol.Head
+	matched   []*finalizedMatch
+	pending   []*protocol.FinalizedRange
+	next      uint64
+	baseID    common.Hash
+	auditedH  uint64
+}
+
+// Only the local match is reusable. Registration and Batch metadata always
+// come from the current verifier observation.
+type finalizedMatch struct {
+	head   protocol.Head
+	id     common.Hash
+	outbox *protocol.OutboxCheckpoint
+}
+
+func (m *finalizedMatch) matches(r *protocol.FinalizedRange) bool {
+	if m.id != r.ID || m.head.BlockAnchor() != r.Head {
+		return false
+	}
+	if m.outbox == nil || r.Outbox == nil {
+		return m.outbox == r.Outbox
+	}
+	return *m.outbox == *r.Outbox
+}
+
+// Merge the verifier's ordered records with the previous installed matches.
+// An out-of-order input can miss reuse, but still goes through full checks.
+// Reopen one old height per publication, descending so that newly appended
+// higher endpoints cannot starve the oldest ones.
+func (o *settlementObservation) reuse(previous *settlementObservation) []*finalizedMatch {
+	if previous == nil || previous.baseID != o.baseID || previous.facts.Instance != o.facts.Instance || len(previous.matched) == 0 {
+		return nil
+	}
+	old := previous.matched
+	i := sort.Search(len(old), func(i int) bool { return old[i].head.H >= previous.auditedH })
+	if i == 0 {
+		i = len(old)
+	}
+	o.auditedH = old[i-1].head.H
+	reused := make([]*finalizedMatch, len(o.facts.FinalizedRecords))
+	for i := range o.facts.FinalizedRecords {
+		r := &o.facts.FinalizedRecords[i]
+		for len(old) != 0 && old[0].head.H < r.Head.H {
+			old = old[1:]
+		}
+		if len(old) == 0 {
+			break
+		}
+		if old[0].head.H == r.Head.H && r.Head.H != o.auditedH && old[0].matches(r) {
+			reused[i] = old[0]
+		}
+	}
+	return reused
+}
+
+func (b settlementBackend) facts() *protocol.SettlementFacts {
+	if b.current == nil {
+		return nil
+	}
+	if o := b.current.Load(); o != nil {
+		return &o.facts
+	}
+	return nil
+}
+
+func (o *settlementObservation) schedule(height uint64) {
+	o.next = 0
+	for _, a := range []*protocol.BlockAnchor{o.facts.Finalized, o.facts.Safe} {
+		if a != nil && a.H > height && (o.next == 0 || a.H < o.next) {
+			o.next = a.H
+		}
+	}
+	if len(o.pending) > 0 && (o.next == 0 || o.pending[0].Head.H < o.next) {
+		o.next = o.pending[0].Head.H
+	}
+}
+
+// ExecutionAnchors reads no history rows in steady state. If material for
+// the newly installed suffix was unavailable, retry the full projection
+// until the next successful publication. Never cache absence on a read error.
+func (h *History) ExecutionAnchors() (protocol.ExecutionAnchors, error) {
+	if h.settlement.current == nil {
+		return h.snapshotView().ExecutionAnchors(), nil
+	}
+	o := h.settlement.current.Load()
+	if o == nil {
+		return h.snapshotView().ExecutionAnchors(), nil
+	}
+	if o.next != 0 && o.next <= h.head.H {
+		v, err := h.projectSettlement(o.facts, nil, nil)
+		return v.ExecutionAnchors(), err
+	}
+	var safe, finalized *protocol.Head
+	if o.safe != nil && h.hasConsensusHeight(o.safe.H) {
+		safe = new(*o.safe)
+	}
+	if a := o.facts.Finalized; a != nil {
+		if h.hasConsensusHeight(a.H) {
+			if o.tip != nil {
+				finalized = new(*o.tip)
+			}
+		} else if a.H > h.head.H {
+			i := sort.Search(len(o.matched), func(i int) bool { return o.matched[i].head.H > h.head.H })
+			if i > 0 && h.hasConsensusHeight(o.matched[i-1].head.H) {
+				finalized = new(o.matched[i-1].head)
+			}
+		}
+	}
+	if h.base != nil && (finalized == nil || finalized.H < h.base.Head.H) {
+		finalized = new(h.base.Head)
+	}
+	return protocol.NewExecutionAnchors(safe, finalized), nil
+}
+
+// SettlementSample records the installed tags at the last verifier publication.
+// A later installation can advance the RPC projection before the next sample.
+type SettlementSample struct {
+	AtH             uint64
+	Observed        time.Time
+	Safe, Finalized *protocol.Head
+}
+
+// PublishedSettlement returns the last projection without touching history storage.
+func (h *History) PublishedSettlement() *SettlementSample { return h.settlementSample }
+
+// SettlementCheck reports the last full check or failed publication.
+// FirstH and LastH delimit the requested local records, including on error.
+type SettlementCheck struct {
+	Observed           time.Time
+	AtH, FirstH, LastH uint64
+	Error              string `json:",omitempty"`
+}
+
+func (h *History) LastSettlementCheck() *SettlementCheck {
+	return h.settlement.check.Load()
+}
+
+func (h *History) recordSettlementCheck(facts protocol.SettlementFacts, err error) {
+	check := &SettlementCheck{AtH: h.head.H, Observed: time.Now()}
+	found := false
+	for i := range facts.FinalizedRecords {
+		at := facts.FinalizedRecords[i].Head.H
+		if h.hasConsensusHeight(at) {
+			if !found || at < check.FirstH {
+				check.FirstH = at
+			}
+			found = true
+			check.LastH = max(check.LastH, at)
+		}
+	}
+	if err != nil {
+		check.Error = err.Error()
+	}
+	h.settlement.check.Store(check)
+}
+
 // PublishSettlement installs an immutable view from the local L1 verifier.
-func (n *Node) PublishSettlement(view protocol.SettlementView) error {
-	n.Coordinator().Lock()
-	defer n.Coordinator().Unlock()
+func (n *Node) PublishSettlement(view protocol.SettlementFacts) (err error) {
+	n.runtime.coordinator.Lock()
+	defer n.runtime.coordinator.Unlock()
 	history := *n.runtime.published.Load()
-	projected, err := n.projectUnderCoordinator(history, view)
+	// State rotation adds a durable AcceptedID. Revalidate the whole set
+	// against that checkpoint before reusing any local matches.
+	trust, _ := history.StateCheckpointTrust()
+	observation := &settlementObservation{facts: view, baseID: trust.AcceptedID}
+	writes := n.runtime.historyWrites()
+	var reused []*finalizedMatch
+	if check := history.LastSettlementCheck(); writes == n.runtime.matchedAt && (check == nil || check.Error == "") {
+		reused = observation.reuse(history.settlement.current.Load())
+	}
+	defer func() {
+		if reused == nil || err != nil {
+			history.recordSettlementCheck(view, err)
+		}
+	}()
+	projected, err := n.projectUnderCoordinator(history, view, observation, reused)
 	if err != nil {
 		return err
 	}
@@ -39,9 +222,18 @@ func (n *Node) PublishSettlement(view protocol.SettlementView) error {
 			return errors.Join(err, errors.New("DA endpoint differs from installed history"))
 		}
 	}
-	view.DAFinalized = projected.DAFinalized
-	history.cacheDA(view, projected)
-	history.settlement.current.Store(&view)
+	observation.facts.DAFinalized = projected.DAFinalized
+	observation.safe = projected.Safe
+	if view.Finalized != nil && history.hasConsensusHeight(view.Finalized.H) {
+		observation.tip = projected.Finalized
+	}
+	slices.SortFunc(observation.matched, func(a, b *finalizedMatch) int { return cmp.Compare(a.head.H, b.head.H) })
+	slices.SortStableFunc(observation.pending, func(a, b *protocol.FinalizedRange) int { return cmp.Compare(a.Head.H, b.Head.H) })
+	observation.schedule(history.head.H)
+	history.cacheDA(projected)
+	history.settlementSample = &SettlementSample{AtH: history.head.H, Observed: time.Now(), Safe: projected.Safe, Finalized: projected.Finalized}
+	n.runtime.matchedAt = writes
+	history.settlement.current.Store(observation)
 	n.runtime.published.Store(&history)
 	return nil
 }
@@ -52,15 +244,15 @@ func (n *Node) HaltSettlement(evidence []byte) error {
 }
 
 func (n *History) SettlementView() (protocol.SettlementView, error) {
-	if n.settlement.current != nil {
-		if view := n.settlement.current.Load(); view != nil {
-			return n.projectSettlement(*view)
-		}
+	if view := n.settlement.facts(); view != nil {
+		projected, err := n.projectSettlement(*view, nil, nil)
+		n.recordSettlementCheck(*view, err)
+		return projected, err
 	}
 	return n.snapshotView(), nil
 }
 
-func (n *History) projectSettlement(view protocol.SettlementView) (protocol.SettlementView, error) {
+func (n *History) projectSettlement(view protocol.SettlementFacts, index *settlementObservation, reused []*finalizedMatch) (protocol.SettlementView, error) {
 	var empty protocol.SettlementView
 	if view.Network != n.image.NetworkInstanceID() || view.Genesis != n.image.Commitments.GenesisBlockID || view.Instance == (common.Hash{}) {
 		return empty, errors.New("wrong settlement view identity")
@@ -68,94 +260,161 @@ func (n *History) projectSettlement(view protocol.SettlementView) (protocol.Sett
 	if (view.Finalized != nil) != (view.FinalizedID != (common.Hash{})) || (view.Accepted != nil) != (view.AcceptedID != (common.Hash{})) || (view.Safe != nil) != (view.SafeID != (common.Hash{})) {
 		return empty, errors.New("missing accepted identity")
 	}
-	if err := n.checkSnapshotFinalized(view); err != nil {
+	if err := n.checkSnapshotFinalized(view, reused, index != nil); err != nil {
 		return empty, err
 	}
-	if err := n.checkFinalizedRecords(view); err != nil {
+	if err := n.checkFinalizedRecords(view, index, reused); err != nil {
 		return empty, err
 	}
-	view.FinalizedRecords = slices.Clone(view.FinalizedRecords)
 	selectInstalled(&view, n.head.H)
-	n.includeSnapshotFinality(&view)
 	if view.Safe != nil && n.outboxDomain != (common.Hash{}) && view.SafeOutbox == nil {
 		return empty, errors.New("missing Safe Outbox checkpoint")
 	}
-	safe, err := n.projectAccepted(view.Safe, view.SafeOutbox)
+	out := protocol.SettlementView{
+		Network: view.Network, Instance: view.Instance, Genesis: view.Genesis, CanonicalView: view.CanonicalView, SafeView: view.SafeView,
+		SafeID: view.SafeID, AcceptedID: view.AcceptedID, FinalizedID: view.FinalizedID,
+		SafeOutbox: view.SafeOutbox, AcceptedOutbox: view.AcceptedOutbox,
+		DATracking: view.DATracking, DAFinalized: view.DAFinalized,
+	}
+	if index == nil {
+		out.FinalizedRecords = slices.DeleteFunc(slices.Clone(view.FinalizedRecords), func(r protocol.FinalizedRange) bool { return r.Head.H > n.head.H })
+	}
+	var err error
+	out.Safe, err = n.projectAccepted(view.Safe, view.SafeOutbox)
 	if err != nil {
 		return empty, err
 	}
-	finalized, err := n.projectSettlementHead(view.Finalized)
+	if out.Safe == nil {
+		out.SafeID = common.Hash{}
+	}
+	out.Finalized, err = n.projectAccepted(view.Finalized, nil)
 	if err != nil {
 		return empty, err
 	}
-	if view.Finalized != nil && finalized == nil {
+	if view.Finalized != nil && n.hasConsensusHeight(view.Finalized.H) && out.Finalized == nil {
 		return empty, n.haltOnSettlementConflict(view)
 	}
-	if safe == nil || !n.hasConsensusHeight(safe.H) {
-		safe = nil
-		view.SafeID = common.Hash{}
+	// Apply the snapshot floor to the original observation. A newer record
+	// rejected by local history must remain absent on the diagnostic RPC.
+	switch a := view.Accepted; {
+	case n.base != nil && (a == nil || a.H < n.base.Head.H):
+		out.Accepted = n.base.Head.Observation()
+		out.AcceptedID = n.base.Trust.AcceptedID
+		out.AcceptedOutbox = nil
+	case a != nil && !n.hasConsensusHeight(a.H):
+		out.Accepted = &protocol.ObservedBlock{BlockAnchor: *a}
+	case a != nil:
+		local, err := n.projectAccepted(a, view.AcceptedOutbox)
+		if err != nil {
+			return empty, err
+		}
+		if local == nil {
+			out.AcceptedID = common.Hash{}
+			out.AcceptedOutbox = nil
+		} else {
+			out.Accepted = local.Observation()
+		}
 	}
-	view.Safe, view.Finalized = safe, finalized
-	candidate, err := n.projectAccepted(view.Accepted, view.AcceptedOutbox)
-	if err != nil {
-		return empty, err
+	if b := n.base; b != nil && (out.Finalized == nil || out.Finalized.H < b.Head.H) {
+		out.Finalized = new(b.Head)
+		out.FinalizedID = b.Trust.AcceptedID
 	}
-	if candidate == nil {
-		view.AcceptedID = common.Hash{}
-	}
-	view.Accepted = candidate
-	if !view.DATracking {
-		view.DAFinalized = nil
+	if !out.DATracking {
+		out.DAFinalized = nil
 	} else {
-		view.DAFinalized = n.daHead(view)
+		out.DAFinalized = n.daHead(out)
 	}
-	return view, nil
+	return out, nil
 }
 
-func (n *History) projectSettlementHead(candidate *protocol.Head) (*protocol.Head, error) {
-	if candidate == nil || !n.hasConsensusHeight(candidate.H) {
-		return candidate, nil
+type AnchorMatch uint8
+
+const (
+	AnchorUnavailable AnchorMatch = iota
+	AnchorMismatch
+	AnchorMatched
+)
+
+// MatchAnchor returns the complete installed head only on a match. A storage
+// failure within coverage is distinct from a height outside this pinned view.
+func (n *History) MatchAnchor(a protocol.StateAnchor) (protocol.Head, AnchorMatch, error) {
+	if !n.hasConsensusHeight(a.H) {
+		return protocol.Head{}, AnchorUnavailable, nil
 	}
-	installed, err := n.Records().InstalledHeadAt(candidate.H)
+	h, err := n.Records().InstalledHeadAt(a.H)
 	if err != nil {
-		return nil, err
+		return protocol.Head{}, AnchorUnavailable, err
 	}
-	if !sameSettlementHead(installed, *candidate) {
+	if a.BlockAnchor != h.BlockAnchor() {
+		return protocol.Head{}, AnchorMismatch, nil
+	}
+	box, err := n.InstalledOutbox(h)
+	if err != nil {
+		return protocol.Head{}, AnchorUnavailable, err
+	}
+	if box != a.Outbox {
+		return protocol.Head{}, AnchorMismatch, nil
+	}
+	return h, AnchorMatched, nil
+}
+
+func (n *History) projectAccepted(a *protocol.BlockAnchor, expected *protocol.OutboxCheckpoint) (*protocol.Head, error) {
+	if a == nil || !n.hasConsensusHeight(a.H) {
 		return nil, nil
 	}
-	return &installed, nil
-}
-
-func (n *History) projectAccepted(candidate *protocol.Head, expected *protocol.OutboxCheckpoint) (*protocol.Head, error) {
-	h, err := n.projectSettlementHead(candidate)
-	if err != nil || h == nil || expected == nil || !n.hasConsensusHeight(h.H) {
-		return h, err
+	if expected != nil {
+		h, match, err := n.MatchAnchor(protocol.StateAnchor{BlockAnchor: *a, Outbox: *expected})
+		if match != AnchorMatched {
+			return nil, err
+		}
+		return &h, nil
 	}
-	outbox, err := n.InstalledOutbox(*h)
-	if err != nil {
+	h, err := n.Records().InstalledHeadAt(a.H)
+	if err != nil || h.BlockAnchor() != *a {
 		return nil, err
 	}
-	if outbox != *expected {
-		return nil, nil
-	}
-	return h, nil
+	return &h, nil
 }
 
-func (n *History) checkFinalizedRecords(view protocol.SettlementView) error {
+func (n *History) checkFinalizedRecords(view protocol.SettlementFacts, index *settlementObservation, reused []*finalizedMatch) error {
 	var foundTip bool
-	for _, record := range view.FinalizedRecords {
-		if !n.hasConsensusHeight(record.Head.H) {
+	if reused != nil {
+		// Compact in place. At most one match is emitted per input row.
+		index.matched = reused[:0]
+	}
+	for i := range view.FinalizedRecords {
+		r := &view.FinalizedRecords[i]
+		if !n.hasConsensusHeight(r.Head.H) {
+			if index != nil && r.Head.H > n.head.H {
+				index.pending = append(index.pending, r)
+			}
 			continue
 		}
-		if err := n.matchSettlementHead(&record.Head, view); err != nil {
-			return err
+		if r.Outbox == nil && n.outboxDomain != (common.Hash{}) {
+			return errors.New("missing finalized Outbox checkpoint")
 		}
-		if err := n.matchFinalizedOutbox(record, view); err != nil {
-			return err
-		}
-		if view.Finalized != nil && record.Head.H == view.Finalized.H && record.ID == view.FinalizedID {
+		if view.Finalized != nil && r.Head.H == view.Finalized.H && r.ID == view.FinalizedID {
 			foundTip = true
 		}
+		if reused != nil && reused[i] != nil {
+			index.matched = append(index.matched, reused[i])
+			continue
+		}
+		h, err := n.projectAccepted(&r.Head, r.Outbox)
+		if err != nil {
+			return err
+		}
+		if h == nil {
+			return n.haltOnSettlementConflict(view)
+		}
+		if index == nil || r.ID == (common.Hash{}) {
+			continue
+		}
+		m := &finalizedMatch{head: *h, id: r.ID}
+		if r.Outbox != nil {
+			m.outbox = new(*r.Outbox)
+		}
+		index.matched = append(index.matched, m)
 	}
 	if n.outboxDomain != (common.Hash{}) && view.Finalized != nil && n.hasConsensusHeight(view.Finalized.H) && !foundTip {
 		return errors.New("missing finalized Outbox record")
@@ -163,43 +422,47 @@ func (n *History) checkFinalizedRecords(view protocol.SettlementView) error {
 	return nil
 }
 
-func (n *History) matchFinalizedOutbox(record protocol.FinalizedRange, view protocol.SettlementView) error {
-	if record.Outbox == nil {
-		if n.outboxDomain != (common.Hash{}) {
-			return errors.New("missing finalized Outbox checkpoint")
-		}
-	} else {
-		local, err := n.InstalledOutbox(record.Head)
-		if err != nil {
-			return err
-		}
-		if local != *record.Outbox {
-			return n.haltOnSettlementConflict(view)
+// ConflictingCheckpointID returns the locally authenticated ID when it
+// disagrees with a publication from the same Settlement instance. Rotating
+// state retains the IDs of earlier checkpoints independently of replay cursors.
+func (n *History) ConflictingCheckpointID(h uint64, id common.Hash) (*common.Hash, error) {
+	for _, base := range []*installedBase{n.base, n.historyBase} {
+		if base != nil && h == base.Head.H && id != base.Trust.AcceptedID {
+			return new(base.Trust.AcceptedID), nil
 		}
 	}
-	return nil
+	key := stateAcceptedIDKey(h)
+	exists, err := n.cl.Has(key)
+	if err != nil || !exists {
+		return nil, err
+	}
+	raw, err := n.cl.Get(key)
+	if err != nil {
+		return nil, err
+	}
+	if original := common.BytesToHash(raw); original != id {
+		return &original, nil
+	}
+	return nil, nil
 }
 
 // Check concrete finalized identities before selecting the locally installed prefix.
-func (n *History) checkSnapshotFinalized(view protocol.SettlementView) error {
+func (n *History) checkSnapshotFinalized(view protocol.SettlementFacts, reused []*finalizedMatch, publishing bool) error {
 	if n.base != nil && view.Instance != n.base.Trust.Route.Instance {
 		return errors.New("wrong settlement instance for snapshot")
 	}
 	check := func(h uint64, id common.Hash) error {
-		if (n.base != nil && h == n.base.Head.H && id != n.base.Trust.AcceptedID) ||
-			(n.historyBase != nil && h == n.historyBase.Head.H && id != n.historyBase.Trust.AcceptedID) {
-			return n.haltOnSettlementConflict(view)
+		// Under the coordinator a rotated checkpoint can only be at or
+		// below Local. Recheck pending heights at installation. A pinned
+		// diagnostic reader can be older than the durable checkpoint.
+		if publishing && h > n.head.H {
+			return nil
 		}
-		key := stateAcceptedIDKey(h)
-		exists, err := n.cl.Has(key)
-		if err != nil || !exists {
-			return err
-		}
-		original, err := n.cl.Get(key)
+		original, err := n.ConflictingCheckpointID(h, id)
 		if err != nil {
 			return err
 		}
-		if common.BytesToHash(original) != id {
+		if original != nil {
 			return n.haltOnSettlementConflict(view)
 		}
 		return nil
@@ -209,7 +472,11 @@ func (n *History) checkSnapshotFinalized(view protocol.SettlementView) error {
 			return err
 		}
 	}
-	for _, r := range view.FinalizedRecords {
+	for i := range view.FinalizedRecords {
+		if reused != nil && reused[i] != nil {
+			continue
+		}
+		r := &view.FinalizedRecords[i]
 		if err := check(r.Head.H, r.ID); err != nil {
 			return err
 		}
@@ -217,23 +484,7 @@ func (n *History) checkSnapshotFinalized(view protocol.SettlementView) error {
 	return nil
 }
 
-func (n *History) matchSettlementHead(h *protocol.Head, view protocol.SettlementView) error {
-	installed, err := n.Records().InstalledHeadAt(h.H)
-	if err != nil {
-		return err
-	}
-	if !sameSettlementHead(installed, *h) {
-		return n.haltOnSettlementConflict(view)
-	}
-	return nil
-}
-
-func sameSettlementHead(installed, candidate protocol.Head) bool {
-	candidate.Time = installed.Time
-	return installed == candidate
-}
-
-func (n *History) haltOnSettlementConflict(view protocol.SettlementView) error {
+func (n *History) haltOnSettlementConflict(view protocol.SettlementFacts) error {
 	raw, err := json.Marshal(view)
 	if err != nil {
 		return err
@@ -244,8 +495,8 @@ func (n *History) haltOnSettlementConflict(view protocol.SettlementView) error {
 // A conflict at a published height remains a conflict as the installed history
 // extends. Serialize the halt with live installation and signing.
 func (n *Node) persistSettlementConflict(raw []byte) error {
-	n.Coordinator().Lock()
-	defer n.Coordinator().Unlock()
+	n.runtime.coordinator.Lock()
+	defer n.runtime.coordinator.Unlock()
 	return n.haltOnConflict(raw)
 }
 
@@ -256,28 +507,12 @@ func (n *History) snapshotView() protocol.SettlementView {
 	if n.base != nil {
 		h := n.base.Head
 		t := n.base.Trust
-		return protocol.SettlementView{Network: t.Route.Network, Instance: t.Route.Instance, Genesis: n.image.Commitments.GenesisBlockID, Accepted: &h, Finalized: &h, AcceptedID: t.AcceptedID, FinalizedID: t.AcceptedID}
+		return protocol.SettlementView{Network: t.Route.Network, Instance: t.Route.Instance, Genesis: n.image.Commitments.GenesisBlockID, Accepted: h.Observation(), Finalized: &h, AcceptedID: t.AcceptedID, FinalizedID: t.AcceptedID}
 	}
 	return protocol.SettlementView{}
 }
-func (n *History) includeSnapshotFinality(view *protocol.SettlementView) {
-	b := n.base
-	if b == nil {
-		return
-	}
-	if view.Finalized == nil || view.Finalized.H < b.Head.H {
-		h := b.Head
-		view.Finalized = &h
-		view.FinalizedID = b.Trust.AcceptedID
-	}
-	if view.Accepted == nil || view.Accepted.H < b.Head.H {
-		h := b.Head
-		view.Accepted = &h
-		view.AcceptedID = b.Trust.AcceptedID
-		view.AcceptedOutbox = nil
-	}
-}
-func selectInstalled(view *protocol.SettlementView, height uint64) {
+
+func selectInstalled(view *protocol.SettlementFacts, height uint64) {
 	// Retain the L1 observation above the local head, and select only an
 	// authenticated ancestor that can be matched against an installed commit.
 	if view.Finalized != nil && view.Finalized.H > height {
@@ -292,7 +527,6 @@ func selectInstalled(view *protocol.SettlementView, height uint64) {
 			}
 		}
 	}
-	view.FinalizedRecords = slices.DeleteFunc(view.FinalizedRecords, func(r protocol.FinalizedRange) bool { return r.Head.H > height })
 }
 
 // InstalledOutbox authenticates the checkpoint request against its installed execution header.
@@ -325,70 +559,67 @@ func (n *History) daHead(view protocol.SettlementView) *protocol.Head {
 }
 
 // The caller already serializes installation and conflict handling.
-func (n *Node) projectUnderCoordinator(h History, v protocol.SettlementView) (protocol.SettlementView, error) {
+func (n *Node) projectUnderCoordinator(h History, v protocol.SettlementFacts, index *settlementObservation, reused []*finalizedMatch) (protocol.SettlementView, error) {
 	backend := *h.installedBackend
 	backend.settlement.onConflict = n.haltOnConflict
 	h.installedBackend = &backend
-	return h.projectSettlement(v)
+	return h.projectSettlement(v, index, reused)
 }
 
-// Keep the authenticated floor separate from the possibly higher DA head.
-// Only the next not-yet-installed Finalized record can change this projection
-// between verifier publications.
+// DA may be ahead of the authenticated settlement floor.
 type daProjection struct {
 	head, floor *protocol.Head
 	id          common.Hash
-	next        uint64
+	retry       bool
 }
 
-func (d daProjection) due(height uint64) bool { return d.next != 0 && height >= d.next }
-
-// Recheck an authenticated endpoint when Local reaches it. A transient
-// read failure retains the previous projection and leaves the retry due.
-func (n *Node) refreshDA(view *History, previous daProjection) error {
+// Check all newly covered endpoints even when DA tracking is disabled.
+// Previously validated prefixes are immutable and can be shared with readers.
+func (n *Node) refreshSettlement(view *History, previous daProjection) error {
 	view.da = previous
-	if !previous.due(view.head.H) {
+	old := view.settlement.current.Load()
+	if old == nil || old.next == 0 || old.next > view.head.H {
 		return nil
 	}
-	raw := view.settlement.current.Load()
-	// Earlier records already matched this append-only lineage. Check every
-	// newly installed record, including intermediate endpoints in a range.
-	update := protocol.SettlementView{
-		Network: raw.Network, Genesis: raw.Genesis, Instance: raw.Instance,
-		Finalized: raw.Finalized, FinalizedID: raw.FinalizedID, DATracking: true,
+	o := *old
+	f := o.facts
+	update := protocol.SettlementFacts{
+		Network: f.Network, Genesis: f.Genesis, Instance: f.Instance, DATracking: f.DATracking,
 	}
-	for _, r := range raw.FinalizedRecords {
-		if r.Head.H >= previous.next && r.Head.H <= view.head.H {
-			update.FinalizedRecords = append(update.FinalizedRecords, r)
-		}
+	if a := f.Safe; a != nil && a.H >= old.next && a.H <= view.head.H {
+		update.Safe, update.SafeID, update.SafeOutbox = a, f.SafeID, f.SafeOutbox
 	}
-	projected, err := n.projectUnderCoordinator(*view, update)
-	if errors.Is(err, consensus.ErrSafetyHalt) {
-		// The new Head is durable. Publish it as halted and return the
-		// conflict, including any failure to persist the evidence.
-		view.halted = true
+	if a := f.Finalized; a != nil && a.H >= old.next {
+		update.Finalized, update.FinalizedID = a, f.FinalizedID
+	}
+	for len(o.pending) > 0 && o.pending[0].Head.H <= view.head.H {
+		update.FinalizedRecords = append(update.FinalizedRecords, *o.pending[0])
+		o.pending = o.pending[1:]
+	}
+	projected, err := n.projectUnderCoordinator(*view, update, &o, nil)
+	if err != nil {
+		view.da.retry = f.DATracking
 		return err
 	}
-	if err == nil {
-		view.cacheDA(*raw, projected)
+	if update.Safe != nil {
+		o.safe = projected.Safe
 	}
+	if update.Finalized != nil && update.Finalized.H <= view.head.H {
+		o.tip = projected.Finalized
+	}
+	if projected.Finalized != nil && (previous.floor == nil || projected.Finalized.H >= previous.floor.H) {
+		view.cacheDA(projected)
+	}
+	view.da.retry = false
+	o.schedule(view.head.H)
+	view.settlement.current.Store(&o)
 	return nil
 }
 
-func (h *History) cacheDA(raw, projected protocol.SettlementView) {
+func (h *History) cacheDA(projected protocol.SettlementView) {
 	h.da = daProjection{}
-	if !raw.DATracking {
-		return
-	}
-	h.da = daProjection{head: projected.DAFinalized, floor: projected.Finalized, id: projected.FinalizedID}
-	if raw.Finalized == nil || raw.Finalized.H <= h.head.H {
-		return
-	}
-	h.da.next = raw.Finalized.H
-	for _, r := range raw.FinalizedRecords {
-		if r.Head.H > h.head.H && r.Head.H < h.da.next {
-			h.da.next = r.Head.H
-		}
+	if projected.DATracking {
+		h.da = daProjection{head: projected.DAFinalized, floor: projected.Finalized, id: projected.FinalizedID}
 	}
 }
 
@@ -398,7 +629,7 @@ func (h *History) PublishedDAHead() *protocol.Head { return h.da.head }
 // DAFloor reopens history only if a newly installed endpoint could not be
 // projected at installation time. A subsequent publication caches the result.
 func (h *History) DAFloor() (*protocol.Head, common.Hash, error) {
-	if h.da.due(h.head.H) {
+	if h.da.retry {
 		view, err := h.SettlementView()
 		return view.Finalized, view.FinalizedID, err
 	}

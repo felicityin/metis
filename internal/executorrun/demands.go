@@ -5,7 +5,6 @@ import (
 	"cmp"
 	"context"
 	"encoding/binary"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -28,8 +27,6 @@ import (
 	"github.com/metisl2/metis/protocol/bridge"
 )
 
-func nativeHeightKey(h uint64) []byte { return []byte(fmt.Sprintf("native-height/%020d", h)) }
-
 type readyEvidence struct {
 	AcceptedID, Checkpoint common.Hash
 	Height                 uint64 `json:"height,string"`
@@ -47,9 +44,9 @@ func stageDemands(ctx context.Context, c proofConfig, image *genesis.Image, inde
 		return err
 	}
 	type candidate struct {
-		d    readyEvidence
-		post checkpoint.VerifiedAccepted
-		key  []byte
+		d     readyEvidence
+		final l1sync.FinalizedAccepted
+		key   []byte
 	}
 	var pending []candidate
 	var failures []error
@@ -69,37 +66,37 @@ func stageDemands(ctx context.Context, c proofConfig, image *genesis.Image, inde
 		} else if !errors.Is(e, pebble.ErrNotFound) {
 			return e
 		}
-		post, e := verifyDemandPostAnchor(c.EvidenceWork, image, d)
+		final, e := verifyDemandPostAnchor(c.EvidenceWork, image, d)
 		if e != nil {
 			failures = append(failures, fmt.Errorf("%s: %w", f.Name(), e))
 			continue
 		}
-		d.Height = post.H
-		heightKey := nativeHeightKey(post.H)
+		d.Height = final.Record().H
+		heightKey := publication.NativeHeightKey(d.Height)
 		old, closer, e := ledger.Get(heightKey)
 		if e == nil {
 			conflict := !bytes.Equal(old, d.AcceptedID[:])
 			_ = closer.Close()
 			if conflict {
-				return stopPublication(ledger, string(key), fmt.Errorf("%w at H%d: different AcceptedIDs", l1source.ErrFinalityConflict, post.H))
+				return publication.Stop(ledger, string(key), fmt.Errorf("%w at H%d: different AcceptedIDs", l1source.ErrFinalityConflict, d.Height))
 			}
 		} else if !errors.Is(e, pebble.ErrNotFound) {
 			return e
 		} else if e = ledger.Set(heightKey, d.AcceptedID[:], pebble.Sync); e != nil {
 			return e
 		}
-		pending = append(pending, candidate{d, post, key})
+		pending = append(pending, candidate{d, final, key})
 	}
-	slices.SortFunc(pending, func(a, b candidate) int { return cmp.Compare(a.post.H, b.post.H) })
+	slices.SortFunc(pending, func(a, b candidate) int { return cmp.Compare(a.d.Height, b.d.Height) })
 	for _, job := range pending {
 		jobCtx, cancel := context.WithTimeout(ctx, c.workTimeout)
-		_, err := demandSnapshot(jobCtx, c, image, index, job.post)
+		_, err := demandSnapshot(jobCtx, c, index, job.final)
 		if err == nil {
-			err = stageEndpoint(jobCtx, c, image, index, ledger, job.d, job.post, false)
+			err = stageEndpoint(jobCtx, c, image, index, ledger, job.d, job.final.Record(), false)
 		}
 		cancel()
 		if errors.Is(err, l1source.ErrFinalityConflict) {
-			return stopPublication(ledger, string(job.key), err)
+			return publication.Stop(ledger, string(job.key), err)
 		}
 		if err != nil {
 			failures = append(failures, err)
@@ -110,44 +107,6 @@ func stageDemands(ctx context.Context, c proofConfig, image *genesis.Image, inde
 		}
 	}
 	return errors.Join(failures...)
-}
-
-func promotionKey(ref common.Hash) []byte { return []byte("promote/" + ref.Hex()) }
-
-// A previous endpoint may already have staged this sealed epoch. Preserve
-// each published RootRef as a separate job when native evidence arrives,
-// even if the live PUT result was unknown. Publish reopens that evidence.
-func promoteLive(db *pebble.DB) error {
-	it, err := db.NewIter(&pebble.IterOptions{LowerBound: []byte("promote/"), UpperBound: []byte("promote0")})
-	if err != nil {
-		return err
-	}
-	defer func() { _ = it.Close() }()
-	for it.First(); it.Valid(); it.Next() {
-		var intent liveIntent
-		if err := json.Unmarshal(it.Value(), &intent); err != nil {
-			return err
-		}
-		id, closer, err := db.Get(nativeHeightKey(intent.Task.Height))
-		if errors.Is(err, pebble.ErrNotFound) {
-			continue
-		}
-		if err != nil {
-			return err
-		}
-		match := bytes.Equal(id, intent.Accepted[:])
-		_ = closer.Close()
-		if !match {
-			continue
-		}
-		if err := publication.Promote(db, intent.Task); err != nil {
-			return err
-		}
-		if err := db.Delete(it.Key(), pebble.Sync); err != nil {
-			return err
-		}
-	}
-	return it.Error()
 }
 
 func stageEndpoint(ctx context.Context, c proofConfig, image *genesis.Image, index *indexer.Index, ledger *pebble.DB, d readyEvidence, post checkpoint.VerifiedAccepted, live bool) error {
@@ -291,8 +250,8 @@ func loadOutboxOpening(ctx context.Context, endpoint string, outbox common.Addre
 	return opening, nil
 }
 
-func demandSnapshot(ctx context.Context, c proofConfig, image *genesis.Image, index *indexer.Index, accepted checkpoint.VerifiedAccepted) (indexer.Snapshot, error) {
-	s, err := index.At(accepted.H)
+func demandSnapshot(ctx context.Context, c proofConfig, index *indexer.Index, accepted l1sync.FinalizedAccepted) (indexer.Snapshot, error) {
+	s, err := index.At(accepted.Record().H)
 	if err == nil {
 		return s, s.MatchFinalized(accepted)
 	}
@@ -307,13 +266,13 @@ func demandSnapshot(ctx context.Context, c proofConfig, image *genesis.Image, in
 		return s, err
 	}
 	defer archive.Close()
-	return index.SyncAccepted(ctx, image, archive, accepted)
+	return index.SyncAccepted(ctx, archive, accepted)
 }
 
-func verifyDemandPostAnchor(work string, image *genesis.Image, d readyEvidence) (checkpoint.VerifiedAccepted, error) {
+func verifyDemandPostAnchor(work string, image *genesis.Image, d readyEvidence) (l1sync.FinalizedAccepted, error) {
 	post, err := l1sync.NativeAccepted(filepath.Join(work, "route.json"), filepath.Join(work, "accepted-finality"), image, d.AcceptedID, d.Checkpoint)
-	if err == nil && d.Height != 0 && post.H != d.Height {
-		return post, errors.New("endpoint height differs from Accepted")
+	if err == nil && d.Height != 0 && post.Record().H != d.Height {
+		return l1sync.FinalizedAccepted{}, errors.New("endpoint height differs from Accepted")
 	}
 	return post, err
 }

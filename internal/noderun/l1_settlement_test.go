@@ -20,6 +20,7 @@ import (
 
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/l1source"
+	"github.com/metisl2/metis/p2p"
 	metisrpc "github.com/metisl2/metis/rpc"
 	"github.com/metisl2/metis/txpool"
 )
@@ -34,11 +35,7 @@ func startSettlementRPC(t *testing.T, s *service, work, dir string) string {
 	t.Helper()
 	s.retention.SettlementRoute = filepath.Join(work, "route.json")
 	ctx, cancel := context.WithCancel(t.Context())
-	t.Cleanup(func() {
-		cancel()
-		s.workers.Wait()
-		s.close()
-	})
+	t.Cleanup(func() { s.shutdown(cancel, nil) })
 	if err := s.startL1Collection(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -65,7 +62,7 @@ func TestSettlementWithoutBlobAccess(t *testing.T) {
 	if work == "" {
 		t.Skip("requires live cross-fork settlement")
 	}
-	t.Chdir("../..")
+
 	source := filepath.Join(work, "source")
 	archive := serviceAtDataDir(t, filepath.Join(work, "producer"), source, HistoryArchive)
 	archive.handlers(t.Context(), false)
@@ -131,9 +128,7 @@ func TestSettlementWithoutBlobAccess(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		lagging.mu.Lock()
-		err = lagging.install(t.Context(), bundle, nil)
-		lagging.mu.Unlock()
+		err = replayFixture(t.Context(), lagging, bundle, p2p.PublicationArrival{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -180,7 +175,7 @@ func TestLiveSettlementReorg(t *testing.T) {
 	if work == "" {
 		t.Skip("requires the live L1 reorg driver")
 	}
-	t.Chdir("../..")
+
 	dir := filepath.Join(work, "online")
 	full := serviceAtDataDir(t, dir, filepath.Join(work, "source"), HistoryFull)
 	if err := full.bootstrap(t.Context(), filepath.Join(work, "history"), 5); err != nil {

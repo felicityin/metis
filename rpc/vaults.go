@@ -41,7 +41,10 @@ func vaultBlock(ref *gethrpc.BlockNumberOrHash, view protocol.SettlementView) (g
 	if !ok || (tag != gethrpc.SafeBlockNumber && tag != gethrpc.FinalizedBlockNumber) {
 		return block, nil
 	}
-	anchor := view.ExecutionAnchor(tag == gethrpc.FinalizedBlockNumber)
+	anchor := view.ExecutionAnchors().Safe
+	if tag == gethrpc.FinalizedBlockNumber {
+		anchor = view.Finalized
+	}
 	if anchor == nil {
 		return block, errors.New(tag.String() + " execution anchor not reached")
 	}
@@ -49,7 +52,10 @@ func vaultBlock(ref *gethrpc.BlockNumberOrHash, view protocol.SettlementView) (g
 }
 
 func (a *nativeAPI) GetFeeVaults(ctx context.Context, ref *gethrpc.BlockNumberOrHash) (*FeeVaults, error) {
-	node, closeView := a.openState()
+	node, closeView, err := a.openState(ctx)
+	if err != nil {
+		return nil, err
+	}
 	defer closeView()
 	chain := node.ExecutionChain()
 	view, err := node.SettlementView()
@@ -81,7 +87,7 @@ func (a *nativeAPI) GetFeeVaults(ctx context.Context, ref *gethrpc.BlockNumberOr
 	if result.InstalledAt.ExecutionHash != result.BlockHash || result.InstalledAt.ExecutionRoot != h.Root {
 		return nil, errors.New("vault block differs from installed execution anchor")
 	}
-	safe := view.ExecutionAnchor(false)
+	safe := view.ExecutionAnchors().Safe
 	result.Safe = safe != nil && height <= safe.H
 	result.Finalized = view.Finalized != nil && height <= view.Finalized.H
 	// A remote Accepted tip beyond CommonHead has no locally matched identity yet.
@@ -117,13 +123,16 @@ func registryWord(ctx context.Context, chain execution.Chain, h *types.Header, d
 
 // RequestQueue binds the Hub's execution cursors to the native consumption height.
 type RequestQueue struct {
-	Head                          protocol.Head
+	Head                          protocol.Head `json:"Head"`
 	Hub, Owner, PendingOwner      common.Address
 	Allocated, Exported, Consumed hexutil.Uint64
 }
 
 func (a *nativeAPI) GetRequestQueue(ctx context.Context, height *hexutil.Uint64) (*RequestQueue, error) {
-	node, closeView := a.openState()
+	node, closeView, err := a.openState(ctx)
+	if err != nil {
+		return nil, err
+	}
 	defer closeView()
 	head, native, err := node.NativeStateAt(heightOrLatest(node, height))
 	if err != nil {
@@ -175,20 +184,19 @@ func readContract(ctx context.Context, chain execution.Chain, h *types.Header, d
 
 // AppliedOrigin reads the complete L1Origin tuple from the execution state installed at H.
 type AppliedOrigin struct {
-	Head                                                                 protocol.Head
+	Head                                                                 protocol.Head `json:"Head"`
 	BlockNumber, Timestamp                                               hexutil.Uint64
 	BlockHash, StateRoot, EthereumNetworkIdentity, AuthenticationVersion common.Hash
 }
 
 func (a *nativeAPI) GetAppliedOrigin(ctx context.Context, height *hexutil.Uint64) (*AppliedOrigin, error) {
-	node, closeView := a.openState()
-	defer closeView()
-	target := heightOrLatest(node, height)
-	if target > node.Head().H {
-		return nil, nil
-	}
-	head, err := node.InstalledHeadAt(target)
+	node, closeView, err := a.openState(ctx)
 	if err != nil {
+		return nil, err
+	}
+	defer closeView()
+	head, err := findHead(node, heightOrLatest(node, height))
+	if err != nil || head == nil {
 		return nil, err
 	}
 	chain := node.ExecutionChain()
@@ -203,5 +211,5 @@ func (a *nativeAPI) GetAppliedOrigin(ctx context.Context, height *hexutil.Uint64
 	if len(data) != 6*common.HashLength {
 		return nil, errors.New("invalid L1Origin projection")
 	}
-	return &AppliedOrigin{Head: head, BlockNumber: hexutil.Uint64(binary.BigEndian.Uint64(data[24:32])), Timestamp: hexutil.Uint64(binary.BigEndian.Uint64(data[56:64])), BlockHash: common.Hash(data[64:96]), StateRoot: common.Hash(data[96:128]), EthereumNetworkIdentity: common.Hash(data[128:160]), AuthenticationVersion: common.Hash(data[160:192])}, nil
+	return &AppliedOrigin{Head: *head, BlockNumber: hexutil.Uint64(binary.BigEndian.Uint64(data[24:32])), Timestamp: hexutil.Uint64(binary.BigEndian.Uint64(data[56:64])), BlockHash: common.Hash(data[64:96]), StateRoot: common.Hash(data[96:128]), EthereumNetworkIdentity: common.Hash(data[128:160]), AuthenticationVersion: common.Hash(data[160:192])}, nil
 }
