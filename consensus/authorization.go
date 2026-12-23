@@ -25,7 +25,7 @@ func (n Round) VerifyPublicAuction(a *protocol.PublicAuction, parent []byte) err
 	if _, err := n.ValidateOpenEnvelope(a.Open); err != nil {
 		return err
 	}
-	if err := verifyRoundSignature(n, protocol.OpenSigning, &a.Open, a.OpenSignature, n.Native.ValidatorKey); err != nil {
+	if err := verifyRoundSignature(n, a.Open.ExecutionTime, protocol.OpenSigning, &a.Open, a.OpenSignature, n.Native.ValidatorKey); err != nil {
 		return err
 	}
 	if a.Winner == nil {
@@ -41,7 +41,7 @@ func (n Round) VerifyPublicAuction(a *protocol.PublicAuction, parent []byte) err
 	if err := VerifySelection(a.Open, r.Winner.Bid, a.Selection); err != nil {
 		return err
 	}
-	if err := verifyRoundSignature(n, protocol.SelectionSigning, &r.Selection, a.SelectionSignature, n.Native.ValidatorKey); err != nil {
+	if err := verifyRoundSignature(n, r.Open.ExecutionTime, protocol.SelectionSigning, &r.Selection, a.SelectionSignature, n.Native.ValidatorKey); err != nil {
 		return err
 	}
 	_, _, err = n.RevealWindow(&protocol.AuctionRecord{Record: r, Recovery: a.Recovery})
@@ -54,13 +54,21 @@ func (n *Auction) ObservePublicAuction(prior, incoming *protocol.PublicAuction, 
 	if err := n.VerifyPublicAuction(incoming, parent); err != nil {
 		return err
 	}
+	if prior != nil && conflictingAuctions(prior, incoming) {
+		if err := n.VerifyPublicAuction(prior, parent); err != nil {
+			return err
+		}
+	}
+	return n.CompareObservedAuctions(prior, incoming)
+}
+
+// CompareObservedAuctions compares two independently authenticated observations.
+// A direct Open can precede its public plan and still binds the validator.
+func (n *Auction) CompareObservedAuctions(prior, incoming *protocol.PublicAuction) error {
 	if prior == nil {
 		return nil
 	}
 	if conflictingAuctions(prior, incoming) {
-		if err := n.VerifyPublicAuction(prior, parent); err != nil {
-			return err
-		}
 		evidence, err := protocol.MarshalSSZ(&[2]protocol.PublicAuction{*prior, *incoming})
 		if err != nil {
 			return err
@@ -112,13 +120,19 @@ func (n *Auction) CheckPreviouslyObservedSelection(prior *protocol.DeliveryAutho
 	return nil
 }
 
+// ConflictsWithResult compares authenticated observations, including an
+// earlier attempt that closed without selecting a winner.
+func ConflictsWithResult(observed *protocol.PublicAuction, open protocol.Open, selected protocol.Selection, decision uint64) bool {
+	return conflictingSelections(observed.Open, open, observed.Selection, selected) ||
+		observed.Winner != nil && observed.Open == open && !protocol.CompatibleDecisionWindow(open, observed.Recovery.WindowStart(observed.Selection), decision)
+}
+
 // CheckAuctionResult is called after replay authenticated
 // the final record and the caller authenticated any public observation. A result
 // in an older round conflicts with a later signed notice for the same Selection.
 func (n *Auction) CheckAuctionResult(r *protocol.Record, signer *rolesigner.Signer, observed *protocol.PublicAuction) error {
 	if observed != nil {
-		if conflictingSelections(observed.Open, r.Open, observed.Selection, r.Selection) ||
-			observed.Winner != nil && observed.Open == r.Open && !protocol.CompatibleDecisionWindow(r.Open, observed.Recovery.WindowStart(observed.Selection), r.Body.DecisionWindowStart) {
+		if r.Validator != nil || ConflictsWithResult(observed, r.Open, r.Selection, r.Decision.DecisionWindowStart) {
 			raw, err := protocol.MarshalSSZ(&struct {
 				Observed protocol.PublicAuction
 				Result   protocol.Record
@@ -135,14 +149,14 @@ func (n *Auction) CheckAuctionResult(r *protocol.Record, signer *rolesigner.Sign
 	if n.Halted {
 		return ErrSafetyHalt
 	}
-	return signer.CheckResultAuthorization(r, signer.Key().Record(protocol.NetworkInstanceID(n.Image.ConsensusProfile().Instance)) == n.Native.ValidatorKey, func(latest *protocol.DeliveryAuthorization) error {
+	return signer.CheckResultAuthorization(r, signer.Key().Record(protocol.NetworkInstanceID(n.Image.NetworkInstanceID())) == n.Native.ValidatorKey, func(latest *protocol.DeliveryAuthorization) error {
 		return n.CheckAuthorizedResult(latest, r)
 	}, n.HaltOnConflict)
 }
 
 func (n *Auction) CheckAuthorizedResult(a *protocol.DeliveryAuthorization, r *protocol.Record) error {
-	if a.Open.Open == r.Open && a.Selected.Selection == r.Selection &&
-		protocol.CompatibleDecisionWindow(r.Open, a.Recovery.WindowStart(r.Selection), r.Body.DecisionWindowStart) {
+	if r.Validator == nil && a.Open.Open == r.Open && a.Selected.Selection == r.Selection &&
+		protocol.CompatibleDecisionWindow(r.Open, a.Recovery.WindowStart(r.Selection), r.Decision.DecisionWindowStart) {
 		return nil
 	}
 	raw, err := protocol.MarshalSSZ(&struct {
@@ -169,6 +183,9 @@ func conflictingWindows(open protocol.Open, selected protocol.Selection, a, b pr
 // CheckDeliveryAuthorization compares the original signed objects. Different encodings of the
 // same signed message do not establish a validator conflict.
 func (n *Auction) CheckDeliveryAuthorization(prior, current *protocol.DeliveryAuthorization) error {
+	if err := n.Image.Schedule.CheckOpen(&prior.Open.Open); err != nil {
+		return err
+	}
 	if prior.Open.Open != current.Open.Open || prior.Selected.Selection != current.Selected.Selection ||
 		conflictingWindows(prior.Open.Open, prior.Selected.Selection, prior.Recovery, current.Recovery) {
 		evidence, err := protocol.MarshalSSZ(&[2]protocol.DeliveryAuthorization{*prior, *current})
@@ -202,10 +219,10 @@ func (n *Auction) AcceptWindow(s *rolesigner.Signer, r *protocol.AuctionRecord) 
 var ErrSupersededDelivery = errors.New("superseded delivery authorization")
 
 func (n Round) authenticateDelivery(r *protocol.AuctionRecord) error {
-	if err := verifyRoundSignature(n, protocol.OpenSigning, &r.Open, r.OpenSignature, n.Native.ValidatorKey); err != nil {
+	if err := verifyRoundSignature(n, r.Open.ExecutionTime, protocol.OpenSigning, &r.Open, r.OpenSignature, n.Native.ValidatorKey); err != nil {
 		return err
 	}
-	if err := verifyRoundSignature(n, protocol.SelectionSigning, &r.Selection, r.SelectionSignature, n.Native.ValidatorKey); err != nil {
+	if err := verifyRoundSignature(n, r.Open.ExecutionTime, protocol.SelectionSigning, &r.Selection, r.SelectionSignature, n.Native.ValidatorKey); err != nil {
 		return err
 	}
 	if _, err := n.DecisionBody(&r.Record); err != nil {

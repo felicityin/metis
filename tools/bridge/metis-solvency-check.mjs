@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "n
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { execFileSync } from "node:child_process";
-import { encodeAbiParameters, keccak256, parseAbiParameters, stringToHex } from "viem";
+import { encodeAbiParameters, keccak256, parseAbiParameters } from "viem";
 const [work, rpc] = process.argv.slice(2);
 const archive = process.env.METIS_SOLVENCY_ARCHIVE;
 for (const [range, em, me] of [
@@ -19,6 +19,12 @@ for (const [range, em, me] of [
   assert.equal(BigInt(result.pendingEMWei), em);
   assert.equal(BigInt(result.pendingMEWei), me);
   assert.equal(BigInt(result.marginWei), 0n);
+  if (range === "asset-minted")
+    assert(
+      result.messages.some(
+        (m) => m.status === "disabled" && m.direction === 0 && m.amount === "271",
+      ),
+    );
   if (range === "asset-return")
     assert(result.messages.some((m) => m.status === "unpaid-refund" && m.amount === "271"));
   if (range === "asset-refunded")
@@ -31,6 +37,7 @@ const material = range + ".solvency-openings.json",
   envelopes = range + ".solvency-envelopes.json";
 const load = (p) => JSON.parse(readFileSync(join(work, p)));
 const original = load(material);
+const report = load(range + ".solvency.json");
 const scratch = mkdtempSync(join(tmpdir(), "solvency-negative-"));
 try {
   for (const name of [
@@ -39,23 +46,21 @@ try {
     "source",
     "accepted-finality",
     range + ".accepted.json",
+    range + ".solvency.json",
   ])
     symlinkSync(join(work, name), join(scratch, name));
-  const check = () =>
+  const check = (checkpoint = report.checkpoint) =>
     execFileSync(
       "node",
-      [
-        "tools/bridge/metis-solvency.mjs",
-        scratch,
-        "--offline",
-        range,
-        archive,
-        original.checkpoint,
-      ],
+      ["tools/bridge/metis-solvency.mjs", scratch, "--offline", range, archive, checkpoint],
       { stdio: ["ignore", "pipe", "pipe"] },
     );
   writeFileSync(join(scratch, material), JSON.stringify(original));
   const rows = load(envelopes);
+  assert.throws(
+    () => check(load("asset-enabled.solvency.json").checkpoint),
+    /independently registered checkpoint required/,
+  );
   writeFileSync(join(scratch, envelopes), JSON.stringify([rows[0].slice(0, -1), rows[1]]));
   assert.throws(check, /source history incomplete/);
   writeFileSync(join(scratch, envelopes), JSON.stringify(rows));
@@ -63,9 +68,9 @@ try {
   const entry = Object.entries(original.L1).find(
     ([a]) => a.toLowerCase() === dispatcher.toLowerCase(),
   )[1];
-  const report = load(range + ".solvency.json");
+  assert.deepEqual(JSON.parse(check()), report);
   const inbound = report.messages.find((m) => m.direction === 0 && m.status === "unpaid-refund");
-  const outbound = report.messages.find((m) => m.direction === 1 && m.status === "in-flight");
+  const outbound = report.messages.find((m) => m.direction === 1 && m.status === "disabled");
   const layout = JSON.parse(
     readFileSync("contracts/out/L1BridgeDispatcher.sol/L1BridgeDispatcher.json"),
   ).storageLayout.storage;
@@ -76,10 +81,7 @@ try {
     ]),
   );
   const outcome = keccak256(
-    encodeAbiParameters(parseAbiParameters("bytes32,bytes32"), [
-      keccak256(stringToHex("METIS_MESSAGE_OUTCOME_SLOT_V1")),
-      outbound.messageID,
-    ]),
+    encodeAbiParameters(parseAbiParameters("bytes32,uint256"), [outbound.messageID, 0n]),
   );
   const proofs = entry.storageProof;
   for (const key of [paid, outcome]) {

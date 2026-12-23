@@ -4,26 +4,14 @@ import { execFileSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { createPublicClient, http, fromRlp, bytesToHex } from "viem";
+import { createPublicClient, http } from "viem";
+import { witnessHead } from "./native.mjs";
 import { checkRecoverySource } from "./check-recovery-source.mjs";
 const [work, partialTx, lastTx] = process.argv.slice(2);
 const json = (p) => JSON.parse(readFileSync(join(work, p)));
 const route = json("route.json"),
   node = createPublicClient({ transport: http(route.execution) });
-const expected = [];
-for (let h = 1; h < 5; h++) {
-  const [parent] = fromRlp(bytesToHex(readFileSync(join(work, "history", h + 1 + ".witness.rlp"))));
-  const [H, E, Time, ...roots] = parent;
-  expected.push({
-    H: Number(BigInt(H === "0x" ? 0 : H)),
-    E: Number(BigInt(E === "0x" ? 0 : E)),
-    Time: Number(BigInt(Time)),
-    BlockID: roots[0],
-    ConsensusRoot: roots[1],
-    ExecutionHash: roots[2],
-    ExecutionRoot: roots[3],
-  });
-}
+const expected = [1, 2, 3, 4].map((h) => witnessHead(work, h));
 expected.push(json("head.json"));
 // The independent reader may still be catching up to the publisher's receipt.
 const [receipt, early] = await Promise.all(
@@ -68,8 +56,8 @@ do {
 assert.deepEqual(view?.heights, expected);
 assert.deepEqual(view.verifiedReplay, expected.at(-1));
 assert.deepEqual(view.unavailable, []);
-const wrongRoute = join(work, "wrong-profile.json");
-writeFileSync(wrongRoute, JSON.stringify({ ...route, settlementProfile: "0x" + "00".repeat(32) }));
+const wrongRoute = join(work, "wrong-instance.json");
+writeFileSync(wrongRoute, JSON.stringify({ ...route, instance: "0x" + "00".repeat(32) }));
 assert.throws(
   () =>
     execFileSync(
@@ -77,7 +65,7 @@ assert.throws(
       ["tools/da/derive.mjs", wrongRoute, join(work, "source"), "--anchor"],
       { stdio: "pipe" },
     ),
-  (err) => err.stderr.toString().includes("unexpected settlement profile"),
+  (err) => err.stderr.toString().includes("unexpected settlement instance"),
 );
 const genesisView = derive((await node.getBlock({ blockNumber: BigInt(route.fromBlock) })).hash);
 assert.deepEqual(genesisView.heights, []);

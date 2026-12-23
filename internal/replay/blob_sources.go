@@ -14,15 +14,15 @@ import (
 )
 
 type BlobSources struct {
-	Archives dastore.Archives
-	Beacon   []l1source.Reference
+	Archive *dastore.Store
+	Beacon  []l1source.Reference
 }
 
 func (sources BlobSources) read(ctx context.Context, authority l1source.Authority, batch l1sync.BatchPublication, i int) (kzg4844.Blob, error) {
 	expected := batch.BlobVersionedHashes[i]
 	var failures error
-	if len(sources.Archives) != 0 {
-		blob, err := sources.Archives.ReadBlob(ctx, batch.Manifest, batch.BatchID, i, expected)
+	if sources.Archive != nil {
+		blob, err := sources.Archive.ReadBlob(ctx, batch.Manifest, batch.BatchID, i, expected)
 		if err == nil {
 			return blob, nil
 		}
@@ -49,7 +49,6 @@ func (sources BlobSources) read(ctx context.Context, authority l1source.Authorit
 			}
 		}
 	}
-
 	message := fmt.Sprintf("batch %s Blob %d unavailable", batch.BatchID, i)
 	if failures != nil {
 		return kzg4844.Blob{}, fmt.Errorf("%s: %w", message, failures)

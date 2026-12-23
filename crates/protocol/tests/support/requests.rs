@@ -7,13 +7,13 @@ use sha2::{Digest, Sha256};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
 
-const MAX_PENDING_KEY_REQUESTS: usize = 16;
+const MAX_PENDING_KEY_REQUESTS: usize = 64;
 
 sol! {
     struct HubItem {
-        bytes32 schema; bytes32 instance; uint64 sequence; uint8 kind;
+        uint64 enqueuedExecutionTime; bytes32 instance; uint64 sequence; uint64 enqueuedHeight; uint8 kind;
         uint64 entity; address applicant; address recipient; uint64 amount;
-        uint64 enqueued; uint64[5] values; address beneficiary; bytes32 keyId;
+        uint64[5] values; address beneficiary; bytes32 keyId;
     }
 }
 
@@ -73,6 +73,7 @@ struct Disposition {
     status: u8,
     caller: Address,
     to: Address,
+    reason: u8,
 }
 impl Disposition {
     fn ssz(&self) -> Vec<u8> {
@@ -94,6 +95,7 @@ impl Disposition {
         bytes.extend([self.kind, self.status]);
         bytes.extend(self.caller);
         bytes.extend(self.to);
+        bytes.push(self.reason);
         bytes
     }
 
@@ -114,6 +116,7 @@ impl Disposition {
             self.status.tree_hash_root().0,
             fixed(&self.caller),
             fixed(&self.to),
+            self.reason.tree_hash_root().0,
         ])
     }
 }
@@ -131,6 +134,7 @@ struct Model {
     pending: BTreeMap<u64, HubItem>,
     activated: BTreeMap<Root, u16>,
     entities: Vec<Entity>,
+    last_index: Option<u64>,
     validator: Vec<u8>,
     beneficiary: Address,
     max_bond: u64,
@@ -153,17 +157,20 @@ struct Model {
     execution: [u64; 3],
 }
 impl Model {
-    fn new(m: &Value, profile: &Value) -> Self {
+    fn new(m: &Value, execution: metis_protocol::native::ExecutionParameters) -> Self {
         let e = &m["Economics"];
         let d = &m["DA"];
+        let members = m["Sequencers"].as_array().unwrap();
         Self {
-            execution: ["TargetGasLimit", "MaxTransactions", "MaxCandidateBytes"]
-                .map(|k| profile["ExecutionParameters"][k].as_u64().unwrap()),
+            execution: [
+                execution.target_gas_limit,
+                execution.max_transactions,
+                execution.max_candidate_bytes,
+            ],
             pending: Default::default(),
             activated: Default::default(),
-            entities: m["Sequencers"]
-                .as_array()
-                .unwrap()
+            last_index: members.len().checked_sub(1).map(|i| i as u64),
+            entities: members
                 .iter()
                 .map(|s| Entity {
                     key: bytes(&s["Key"]),
@@ -188,7 +195,7 @@ impl Model {
             penalty: 0,
             min: m["MinBondGwei"].as_u64().unwrap(),
             max: m["MaxBidGwei"].as_u64().unwrap(),
-            slash: e["SlashGwei"].as_u64().unwrap(),
+            slash: e["SlashBPS"].as_u64().unwrap(),
             reward: e["FixedRewardGwei"].as_u64().unwrap(),
             jail: e["JailSeconds"].as_u64().unwrap(),
             delay: e["WithdrawalDelaySeconds"].as_u64().unwrap(),
@@ -253,7 +260,9 @@ impl Model {
             ]),
         );
         tree.put(8, &[], fields(&[self.paid, self.tail, self.paid]));
-        tree.put(10, &[], fields(&[self.entities.len() as u64 - 1]));
+        if let Some(last) = self.last_index {
+            tree.put(10, &[], fields(&[last]));
+        }
         let mut registered: Vec<u8> = self
             .entities
             .iter()
@@ -328,7 +337,7 @@ impl Model {
             let seq = self.queue.pop_front().unwrap();
             let record = &mut self.records[seq as usize - 1];
             assert_eq!(record.status, 3, "FIFO item must be reserved");
-            assert!(record.enqueue < (r.open.parent.e + 1));
+            assert!(record.enqueue < (r.body.context.parent.e + 1));
             let num = |key: &str| {
                 u64::from_str_radix(w[key].as_str().unwrap().trim_start_matches("0x"), 16).unwrap()
             };
@@ -363,7 +372,7 @@ impl Model {
             let Some(&Reverse((at, seq))) = self.heap.peek() else {
                 break;
             };
-            if at > r.open.execution_time {
+            if at > r.body.context.execution_time {
                 break;
             }
             self.heap.pop();
@@ -371,7 +380,7 @@ impl Model {
             self.records[seq as usize - 1].position = self.tail;
             self.queue.push_back(seq);
             self.tail += 1;
-            self.records[seq as usize - 1].enqueue = r.open.parent.e + 1;
+            self.records[seq as usize - 1].enqueue = r.body.context.parent.e + 1;
         }
     }
 
@@ -386,8 +395,13 @@ impl Model {
         if reveal.is_none() && x.sequence != self.records.len() as u64 + 1 {
             return Err("hub request sequence mismatch");
         }
-        assert_eq!(x.instance.0, r.open.instance);
-        assert!((1..=r.open.height).contains(&x.enqueued));
+        assert_eq!(x.instance.0, r.body.context.network_instance_id);
+        assert!((1..=r.body.context.height).contains(&x.enqueuedHeight));
+        assert!((1..=r.body.context.execution_time).contains(&x.enqueuedExecutionTime));
+        assert_eq!(
+            x.enqueuedHeight == r.body.context.height,
+            x.enqueuedExecutionTime == r.body.context.execution_time
+        );
         let seq = x.sequence.to_le_bytes();
         let id = tagged(b"METIS_HUB_REQUEST", &[x.instance.as_slice(), hub, &seq]);
         let mut d = Disposition {
@@ -401,9 +415,12 @@ impl Model {
             status: 1,
             ..Default::default()
         };
-        let idx = usize::try_from(x.entity)
-            .ok()
-            .filter(|&i| batch.frozen.get(i).is_some_and(|m| m.created < x.enqueued));
+        let idx = usize::try_from(x.entity).ok().filter(|&i| {
+            batch
+                .frozen
+                .get(i)
+                .is_some_and(|m| m.created < x.enqueuedHeight)
+        });
         let min = batch.min;
         let delay = batch.delay;
         let parent = idx.and_then(|i| batch.frozen.get(i));
@@ -418,7 +435,10 @@ impl Model {
         let bid_balance: u64 = self.entities.iter().map(|m| m.bid_balance).sum();
         let unpaid: u64 = self.entities.iter().map(|m| m.pending).sum();
         let recoverable = self.entities.iter().filter(|m| m.recoverable(min)).count();
-        let can_create = self.entities.iter().filter(|m| !m.exiting).count() < 64
+        let full = self.entities.iter().filter(|m| !m.exiting).count() >= 64;
+        let next_index = self.last_index.map_or(Some(0), |i| i.checked_add(1));
+        let can_create = !full
+            && next_index.is_some()
             && x.amount >= min
             && d.caller != [0; 20]
             && d.to != [0; 20]
@@ -463,7 +483,7 @@ impl Model {
                     && owner
                     && d.to != [0; 20]
                     && x.amount > 0
-                    && r.open.execution_time.checked_add(delay).is_some()
+                    && r.body.context.execution_time.checked_add(delay).is_some()
                     && (delay == 0 || self.heap.len() < i32::MAX as usize)
                     && unpaid.checked_add(x.amount).is_some()
                 {
@@ -476,7 +496,7 @@ impl Model {
                         *balance -= x.amount;
                         m.pending += x.amount;
                         d.status = 3;
-                        d.mature = r.open.execution_time + delay;
+                        d.mature = r.body.context.execution_time + delay;
                         if delay == 0 {
                             enqueue = true;
                         } else {
@@ -504,7 +524,7 @@ impl Model {
                         self.da = v;
                         d.status = 2
                     }
-                    2 if v[0] > 0 && v[1] > 0 && v[2] <= v[0] && v[3] > v[0] && v[4] <= 2000 => {
+                    2 if v[0] > 0 && v[1] > 0 && v[2] <= 10_000 && v[3] > v[0] && v[4] <= 2000 => {
                         batch.auction.push((self.records.len(), v));
                     }
                     3 if i64::try_from(v[1]).is_ok()
@@ -532,6 +552,24 @@ impl Model {
                 }
             }
             7 | 8 | 12 => {
+                let role_invalid = match x.kind {
+                    7 => d.to == [0; 20],
+                    8 => d.caller == [0; 20] || d.to == [0; 20] || x.beneficiary.0.0 == [0; 20],
+                    _ => !owner || m.as_deref().is_none_or(|member| member.exiting),
+                };
+                let rejection = if role_invalid {
+                    7
+                } else if x.kind == 8 && full {
+                    2
+                } else if x.kind == 8 && next_index.is_none() {
+                    6
+                } else if key_occupied {
+                    3
+                } else if x.kind == 8 && x.amount < min {
+                    4
+                } else {
+                    7
+                };
                 let Some(v) = reveal else {
                     if x.kind == 7 && validator_same_key {
                         if d.to != [0; 20] {
@@ -564,7 +602,20 @@ impl Model {
                             d.pending_since_h = r.header.height;
                             d.expires_at_h = expires_at_h;
                             self.pending.insert(x.sequence, x.clone());
+                        } else {
+                            d.reason = if !valid_role || key_occupied {
+                                rejection
+                            } else if busy {
+                                5
+                            } else if self.pending.len() == MAX_PENDING_KEY_REQUESTS {
+                                1
+                            } else {
+                                7
+                            };
                         }
+                    }
+                    if d.status == 1 && d.reason == 0 {
+                        d.reason = 7;
                     }
                     self.records.push(d);
                     return Ok(());
@@ -585,6 +636,9 @@ impl Model {
                     &digest,
                     &v.proof
                 ));
+                if key_occupied || role_invalid || (x.kind == 8 && !can_create) {
+                    d.reason = rejection;
+                }
                 if !key_occupied {
                     if x.kind == 7 && d.to != [0; 20] {
                         self.validator = v.public_key.to_vec();
@@ -604,12 +658,13 @@ impl Model {
                             key: v.public_key.to_vec(),
                             owner: d.caller,
                             beneficiary: x.beneficiary.0.0,
-                            created: r.open.height,
+                            created: r.body.context.height,
                             active: x.amount,
                             permitted: true,
                             ..Default::default()
                         });
-                        d.entity = self.entities.len() as u64 - 1;
+                        d.entity = next_index.expect("creation requires an available index");
+                        self.last_index = Some(d.entity);
                         d.status = 2
                     }
                 }
@@ -682,13 +737,13 @@ impl Model {
         }
         if d.status == 3 {
             d.accepted_h = r.header.height;
-            d.accepted_time = r.open.execution_time;
+            d.accepted_time = r.body.context.execution_time;
         }
         if enqueue {
             d.position = self.tail;
             self.queue.push_back(x.sequence);
             self.tail += 1;
-            d.enqueue = r.open.parent.e + 1
+            d.enqueue = r.body.context.parent.e + 1
         }
         if let Some(v) = reveal {
             if d.status == 2 {
@@ -919,33 +974,14 @@ fn hub_prefix_vectors() {
         let raw = bytes(&row["data"]);
         let actual = decode_hub_prefix(&raw).and_then(|list| {
             list.iter()
-                .map(|item| decode_hub_item(item, 0))
+                .map(|item| decode_hub_item(item))
                 .collect::<Result<Vec<_>, _>>()
         });
         let expected = row["error"].as_str().unwrap();
-        if let Ok(items) = decode_hub_prefix(&raw)
-            && let [item] = items.as_slice()
-            && item.len() == 512
-            && item.starts_with(&fixed(b"METIS_REQUEST_KEY_REVEAL"))
-        {
-            let mut initial = item.to_vec();
-            initial[..32].copy_from_slice(&fixed(b"METIS_REQUEST_INITIAL"));
-            let encoded = vec![alloy_primitives::Bytes::copy_from_slice(&initial)].abi_encode();
-            assert_eq!(
-                decode_hub_item(&initial, u64::MAX).err(),
-                actual.as_ref().err().copied()
-            );
-            assert_eq!(
-                metis_protocol::hub::decode_prefix(&encoded, u64::MAX).is_ok(),
-                expected.is_empty()
-            );
-            assert!(metis_protocol::hub::decode_prefix(&encoded, 0).is_err());
-            assert!(metis_protocol::hub::decode_prefix(&raw, u64::MAX).is_err());
-        }
         if expected.is_empty() {
             let list = actual.unwrap();
             assert_eq!(list.len(), 1);
-            let production = metis_protocol::hub::decode_prefix(&raw, 0).unwrap();
+            let production = metis_protocol::hub::decode_prefix(&raw).unwrap();
             let vector = &row["request"];
             let values: [u64; 5] = serde_json::from_value(vector["values"].clone()).unwrap();
             let want = (
@@ -975,7 +1011,7 @@ fn hub_prefix_vectors() {
         } else {
             assert_eq!(actual.err(), Some(expected), "{}", row["name"]);
             assert!(
-                metis_protocol::hub::decode_prefix(&raw, 0).is_err(),
+                metis_protocol::hub::decode_prefix(&raw).is_err(),
                 "{}",
                 row["name"]
             );
@@ -983,19 +1019,16 @@ fn hub_prefix_vectors() {
     }
 }
 
-fn decode_hub_item(raw: &[u8], current_schema_from: u64) -> Result<HubItem, &'static str> {
+fn decode_hub_item(raw: &[u8]) -> Result<HubItem, &'static str> {
     if raw.len() != 512 {
         return Err("invalid Hub item length");
     }
-    let initial = raw.starts_with(&fixed(b"METIS_REQUEST_INITIAL"));
+    if raw[..24] != [0; 24] || raw[24..32] == [0; 8] {
+        return Err("unsupported or noncanonical Hub request");
+    }
     let encoded = raw;
     let item =
         <HubItem as SolValue>::abi_decode_validate(encoded).map_err(|_| "invalid Hub ABI")?;
-    let schema = if initial {
-        b"METIS_REQUEST_INITIAL".as_slice()
-    } else {
-        b"METIS_REQUEST_KEY_REVEAL".as_slice()
-    };
     let canonical_terms = if matches!(item.kind, 0..=2 | 5 | 16..=18) {
         !item.applicant.is_zero()
             && item.values == [0; 5]
@@ -1016,24 +1049,15 @@ fn decode_hub_item(raw: &[u8], current_schema_from: u64) -> Result<HubItem, &'st
     } else {
         (6..=15).contains(&item.kind)
     };
-    if item.abi_encode() != encoded || item.schema.as_slice() != fixed(schema) || !canonical_terms {
+    if item.abi_encode() != encoded || !canonical_terms {
         return Err("unsupported or noncanonical Hub request");
-    }
-    if initial != (item.enqueued < current_schema_from) {
-        return Err("request Schema differs from enqueue profile");
     }
     Ok(item)
 }
 
 // The BAL contains the final value of each storage slot for each transaction index.
 // Recover the outstanding Solidity mapping(uint64 => bytes) entry from H=1.
-fn verify_hub_upgrade_writes(
-    bal: &[u8],
-    hub: &[u8],
-    h: u64,
-    final_code: Root,
-    backlog: &mut Vec<u8>,
-) {
+fn verify_hub_queue_writes(bal: &[u8], hub: &[u8], h: u64, time: u64, backlog: &mut Vec<u8>) {
     let list = rlp_list(bal);
     let row = list
         .into_iter()
@@ -1056,15 +1080,19 @@ fn verify_hub_upgrade_writes(
             .collect();
         slots.insert(slot, writes);
     }
-    // Slot 3 packs exported in the low word and allocated immediately above it.
+    let spec: Value =
+        serde_json::from_str(include_str!("../../../../spec/state/key-reveal.json")).unwrap();
+    let storage = &spec["fee"]["storage"];
+    let cursor_slot = U256::from(storage["hubCursors"].as_u64().unwrap());
+    let queue_slot = storage["hubQueue"].as_u64().unwrap();
+    // The cursor packs exported in the low word and allocated immediately above it.
     let cursor =
         |exported: u64, allocated: u64| (U256::from(allocated) << 64) | U256::from(exported);
-    let entry = U256::from_be_bytes(keccak256(&(17_u64, 4_u64).abi_encode()).0);
+    let entry = U256::from_be_bytes(keccak256(&(17_u64, queue_slot).abi_encode()).0);
     match h {
         1 => {
             assert_eq!(codes.len(), 0);
-            assert!(!slots.contains_key(&U256::from(5)));
-            assert_eq!(slots[&U256::from(3)].last(), Some(&(20, cursor(16, 17))));
+            assert_eq!(slots[&cursor_slot].last(), Some(&(20, cursor(16, 17))));
             let (index, length) = *slots[&entry].last().unwrap();
             assert_eq!(index, 19);
             let size = length.to::<usize>() / 2;
@@ -1081,24 +1109,17 @@ fn verify_hub_upgrade_writes(
                 backlog.extend(value.to_be_bytes::<32>());
             }
             backlog.truncate(size);
-            let item = decode_hub_item(backlog, 3).unwrap();
-            assert_eq!((item.sequence, item.enqueued, item.amount), (17, 1, 1));
+            let item = decode_hub_item(backlog).unwrap();
+            assert_eq!(
+                (item.sequence, item.enqueuedHeight, item.amount),
+                (17, 1, 1)
+            );
+            assert_eq!(item.enqueuedExecutionTime, time);
         }
         4 => {
-            assert_eq!(codes.len(), 1);
-            let change = rlp_list(codes[0]);
-            assert_eq!(decode_exact::<u64>(change[0]).unwrap(), 0);
-            assert_eq!(keccak256(rlp_bytes(change[1])).0, final_code);
-            assert_eq!(slots[&U256::from(5)], [(0, U256::from(2))]);
+            assert!(codes.is_empty());
             assert_eq!(
-                slots[&U256::from(6)],
-                [(
-                    0,
-                    U256::from_be_bytes(keccak256(b"METIS_HUB_LAYOUT_KEY_REVEAL").0)
-                )]
-            );
-            assert_eq!(
-                slots[&U256::from(3)],
+                slots[&cursor_slot],
                 [(3, cursor(16, 18)), (4, cursor(18, 18))]
             );
             assert_eq!(slots[&entry], [(4, U256::ZERO)]);
@@ -1112,6 +1133,73 @@ fn verify_hub_upgrade_writes(
 }
 
 #[test]
+fn exhausted_sequencer_index() {
+    use flate2::read::GzDecoder;
+    use metis_protocol::{NetworkInstanceID, native::NativeParent};
+
+    let raw =
+        include_bytes!("../../../../spec/testvectors/origin-queue-minbond/index-exhausted.json.gz");
+    let case: Value = serde_json::from_reader(GzDecoder::new(&raw[..])).unwrap();
+    let step = &case["Step"];
+    let record = ReplayRecord::decode_canonical(&bytes(&step["Record"])).unwrap();
+    let prefix = bytes(&step["Requests"][0]);
+    assert_eq!(prefix[0], metis_protocol::hub::REQUEST_TYPE);
+    let hub = addresses::L2_REQUEST_HUB.into_array();
+
+    // Apply the actual request against the authenticated synthetic parent.
+    let network = NetworkInstanceID(Hash(record.body.context.network_instance_id));
+    let parent = Hash(record.body.context.parent.consensus_root);
+    let witness = bytes(&step["Witness"]);
+    let state = NativeParent::open(network, parent, &witness).unwrap();
+    let items = metis_protocol::hub::decode_prefix(&prefix[1..]).unwrap();
+    let effects = state
+        .apply(
+            &record.replay_inputs(),
+            Some(&record.key_reveal_witnesses),
+            &items,
+            hub,
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(effects.root.0, record.header.consensus_root);
+    assert_eq!(effects.deposit_outcomes.len(), 1);
+    assert!(!effects.deposit_outcomes[0].1);
+    assert!(effects.identities.is_empty());
+
+    // Independently derive the disposition from the same empty roster and
+    // a last index that cannot be represented by allocating historical rows.
+    let cold = include_bytes!("../../../../spec/testvectors/production/cold.json.gz");
+    let history: Value = serde_json::from_reader(GzDecoder::new(&cold[..])).unwrap();
+    let mut model = Model::new(
+        &history["Manifest"],
+        ProtocolVersion::V1.rules().unwrap().execution_parameters,
+    );
+    assert!(model.entities.is_empty());
+    model.last_index = Some(u64::MAX);
+    let mut batch = RequestBatch {
+        frozen: &[],
+        min: model.min,
+        delay: model.delay,
+        timeout: model.timeout,
+        handed_over: vec![],
+        auction: vec![],
+    };
+    let raw = decode_hub_prefix(&prefix[1..]).unwrap();
+    assert_eq!(raw.len(), 1);
+    let item = decode_hub_item(&raw[0]).unwrap();
+    assert_eq!(item.kind, 8);
+    model
+        .consume(&record, item, &hub, &mut batch, None)
+        .unwrap();
+    assert!(model.pending.is_empty() && model.entities.is_empty());
+    assert_eq!(model.last_index, Some(u64::MAX));
+    let result = &model.records[0];
+    assert_eq!((result.status, result.reason), (1, 6));
+    assert_eq!(result.ssz(), bytes(&case["Disposition"]));
+}
+
+#[test]
 fn request_histories() {
     let manifest: Value =
         serde_json::from_str(include_str!("../../../../spec/genesis/manifest.json")).unwrap();
@@ -1119,21 +1207,27 @@ fn request_histories() {
         "../../../../spec/testvectors/genesis_state.json"
     ))
     .unwrap();
-    let profile: Value =
-        serde_json::from_str(include_str!("../../../../genesis/profile.json")).unwrap();
+    let rules = ProtocolVersion::V1.rules().unwrap();
     // Rebuild all key bindings from the working roles, including rotations.
     rows.retain(|r| r["Namespace"] != 31);
-    let hub = bytes(&profile["SystemAddresses"]["L2RequestHub"]);
+    let hub = addresses::L2_REQUEST_HUB.into_array();
+    let escrow = addresses::L2_DEPOSIT_ESCROW.into_array();
     let genesis: Value =
         serde_json::from_str(include_str!("../../../../spec/genesis/commitments.json")).unwrap();
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../spec/testvectors/requests");
-    let mut files: Vec<_> = std::fs::read_dir(dir)
+    let mut files: Vec<_> = std::fs::read_dir(&dir)
         .unwrap()
         .map(|entry| entry.unwrap().path())
         .filter(|p| p.to_str().unwrap().ends_with(".json.gz"))
         .collect();
+    files.extend(
+        std::fs::read_dir(dir.with_file_name("production"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|ext| ext == "gz")),
+    );
     files.sort();
-    const DEFERRED_HUB_HISTORY: &str = "TestDeferredHubUpgrades.json.gz";
+    const BACKLOG_HISTORY: &str = "TestHubBacklogAcrossConsensusOnlyResults.json.gz";
     const PRINCIPAL_ORDER: &str = "TestPrincipalRequestOrder.json.gz";
     let qualification_histories = [
         ("TestPermanentSequencers.json.gz", 1),
@@ -1141,14 +1235,21 @@ fn request_histories() {
         ("TestPermanentSequencersInvalidPayload.json.gz", 3),
     ];
     let required_lengths = [
-        (DEFERRED_HUB_HISTORY, 5),
+        ("cold.json.gz", 5),
+        ("mixed.json.gz", 5),
+        ("reentry.json.gz", 5),
+        ("expiry-self.json.gz", 8),
+        ("expiry-auction.json.gz", 8),
+        ("withdrawals-expiry-self.json.gz", 10),
+        ("withdrawals-expiry-auction.json.gz", 10),
+        (BACKLOG_HISTORY, 5),
         (PRINCIPAL_ORDER, 6),
         ("TestOperatorRotation.json.gz", 4),
         ("TestConsecutiveKeyRotations.json.gz", 2),
         ("TestInvalidKeyReveal.json.gz", 5),
         ("TestRejectedKeyRevealReplay.json.gz", 3),
         ("TestKeyRevealAutomaticCancellation.json.gz", 6),
-        ("TestKeyRevealPendingCapacity.json.gz", 3),
+        ("TestKeyRevealPendingCapacity.json.gz", 6),
         ("TestKeyRevealExpiry.json.gz", 6),
         ("TestSeededKeyRevealDifferential.json.gz", 9),
         ("TestMaximumKeyRevealExpiryWork.json.gz", 4),
@@ -1170,8 +1271,8 @@ fn request_histories() {
         ("TestBatchedSequencerGrowth.json.gz", 13),
         ("TestWeightedWinnerGovernance.json.gz", 9),
         ("TestIdentityUpdateLimit.json.gz", 5),
-        ("TestEmptyRegistration.json.gz", 1),
-        ("TestJailExpiryOpen.json.gz", 4),
+        ("TestEmptyRegistration.json.gz", 3),
+        ("TestJailExpiryOpen.json.gz", 5),
         ("TestCreationMinBond.json.gz", 3),
         ("TestMaximumRecoveryNormal.json.gz", 1),
         ("TestMaximumRecoveryNoReveal.json.gz", 1),
@@ -1191,20 +1292,9 @@ fn request_histories() {
             "missing {required}"
         );
     }
-    assert_eq!(
-        manifest["ExecutionProfileID"],
-        profile["ExecutionProfileID"]
-    );
-    let execution_config: metis_protocol::execution_config::ExecutionConfig =
-        serde_json::from_value(profile["ExecutionConfig"].clone()).unwrap();
-    let execution_config_root = execution_config.tree_hash_root().0;
-    let domain = BlockIDDomain(Hash(bytes(&profile["BlockIDDomain"]).try_into().unwrap()));
-    let code: Vec<Root> = profile["HubCodeHashes"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|v| bytes(v).try_into().unwrap())
-        .collect();
+    let protocol_version = rules.protocol_version.0;
+    assert_eq!(manifest["ProtocolVersion"], protocol_version);
+    let execution_config_root = rules.execution_config.root();
     for file in files {
         let mut seeded_slots = BTreeMap::new();
         let mut seeded_balances = BTreeMap::new();
@@ -1212,34 +1302,27 @@ fn request_histories() {
         let res = Command::new("gzip").arg("-dc").arg(&file).output().unwrap();
         assert!(res.status.success(), "{name}");
         let history: Value = serde_json::from_slice(&res.stdout).unwrap();
-        let heights: [u64; 2] = serde_json::from_value(history["HubUpgrades"].clone()).unwrap();
         let anchor = &history["Genesis"];
+        let mut initial_records;
+        let rows = if let Some(records) = history["Records"].as_array() {
+            initial_records = records.clone();
+            initial_records.retain(|r| r["Namespace"] != 31);
+            &initial_records
+        } else {
+            &rows
+        };
         let expiry = name == "TestKeyRevealExpiry.json.gz";
         let custom = history.get("Manifest");
         let manifest = custom.unwrap_or(&manifest);
-        if heights == [0, 0] {
-            if !expiry && custom.is_none() {
-                assert_eq!(anchor, &genesis);
-            }
-        } else {
-            assert!(0 < heights[0] && heights[0] < heights[1]);
+        if name == "TestBlockEndWitness.json.gz" {
+            // Only the execution Genesis height differs from the default network.
+            assert_eq!(history["ExecutionGenesis"], 41);
+            assert_eq!(anchor["ConsensusStateRoot"], genesis["ConsensusStateRoot"]);
+            assert_eq!(anchor["ExecutionStateRoot"], genesis["ExecutionStateRoot"]);
+        } else if !expiry && custom.is_none() {
+            assert_eq!(anchor, &genesis);
         }
-        let stage_at = |h: u64| {
-            heights
-                .iter()
-                .filter(|&&activation| activation <= h)
-                .count()
-        };
-        let profile_at = |key: &str, h: u64| -> Root {
-            let final_id = bytes(&profile[key]);
-            let stage = stage_at(h);
-            if stage == 2 {
-                final_id.try_into().unwrap()
-            } else {
-                keccak256(&[final_id.as_slice(), &code[stage]].concat()).0
-            }
-        };
-        let mut model = Model::new(manifest, &profile);
+        let mut model = Model::new(manifest, rules.execution_parameters);
         for role in manifest["Sequencers"].as_array().unwrap() {
             let algorithm = u16::try_from(role["Algorithm"].as_u64().unwrap()).unwrap();
             let id = tagged(
@@ -1261,7 +1344,7 @@ fn request_histories() {
         }
         let mut gas_limit = model.execution[0];
         let mut native_parent: Root = bytes(&anchor["ConsensusStateRoot"]).try_into().unwrap();
-        let mut initial = NativeTree::new(bytes(&manifest["Instance"]), &rows);
+        let mut initial = NativeTree::new(bytes(&manifest["Instance"]), rows);
         model.sync(&mut initial);
         assert_eq!(initial.root(), native_parent, "{name} Genesis ledger");
         let mut e = history["ExecutionGenesis"].as_u64().unwrap_or(0);
@@ -1269,10 +1352,7 @@ fn request_histories() {
         let mut el_root: Root = bytes(&anchor["ExecutionStateRoot"]).try_into().unwrap();
         let genesis_header = container(&[
             bytes(&manifest["Instance"]).try_into().unwrap(),
-            profile_at("ProtocolProfileID", 0),
-            profile_at("ExecutionProfileID", 0),
-            fixed(&heights.map(u64::to_le_bytes).concat()),
-            container(&code),
+            protocol_version.tree_hash_root().0,
             [0; 32],
             e.tree_hash_root().0,
             manifest["ChainID"].as_u64().unwrap().tree_hash_root().0,
@@ -1280,15 +1360,13 @@ fn request_histories() {
             el_hash,
             execution_config_root,
         ]);
-        let mut parent = derive_block_id(HeaderRoot(Hash(genesis_header)), domain)
-            .0
-            .0;
+        let mut parent = derive_block_id(HeaderRoot(Hash(genesis_header))).0.0;
         assert_eq!(
             parent.as_slice(),
             bytes(&anchor["GenesisBlockID"]),
             "{name} Genesis BlockID"
         );
-        let deferred = name == DEFERRED_HUB_HISTORY;
+        let deferred = name == BACKLOG_HISTORY;
         let mut backlog = Vec::new();
         let mut exit_owner_balance = None;
         let steps = history["Steps"].as_array().unwrap();
@@ -1303,34 +1381,39 @@ fn request_histories() {
         if let Some((_, length)) = required_lengths.iter().find(|(file, _)| *file == name) {
             assert_eq!(steps.len(), *length, "{name}");
         }
-        if deferred {
-            assert_eq!(heights, [2, 3]);
-        }
         for (i, data) in steps.iter().enumerate() {
             let mut r = ReplayRecord::from_ssz_bytes(&bytes(&data["Record"])).unwrap();
             let h = i as u64 + 1;
             assert_eq!(
-                (r.open.height, r.header.height, r.open.parent.h),
+                (
+                    r.body.context.height,
+                    r.header.height,
+                    r.body.context.parent.h
+                ),
                 (h, h, h - 1)
             );
-            assert_eq!(r.open.protocol_profile, profile_at("ProtocolProfileID", h));
-            assert_eq!(
-                r.open.execution_profile,
-                profile_at("ExecutionProfileID", h)
-            );
-            assert_eq!(r.open.parent.consensus_root, native_parent);
+            assert_eq!(r.body.context.protocol_version.0, protocol_version);
+            assert_eq!(r.header.execution_time, r.body.context.execution_time);
+            assert!(r.header.time >= r.header.execution_time);
+            assert_eq!(r.body.context.parent.consensus_root, native_parent);
             assert_eq!(r.body.tree_hash_root().0, r.header.body_root);
             native_parent = r.header.consensus_root;
-            assert_eq!(r.open.parent.block_id, parent);
+            assert_eq!(r.body.context.parent.block_id, parent);
             assert_eq!(r.header.parent_id, parent);
-            assert_eq!(r.open.parent.execution_hash, el_hash);
-            assert_eq!(r.open.parent.execution_root, el_root);
-            assert_eq!(r.open.instance.as_slice(), bytes(&manifest["Instance"]));
-            assert_eq!(r.header.network_id, r.open.instance);
+            assert_eq!(r.body.context.parent.execution_hash, el_hash);
+            assert_eq!(r.body.context.parent.execution_root, el_root);
+            assert_eq!(
+                r.body.context.network_instance_id.as_slice(),
+                bytes(&manifest["Instance"])
+            );
+            assert_eq!(
+                r.header.network_instance_id,
+                r.body.context.network_instance_id
+            );
             let hdr = bytes(&data["Header"]);
             let header = rlp_list(&hdr);
-            assert_eq!(r.open.parent.e, e);
-            assert_eq!(r.open.max_candidate_bytes, model.execution[2]);
+            assert_eq!(r.body.context.parent.e, e);
+            assert_eq!(r.body.context.max_candidate_bytes, model.execution[2]);
             if r.header.kind == 1 {
                 gas_limit = model.execution[0].min(gas_limit + gas_limit / 1024 - 1)
             }
@@ -1340,7 +1423,10 @@ fn request_histories() {
                 e += 1;
                 assert_eq!(rlp_bytes(header[0]), el_hash);
                 assert_eq!(rlp_bytes(header[19]), parent);
-                el_hash = r.winner.bid.execution_hash;
+                el_hash = keccak256(&hdr).0;
+                if let Some(a) = r.body.auction() {
+                    assert_eq!(el_hash, a.bid.execution_hash);
+                }
                 el_root = rlp_bytes(header[3]).try_into().unwrap();
             } else if i > 0 {
                 assert_eq!(data["Withdrawals"], steps[i - 1]["Withdrawals"]);
@@ -1349,80 +1435,119 @@ fn request_histories() {
             }
             assert_eq!(decode_exact::<u64>(header[8]).unwrap(), e);
             assert_eq!(r.header.execution_hash, el_hash);
-            assert_eq!(r.body.execution_hash, el_hash);
-            assert_eq!(
-                r.winner.bid.payload,
-                payload_commitment(Hash(r.winner.bid.auction_id), r.winner.descriptor, &[]).0
-            );
-            assert_eq!(r.body.payload, r.winner.bid.payload);
-
-            let bidder_key = |bid: &Bid| -> Result<&[u8], &'static str> {
-                let m = &model.entities[usize::try_from(bid.sequencer_index).unwrap()];
+            let open_time = r.body.context.open_time;
+            if let metis_protocol::normal::Production::Validator(v) = &r.body.production {
                 assert!(
-                    m.permitted
-                        && !m.exiting
-                        && !m.restricted
-                        && bid.amount <= model.max
-                        && m.active >= model.min
-                        && bid.amount <= m.bid_balance
+                    model
+                        .entities
+                        .iter()
+                        .all(|m| !m.recoverable(model.min) || m.jail > open_time)
                 );
-                check_jail(r.open.open_time, m.jail)?;
-                Ok(&m.key)
-            };
-            if name == "TestOperatorRotation.json.gz" && h == 3 {
-                let retired =
-                    metis_protocol::normal::Signature::new(bytes(&data["RetiredBidSignature"]))
-                        .unwrap();
-                let (bid, sig) = (&r.winner.bid, &mut r.winner.signature);
-                assert_eq!(bid.sequencer_index, 0);
-                signature(
-                    b"METIS_BID_SIGN",
-                    bid.tree_hash_root().0,
-                    &retired,
-                    &bytes(&manifest["Sequencers"][0]["Key"]),
-                );
-                let original = std::mem::replace(sig, retired);
-                assert_eq!(verify_winner(&r, bidder_key), Err("wrong Bid signer"));
-                r.winner.signature = original;
-                let retired = bytes(&data["RetiredResultSignature"]);
-                signature(
-                    b"METIS_BLOCK_SIGN",
-                    r.header.tree_hash_root().0,
-                    &retired,
-                    &bytes(&manifest["Validator"]["Key"]),
-                );
-                assert!(!super::signing::verifies(
-                    b"METIS_BLOCK_SIGN",
-                    r.header.tree_hash_root().0,
-                    &retired,
-                    &model.validator
-                ));
-            }
-            if name == "TestMaximumRecoveryRecords.json.gz" && h == 6 {
-                r.winner.descriptor.original_length += 1;
+                assert_eq!(r.header.kind, 1);
+                let input = Input::from_ssz_bytes(&r.original_input).unwrap();
+                match (name, h) {
+                    ("cold.json.gz" | "reentry.json.gz", 2) => {
+                        assert_eq!(input.transactions.len(), 3)
+                    }
+                    ("cold.json.gz" | "reentry.json.gz", 3) => {
+                        assert_eq!(input.transactions.len(), 1)
+                    }
+                    ("cold.json.gz" | "reentry.json.gz", 4) => {
+                        assert_eq!(input.key_reveals.len(), 1)
+                    }
+                    ("expiry-self.json.gz", 8) | ("withdrawals-expiry-self.json.gz", 10) => {
+                        assert_eq!(input.transactions.len(), 48)
+                    }
+                    _ => assert_eq!(&r.original_input[..], &[8, 0, 0, 0, 8, 0, 0, 0]),
+                }
                 assert_eq!(
-                    verify_winner(&r, bidder_key),
-                    Err("invalid candidate descriptor length")
+                    v.payload,
+                    payload_commitment(
+                        Hash(r.body.context.tree_hash_root().0),
+                        ObjectDescriptor::new(1, 1, &r.original_input),
+                        &[]
+                    )
+                    .0
                 );
-                r.winner.descriptor.original_length -= 1;
+                assert_eq!(r.signer_keys.len(), 1);
+                assert_eq!(r.signatures.len(), 1);
+                signature(
+                    b"METIS_BLOCK_SIGN",
+                    r.header.tree_hash_root().0,
+                    &r.signatures[0],
+                    &model.validator,
+                );
+            } else {
+                assert_eq!(
+                    r.body.auction().unwrap().bid.payload,
+                    payload_commitment(
+                        Hash(r.body.auction().unwrap().bid.auction_id),
+                        r.body.auction().unwrap().descriptor,
+                        &[]
+                    )
+                    .0
+                );
+
+                let bidder_key = |bid: &Bid| -> Result<&[u8], &'static str> {
+                    let m = &model.entities[usize::try_from(bid.sequencer_index).unwrap()];
+                    assert!(
+                        m.permitted
+                            && !m.exiting
+                            && !m.restricted
+                            && bid.amount <= model.max
+                            && m.active >= model.min
+                            && bid.amount <= m.bid_balance
+                    );
+                    check_jail(open_time, m.jail)?;
+                    Ok(&m.key)
+                };
+                if name == "TestOperatorRotation.json.gz" && h == 3 {
+                    let retired =
+                        metis_protocol::normal::Signature::new(bytes(&data["RetiredBidSignature"]))
+                            .unwrap();
+                    let (bid, sig) = (&r.replay.body.auction().unwrap().bid, &mut r.signatures[0]);
+                    assert_eq!(bid.sequencer_index, 0);
+                    signature(
+                        b"METIS_BID_SIGN",
+                        bid.tree_hash_root().0,
+                        &retired,
+                        &bytes(&manifest["Sequencers"][0]["Key"]),
+                    );
+                    let original = std::mem::replace(sig, retired);
+                    assert_eq!(verify_winner(&r, bidder_key), Err("wrong Bid signer"));
+                    r.signatures[0] = original;
+                    let retired = bytes(&data["RetiredResultSignature"]);
+                    signature(
+                        b"METIS_BLOCK_SIGN",
+                        r.header.tree_hash_root().0,
+                        &retired,
+                        &bytes(&manifest["Validator"]["Key"]),
+                    );
+                    assert!(!super::signing::verifies(
+                        b"METIS_BLOCK_SIGN",
+                        r.header.tree_hash_root().0,
+                        &retired,
+                        &model.validator
+                    ));
+                }
+                if name == "TestMaximumRecoveryRecords.json.gz" && h == 6 {
+                    r.body.auction_mut().unwrap().descriptor.original_length += 1;
+                    assert_eq!(
+                        verify_winner(&r, bidder_key),
+                        Err("invalid candidate descriptor length")
+                    );
+                    r.body.auction_mut().unwrap().descriptor.original_length -= 1;
+                }
+                verify_winner(&r, bidder_key).unwrap();
+                signature(
+                    b"METIS_BLOCK_SIGN",
+                    r.header.tree_hash_root().0,
+                    &r.signatures[1],
+                    &model.validator,
+                );
             }
-            verify_winner(&r, bidder_key).unwrap();
-            signature(
-                b"METIS_BLOCK_SIGN",
-                r.header.tree_hash_root().0,
-                &r.signature,
-                &model.validator,
-            );
-            assert_eq!(r.body.open_root, r.open.tree_hash_root().0);
-            assert_eq!(r.body.selection_root, r.selection.id());
-            assert_eq!(keccak256(&hdr).0, el_hash);
             if name == "TestNativePayments.json.gz" && h <= 2 {
-                verify_topups(
-                    data,
-                    &header,
-                    &r,
-                    &bytes(&profile["SystemAddresses"]["L2DepositEscrow"]),
-                );
+                verify_topups(data, &header, &r, &escrow);
             }
             let requests: Vec<_> = data["Requests"]
                 .as_array()
@@ -1438,21 +1563,25 @@ fn request_histories() {
             let frozen = model.entities.clone();
             let min = model.min;
             let delay = model.delay;
-            let m = &mut model.entities[r.winner.bid.sequencer_index as usize];
             match r.header.kind {
                 1 => {
                     assert_eq!(
-                        r.winner.descriptor,
-                        ObjectDescriptor::new(1, 1, &r.original_input)
+                        Input::from_ssz_bytes(&r.original_input)
+                            .unwrap()
+                            .as_ssz_bytes()
+                            .as_slice(),
+                        &r.original_input[..]
                     );
-                    assert_eq!(
-                        Input::from_ssz_bytes(&r.original_input).unwrap().bid_gwei,
-                        r.winner.bid.amount
-                    );
-                    m.bid_balance -= r.winner.bid.amount;
-                    assert_eq!(rlp_bytes(header[2]), m.beneficiary);
-                    if model.pool >= model.reward {
-                        model.pool -= model.reward;
+                    if let Some(a) = r.body.auction() {
+                        assert_eq!(a.descriptor, ObjectDescriptor::new(1, 1, &r.original_input));
+                        let m = &mut model.entities[a.bid.sequencer_index as usize];
+                        m.bid_balance -= a.bid.amount;
+                        assert_eq!(rlp_bytes(header[2]), m.beneficiary);
+                        if model.pool >= model.reward {
+                            model.pool -= model.reward;
+                        }
+                    } else {
+                        assert_eq!(rlp_bytes(header[2]), model.beneficiary);
                     }
                     model.penalty = 0;
                     model.withdraw(&r, &data["Withdrawals"], &header);
@@ -1504,15 +1633,15 @@ fn request_histories() {
                         let list = decode_hub_prefix(&req[1..]).unwrap();
                         assert!(!list.is_empty());
                         for raw in list {
-                            let x = decode_hub_item(&raw, heights[1]).unwrap();
+                            let x = decode_hub_item(&raw).unwrap();
                             if qualification_kind.is_some() && (15..=21).contains(&x.sequence) {
                                 let (family, values) = [
                                     (2, [1000, 200, 1, 30000, 2000]),
                                     (2, [1001, 200, 1, 30000, 2000]),
-                                    (2, [1001, 200, 1002, 30000, 2000]),
+                                    (2, [1001, 200, 10001, 30000, 2000]),
                                     (2, [25000, 200, 1, 30000, 2000]),
                                     (2, [1000, 200, 1, 30000, 2000]),
-                                    (2, [1000, 200, 1001, 30000, 2000]),
+                                    (2, [1000, 200, 10001, 30000, 2000]),
                                     (3, [0, i64::MAX as u64 + 1, 0, 0, 0]),
                                 ][x.sequence as usize - 15];
                                 assert_eq!((x.kind, x.entity, x.values), (6, family, values));
@@ -1521,20 +1650,15 @@ fn request_histories() {
                                 match x.sequence {
                                     17 => {
                                         assert_eq!(raw.as_ref(), backlog.as_slice());
-                                        assert_eq!((x.enqueued, x.amount), (1, 1));
+                                        assert_eq!((x.enqueuedHeight, x.amount), (1, 1));
                                     }
-                                    18 => assert_eq!((x.enqueued, x.amount), (4, 2)),
-                                    _ => panic!("unexpected request after upgrade"),
+                                    18 => assert_eq!((x.enqueuedHeight, x.amount), (4, 2)),
+                                    _ => panic!("unexpected request after CL-only results"),
                                 }
-                                let wrong_activation = if x.sequence == 17 { 1 } else { 5 };
-                                assert_eq!(
-                                    decode_hub_item(&raw, wrong_activation).err(),
-                                    Some("request Schema differs from enqueue profile")
-                                );
                             }
                             model.consume(&r, x, &hub, &mut batch, None).unwrap();
                             if deferred && h == 4 && model.records.len() == 18 {
-                                let duplicate = decode_hub_item(&backlog, heights[1]).unwrap();
+                                let duplicate = decode_hub_item(&backlog).unwrap();
                                 assert_eq!(
                                     model.consume(&r, duplicate, &hub, &mut batch, None),
                                     Err("hub request sequence mismatch")
@@ -1543,7 +1667,10 @@ fn request_histories() {
                         }
                     }
                     for (i, v) in batch.auction {
-                        if v[0] <= min || model.entities.iter().any(|m| m.recoverable(v[0])) {
+                        if v[0] <= min
+                            || model.entities.iter().all(|m| m.exiting)
+                            || model.entities.iter().any(|m| m.recoverable(v[0]))
+                        {
                             [
                                 model.min,
                                 model.max,
@@ -1556,31 +1683,38 @@ fn request_histories() {
                     }
                 }
                 2 => {
+                    let m =
+                        &mut model.entities[r.body.auction().unwrap().bid.sequencer_index as usize];
+                    m.bid_balance -= r.body.auction().unwrap().bid.amount;
+                    model.penalty += r.body.auction().unwrap().bid.amount;
                     if model.jail > 0 {
                         m.jail = r.header.time + model.jail
                     }
                 }
                 3 => {
-                    m.active -= model.slash;
-                    model.penalty += model.slash;
+                    let m =
+                        &mut model.entities[r.body.auction().unwrap().bid.sequencer_index as usize];
+                    let slash = (m.active * model.slash).div_ceil(10_000);
+                    m.active -= slash;
+                    m.bid_balance -= r.body.auction().unwrap().bid.amount;
+                    model.penalty += slash + r.body.auction().unwrap().bid.amount;
                     m.restricted = true;
                 }
                 _ => panic!("unknown result"),
             }
             if name == "TestSeededKeyRevealDifferential.json.gz" && r.header.kind == 1 {
-                let escrow = bytes(&profile["SystemAddresses"]["L2DepositEscrow"]);
                 compare_seeded_fields(
                     &model,
                     data,
                     &header,
                     &escrow,
-                    &r.open.instance,
+                    &r.body.context.network_instance_id,
                     &mut seeded_slots,
                     &mut seeded_balances,
                 );
             }
             if name == "TestInvalidKeyReveal.json.gz" && h == 2 {
-                assert_eq!((r.header.kind, r.body.predicate), (1, 0));
+                assert_eq!((r.header.kind, r.body.predicate()), (1, 0));
                 assert!(
                     Input::from_ssz_bytes(&r.original_input)
                         .unwrap()
@@ -1595,14 +1729,14 @@ fn request_histories() {
                 assert_eq!(
                     (
                         r.header.kind,
-                        r.body.predicate,
-                        r.winner.bid.sequencer_index
+                        r.body.predicate(),
+                        r.body.auction().unwrap().bid.sequencer_index
                     ),
                     (3, 3, 1)
                 );
                 assert_eq!(r.original_input.len(), 1 << 20);
                 assert_eq!(
-                    r.winner.descriptor,
+                    r.body.auction().unwrap().descriptor,
                     ObjectDescriptor::new(1, 1, &r.original_input)
                 );
                 let input = Input::from_ssz_bytes(&r.original_input).unwrap();
@@ -1620,7 +1754,7 @@ fn request_histories() {
                     let id = tagged(
                         b"METIS_KEY_ID",
                         &[
-                            &r.header.network_id,
+                            &r.header.network_instance_id,
                             &1u16.to_le_bytes(),
                             &reveal.public_key,
                         ],
@@ -1629,7 +1763,7 @@ fn request_histories() {
                     let digest = tagged(
                         b"METIS_OPERATOR_POP",
                         &[
-                            &r.header.network_id,
+                            &r.header.network_instance_id,
                             &hub,
                             &reference.sequence.to_le_bytes(),
                             &id,
@@ -1646,7 +1780,7 @@ fn request_histories() {
                 }
             }
             if name == "TestInvalidKeyReveal.json.gz" && h == 4 {
-                assert_eq!((r.header.kind, r.body.predicate), (1, 0));
+                assert_eq!((r.header.kind, r.body.predicate()), (1, 0));
                 assert_eq!(
                     model.pending.keys().copied().collect::<Vec<_>>(),
                     (2..=16).collect::<Vec<_>>()
@@ -1657,8 +1791,8 @@ fn request_histories() {
                 assert_eq!(
                     (
                         r.header.kind,
-                        r.body.predicate,
-                        r.winner.bid.sequencer_index
+                        r.body.predicate(),
+                        r.body.auction().unwrap().bid.sequencer_index
                     ),
                     (3, 3, 0)
                 );
@@ -1672,7 +1806,7 @@ fn request_histories() {
                 );
                 assert_eq!(model.records[0].status, 2);
                 assert_eq!(model.pending.len(), 15);
-                assert_eq!(model.penalty, model.slash);
+                assert_eq!(model.penalty, 106);
             }
             if name == "TestRejectedKeyRevealReplay.json.gz" {
                 match h {
@@ -1701,7 +1835,7 @@ fn request_histories() {
                         assert_eq!(
                             (
                                 r.header.kind,
-                                r.body.predicate,
+                                r.body.predicate(),
                                 model.records[0].status,
                                 model.records[1].status
                             ),
@@ -1719,14 +1853,14 @@ fn request_histories() {
                         assert_eq!(
                             (
                                 r.header.kind,
-                                r.body.predicate,
-                                r.winner.bid.sequencer_index
+                                r.body.predicate(),
+                                r.body.auction().unwrap().bid.sequencer_index
                             ),
                             (3, 3, 1)
                         );
                         assert_eq!(model.records[1].status, 1);
                         assert!(model.pending.is_empty());
-                        assert_eq!(model.penalty, model.slash);
+                        assert_eq!(model.penalty, 106);
                     }
                     _ => unreachable!(),
                 }
@@ -1734,17 +1868,17 @@ fn request_histories() {
             if r.header.kind == 3
                 && (qualification_kind == Some(3) || name == "TestSlashAndRestore.json.gz")
             {
-                assert_eq!(r.body.predicate, 1);
+                assert_eq!(r.body.predicate(), 1);
                 assert_eq!(&r.original_input[..], &[0xff]);
                 assert_eq!(
-                    r.winner.descriptor,
+                    r.body.auction().unwrap().descriptor,
                     ObjectDescriptor::new(1, 1, &r.original_input)
                 );
                 assert_eq!(
                     Input::from_ssz_bytes(&r.original_input).unwrap_err(),
-                    ssz::DecodeError::InvalidByteLength {
+                    ssz::DecodeError::InvalidLengthPrefix {
                         len: 1,
-                        expected: 8
+                        expected: 4
                     }
                 );
             }
@@ -1755,7 +1889,7 @@ fn request_histories() {
                     .iter()
                     .map(|root| bytes(root).try_into().unwrap())
                     .collect();
-                assert_eq!(r.replay_inputs().auth_roots(domain).unwrap(), expected);
+                assert_eq!(r.replay_inputs().auth_roots().unwrap(), expected);
             }
             let recovery_case = match name {
                 "TestMaximumRecoveryNormal.json.gz" => 3,
@@ -1767,13 +1901,16 @@ fn request_histories() {
             if matches!(recovery_case, 3 | 4 | 6) {
                 assert_eq!(model.entities.len(), 64);
                 assert_eq!(
-                    (r.winner.bid.sequencer_index, r.winner.bid.amount),
+                    (
+                        r.body.auction().unwrap().bid.sequencer_index,
+                        r.body.auction().unwrap().bid.amount
+                    ),
                     (u64::from(recovery_case == 4), 2)
                 );
                 let (kind, size, payload) = match recovery_case {
-                    3 => (1, 948157, 936584),
-                    4 => (2, 11573, 0),
-                    _ => (3, 1060149, 1048576),
+                    3 => (1, 947946, 936576),
+                    4 => (2, 11370, 0),
+                    _ => (3, 1059946, 1048576),
                 };
                 assert_eq!(
                     (
@@ -1783,7 +1920,10 @@ fn request_histories() {
                     ),
                     (kind, size, payload)
                 );
-                assert!(r.body.decision_window_start > r.selection.reveal_deadline + 1);
+                assert!(
+                    r.body.auction().unwrap().decision_window_start
+                        > r.body.auction().unwrap().selection.reveal_deadline + 1
+                );
                 let deadline = verify_decision_window(&r).unwrap();
                 if kind == 2 {
                     assert!(r.header.time >= deadline);
@@ -1791,10 +1931,10 @@ fn request_histories() {
             }
             if (name == "TestMaximumEvidenceRecord.json.gz" && h == 4) || recovery_case == 6 {
                 assert_eq!(r.header.kind, 3);
-                assert_eq!(r.body.predicate, 1);
+                assert_eq!(r.body.predicate(), 1);
                 assert_eq!(r.original_input.len(), 1 << 20);
                 assert_eq!(
-                    r.winner.descriptor,
+                    r.body.auction().unwrap().descriptor,
                     ObjectDescriptor::new(1, 1, &r.original_input)
                 );
                 assert_eq!(
@@ -1804,12 +1944,12 @@ fn request_histories() {
             }
             if name == "TestSlashAndRestore.json.gz" {
                 let (kind, index, bond, minimum, restricted, exiting, penalty) = [
-                    (1, 0, 21000, 20000, false, false, 0),
-                    (3, 1, 20000, 20000, true, false, 1000),
-                    (1, 1, 20001, 20001, false, false, 0),
-                    (3, 0, 20000, 20001, true, false, 1000),
-                    (1, 0, 20000, 20001, false, false, 0),
-                    (1, 0, 20000, 20000, false, false, 0),
+                    (1, 0, 21000, 18900, false, false, 0),
+                    (3, 1, 18900, 18900, true, false, 2101),
+                    (1, 1, 18901, 18901, false, false, 0),
+                    (3, 0, 18900, 18901, true, false, 2101),
+                    (1, 0, 18900, 18901, false, false, 0),
+                    (1, 0, 18900, 18900, false, false, 0),
                 ][i];
                 let member = &model.entities[index];
                 assert!(member.permitted && !member.exited);
@@ -1829,7 +1969,10 @@ fn request_histories() {
                 }
                 if h >= 5 {
                     assert_eq!(
-                        (r.winner.bid.sequencer_index, model.records[5].status),
+                        (
+                            r.body.auction().unwrap().bid.sequencer_index,
+                            model.records[5].status
+                        ),
                         (1, 2)
                     );
                 }
@@ -1868,10 +2011,10 @@ fn request_histories() {
                     (paid, early_status, late_status)
                 );
                 if h == 4 {
-                    assert_eq!(r.open.execution_time, early);
+                    assert_eq!(r.body.context.execution_time, early);
                 }
                 if h == 5 {
-                    assert_eq!(r.open.execution_time, late - 1);
+                    assert_eq!(r.body.context.execution_time, late - 1);
                 }
             }
             if deferred {
@@ -1888,11 +2031,11 @@ fn request_histories() {
                 );
                 assert!(model.records.iter().all(|r| r.status == 2));
                 if kind == 1 {
-                    verify_hub_upgrade_writes(
+                    verify_hub_queue_writes(
                         &verified_access_list(data, &header),
                         &hub,
                         h,
-                        code[2],
+                        r.body.context.execution_time,
                         &mut backlog,
                     );
                 } else {
@@ -1920,11 +2063,13 @@ fn request_histories() {
                 match expected_kind {
                     2 => {
                         assert!(r.original_input.is_empty());
-                        assert!(r.header.time >= r.selection.reveal_deadline);
-                        assert_eq!(r.body.predicate, 0);
+                        assert!(
+                            r.header.time >= r.body.auction().unwrap().selection.reveal_deadline
+                        );
+                        assert_eq!(r.body.predicate(), 0);
                     }
                     3 => {}
-                    _ => assert_eq!(r.body.predicate, 0),
+                    _ => assert_eq!(r.body.predicate(), 0),
                 }
                 assert_eq!(model.min, expected_min);
                 if h >= 3 {
@@ -1971,7 +2116,7 @@ fn request_histories() {
                         }
                     }
                 }
-                ("TestEmptyRegistration.json.gz", _) => {
+                ("TestEmptyRegistration.json.gz", 1) => {
                     assert_eq!(model.entities.len(), 2);
                     assert!(model.entities.iter().all(|m| m.exiting && !m.exited));
                     let sample: metis_native_state::qualification::Interval = serde_json::from_str(
@@ -1980,7 +2125,7 @@ fn request_histories() {
                     assert_eq!(sample.public.pre_root.0.0, r.header.consensus_root);
                     assert!(sample.public.active.is_empty());
                 }
-                ("TestJailExpiryOpen.json.gz", 3 | 4) => {
+                ("TestJailExpiryOpen.json.gz", 3..=5) => {
                     let m = &model.entities[1];
                     assert!(model.entities[0].exiting);
                     assert_eq!(model.records[2].status, 1);
@@ -1988,13 +2133,25 @@ fn request_histories() {
                     assert_eq!(model.jail, 1);
                     if h == 3 {
                         assert!(m.jail > r.header.time);
+                    } else if h == 4 {
+                        assert_eq!(r.body.context.open_time + 1, m.jail);
+                        assert!(r.body.auction().is_none());
                     } else {
-                        assert_eq!((r.open.open_time, r.open.attempt), (m.jail, 2));
-                        assert_eq!(r.winner.bid.sequencer_index, 1);
+                        assert_eq!(
+                            (r.body.context.open_time, r.body.auction().unwrap().attempt),
+                            (m.jail, 1)
+                        );
+                        assert_eq!(r.body.auction().unwrap().bid.sequencer_index, 1);
                     }
                 }
                 ("TestIdentityUpdateLimit.json.gz", _) => {
-                    assert_eq!((r.winner.bid.sequencer_index, r.winner.bid.amount), (0, 1));
+                    assert_eq!(
+                        (
+                            r.body.auction().unwrap().bid.sequencer_index,
+                            r.body.auction().unwrap().bid.amount
+                        ),
+                        (0, 1)
+                    );
                     assert_eq!(model.entities.len(), if h == 5 { 80 } else { 64 });
                     for m in &model.entities[2..18] {
                         assert!(m.exiting);
@@ -2076,7 +2233,10 @@ fn request_histories() {
                             (0, 100, 10_000, 0),
                         ][i - 6];
                         assert_eq!(
-                            (r.winner.bid.sequencer_index, r.winner.bid.amount),
+                            (
+                                r.body.auction().unwrap().bid.sequencer_index,
+                                r.body.auction().unwrap().bid.amount
+                            ),
                             (winner, paid)
                         );
                         let before = &frozen[winner as usize];
@@ -2104,7 +2264,10 @@ fn request_histories() {
                 }
                 ("TestBatchedSequencerGrowth.json.gz", _) => {
                     assert_eq!(
-                        (r.winner.bid.sequencer_index, r.winner.bid.amount),
+                        (
+                            r.body.auction().unwrap().bid.sequencer_index,
+                            r.body.auction().unwrap().bid.amount
+                        ),
                         (0, if h == 13 { 2 } else { 1 })
                     );
                     let members = (2 + 16 * (h / 2)).min(64);
@@ -2166,7 +2329,6 @@ fn request_histories() {
                         );
                     }
                     if h == 3 || h == 4 {
-                        let escrow = bytes(&profile["SystemAddresses"]["L2DepositEscrow"]);
                         let bal = verified_access_list(data, &header);
                         let writes: &[_] = if h == 3 {
                             &[(3, 100), (5, 0)]
@@ -2224,7 +2386,7 @@ fn request_histories() {
                     );
                     assert_eq!(
                         (
-                            r.winner.bid.sequencer_index,
+                            r.body.auction().unwrap().bid.sequencer_index,
                             created.active,
                             created.bid_balance
                         ),
@@ -2400,13 +2562,13 @@ fn request_histories() {
                             .iter()
                             .all(|record| record.status == 5)
                     );
-                    assert_eq!(model.pending.len(), MAX_PENDING_KEY_REQUESTS);
+                    assert_eq!(model.pending.len(), 16);
                 }
                 ("TestKeyRevealPendingCapacity.json.gz", _) => {
                     let expected = match h {
-                        1 => vec![5; 16],
-                        2 => [vec![5; 16], vec![1]].concat(),
-                        3 => [vec![2], vec![5; 15], vec![1, 5]].concat(),
+                        1..=4 => vec![5; h as usize * 16],
+                        5 => [vec![5; 64], vec![1]].concat(),
+                        6 => [vec![2], vec![5; 63], vec![1, 5]].concat(),
                         _ => unreachable!(),
                     };
                     assert_eq!(
@@ -2417,7 +2579,7 @@ fn request_histories() {
                             .collect::<Vec<_>>(),
                         expected
                     );
-                    assert_eq!(model.pending.len(), 16);
+                    assert_eq!(model.pending.len(), 16 * h.min(4) as usize);
                 }
                 ("TestNativePayments.json.gz", _) => {
                     let m = &model.entities[0];
@@ -2445,25 +2607,27 @@ fn request_histories() {
                     }
                 }
                 ("TestEndBlockRaisedBid.json.gz", 1 | 2) => {
-                    let bidder = &model.entities[r.winner.bid.sequencer_index as usize];
-                    assert_eq!(r.winner.bid.amount, if h == 1 { 12 } else { 0 });
+                    let bidder =
+                        &model.entities[r.body.auction().unwrap().bid.sequencer_index as usize];
+                    assert_eq!(
+                        r.body.auction().unwrap().bid.amount,
+                        if h == 1 { 12 } else { 0 }
+                    );
                     assert_eq!(model.records[0].status, 1);
                     assert_eq!(model.records[0].kind, 17);
                     assert_eq!(model.records[0].amount, 19989);
                     assert_eq!(
                         bidder.active,
-                        frozen[r.winner.bid.sequencer_index as usize].active
+                        frozen[r.body.auction().unwrap().bid.sequencer_index as usize].active
                     );
                     assert_eq!(
-                        bidder.bid_balance + r.winner.bid.amount,
-                        frozen[r.winner.bid.sequencer_index as usize].bid_balance
+                        bidder.bid_balance + r.body.auction().unwrap().bid.amount,
+                        frozen[r.body.auction().unwrap().bid.sequencer_index as usize].bid_balance
                     );
                     assert!(data["Withdrawals"].as_array().unwrap().is_empty());
                 }
                 ("TestFullBlockSystemWork.json.gz", 6) => {
-                    let limit = profile["ExecutionParameters"]["TargetGasLimit"]
-                        .as_u64()
-                        .unwrap();
+                    let limit = rules.execution_parameters.target_gas_limit;
                     assert_eq!(decode_exact::<u64>(header[9]).unwrap(), limit);
                     assert_eq!(decode_exact::<u64>(header[10]).unwrap(), limit);
                     assert_eq!(
@@ -2498,7 +2662,7 @@ fn request_histories() {
                 }
                 _ => {}
             }
-            let mut tree = NativeTree::new(bytes(&manifest["Instance"]), &rows);
+            let mut tree = NativeTree::new(bytes(&manifest["Instance"]), rows);
             model.sync(&mut tree);
             assert_eq!(
                 tree.root(),
@@ -2506,7 +2670,7 @@ fn request_histories() {
                 "{name} H={}",
                 r.header.height
             );
-            parent = derive_block_id(HeaderRoot(Hash(r.header.tree_hash_root().0)), domain)
+            parent = derive_block_id(HeaderRoot(Hash(r.header.tree_hash_root().0)))
                 .0
                 .0;
         }

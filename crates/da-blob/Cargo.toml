@@ -14,8 +14,15 @@ tree_hash.workspace = true
 metis-protocol.workspace = true
 ruzstd.workspace = true
 anyhow.workspace = true
-ark-bls12-381.workspace = true
-ark-ff.workspace = true
-
-[dev-dependencies]
 serde_json.workspace = true
+
+[features]
+default = ["kzg"]
+# Recompute Blob commitments with the standard trusted setup. A Guest that
+# authenticates its Blobs by a KZG opening builds without it.
+kzg = ["alloy-eips/kzg"]
+
+[[bin]]
+name = "verify-da"
+path = "src/bin/verify-da.rs"
+required-features = ["kzg"]

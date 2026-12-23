@@ -94,11 +94,11 @@ func (n *View) VaultFlows(h *types.Header) (*execution.VaultFlows, error) {
 		return nil, err
 	}
 	bid := record.Winner.Bid
-	if record.Header.Kind != uint8(protocol.Normal) || record.Header.ExecutionHash != h.Hash() || bid.ExecutionHash != h.Hash() || common.Address(native.Members[bid.SequencerIndex].Beneficiary) != h.Coinbase {
+	if record.Header.Kind != uint8(protocol.Normal) || record.Header.ExecutionHash != h.Hash() || record.Validator != nil && h.Coinbase != common.Address(native.Validator) || record.Validator == nil && (bid.ExecutionHash != h.Hash() || common.Address(native.Members[bid.SequencerIndex].Beneficiary) != h.Coinbase) {
 		return nil, errors.New("vault history differs from installed NORMAL")
 	}
 	rewards := nativeState.Rewards{Coinbase: h.Coinbase, ValidatorBeneficiary: common.Address(native.Validator), BidGwei: bid.Amount}
-	if native.Custody.RewardPoolGwei >= native.FixedReward {
+	if record.Validator == nil && native.Custody.RewardPoolGwei >= native.FixedReward {
 		rewards.PaidFixedRewardGwei = native.FixedReward
 	}
 	return ComputeVaultFlows(n.image, before, after, block, receipts, daPrice, native.Custody.PendingPenaltyGwei, rewards, requests)
@@ -126,8 +126,8 @@ func ComputeVaultFlows(image *genesis.Image, before, after *state.StateDB, b *ty
 	byAddress := map[common.Address]*execution.VaultFlow{treasury: &flows.Treasury, vault: &flows.OperationsVault}
 	gwei := big.NewInt(params.GWei)
 	flows.Treasury.Penalties.Mul(new(big.Int).SetUint64(penalty), gwei)
-	domain, _, enabled := image.OutboxProfile(h.Number.Uint64())
-	if err := classifyVaultReceipts(domain, enabled, &flows, h, b.Transactions(), receipts, price); err != nil {
+	domain, _, enabled := image.OutboxProfile()
+	if err := classifyVaultReceipts(domain, enabled, &flows, h, b.Transactions(), receipts, price, image.Schedule.RulesAt(h.Time).DAEnvelopeUnits); err != nil {
 		return nil, err
 	}
 	if err := classifyKeyRevealTips(byAddress[h.Coinbase], after, requests); err != nil {
@@ -189,7 +189,7 @@ func classifyKeyRevealTips(coinbase *execution.VaultFlow, after *state.StateDB, 
 	return nil
 }
 
-func classifyVaultReceipts(domain bridge.SourceDomain, enabled bool, flows *execution.VaultFlows, h *types.Header, txs types.Transactions, receipts types.Receipts, price uint64) error {
+func classifyVaultReceipts(domain bridge.SourceDomain, enabled bool, flows *execution.VaultFlows, h *types.Header, txs types.Transactions, receipts types.Receipts, price uint64, envelopeUnits uint32) error {
 	treasury, vault := genesis.FeeVaultAddresses()
 	byAddress := map[common.Address]*execution.VaultFlow{treasury: &flows.Treasury, vault: &flows.OperationsVault}
 	var priorGas uint64
@@ -205,7 +205,7 @@ func classifyVaultReceipts(domain bridge.SourceDomain, enabled bool, flows *exec
 			}
 			f.Tips.Add(&f.Tips, new(big.Int).Mul(gas, tip))
 		}
-		units, err := execution.MeterDA(tx)
+		units, err := execution.MeterDA(tx, envelopeUnits)
 		if err != nil {
 			return err
 		}

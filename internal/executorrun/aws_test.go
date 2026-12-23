@@ -3,6 +3,7 @@ package executorrun
 import (
 	"crypto/rand"
 	"errors"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -16,12 +17,61 @@ import (
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/smithy-go"
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 
-	"github.com/metisl2/metis/executor/scheduler"
-	"github.com/metisl2/metis/executor/txmanager"
+	"github.com/metisl2/metis/internal/signing"
 	"github.com/metisl2/metis/internal/testrustack"
+	"github.com/metisl2/metis/txmanager"
 )
+
+func TestPublicationLedgerResolvedStore(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("AWS_CONFIG_FILE", filepath.Join(dir, "config"))
+	t.Setenv("AWS_SHARED_CREDENTIALS_FILE", filepath.Join(dir, "credentials"))
+	t.Setenv("AWS_EC2_METADATA_DISABLED", "true")
+	t.Setenv("AWS_IGNORE_CONFIGURED_ENDPOINT_URLS", "false")
+	t.Setenv("AWS_PROFILE", "")
+	t.Setenv("AWS_DEFAULT_PROFILE", "")
+	t.Setenv("AWS_REGION", "us-east-1")
+	t.Setenv("AWS_ENDPOINT_URL_S3", "https://first.example")
+	db := filepath.Join(dir, "index")
+	open := func(c storeConfig) error {
+		_, ledger, err := c.open(t.Context(), db)
+		if err != nil {
+			return err
+		}
+		return ledger.Close()
+	}
+	c := storeConfig{Bucket: "proofs"}
+	if err := open(c); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, region, endpoint string
+	}{
+		{"endpoint", "us-east-1", "https://second.example"},
+		{"region", "eu-west-1", "https://first.example"},
+		{"regional default", "us-east-1", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("AWS_REGION", tc.region)
+			t.Setenv("AWS_ENDPOINT_URL_S3", tc.endpoint)
+			if tc.endpoint == "" {
+				t.Setenv("AWS_IGNORE_CONFIGURED_ENDPOINT_URLS", "true")
+			}
+			if err := open(c); err == nil || !strings.Contains(err.Error(), "publication ledger belongs to a different store") {
+				t.Fatal("changed S3 target reused publication progress", err)
+			}
+		})
+	}
+	// Explicit settings still select the original store despite a new SDK default.
+	t.Setenv("AWS_ENDPOINT_URL_S3", "https://second.example")
+	c.Region, c.Endpoint = "us-east-1", "https://first.example"
+	if err := open(c); err != nil {
+		t.Fatal(err)
+	}
+}
 
 func TestAWSDefaultCredentials(t *testing.T) {
 	endpoint := testrustack.Configure(t)
@@ -36,15 +86,13 @@ func TestAWSDefaultCredentials(t *testing.T) {
 		t.Fatal(err)
 	}
 	suffix := strings.ToLower(rand.Text())
-	buckets := [2]string{"credentials-primary-" + suffix, "credentials-mirror-" + suffix}
+	bucket := "credentials-" + suffix
 	store := s3.NewFromConfig(cfg, func(o *s3.Options) {
 		o.BaseEndpoint = &endpoint
 		o.UsePathStyle = true
 	})
-	for _, bucket := range buckets {
-		if _, err := store.CreateBucket(t.Context(), &s3.CreateBucketInput{Bucket: &bucket}); err != nil {
-			t.Fatal(err)
-		}
+	if _, err := store.CreateBucket(t.Context(), &s3.CreateBucketInput{Bucket: &bucket}); err != nil {
+		t.Fatal(err)
 	}
 
 	for _, source := range []string{"environment", "profile"} {
@@ -92,9 +140,12 @@ func TestAWSDefaultCredentials(t *testing.T) {
 			t.Cleanup(server.Close)
 			t.Setenv("AWS_ENDPOINT_URL_KMS", server.URL)
 			t.Setenv("AWS_REGION", "us-west-2")
-			key := workingKey{cfg: scheduler.Configuration{KMSKeyARN: keyARN, Domain: txmanager.Domain{Sender: sender}}}
-			rules := types.HomesteadSigner{}
-			signed, err := key.SignTx(t.Context(), types.NewTx(&types.LegacyTx{}), rules)
+			key := signing.WorkingKey{Sender: sender, KMSKeyARN: keyARN}
+			chain := big.NewInt(1)
+			rules := types.LatestSignerForChainID(chain)
+			tx := types.NewTx(&types.DynamicFeeTx{ChainID: chain, To: &sender})
+			req := txmanager.SigningRequest{Domain: txmanager.Domain{ChainID: chain, Sender: sender, Genesis: common.Hash{1}}, IntentID: common.Hash{1}, Version: 1, KeyID: keyARN, Unsigned: tx, Digest: rules.Hash(tx)}
+			signed, err := key.SignTransaction(t.Context(), req)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -102,21 +153,19 @@ func TestAWSDefaultCredentials(t *testing.T) {
 				t.Fatalf("KMS transaction sender = %v, error %v", got, err)
 			}
 			deny.Store(true)
-			signed, err = key.SignTx(t.Context(), types.NewTx(&types.LegacyTx{}), rules)
+			signed, err = key.SignTransaction(t.Context(), req)
 			if api, ok := errors.AsType[smithy.APIError](err); signed != nil || !ok ||
 				api.ErrorCode() != "AccessDeniedException" || api.ErrorMessage() != denial {
 				t.Fatalf("worker failed to propagate GetPublicKey access denial: %v", err)
 			}
-			r := replicas{Region: s3Region, Endpoints: [2]string{server.URL, server.URL}, Buckets: buckets}
-			stores, db, err := r.open(t.Context(), filepath.Join(dir, "index"))
+			r := storeConfig{Region: s3Region, Endpoint: server.URL, Bucket: bucket}
+			store, db, err := r.open(t.Context(), filepath.Join(dir, "index"))
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer func() { _ = db.Close() }()
-			for _, store := range stores {
-				if _, err := store.Client.HeadBucket(t.Context(), &s3.HeadBucketInput{Bucket: aws.String(store.Bucket)}); err != nil {
-					t.Fatal(err)
-				}
+			if _, err := store.Client.HeadBucket(t.Context(), &s3.HeadBucketInput{Bucket: aws.String(store.Bucket)}); err != nil {
+				t.Fatal(err)
 			}
 		})
 	}

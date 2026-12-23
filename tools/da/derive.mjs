@@ -1,10 +1,18 @@
 // Rebuild the complete fixture replay prefix against an independently validated
 // Fulu CL/EL pair. The only shared inputs with a publisher are the deployment
 // configuration and the approved Metis Genesis.
+import { batchCommitment } from "@metisl2/sdk/settlement";
+import { checkedEvent } from "./publication-events.mjs";
+import { blobCount } from "./blob-packing.mjs";
 import { parseProtocolJSON } from "./protocol-json.mjs";
-import { batchCommitment } from "./batch-commitment.mjs";
-import { blobHashRoot, publicationCarrier, blobPositions, earlierLog } from "./blob-coverage.mjs";
-import { checkpointRecoveryCommand } from "../go-command.mjs";
+import {
+  beaconOffsets,
+  blobHashRoot,
+  publicationCarrier,
+  blobPositions,
+  earlierLog,
+} from "./blob-coverage.mjs";
+import { goCommand } from "../go-command.mjs";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import {
@@ -20,15 +28,12 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  toEventSelector,
   createPublicClient,
   http,
-  decodeAbiParameters,
   decodeFunctionResult,
   encodeFunctionData,
-  encodeAbiParameters,
   keccak256,
-  parseAbiParameters,
-  stringToHex,
 } from "viem";
 
 import { parseArgs } from "node:util";
@@ -93,16 +98,12 @@ const {
   address,
   genesisHash,
   fromBlock,
-  settlementProfile,
+
   instance: approvedInstance,
   network,
   outboxDomain,
-  successorOutboxDomain,
-  outboxActivationE,
   archives = [],
   proxyCodeHash,
-  implementation,
-  implementationCodeHash,
 } = parseProtocolJSON(readFileSync(routeFile));
 const authority = parseProtocolJSON(readFileSync(join(genesisDir, "authority.json")));
 assert.equal(genesisHash, authority.genesis);
@@ -112,11 +113,6 @@ const chainId = await client.getChainId();
 assert.equal(BigInt(chainId), BigInt(authority.chain.chainId));
 const abi = JSON.parse(readFileSync("contracts/out/L1Settlement.sol/L1Settlement.json")).abi;
 const event = (name) => abi.find((e) => e.type === "event" && e.name === name);
-const tuple = parseAbiParameters(
-  "(bytes32 networkInstanceId, uint32 daCodecVersion, bytes32 authListCommitment, uint64 startHeight, uint64 endHeight, bytes32 parentBlockId, bytes32 lastBlockId, bytes32 replayCommitment, uint64 encodedLength, bytes32 blobHashesRoot)",
-);
-const domain = (s) => keccak256(stringToHex(s));
-const blobPayloadBytes = 4096 * 31;
 const stringify = (value) =>
   JSON.stringify(value, (_, v) => (typeof v === "bigint" ? JSON.rawJSON(v.toString()) : v));
 const approvedGenesis = JSON.parse(readFileSync(join(genesisDir, "commitments.json")));
@@ -163,7 +159,7 @@ async function safeView() {
 }
 async function verifyInstance(read) {
   const instance = await read("settlementInstance");
-  assert.equal(instance, approvedInstance);
+  assert.equal(instance, approvedInstance, "unexpected settlement instance");
   assert.equal(await read("network"), network);
   assert.deepEqual(await read("genesisAnchor"), [
     approvedGenesis.GenesisBlockID,
@@ -172,9 +168,7 @@ async function verifyInstance(read) {
     approvedGenesis.ExecutionStateRoot,
   ]);
 
-  const profile = await read("settlementProfile");
-  assert.equal(profile, settlementProfile, "unexpected settlement profile");
-  return { instance, profile };
+  return instance;
 }
 async function derive(view) {
   if (options.at) {
@@ -202,32 +196,15 @@ async function derive(view) {
       next: { height: 1 },
     });
   }
-  const { instance, profile } = await verifyInstance(read);
+  const block = { blockHash: view.hash, requireCanonical: true };
+  const proxyCode = await client.request({ method: "eth_getCode", params: [address, block] });
+  assert.equal(keccak256(proxyCode), proxyCodeHash, "unexpected settlement proxy runtime");
+  const instance = await verifyInstance(read);
   if (options.anchor) {
-    const block = { blockHash: view.hash, requireCanonical: true };
-    const slot = "0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc";
-    const proxyCode = await client.request({ method: "eth_getCode", params: [address, block] });
-    assert.equal(keccak256(proxyCode), proxyCodeHash, "unexpected settlement proxy runtime");
-    const impl = await client.request({
-      method: "eth_getStorageAt",
-      params: [address, slot, block],
-    });
-    assert.equal("0x" + impl.slice(-40), implementation.toLowerCase());
-    const code = await client.request({ method: "eth_getCode", params: [implementation, block] });
-    assert.equal(
-      keccak256(code),
-      implementationCodeHash,
-      "unexpected settlement implementation runtime",
-    );
     const accepted = await read("currentAnchor");
     if (accepted.outbox.present) {
       assert(
-        outboxDomain &&
-          BigInt(outboxDomain) !== 0n &&
-          accepted.outbox.identity ===
-            (outboxActivationE && accepted.executionHeight >= BigInt(outboxActivationE)
-              ? successorOutboxDomain
-              : outboxDomain),
+        outboxDomain && BigInt(outboxDomain) !== 0n && accepted.outbox.identity === outboxDomain,
       );
     } else {
       assert.deepEqual(accepted.outbox, {
@@ -247,16 +224,15 @@ async function derive(view) {
           ExecutionHash: accepted.executionBlockHash,
           ExecutionRoot: accepted.executionStateRoot,
         },
-        profile,
+
         network: await read("network"),
         instance,
         chainId: String(chainId),
         genesisHash,
         address,
         execution,
-        implementation,
+
         proxyCodeHash,
-        implementationCodeHash,
       }),
     );
     process.exit(0);
@@ -269,29 +245,26 @@ async function derive(view) {
       workIndices.set(row.ID, row.BlobVersionedHashes);
     }
   }
-
-  // The acceptance of each settled Batch. RangeAccepted names the Batches beside the commitment to their IDs,
-  // which names none of them: the IDs must have the commitment.
+  const acceptedLogs = await client.getLogs({ ...query, event: event("RangeAccepted") });
   const accepted = new Map();
-
-  for (const log of await client.getLogs({ ...query, event: event("RangeAccepted") })) {
+  for (const log of acceptedLogs) {
     assert.equal(batchCommitment(log.args.batches), log.args.batchCommitment);
-    for (const id of log.args.batches) accepted.set(id, log);
+    for (const id of log.args.batches) {
+      assert(!accepted.has(id), "duplicate settled batch");
+      accepted.set(id, log);
+    }
   }
-
   const registered = await client.getLogs({ ...query, event: event("BatchRegistered") });
   const published = await client.getLogs({ ...query, event: event("DAPublished") });
   const batches = new Map();
   for (const log of registered) {
-    const [m] = decodeAbiParameters(tuple, log.args.manifest);
-    const id = keccak256(
-      encodeAbiParameters(
-        [...parseAbiParameters("bytes32"), ...tuple],
-        [domain("METIS_BATCH_V1"), m],
-      ),
+    const { batchID: id, decoded: m } = checkedEvent(
+      log,
+      address,
+      log.args.batchID,
+      "BatchRegistered",
     );
-    assert.equal(id, log.args.batchID);
-    const count = Math.ceil(Number(m.encodedLength) / blobPayloadBytes);
+    const count = blobCount(m.encodedLength);
     await verifyReceipt(log);
     batches.set(id, { id, m, count, registration: log, publications: [] });
   }
@@ -316,19 +289,16 @@ async function derive(view) {
         : body.execution_payload;
     assert.equal(carrier.block_hash, block.hash);
     const blobs = (await cl("/eth/v1/beacon/blobs/" + root)).data;
-    let offset = 0;
-    const offsets = new Map();
-    for (const tx of block.transactions) {
-      offsets.set(tx.hash, offset);
-      offset += tx.blobVersionedHashes?.length ?? 0;
-    }
-    assert.equal(blobs.length, offset);
+    const offsets = beaconOffsets(block.transactions, blobs.length);
     return { block, blobs, offsets };
   }
   async function verifyReceipt(log) {
     const receipt = await client.getTransactionReceipt({ hash: log.transactionHash });
     assert.equal(receipt.status, "success");
     assert.equal(receipt.blockHash, log.blockHash);
+    assert.equal(receipt.transactionHash, log.transactionHash);
+    assert.equal(receipt.transactionIndex, log.transactionIndex);
+    assert.equal(receipt.blockNumber, log.blockNumber);
     assert(
       receipt.logs.some(
         (l) =>
@@ -340,16 +310,20 @@ async function derive(view) {
     );
   }
   for (const log of published) {
-    const { batchID, offset, count } = log.args;
+    const { batchID } = log.args;
     const batch = batches.get(batchID);
     if (!batch) continue;
-    assert(earlierLog(batch.registration, log) && offset + count <= batch.count);
+    assert(earlierLog(batch.registration, log));
     const acceptance = accepted.get(batchID);
     if (acceptance && !earlierLog(log, acceptance)) continue;
     try {
+      // getLogs decoded the selected event. Check its raw signature as well
+      // before publicationCarrier verifies the exact group word and extent.
+      assert.equal(log.topics[0], toEventSelector(event("DAPublished")));
+      assert.equal(log.address.toLowerCase(), address.toLowerCase());
       await verifyReceipt(log);
       const tx = await client.getTransaction({ hash: log.transactionHash });
-      batch.publications.push(publicationCarrier(log, tx));
+      batch.publications.push(publicationCarrier(log, tx, batch.count));
     } catch (error) {
       // An unavailable copy need not block positions supplied by another transaction.
       console.error(error.message);
@@ -543,41 +517,24 @@ async function publishHeads(view, derived) {
   const known = new Map(finalizedRecords.map((r) => [r.ID, r]));
   if (options.evidence && existsSync(options.evidence)) {
     const dir = options.evidence;
-    const regAbi = JSON.parse(
-      readFileSync("contracts/out/HistoryRegistry.sol/HistoryRegistry.json"),
-    ).abi;
-    const registry = await atHead("historyRegistry");
-    for (const file of readdirSync(dir).filter((n) => n.endsWith(".result.json"))) {
+    for (const file of readdirSync(dir).filter((n) => n.endsWith(".evidence.json"))) {
       try {
-        const { acceptedID: id, checkpoint } = JSON.parse(readFileSync(join(dir, file)));
+        const [id, checkpoint] = file.split(".");
         if (known.get(id)?.RegisteredID) continue;
-        assert.equal(
-          await client.readContract({
-            abi: regAbi,
-            address: registry,
-            functionName: "registered",
-            args: [checkpoint],
-            blockNumber: canonical.number,
-          }),
-          true,
-        );
         const verify = spawnSync(
-          ...checkpointRecoveryCommand([
-            "verify-accepted",
-            "--registration",
-            join(dir, checkpoint + ".registration.json"),
-            "--checkpoint-id",
-            checkpoint,
-            "--preset",
-            authority.preset ?? "mainnet",
-            "--gloas-epoch",
-            authority.gloasEpoch,
+          ...goCommand(process.env.METIS_DA_BIN, "./cmd/metis-da", [
+            "settlement",
+            "verify-registration",
+            "--network",
+            genesisDir,
             "--route",
             routeFile,
+            "--evidence",
+            dir,
+            "--checkpoint-id",
+            checkpoint,
             "--accepted-id",
             id,
-            "--accepted-evidence",
-            join(dir, id + "." + checkpoint + ".evidence.json"),
           ]),
           { encoding: "utf8" },
         );
@@ -585,8 +542,19 @@ async function publishHeads(view, derived) {
         const h = JSON.parse(verify.stdout, (_, v, c) =>
           typeof v === "number" ? BigInt(c.source) : v,
         );
-        const { Outbox, ...head } = h;
-        const record = { ID: id, RegisteredID: checkpoint, Head: head, Outbox };
+        const { Outbox, BatchCommitment, ProofConfigHash: _proofConfigHash, ...head } = h;
+        // verify-registration authenticated the versioned slot and this exact preimage.
+        const { HistoryVersion } = parseProtocolJSON(
+          readFileSync(join(dir, checkpoint + ".registration.json")),
+        );
+        const record = {
+          ID: id,
+          RegisteredID: checkpoint,
+          HistoryVersion,
+          BatchCommitment,
+          Head: head,
+          Outbox,
+        };
         const previous = known.get(id);
         if (previous) Object.assign(previous, record);
         else finalizedRecords.push(record);
@@ -596,7 +564,12 @@ async function publishHeads(view, derived) {
       }
     }
   }
+  const seenHeights = new Map();
   for (const r of finalizedRecords) {
+    const key = String(r.Head.H);
+    if (seenHeights.has(key))
+      assert.equal(seenHeights.get(key), r.ID, "conflicting finalized records");
+    seenHeights.set(key, r.ID);
     if (!finalized || r.Head.H > finalized.H) {
       finalized = r.Head;
       finalizedID = r.ID;

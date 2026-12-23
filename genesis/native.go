@@ -1,13 +1,10 @@
-// Package genesis builds the fixed fresh development profile.
+// Package genesis builds the fresh and migrated V1 networks.
 package genesis
 
 import (
 	"bytes"
 	"cmp"
-
-	_ "embed"
 	"encoding/binary"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -61,8 +58,7 @@ type Manifest struct {
 	Migration                                *FinalMigrationManifest `json:",omitempty"`
 	GenericBridge                            *GenericBridge          `json:",omitempty"`
 	ExecutionGenesisHeight                   uint64                  `json:",omitempty"`
-	HubUpgrades                              HubSchedule
-	ExecutionProfileID                       common.Hash
+	ProtocolVersion                          protocol.ProtocolVersion
 	Instance                                 common.Hash
 	ChainID                                  uint64
 	Validator                                Role
@@ -87,9 +83,6 @@ type Commitments struct {
 	MigrationManifestHash                                                      common.Hash `json:",omitzero"`
 }
 
-// SourceAnchorNamespace is the native namespace of the published L1 source.
-const SourceAnchorNamespace = sourceAnchor
-
 const (
 	sourceAnchor  uint16 = 9
 	initialSupply uint16 = 17
@@ -108,7 +101,7 @@ type origin struct {
 type sequencer = state.SequencerRole
 type bond = state.Bond
 type discipline = state.Discipline
-type economics struct{ SlashGwei, FixedRewardGwei, JailSeconds, WithdrawalDelaySeconds, KeyRevealTimeout uint64 }
+type economics struct{ SlashBPS, FixedRewardGwei, JailSeconds, WithdrawalDelaySeconds, KeyRevealTimeout uint64 }
 type auction struct{ MinBondGwei, MaxBidGwei, MaxBondGwei, MaxBondBoostBPS uint64 }
 type custody = state.Custody
 type queues struct{ FIFOHead, FIFOTail, NextWithdrawalIndex uint64 }
@@ -122,33 +115,29 @@ type anchorValue struct {
 
 var codec = dynssz.NewDynSsz(nil)
 
-//go:embed profile.json
-var profileBytes []byte
-var development struct {
-	ExecutionConfig         executionConfig
-	HubCodeHashes           [3]common.Hash
-	DepositEscrowCodeHash   common.Hash
-	OperationsVaultCodeHash common.Hash
-	SystemAddresses         json.RawMessage // Fixed protocol addresses are also published for Rust and JavaScript.
+const originCapacity = 16
 
-	ProtocolProfileID, ExecutionProfileID, AuthenticationVersion, BlockIDDomain common.Hash
-	ExecutionParameters                                                         protocol.ExecutionParameters
-	OriginCapacity                                                              uint64
-}
+// OriginCapacity is `L1Origin.CAPACITY`, the length of its record ring.
+func OriginCapacity() uint64 { return originCapacity }
 
-func init() {
-	decoder := json.NewDecoder(bytes.NewReader(profileBytes))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&development); err != nil {
-		panic(err)
+// SourceAnchorNamespace is the native namespace of the published L1 source.
+const SourceAnchorNamespace = sourceAnchor
+
+var (
+	v1                         = protocol.V1Rules()
+	operationsVaultCodeHash    = common.HexToHash("0xdf4e3efd386224853304afb82d5a7a7a17cf49c57c90876634a5d7ef77471473")
+	initialExecutionParameters = protocol.ExecutionParameters{
+		TargetGasLimit:    60_000_000,
+		MaxTransactions:   4096,
+		MaxCandidateBytes: 1 << 20,
 	}
-}
+)
 
 func projection(a l1source.Anchor, authority l1source.Authority) origin {
-	return origin{a.Number, a.Time, a.Execution, a.State, authority.Genesis, development.AuthenticationVersion}
+	return origin{a.Number, a.Time, a.Execution, a.State, authority.Genesis, a.AuthenticationVersion}
 }
 func (m Manifest) registration() []uint64 {
-	var reg []uint64
+	reg := make([]uint64, 0, len(m.Sequencers))
 	for j := range m.Sequencers {
 		if m.Migration == nil || m.Migration.HistoricalExitRefs[uint64(j)] == "" {
 			reg = append(reg, uint64(j))
@@ -165,8 +154,7 @@ func (m Manifest) bidTotal() *big.Int {
 	return total
 }
 func (m Manifest) validateMembers() (*big.Int, error) {
-	id, _ := profileIDs(m.ExecutionProfileID, m.HubUpgrades, 0)
-	policy := protocol.SignaturePolicyFor(id)
+	policy := protocol.EnrollmentPolicyFor(m.ProtocolVersion)
 	network := protocol.NetworkInstanceID(m.Instance)
 	validator := m.Validator.signingKey()
 	digest := protocol.ValidatorGenesisProofDigest(network, m.Validator.Beneficiary, validator)
@@ -182,7 +170,9 @@ func (m Manifest) validateMembers() (*big.Int, error) {
 	}
 	totalBond := new(big.Int)
 	keys := map[protocol.Hash]bool{validator.ID(network): true}
-	eligible := false
+	if m.Sequencers == nil {
+		return nil, errors.New("explicit Sequencers array required")
+	}
 	for i, member := range m.Sequencers {
 		key := member.signingKey()
 		digest := protocol.SequencerGenesisProofDigest(network, uint64(i), member.Owner, member.Beneficiary, key)
@@ -198,16 +188,12 @@ func (m Manifest) validateMembers() (*big.Int, error) {
 		if m.Migration == nil && member.BondGwei < m.MinBondGwei {
 			return nil, errors.New("genesis bond below minimum")
 		}
-		eligible = eligible || member.BondGwei >= m.MinBondGwei && (m.Migration == nil || m.Migration.HistoricalExitRefs[uint64(i)] == "")
 		totalBond.Add(totalBond, new(big.Int).SetUint64(member.BondGwei))
 	}
 	if len(m.registration()) > protocol.MaxSequencers {
 		return nil, errors.New("genesis registration limit exceeded")
 	}
-	if !eligible {
-		return nil, errors.New("no eligible genesis bidder")
-	}
-	if !state.ValidAuction(m.MinBondGwei, m.MaxBidGwei, m.Economics.SlashGwei, m.MaxBondGwei, m.MaxBondBoostBPS) {
+	if !state.ValidAuction(m.MinBondGwei, m.MaxBidGwei, m.Economics.SlashBPS, m.MaxBondGwei, m.MaxBondBoostBPS) {
 		return nil, errors.New("invalid genesis auction parameters")
 	}
 	return totalBond, nil
@@ -237,7 +223,7 @@ func (v nativeEntry) put(tree *state.Tree) (Record, error) {
 
 func native(m Manifest, a l1source.Anchor, authority l1source.Authority) ([]Record, common.Hash, error) {
 	var zero common.Hash
-	if err := development.ExecutionParameters.Validate(development.ExecutionParameters.TargetGasLimit); err != nil {
+	if err := initialExecutionParameters.Validate(initialExecutionParameters.TargetGasLimit); err != nil {
 		return nil, zero, err
 	}
 	totalBond, err := m.validateNativeGenesis()
@@ -260,15 +246,17 @@ func native(m Manifest, a l1source.Anchor, authority l1source.Authority) ([]Reco
 		{state.CustodyNamespace, nil, &custody{BondGwei: totalBond.Uint64(), BidBalanceGwei: m.bidTotal().Uint64(), RewardPoolGwei: m.RewardPoolGwei, UnpaidPrincipalGwei: unpaid}},
 		{state.QueueNamespace, nil, &queues{FIFOTail: uint64(len(due))}},
 		{sourceAnchor, nil, anchorRecord(a, authority)},
-		{state.LastIndexNamespace, nil, &struct{ LastIndex uint64 }{uint64(len(m.Sequencers)) - 1}},
 		{state.HeapNamespace, nil, &struct{ HeapSize uint64 }{uint64(len(pending))}},
 		{state.HubConsumptionNamespace, nil, &struct{ ConsumedSequence uint64 }{uint64(len(due) + len(pending))}},
 		{state.PendingKeyCountNamespace, nil, new(uint64)},
 		{state.PendingKeySequencesNamespace, nil, new(state.PendingKeySequences)},
 		{state.EconomicsNamespace, nil, &m.Economics},
 		{state.DANamespace, nil, &m.DA},
-		{state.ExecutionNamespace, nil, &development.ExecutionParameters},
+		{state.ExecutionNamespace, nil, &initialExecutionParameters},
 		{initialSupply, nil, &struct{ InitialSupplyGwei uint64 }{m.SupplyGwei}},
+	}
+	if len(m.Sequencers) > 0 {
+		entries = append(entries, nativeEntry{state.LastIndexNamespace, nil, new(uint64(len(m.Sequencers)) - 1)})
 	}
 	registered := map[protocol.Hash]bool{validatorID: true}
 	for i := range m.Sequencers {
@@ -321,21 +309,18 @@ func native(m Manifest, a l1source.Anchor, authority l1source.Authority) ([]Reco
 	return records, common.Hash(tree.Root()), nil
 }
 func headerID(m Manifest, c Commitments, executionConfigRoot common.Hash) (common.Hash, error) {
-	proto, exec := profileIDs(m.ExecutionProfileID, m.HubUpgrades, 0)
 	h := struct {
-		Instance, ProtocolProfile, ExecutionProfile common.Hash
-		HubUpgrades                                 [2]uint64
-		HubCodeHashes                               [3]common.Hash
-		H, E, ChainID                               uint64
-		ConsensusStateRoot, ExecutionBlockHash      common.Hash
-		ExecutionConfigRoot                         common.Hash
-	}{m.Instance, proto, exec, m.HubUpgrades, development.HubCodeHashes, 0, m.ExecutionGenesisHeight, m.ChainID, c.ConsensusStateRoot, c.ExecutionBlockHash, executionConfigRoot}
+		NetworkInstanceID                      common.Hash
+		ProtocolVersion                        protocol.ProtocolVersion
+		H, E, ChainID                          uint64
+		ConsensusStateRoot, ExecutionBlockHash common.Hash
+		ExecutionConfigRoot                    common.Hash
+	}{m.Instance, m.ProtocolVersion, 0, m.ExecutionGenesisHeight, m.ChainID, c.ConsensusStateRoot, c.ExecutionBlockHash, executionConfigRoot}
 	root, err := codec.HashTreeRoot(&h)
 	if err != nil {
 		return common.Hash{}, fmt.Errorf("header: %w", err)
 	}
-	domain := protocol.BlockIDDomain(development.BlockIDDomain)
-	return common.Hash(protocol.DeriveBlockID(root, domain)), nil
+	return common.Hash(protocol.DeriveBlockID(root)), nil
 }
 
 func anchorRecord(a l1source.Anchor, authority l1source.Authority) *anchorValue {
@@ -360,7 +345,7 @@ func (m Manifest) validateNativeGenesis() (*big.Int, error) {
 		return nil, err
 	}
 	if m.Economics.JailSeconds > state.MaxDurationSeconds || m.Economics.WithdrawalDelaySeconds > state.MaxDurationSeconds {
-		return nil, errors.New("genesis duration outside profile range")
+		return nil, errors.New("genesis duration outside protocol range")
 	}
 	if m.KeyRevealDAFeeWei == nil || m.KeyRevealDAFeeWei.ToInt().Sign() < 0 || m.KeyRevealDAFeeWei.ToInt().BitLen() > 256 ||
 		m.Economics.KeyRevealTimeout < state.MinKeyRevealTimeout || m.Economics.KeyRevealTimeout > state.MaxKeyRevealTimeout {

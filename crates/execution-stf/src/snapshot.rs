@@ -22,23 +22,30 @@ fn finalized_snapshot_normal() -> anyhow::Result<()> {
         .map(|raw| Bytes::copy_from_slice(raw))
         .collect();
     let parent_hash = serde_json::from_value(anchor["verified"]["ExecutionHash"].clone())?;
-    assert_eq!(B256::from(record.open.parent.execution_hash), parent_hash);
+    assert_eq!(
+        B256::from(record.body.context.parent.execution_hash),
+        parent_hash
+    );
     let parent_root: B256 = serde_json::from_value(anchor["verified"]["ExecutionRoot"].clone())?;
-    assert_eq!(B256::from(record.open.parent.execution_root), parent_root);
+    assert_eq!(
+        B256::from(record.body.context.parent.execution_root),
+        parent_root
+    );
     let witness = fs::read(dir.join("4.witness.rlp"))?;
     let parent: Head = alloy_rlp::decode_exact(WitnessSections::decode(&witness)?.head)?;
     assert_eq!(parent.h, 3);
     assert_eq!(parent.execution_root, parent_root.0);
     let authority = serde_json::from_value(json("authority.json")?)?;
     let source = metis_protocol::l1::authenticate(&authority, &json("evidence.json")?)?;
-    let profile: crate::Profile =
-        serde_json::from_str(include_str!("../../../genesis/profile.json"))?;
+    let identity: crate::replay::GenesisIdentity = serde_json::from_value(manifest.clone())?;
+    let rules = identity.protocol_version.rules()?;
+    record.replay_inputs().verify_execution_time()?;
     assert_eq!(
-        record.open.publication_plan,
-        source.value_root(&authority, profile.auth_version.0)?
+        record.body.context.publication_plan,
+        source.value_root(&authority, rules.auth_version.0)?
     );
     let native = metis_protocol::native::NativeParent::open(
-        metis_protocol::NetworkInstanceID(metis_protocol::Hash(record.header.network_id)),
+        metis_protocol::NetworkInstanceID(metis_protocol::Hash(record.header.network_instance_id)),
         metis_protocol::Hash(parent.consensus_root),
         &witness,
     )?;
@@ -48,22 +55,24 @@ fn finalized_snapshot_normal() -> anyhow::Result<()> {
         &record.replay_inputs(),
         Some(&record.key_reveal_witnesses),
         &[],
-        profile.addresses["L2RequestHub"].into_array(),
+        metis_protocol::addresses::L2_REQUEST_HUB.into_array(),
         None,
         None,
     )?;
     assert_eq!(effects.root.0, record.header.consensus_root);
-    assert_eq!(effects.rewards.bid_gwei, record.winner.bid.amount);
+    assert_eq!(
+        effects.rewards.bid_gwei,
+        record.body.auction().unwrap().bid.amount
+    );
     assert!(effects.withdrawals.is_empty());
     let ctx = Context {
+        schedule: metis_protocol::ReplaySchedule::client(identity.instance),
         outbox_domain: None,
         parent_hash,
         execution_hash: record.header.execution_hash.into(),
         chain_id: manifest["ChainID"].as_u64().unwrap(),
         execution_genesis: manifest["ExecutionGenesisHeight"].as_u64().unwrap_or(0),
         da_price,
-        upgrades: [0, 0],
-        release_code: &[],
         projection: None,
         origin_storage_root: None,
         withdrawals: &effects.withdrawals,

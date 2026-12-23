@@ -112,10 +112,9 @@ func (h *Host) FetchSignatureEvidence(ctx context.Context, id peer.ID, height ui
 }
 
 // The receiver binds the ABI manifests of one settlement, in order, to the
-// BatchID of the Accepted record authenticated by its own Settlement verifier.
-// A reply holds controlLimit / da.ManifestABIBytes manifests at most; a node
-// syncs a settlement of more Batches from signature proofs instead.
-var finalizedManifest = method{"history/finalized-manifest", methodV1, controlLimit, controlLimit, false, false}
+// BatchCommitment of the Accepted record authenticated by its own Settlement verifier.
+// A reply contains at most 64 consecutive 256-byte ABI Manifests.
+var finalizedManifest = method{"history/finalized-manifest", methodV1, controlLimit, da.MaxSettlementBatches * da.ManifestABIBytes, false, false}
 
 func (h *Host) ServeFinalizedManifests(get func(common.Hash) ([]byte, error)) {
 	h.Handle(finalizedManifest, func(_ peer.ID, raw []byte) ([]byte, error) {
@@ -126,8 +125,8 @@ func (h *Host) ServeFinalizedManifests(get func(common.Hash) ([]byte, error)) {
 		return get(id)
 	})
 }
-func (h *Host) FetchFinalizedManifest(ctx context.Context, id peer.ID, batch common.Hash) (da.SettledManifests, error) {
-	raw, err := h.Call(ctx, id, finalizedManifest, batch[:])
+func (h *Host) FetchFinalizedManifest(ctx context.Context, id peer.ID, commitment common.Hash) (da.SettledManifests, error) {
+	raw, err := h.Call(ctx, id, finalizedManifest, commitment[:])
 	if err != nil {
 		return nil, err
 	}
@@ -136,7 +135,7 @@ func (h *Host) FetchFinalizedManifest(ctx context.Context, id peer.ID, batch com
 		return nil, err
 	}
 	ref, err := s.ID()
-	if err != nil || ref != batch {
+	if err != nil || ref != commitment {
 		return nil, ErrInvalidBundle
 	}
 	return s, nil

@@ -6,17 +6,20 @@ import "github.com/ethereum/go-ethereum/common"
 type SettlementView struct {
 	Network, Instance, Genesis, CanonicalView, SafeView common.Hash
 	Safe, Accepted, Finalized                           *Head
+	DAFinalized                                         *Head `json:"daFinalized"`
+	DATracking                                          bool  `json:"-"`
 	FinalizedRecords                                    []FinalizedRange
 	SafeID, AcceptedID, FinalizedID                     common.Hash
 	SafeOutbox, AcceptedOutbox                          *OutboxCheckpoint `json:"-"`
 }
 
 type FinalizedRange struct {
-	ID           common.Hash
-	BatchID      common.Hash `json:",omitzero"`
-	RegisteredID common.Hash `json:",omitzero"`
-	Head         Head
-	Outbox       *OutboxCheckpoint `json:",omitempty"`
+	ID              common.Hash
+	BatchCommitment common.Hash    `json:",omitzero"`
+	RegisteredID    common.Hash    `json:",omitzero"`
+	HistoryVersion  HistoryVersion `json:",omitzero"` // Authenticated checkpointVersions[RegisteredID].
+	Head            Head
+	Outbox          *OutboxCheckpoint `json:",omitempty"`
 }
 
 // ExecutionAnchor selects a locally installed ancestor from the verified view.

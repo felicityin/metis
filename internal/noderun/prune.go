@@ -310,13 +310,12 @@ func (s *service) replayProvenArchiveHeight(ctx context.Context, id peer.ID, cur
 	if page.Record.Height != h || page.Record.Parent != cur.Head.BlockID {
 		return cur, nil, errors.New("archive replay identity mismatch")
 	}
-	r, err := s.host.FetchReplayRecord(ctx, id, page.Record, protocol.BlockIDDomain(s.image.ConsensusProfile().BlockDomain))
+	r, err := s.host.FetchReplayRecord(ctx, id, page.Record)
 	if err != nil {
 		return cur, nil, err
 	}
 	var proof *protocol.ProofArtifact
 	var m da.SettledManifests
-
 	if page.FinalizedRange.Start != 0 {
 		m, err = s.host.FetchFinalizedManifest(ctx, id, page.FinalizedRange.ID)
 		if err != nil {
@@ -329,7 +328,7 @@ func (s *service) replayProvenArchiveHeight(ctx context.Context, id peer.ID, cur
 		if s.proofVerifier == nil || page.SignatureRange.Start == 0 {
 			return cur, nil, errors.New("archive lacks supported history evidence")
 		}
-		proof, err = s.host.FetchSignatureEvidence(ctx, id, h, s.proofConfig.MaxProofBytes, maxSignatureSyncHeights, false)
+		proof, err = s.host.FetchSignatureEvidence(ctx, id, h, s.proofConfig.MaxProofBytes(), maxSignatureSyncHeights, false)
 		if err != nil {
 			return cur, nil, err
 		}
@@ -337,11 +336,14 @@ func (s *service) replayProvenArchiveHeight(ctx context.Context, id peer.ID, cur
 		if err != nil || j.StartHeight > h || j.EndHeight < h {
 			return cur, nil, errors.New("archive proof excludes height")
 		}
+		if err := s.proofConfig.Approve(j, proof); err != nil {
+			return cur, nil, err
+		}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if proof != nil {
-		err = s.node.InstallSignatureRange(ctx, s.proofConfig.SignatureProfileID, s.proofVerifier, proof, nil)
+		err = s.node.InstallSignatureRange(ctx, s.proofVerifier, proof, nil)
 	} else {
 		err = s.node.InstallFinalizedRange(ctx, m, nil)
 	}

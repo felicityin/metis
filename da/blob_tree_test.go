@@ -1,78 +1,100 @@
 package da
 
 import (
-	"math/bits"
+	"math"
+	"math/big"
 	"slices"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/crypto"
 
 	"github.com/metisl2/metis/internal/jsonfile"
 )
 
-func TestBlobMerkleRangeVector(t *testing.T) {
+func TestBlobGroupVectors(t *testing.T) {
 	v, err := jsonfile.Read[struct {
-		Hashes, Proof []common.Hash
-		Root          common.Hash
-		Offset, Count int
-		Boundaries    []struct {
-			Total, Offset, Count int
-			Root                 common.Hash
-			Proof                []common.Hash
+		Hashes []common.Hash
+		Cases  []struct {
+			Total, GroupIndex, Offset, Count int
+			Leaf, Root                       common.Hash
+			Proof                            []common.Hash
 		}
-	}]("../spec/testvectors/da/merkle-range.json")
+	}]("../spec/testvectors/da/merkle-group.json")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if root := BlobHashRoot(v.Hashes); root != v.Root {
-		t.Fatalf("root %s != %s", root, v.Root)
-	}
-	proof, err := BlobRangeProof(v.Hashes, v.Offset, v.Count)
-	if err != nil || !slices.Equal(proof, v.Proof) || len(proof) != 16 {
-		t.Fatalf("range proof differs from vector: %v", err)
-	}
-	for _, tc := range v.Boundaries {
-		hashes := make([]common.Hash, tc.Total)
-		for i := range hashes {
-			hashes[i] = v.Hashes[i%63]
+	for _, tc := range v.Cases {
+		hashes := v.Hashes[:tc.Total]
+		proof, err := BlobGroupProof(hashes, tc.GroupIndex)
+		off, n, boundsErr := GroupBounds(tc.Total, tc.GroupIndex)
+		if err != nil || boundsErr != nil || off != tc.Offset || n != tc.Count || BlobHashRoot(hashes) != tc.Root || blobGroupLeaf(hashes, tc.GroupIndex) != tc.Leaf || !slices.Equal(proof, tc.Proof) {
+			t.Fatalf("N=%d g=%d", tc.Total, tc.GroupIndex)
 		}
-		proof, err := BlobRangeProof(hashes, tc.Offset, tc.Count)
-		if err != nil || BlobHashRoot(hashes) != tc.Root || !slices.Equal(proof, tc.Proof) {
-			t.Fatalf("N=%d [%d,%d) differs from vector: %v", tc.Total, tc.Offset, tc.Offset+tc.Count, err)
+	}
+	var histogram [7]int
+	for total := 1; total <= 256; total++ {
+		hashes := v.Hashes[:total]
+		root := BlobHashRoot(hashes)
+		union := new(big.Int)
+		for g := range GroupCount(total) {
+			mask, err := GroupMask(total, g)
+			if err != nil || new(big.Int).And(union, mask).Sign() != 0 || ValidateBitmap(total, mask) != nil {
+				t.Fatal(total, g)
+			}
+			union.Or(union, mask)
+			proof, err := BlobGroupProof(hashes, g)
+			if err != nil || len(proof) > 6 {
+				t.Fatal(total, g)
+			}
+			histogram[len(proof)]++
+			x := blobGroupLeaf(hashes, g)
+			for i, w := g, (total+5)/6; w > 1; i, w = i/2, (w+1)/2 {
+				if i^1 >= w {
+					continue
+				}
+				a, b := x, proof[0]
+				proof = proof[1:]
+				if i%2 != 0 {
+					a, b = b, a
+				}
+				x = crypto.Keccak256Hash(blobNodeDomain[:], a[:], b[:])
+			}
+			word := common.BigToHash(big.NewInt(int64(total)))
+			if len(proof) != 0 || crypto.Keccak256Hash(blobRootDomain[:], word[:], x[:]) != root {
+				t.Fatal(total, g)
+			}
 		}
+		if union.Cmp(new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), uint(total)), big.NewInt(1))) != 0 {
+			t.Fatal(total)
+		}
+	}
+	if histogram != [7]int{6, 42, 138, 334, 842, 2180, 2048} {
+		t.Fatal(histogram)
 	}
 }
 
-func TestBlobRangeShapeBound(t *testing.T) {
-	maxNodes := 0
-	var intervals int
-	const maxBlobs = (MaxBatchBytes + BlobCapacity - 1) / BlobCapacity
-	for total := 1; total <= maxBlobs; total++ {
-		hashes := make([]common.Hash, total)
-		for start := 0; start < total; start++ {
-			for end := start + 1; end <= total; end++ {
-				// Each disjoint run decomposes into the largest aligned all-real
-				// subtrees. Split at both the publication and padding boundaries.
-				nodes := 0
-				for _, run := range [2][2]int{{0, start}, {end, total}} {
-					for cursor := run[0]; cursor < run[1]; {
-						exponent := min(bits.TrailingZeros(uint(cursor)), bits.Len(uint(run[1]-cursor))-1)
-						cursor += 1 << exponent
-						nodes++
-					}
-				}
-				intervals++
-				maxNodes = max(maxNodes, nodes)
-				if end == total || start == 0 || total == 127 && start == 31 && end == 33 {
-					proof, err := BlobRangeProof(hashes, start, end-start)
-					if err != nil || len(proof) != nodes {
-						t.Fatalf("N=%d [%d,%d): expected %d nodes, got %d: %v", total, start, end, nodes, len(proof), err)
-					}
-				}
-			}
+func TestBlobTreeBounds(t *testing.T) {
+	for _, n := range []int{0, 257} {
+		hashes := make([]common.Hash, n)
+		if BlobHashRoot(hashes) != (common.Hash{}) {
+			t.Fatal(n)
+		}
+		if _, err := BlobGroupProof(hashes, 0); err == nil {
+			t.Fatal(n)
 		}
 	}
-	if maxNodes != 16 || intervals != 400995 {
-		t.Fatalf("enumerated %d intervals with up to %d nodes", intervals, maxNodes)
+	for _, g := range []int{-1, 2, math.MaxInt} {
+		if _, err := BlobGroupProof(make([]common.Hash, 9), g); err == nil {
+			t.Fatal(g)
+		}
+	}
+	for _, mask := range []int64{0x1fe, 0x3ff} {
+		if ValidateBitmap(9, big.NewInt(mask)) == nil {
+			t.Fatal(mask)
+		}
+	}
+	if word, err := PackTotalAndGroupIndex(9, 1); word != 0x900000001 || err != nil {
+		t.Fatal(word, err)
 	}
 }

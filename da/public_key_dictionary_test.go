@@ -9,10 +9,8 @@ import (
 	"os"
 	"testing"
 
-	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 
-	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/protocol"
 )
 
@@ -33,10 +31,6 @@ func TestPublicKeyDictionary(t *testing.T) {
 	if err := json.NewDecoder(zipped).Decode(&history); err != nil {
 		t.Fatal(err)
 	}
-	profile, err := jsonfile.Read[struct{ BlockIDDomain common.Hash }]("../genesis/profile.json")
-	if err != nil {
-		t.Fatal(err)
-	}
 	var records [][]byte
 	expected := map[protocol.Hash][]byte{}
 	for _, step := range history.Steps {
@@ -51,12 +45,11 @@ func TestPublicKeyDictionary(t *testing.T) {
 		}
 		records = append(records, step.Record)
 	}
-	domain := protocol.BlockIDDomain(profile.BlockIDDomain)
-	m, blobs, err := BuildBatch(records, domain)
+	m, blobs, err := BuildBatch(records, v1Schedule)
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, keys, err := RecoverBatchWithKeys(m, blobs, nil, domain)
+	_, keys, err := RecoverBatchWithKeys(m, blobs, nil, v1Schedule)
 	if err != nil || len(expected) != 14 || len(keys) != len(expected) {
 		t.Fatal("NORMAL dictionary coverage", len(expected), len(keys), err)
 	}
@@ -76,20 +69,23 @@ func TestPublicKeyDictionary(t *testing.T) {
 		t.Fatal("dictionary byte cost", len(dict))
 	}
 	// Isolate the outer carrier budget with the same authenticated openings.
-	// At exactly 16 MiB the dictionary itself spans Blob positions 131 and 132.
 	segmentSpace := MaxBatchBytes - segmentStreamExtentBytes - len(dict)
 	paddedSegments := make([]byte, segmentSpace+1)
-	full, err := frameProvenSegments(paddedSegments[:segmentSpace], keys)
-	if err != nil || len(full) != 16<<20 {
-		t.Fatal("exact encoded capacity", len(full), err)
-	}
-	fullBlobs, err := Pack(full)
-	if err != nil || len(fullBlobs) != 133 || len(full)-len(dict) >= 132*BlobCapacity {
-		t.Fatal("maximum Blob boundary", len(fullBlobs), err)
-	}
-	back, err := Unpack(fullBlobs, len(full))
-	if err != nil || !bytes.Equal(back[len(full)-len(dict):], dict) {
-		t.Fatal("dictionary spanning final Blob boundary", err)
+	for _, tc := range []struct{ size, count int }{
+		{16 << 20, 130}, {31 << 20, 250}, {33_162_240, 255}, {33_162_241, 256}, {33_292_288, 256},
+	} {
+		full, err := frameProvenSegments(paddedSegments[:tc.size-segmentStreamExtentBytes-len(dict)], keys)
+		if err != nil || len(full) != tc.size {
+			t.Fatal("encoded capacity", len(full), err)
+		}
+		fullBlobs, err := Pack(full)
+		if err != nil || len(fullBlobs) != tc.count {
+			t.Fatal("Blob boundary", len(fullBlobs), err)
+		}
+		back, err := Unpack(fullBlobs, len(full))
+		if err != nil || !bytes.Equal(back[len(full)-len(dict):], dict) {
+			t.Fatal("dictionary at final Blob boundary", err)
+		}
 	}
 	if _, err := frameProvenSegments(paddedSegments, keys); err == nil {
 		t.Fatal("one byte over encoded capacity")
@@ -112,24 +108,24 @@ func TestPublicKeyDictionary(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		keys, delta, err := PublicKeyDictionary(nil).additions(signed, &input)
+		keys, delta, err := PublicKeyDictionary(nil).additions(signed, &input, v1Schedule.Rules(1).Enrollment)
 		if err != nil || len(keys) == 0 || delta != len(keys)*entry {
 			t.Fatal("new Batch key cost", delta, err)
 		}
-		_, again, err := keys.additions(signed, &input)
+		_, again, err := keys.additions(signed, &input, v1Schedule.Rules(1).Enrollment)
 		if err != nil || again != 0 {
 			t.Fatal("duplicate key cost", again, err)
 		}
 		for _, encodedBudget := range []bool{true, false} {
 			for extra := range 2 {
-				b := batchStream{previous: signed.Header.ParentID}
+				b := batchStream{previous: signed.Header.ParentID, previousTime: signed.Open.Parent.Time}
 				available := MaxBatchBytes - emptyCarrierOverhead - delta - segmentRecordExtentBytes - len(encoded)
 				if encodedBudget {
 					b.stream = make([]byte, available-segmentHeaderSize+extra)
 				} else {
 					b.total = available + extra
 				}
-				admitted, err := b.admit(signed.Header.Height, wire, domain, nil)
+				admitted, err := b.admit(signed.Header.Height, wire, v1Schedule, false)
 				if err != nil || (admitted != nil) != (extra == 0) {
 					t.Fatalf("encoded=%t extra=%d admission: %v", encodedBudget, extra, err)
 				}
@@ -148,7 +144,7 @@ func TestPublicKeyDictionary(t *testing.T) {
 	}
 	extraKeys := maps.Clone(keys)
 	for _, key := range first.SignerKeys {
-		extraKeys[key.ID(protocol.NetworkInstanceID(first.Open.Instance))] = key
+		extraKeys[key.ID(protocol.NetworkInstanceID(first.Open.NetworkInstanceID))] = key
 		if len(extraKeys) > len(keys) {
 			break
 		}
@@ -157,7 +153,7 @@ func TestPublicKeyDictionary(t *testing.T) {
 		t.Fatal("fixture missing an unrelated signer opening")
 	}
 	extraStream := extraKeys.appendTo(bytes.Clone(stream[:end]))
-	if _, _, err := decodeProvenReplay(extraStream); err == nil || err.Error() != "unreferenced dictionary entry" {
+	if _, _, err := decodeProvenReplay(extraStream, v1Schedule); err == nil || err.Error() != "unreferenced dictionary entry" {
 		t.Fatal("unreferenced valid public key", err)
 	}
 	for name, mutate := range map[string]func([]byte) []byte{
@@ -177,7 +173,7 @@ func TestPublicKeyDictionary(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			bad := append(bytes.Clone(stream[:end]), mutate(bytes.Clone(dict))...)
-			if _, _, err := decodeProvenReplay(bad); err == nil {
+			if _, _, err := decodeProvenReplay(bad, v1Schedule); err == nil {
 				t.Fatal("invalid dictionary accepted")
 			}
 		})

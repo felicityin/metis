@@ -2,6 +2,7 @@ package rpc_test
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -16,6 +17,7 @@ import (
 	"github.com/ethereum/go-ethereum/rpc"
 
 	"github.com/metisl2/metis/internal/jsonfile"
+	"github.com/metisl2/metis/internal/l1sync"
 	"github.com/metisl2/metis/internal/testarchive"
 	"github.com/metisl2/metis/internal/testgenesis"
 	metisnode "github.com/metisl2/metis/node"
@@ -49,13 +51,7 @@ func TestRecoveredSettlementRPC(t *testing.T) {
 			t.Fatalf("recovered joint commit at %d differs: %+v, %v", h, got, err)
 		}
 	}
-	opened, err := jsonfile.Read[struct {
-		ID       common.Hash
-		Accepted struct {
-			protocol.Head
-			Outbox protocol.OutboxCheckpoint
-		}
-	}](filepath.Join(dir, "gloas.verified-publication.json"))
+	opened, err := jsonfile.Read[l1sync.SettlementPublication](filepath.Join(dir, "gloas.verified-publication.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -64,9 +60,15 @@ func TestRecoveredSettlementRPC(t *testing.T) {
 		t.Fatal(err)
 	}
 	replayed := n.Head()
+	// StateAnchor has no timestamp. Replay recovers it from the records.
+	anchor := replayed
+	anchor.Time = 0
+	if opened.Accepted.Head != anchor {
+		t.Fatal("publication endpoint differs from recovered head")
+	}
 	labels := protocol.SettlementView{Network: route.Network, Instance: route.Instance, Genesis: n.Records().GenesisHead().BlockID,
-		Finalized: &replayed, Accepted: &replayed, AcceptedID: opened.ID, FinalizedID: opened.ID, AcceptedOutbox: &opened.Accepted.Outbox,
-		FinalizedRecords: []protocol.FinalizedRange{{Head: replayed, ID: opened.ID, Outbox: &opened.Accepted.Outbox}}}
+		Finalized: &replayed, Accepted: &replayed, AcceptedID: opened.AcceptedID, FinalizedID: opened.AcceptedID, AcceptedOutbox: &opened.Accepted.Outbox,
+		FinalizedRecords: []protocol.FinalizedRange{{Head: replayed, ID: opened.AcceptedID, Outbox: &opened.Accepted.Outbox}}}
 
 	if err := n.PublishSettlement(labels); err != nil {
 		t.Fatal(err)
@@ -106,7 +108,7 @@ func TestRecoveredSettlementRPC(t *testing.T) {
 		t.Fatal(err)
 	}
 	head := n.Head()
-	if view.Local != head || view.Finalized == nil || view.Accepted == nil || view.Finalized.BlockID != head.BlockID || view.Accepted.BlockID != head.BlockID || view.FinalizedID != view.AcceptedID {
+	if view.Local != head || view.Finalized == nil || view.Accepted == nil || view.Finalized.BlockID != head.BlockID || view.Accepted.BlockID != head.BlockID || view.FinalizedID != view.AcceptedID || view.AcceptedID != opened.AcceptedID {
 		t.Fatalf("incorrect settlement view %+v", view)
 	}
 	for _, tag := range []string{"safe", "finalized"} {
@@ -179,6 +181,44 @@ func TestSettlementExecutionTags(t *testing.T) {
 	defer server.Stop()
 	client := rpc.DialInProc(server)
 	defer client.Close()
+	// Check the exact key set and explicit null values without requiring
+	// an object member order. All fields of these objects are scalars.
+	fields := func(raw json.RawMessage) map[string]json.RawMessage {
+		t.Helper()
+		var values map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &values); err != nil {
+			t.Fatalf("invalid or missing JSON field %q: %v", raw, err)
+		}
+		return values
+	}
+	for _, tc := range []struct {
+		enabled                bool
+		published, final, want int
+	}{
+		{false, 0, 0, 0}, {false, 0, 2, 0}, {true, 0, 0, 0}, {true, 0, 2, 2}, {true, 3, 2, 3}, {true, 4, 0, 4},
+	} {
+		v := protocol.SettlementView{Network: image.NetworkInstanceID(), Genesis: image.Commitments.GenesisBlockID, Instance: common.Hash{1}, DATracking: tc.enabled, DAFinalized: heads[tc.published], Finalized: heads[tc.final]}
+		if tc.final != 0 {
+			v.FinalizedID = common.Hash{4}
+		}
+		if err := node.PublishSettlement(v); err != nil {
+			t.Fatal(err)
+		}
+		var raw map[string]json.RawMessage
+		if err := client.Call(&raw, "metis_getSettlementHeads"); err != nil {
+			t.Fatal(err)
+		}
+		want, err := json.Marshal(heads[tc.want])
+		if err != nil || !reflect.DeepEqual(fields(raw["daFinalized"]), fields(want)) || raw["DATracking"] != nil {
+			t.Fatalf("wrong DA JSON %s, want %s: %v", raw["daFinalized"], want, err)
+		}
+		if tc.final == 0 {
+			tags := fields(raw["executionTags"])
+			if len(tags) != 2 || string(tags["safe"]) != "null" || string(tags["finalized"]) != "null" {
+				t.Fatalf("DA changed execution tags: %s", raw["executionTags"])
+			}
+		}
+	}
 	for _, tc := range []struct {
 		da, final, safe, wantFinal int
 		source                     string
@@ -189,7 +229,7 @@ func TestSettlementExecutionTags(t *testing.T) {
 		{5, 1, 1, 1, "finalizedSettlement"}, {2, 5, 2, 0, "safeSettlement"},
 	} {
 		t.Run(fmt.Sprintf("Safe%d_Final%d", tc.da, tc.final), func(t *testing.T) {
-			v := protocol.SettlementView{Network: image.ConsensusProfile().Instance, Genesis: image.Commitments.GenesisBlockID, Instance: common.Hash{1}, SafeView: common.Hash{2}, CanonicalView: common.Hash{3}, Safe: heads[tc.da], Finalized: heads[tc.final]}
+			v := protocol.SettlementView{Network: image.NetworkInstanceID(), Genesis: image.Commitments.GenesisBlockID, Instance: common.Hash{1}, SafeView: common.Hash{2}, CanonicalView: common.Hash{3}, Safe: heads[tc.da], Finalized: heads[tc.final]}
 			if tc.da != 0 {
 				v.SafeID = common.Hash{5}
 			}

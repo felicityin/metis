@@ -46,23 +46,19 @@ export function genesisConfig(stage, settings, local) {
     network: m.Instance,
   };
   if (b) assert.equal(b.L1ChainID, chainId, "bridge L1 chain");
-  const domain = (instance) =>
-    bridgeSourceDomain({
-      sourceChainId: BigInt(m.ChainID),
-      sourceNetworkInstanceId: m.Instance,
-      targetChainId: BigInt(chainId),
-      targetNetworkInstanceId: genesisHash,
-      outboxInstanceId: instance,
-      messageVersion: 1,
-      commitmentVersion: 1,
-      direction: 1,
-    });
-  common.outboxDomain = b ? domain(b.L2OutboxInstance) : zeroHash;
-  common.successorOutboxDomain = b?.L2Transition?.ActivationBlock
-    ? domain(b.L2Transition.SuccessorInstance)
+  common.outboxDomain = b
+    ? bridgeSourceDomain({
+        sourceChainId: BigInt(m.ChainID),
+        sourceNetworkInstanceId: m.Instance,
+        targetChainId: BigInt(chainId),
+        targetNetworkInstanceId: genesisHash,
+        outboxInstanceId: b.L2OutboxInstanceID,
+        bridgeVersion: b.L2BridgeVersion,
+        direction: 1,
+      })
     : zeroHash;
   // Both stages must agree on the four roots installed by the settlement initializer.
-  // source-profiles and code-hashes each load the approved Genesis and verify commitments.
+  // protocol-schedule and code-hashes each load the approved Genesis and verify commitments.
   const roots = json(join(dir, "commitments.json"));
   common.anchor = [
     roots.GenesisBlockID,
@@ -70,25 +66,38 @@ export function genesisConfig(stage, settings, local) {
     roots.ExecutionBlockHash,
     roots.ExecutionStateRoot,
   ];
-  common.outboxActivationE = b?.L2Transition?.ActivationBlock ?? 0;
-  const schedule = genesis("source-profiles");
-  common.profileStarts = schedule.map((p) => p.start);
-  common.profiles = schedule.map((p) => p.profile);
+  const schedule = genesis("protocol-schedule");
+  assert.equal(
+    candidate.ProtocolVersion,
+    schedule.initialProtocolVersion,
+    "candidate initial protocol version",
+  );
+  common.initialProtocolVersion = schedule.initialProtocolVersion;
+  common.upgradeTimestamps = schedule.upgrades.map((p) => BigInt(p.timestamp));
+  common.upgradeVersions = schedule.upgrades.map((p) => p.version);
+  common.historyVersion = 1;
+  if (b?.Settlement)
+    assert.equal(b.HistoryVersion, common.historyVersion, "Genesis history version");
   if (stage === "settlement") {
+    if (b?.Settlement) {
+      assert.equal(b.HistoryInstance, settings.historyInstance, "Genesis history instance");
+    }
     return {
       ...common,
       slotsPerEpoch: beaconPreset(local && !local.beacon ? undefined : authority.preset)
         .slotsPerEpoch,
       gloasEpoch: local && !local.beacon ? 2n ** 64n - 1n : authority.gloasEpoch,
       approved: b?.Settlement
-        ? { Settlement: b.Settlement.Proxy, SettlementImplementation: b.Settlement.Implementation }
+        ? {
+            Settlement: b.Settlement,
+            HistoryRegistry: b.HistoryRegistry,
+          }
         : {},
       approvedSettlementInstance: b?.SettlementInstance,
-      approvedSettlementProfile: b?.SettlementProfile,
     };
   }
   assert(b, "bridge Genesis descriptor required");
-  const addresses = json("genesis/profile.json").SystemAddresses;
+  const addresses = json("spec/protocol/v1.json").SystemAddresses;
   const hashes = local?.hashes ?? genesis("code-hashes");
   const runtime = (address) => {
     const hash = Object.entries(hashes).find(
@@ -98,10 +107,23 @@ export function genesisConfig(stage, settings, local) {
     return hash;
   };
   const prior = json(join(settings.settlementDirectory, "addresses.json"));
+  // The production proof profile is portable. Compare the approved authority parameters
+  // with the original Registry deployment even when the proxy address is unchanged.
+  if (!local) {
+    const { config } = json(join(settings.settlementDirectory, "plan.json"));
+    assert.equal(BigInt(config.gloasEpoch), BigInt(authority.gloasEpoch), "Genesis Gloas epoch");
+    assert.equal(
+      config.slotsPerEpoch,
+      beaconPreset(authority.preset).slotsPerEpoch,
+      "Genesis preset",
+    );
+    if (b.Settlement)
+      assert.equal(config.historyInstance, b.HistoryInstance, "Genesis history instance");
+  }
   if (b.Settlement) {
     for (const [name, binding] of [
-      ["Settlement", b.Settlement.Proxy],
-      ["SettlementImplementation", b.Settlement.Implementation],
+      ["HistoryRegistry", b.HistoryRegistry],
+      ["Settlement", b.Settlement],
     ]) {
       assert.equal(prior.contracts[name].address.toLowerCase(), binding.Account.toLowerCase());
       assert.equal(prior.contracts[name].codeHash, binding.CodeHash);
@@ -109,29 +131,27 @@ export function genesisConfig(stage, settings, local) {
   }
   return {
     ...common,
-    finality: prior.contracts.AcceptedFinality.address,
+    settlement: prior.contracts.Settlement.address,
     l2ChainId: m.ChainID,
     genesisHeight: m.ExecutionGenesisHeight ?? 0,
-    l1OutboxInstance: b.L1OutboxInstance,
-    l2OutboxInstance: b.L2OutboxInstance,
+    l1BridgeVersion: b.L1BridgeVersion,
+    l2BridgeVersion: b.L2BridgeVersion,
+    l1OutboxInstance: b.L1OutboxInstanceID,
+    l2OutboxInstance: b.L2OutboxInstanceID,
     epochCapacity: b.EpochCapacity,
     maxTargetGas: b.MaxTargetGas,
     maxDataBytes: b.MaxDataBytes,
-    l1Transition: b.L1Transition,
-    l2Transition: b.L2Transition,
     receiverCodeHash: runtime(addresses.L2BridgeDispatcher),
     outboxCodeHash: runtime(addresses.L2Outbox),
     factoryCodeHash: runtime("0x4e59b44847b379578588920cA78FbF26c0B4956C"),
     approved: b.Hub
       ? {
-          Hub: b.Hub.Proxy,
-          HubImplementation: b.Hub.Implementation,
-          Dispatcher: b.Receiver.Proxy,
-          DispatcherImplementation: b.Receiver.Implementation,
+          Hub: b.Hub,
+          Dispatcher: b.Receiver,
+          Escrow: b.Escrow,
         }
       : {},
     approvedMETIS: b.L1METISToken,
     approvedSettlementInstance: b.SettlementInstance,
-    approvedSettlementProfile: b.SettlementProfile,
   };
 }

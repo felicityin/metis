@@ -25,14 +25,17 @@ import (
 	"github.com/ethereum/go-ethereum/ethdb"
 
 	"github.com/metisl2/metis/internal/jsonfile"
+	"github.com/metisl2/metis/internal/testda"
 	"github.com/metisl2/metis/protocol"
 )
+
+var v1Schedule, _ = protocol.NewSchedule(1, 0, nil)
 
 func TestDecodeManifestFixedABI(t *testing.T) {
 	vector, err := jsonfile.Read[struct {
 		Manifest hexutil.Bytes
 		BatchID  common.Hash
-	}]("../spec/testvectors/da/accepted-range.json")
+	}]("../spec/testvectors/da/current-range.json")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -41,27 +44,84 @@ func TestDecodeManifestFixedABI(t *testing.T) {
 		t.Fatal(err)
 	}
 	id, err := m.ID()
-	if err != nil || id != vector.BatchID || len(vector.Manifest) != 320 {
+	if err != nil || id != vector.BatchID || len(vector.Manifest) != 256 {
 		t.Fatal("canonical Manifest vector", id, err)
 	}
-	for _, input := range [][]byte{nil, vector.Manifest[:319], append(bytes.Clone(vector.Manifest), 0), append(bytes.Clone(vector.Manifest), make([]byte, 32)...)} {
-		if _, err := DecodeManifest(input); err == nil {
-			t.Fatal("accepted wrong Manifest length", len(input))
+	if _, err := DecodeManifest(nil); err == nil {
+		t.Fatal("accepted empty manifest")
+	}
+	for i := 32; i < 52; i++ {
+		dirty := bytes.Clone(vector.Manifest)
+		dirty[i] = 1
+		if _, err := DecodeManifest(dirty); err == nil {
+			t.Fatal("accepted nonzero uint96 padding at byte", i)
 		}
 	}
-	for _, word := range []int{1, 3, 4, 8} {
-		dirty := bytes.Clone(vector.Manifest)
-		dirty[word*32] = 1
-		if _, err := DecodeManifest(dirty); err == nil {
-			t.Fatal("accepted dirty integer word", word)
+}
+
+func TestManifestABI(t *testing.T) {
+	type changed struct {
+		Reason string
+		ABI    hexutil.Bytes
+	}
+	v, err := jsonfile.Read[struct {
+		Cases []struct {
+			Name               string
+			Manifest           BatchManifest
+			ABI                hexutil.Bytes
+			MetadataCommitment common.Hash
+			BatchID            common.Hash
+		}
+		Malformed, Reordered []changed
+	}]("../spec/testvectors/da/manifest-abi.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var patternID common.Hash
+	for _, c := range v.Cases {
+		raw, err := c.Manifest.ABIEncode()
+		if err != nil || !bytes.Equal(raw, c.ABI) {
+			t.Fatalf("%s: ABI mismatch %x %v", c.Name, raw, err)
+		}
+		got, err := DecodeManifest(c.ABI)
+		if err != nil || got != c.Manifest {
+			t.Fatalf("%s: manifest mismatch %+v %v", c.Name, got, err)
+		}
+		if metadata, err := got.MetadataCommitment(); err != nil || metadata != c.MetadataCommitment {
+			t.Fatalf("%s: wrong metadata commitment %s %v", c.Name, metadata, err)
+		}
+		id, err := got.ID()
+		if err != nil || id != c.BatchID {
+			t.Fatalf("%s: BatchID mismatch %s %v", c.Name, id, err)
+		}
+		if c.Name == "pattern" {
+			patternID = id
+		}
+	}
+	if patternID == (common.Hash{}) {
+		t.Fatal("missing asymmetric pattern case")
+	}
+	for _, c := range v.Malformed {
+		if _, err := DecodeManifest(c.ABI); err == nil {
+			t.Fatal("accepted", c.Reason)
+		}
+	}
+	// Swapped fields can still form a valid tuple, but must not authenticate
+	// the original batch.
+	for _, c := range v.Reordered {
+		got, err := DecodeManifest(c.ABI)
+		if err != nil {
+			continue
+		}
+		if id, err := got.ID(); err != nil || id == patternID {
+			t.Fatal(c.Reason, id, err)
 		}
 	}
 }
 
 func TestRecoverSharedSegment(t *testing.T) {
 	v, err := jsonfile.Read[struct {
-		Manifest    BatchManifest
-		BlockDomain common.Hash
+		Manifest BatchManifest
 	}]("../spec/testvectors/da/segment/manifest.json")
 	if err != nil {
 		t.Fatal(err)
@@ -72,8 +132,7 @@ func TestRecoverSharedSegment(t *testing.T) {
 	}
 	var blob kzg4844.Blob
 	copy(blob[:], b)
-	domain := protocol.BlockIDDomain(v.BlockDomain)
-	records, err := RecoverBatch(v.Manifest, []kzg4844.Blob{blob}, domain)
+	records, err := RecoverBatch(v.Manifest, []kzg4844.Blob{blob}, v1Schedule)
 	expected, readErr := os.ReadFile("../spec/testvectors/normal.ssz")
 	if err != nil || readErr != nil || len(records) != 1 {
 		t.Fatal("independent replay record mismatch", err, readErr)
@@ -86,24 +145,25 @@ func TestRecoverSharedSegment(t *testing.T) {
 	if err != nil || !reflect.DeepEqual(records[0], inputs) {
 		t.Fatal("recovered unsigned replay differs from signed source", err)
 	}
-	plain, blobs, err := BuildBatch([][]byte{expected}, domain)
+	plain, blobs, err := BuildBatch([][]byte{expected}, v1Schedule)
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, err := RecoverBatch(plain, blobs, domain)
+	got, err := RecoverBatch(plain, blobs, v1Schedule)
 	if err != nil || !reflect.DeepEqual(got, records) || plain.ReplayCommitment != v.Manifest.ReplayCommitment {
 		t.Fatal("NONE round trip", err)
 	}
-	if _, err := RecoverBatch(v.Manifest, []kzg4844.Blob{blob}, domain, func(uint64) (common.Hash, common.Hash) {
-		return common.Hash{9}, record.Open.ExecutionProfile
-	}); err == nil || !strings.Contains(err.Error(), "historical source profiles") {
-		t.Fatalf("replay accepted Open outside its historical Profile: %v", err)
+	other, _ := protocol.NewSchedule(1, 0, []protocol.ProtocolUpgrade{{Timestamp: record.Open.ExecutionTime, Version: 2}})
+	if _, err := RecoverBatch(v.Manifest, []kzg4844.Blob{blob}, other); err == nil || !strings.Contains(err.Error(), "unsupported protocol version") {
+		t.Fatalf("replay accepted Open outside historical schedule: %v", err)
 	}
 
 	for _, tc := range []struct {
 		name   string
 		mutate func(*BatchManifest)
 	}{
+		{"start time", func(m *BatchManifest) { m.StartExecutionTime++ }},
+		{"end time", func(m *BatchManifest) { m.EndExecutionTime++ }},
 		{"parent", func(m *BatchManifest) { m.ParentBlockID[0] ^= 1 }},
 		{"ordered obligations", func(m *BatchManifest) { m.AuthListCommitment[0] ^= 1 }},
 		{"tail", func(m *BatchManifest) { m.LastBlockID[0] ^= 1 }},
@@ -113,7 +173,7 @@ func TestRecoverSharedSegment(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			m := v.Manifest
 			tc.mutate(&m)
-			if _, err := RecoverBatch(m, []kzg4844.Blob{blob}, domain); err == nil {
+			if _, err := RecoverBatch(m, []kzg4844.Blob{blob}, v1Schedule); err == nil {
 				t.Fatal("accepted altered manifest")
 			}
 		})
@@ -154,8 +214,7 @@ func TestDeadlineAndPreparedRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	v, err := jsonfile.Read[struct {
-		BlockDomain common.Hash
-		Manifest    BatchManifest
+		Manifest BatchManifest
 	}]("../spec/testvectors/da/segment/manifest.json")
 	if err != nil {
 		t.Fatal(err)
@@ -165,13 +224,13 @@ func TestDeadlineAndPreparedRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	settlement, domain := SettlementTarget{Profile: common.Hash{4}}, protocol.BlockIDDomain(v.BlockDomain)
+	settlement := SettlementTarget{Instance: common.Hash{4}}
 	for _, tc := range []struct {
 		name   string
 		change func(*protocol.Record)
 	}{
-		{"uncommitted Open profile", func(r *protocol.Record) { r.Open.ProtocolProfile[0] ^= 1 }},
-		{"uncommitted body", func(r *protocol.Record) { r.Body.ExecutionHash[0] ^= 1 }},
+		{"uncommitted Open version", func(r *protocol.Record) { r.Open.ProtocolVersion++ }},
+		{"uncommitted body", func(r *protocol.Record) { r.Winner.Bid.ExecutionHash[0] ^= 1 }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			changed := *r
@@ -191,12 +250,12 @@ func TestDeadlineAndPreparedRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = a.Collect(t.Context(), r.Open.Parent, settlement, domain, CollectionPolicy{Through: 1, MaxWait: time.Hour, Compress: true}, func(context.Context, uint64) ([]byte, error) { return body, nil })
+	_, err = a.Collect(t.Context(), r.Open.Parent, settlement, v1Schedule, CollectionPolicy{Through: 1, MaxWait: time.Hour, Compress: true}, func(context.Context, uint64) ([]byte, error) { return body, nil })
 	if err == nil {
 		t.Fatal("accepted inconsistent record")
 	}
 	interrupted := errors.New("source interrupted")
-	_, err = a.Collect(t.Context(), r.Open.Parent, settlement, domain, CollectionPolicy{Through: 2, MaxWait: time.Hour, Compress: true}, func(_ context.Context, h uint64) ([]byte, error) {
+	_, err = a.Collect(t.Context(), r.Open.Parent, settlement, v1Schedule, CollectionPolicy{Through: 2, MaxWait: time.Hour, Compress: true}, func(_ context.Context, h uint64) ([]byte, error) {
 		if h == 1 {
 			return input, nil
 		}
@@ -231,8 +290,8 @@ func TestDeadlineAndPreparedRestart(t *testing.T) {
 	}
 	defer func() { _ = a.Close() }()
 	originalTarget := settlement
-	settlement.Profile = common.Hash{9}
-	p, err := a.Collect(t.Context(), r.Open.Parent, settlement, domain, CollectionPolicy{Through: 2, MaxWait: time.Hour, Compress: false}, func(context.Context, uint64) ([]byte, error) {
+	settlement.Instance = common.Hash{9}
+	p, err := a.Collect(t.Context(), r.Open.Parent, settlement, v1Schedule, CollectionPolicy{Through: 2, MaxWait: time.Hour, Compress: false}, func(context.Context, uint64) ([]byte, error) {
 		t.Fatal("re-read source or extended deadline")
 		return nil, nil
 	})
@@ -249,13 +308,13 @@ func TestDeadlineAndPreparedRestart(t *testing.T) {
 		}
 		return tail, nil
 	}
-	got, err := a.CoveredHead(r.Open.Parent, settlement, domain, installed)
+	got, err := a.CoveredHead(r.Open.Parent, settlement, v1Schedule, installed)
 	if err != nil || got != tail {
 		t.Fatal("frozen cover", got, err)
 	}
-	got, err = a.CoveredHead(r.Open.Parent, originalTarget, domain, installed)
+	got, err = a.CoveredHead(r.Open.Parent, originalTarget, v1Schedule, installed)
 	if err != nil || got != r.Open.Parent {
-		t.Fatal("stale profile", got, err)
+		t.Fatal("stale target", got, err)
 	}
 	blobKey := binary.BigEndian.AppendUint32(objectKey('b', p.ID), 0)
 	for _, tc := range []struct {
@@ -269,15 +328,15 @@ func TestDeadlineAndPreparedRestart(t *testing.T) {
 			if err := tc.damage(); err != nil {
 				t.Fatal(err)
 			}
-			got, err = a.CoveredHead(r.Open.Parent, settlement, domain, installed)
+			got, err = a.CoveredHead(r.Open.Parent, settlement, v1Schedule, installed)
 			if err != nil || got != r.Open.Parent {
 				t.Fatal("covered unusable blob", got, err)
 			}
-			repaired, err := a.Collect(t.Context(), r.Open.Parent, settlement, domain, CollectionPolicy{Through: 1, MaxWait: time.Minute, Compress: true}, func(context.Context, uint64) ([]byte, error) { return input, nil })
+			repaired, err := a.Collect(t.Context(), r.Open.Parent, settlement, v1Schedule, CollectionPolicy{Through: 1, MaxWait: time.Minute, Compress: true}, func(context.Context, uint64) ([]byte, error) { return input, nil })
 			if err != nil || repaired.ID != p.ID || repaired.PreparedAt != p.PreparedAt {
 				t.Fatal("repair changed immutable task or timing", err)
 			}
-			got, err = a.CoveredHead(r.Open.Parent, settlement, domain, installed)
+			got, err = a.CoveredHead(r.Open.Parent, settlement, v1Schedule, installed)
 			if err != nil || got != tail {
 				t.Fatal("failed to restore coverage", got, err)
 			}
@@ -289,12 +348,18 @@ func TestDeadlineAndPreparedRestart(t *testing.T) {
 	}
 }
 
-func TestPreparedCoverageAndBlockedSource(t *testing.T) {
+// An unsupported future version seals an installed prefix before the first new Open.
+// Collection receives installed records, so only structural commitments are needed here.
+func TestCollectionSourceBoundary(t *testing.T) {
 	raw, heads := mixedRecords(t)
-	v, err := jsonfile.Read[struct {
-		BlockDomain common.Hash
-		Manifest    BatchManifest
-	}]("../spec/testvectors/da/segment/manifest.json")
+	r, err := protocol.DecodeRecord(raw[2])
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	r.Open.ProtocolVersion++
+	testda.RecommitRecord(t, r)
+	raw[2], err = protocol.MarshalSSZ(r)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -303,12 +368,218 @@ func TestPreparedCoverageAndBlockedSource(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = a.Close() }()
-	domain := protocol.BlockIDDomain(v.BlockDomain)
-	profile := SettlementTarget{Profile: common.Hash{4}}
+	schedule, err := protocol.NewSchedule(1, 0, []protocol.ProtocolUpgrade{{Timestamp: r.Open.ExecutionTime, Version: 2}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := a.Collect(t.Context(), heads[0], SettlementTarget{}, schedule, CollectionPolicy{Through: 2, MaxWait: time.Minute}, func(_ context.Context, h uint64) ([]byte, error) { return raw[h], nil })
+	if err != nil || p.Manifest.EndHeight != 1 || p.Manifest.StartExecutionTime != p.Manifest.EndExecutionTime || p.Manifest.EndExecutionTime >= r.Open.ExecutionTime {
+		t.Fatal("collection crossed source boundary", p.Manifest, err)
+	}
+	if _, err := a.Collect(t.Context(), heads[1], SettlementTarget{}, schedule, CollectionPolicy{Through: 2, MaxWait: time.Minute}, func(_ context.Context, h uint64) ([]byte, error) { return raw[h], nil }); err == nil || !strings.Contains(err.Error(), "unsupported protocol version") {
+		t.Fatal("unsupported first record did not stop the next batch", err)
+	}
+}
+
+func upgradeFixture(t *testing.T) (*protocol.Record, protocol.Schedule) {
+	t.Helper()
+	rules := protocol.V1Rules()
+	rules.Enrollment = protocol.NoNewBindings()
+	schedule, err := protocol.NewSchedule(1, 998, []protocol.ProtocolUpgrade{{Timestamp: 1000, Version: 2}},
+		protocol.RuleTransition{From: 1, To: 2, Rules: rules})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wire, err := os.ReadFile("../spec/testvectors/normal.ssz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	base, err := protocol.DecodeRecord(wire)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return base, schedule
+}
+
+func TestExecutionTimeBatchBoundary(t *testing.T) {
+	base, schedule := upgradeFixture(t)
+	first := base.Open.Parent
+	first.Time = 998
+	history := journalHistory{parent: first.BlockID}
+	parents := []protocol.Head{first}
+	var records [][]byte
+	for i, tc := range []struct {
+		open, execution uint64
+		version         protocol.ProtocolVersion
+	}{{998, 999, 1}, {1000, 1000, 2}, {1010, 1010, 2}} {
+		r := *base
+		r.Open.Height, r.Header.Height = uint64(i+1), uint64(i+1)
+		r.Open.Parent, r.Header.ParentID = parents[i], parents[i].BlockID
+		r.Open.OpenTime, r.Open.ExecutionTime, r.Open.ProtocolVersion = tc.open, tc.execution, tc.version
+		r.Open.BidDeadline, r.Open.SelectionDeadline = tc.open+2, tc.open+3
+		r.Selection.SignedTime = r.Open.BidDeadline
+		r.Selection.RevealDeadline = r.Selection.SignedTime + r.Open.RevealWindow
+		r.Decision.DecisionWindowStart = r.Selection.SignedTime
+		r.Header.ExecutionTime, r.Header.Time = tc.execution, r.Selection.SignedTime
+		history.last = testda.RecommitRecord(t, &r)
+		parents = append(parents, protocol.Head{H: r.Header.Height, E: r.Header.Height, Time: r.Header.Time, BlockID: history.last,
+			ConsensusRoot: r.Header.ConsensusRoot, ExecutionHash: r.Header.ExecutionHash})
+		inputs, err := r.ReplayInputs()
+		if err != nil {
+			t.Fatal(err)
+		}
+		history.records = append(history.records, inputs)
+		raw, err := protocol.MarshalSSZ(&r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		records = append(records, raw)
+	}
+	store, err := OpenArchive(t.TempDir(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = store.Close() }()
+	load := func(_ context.Context, h uint64) ([]byte, error) { return records[h-1], nil }
+	target := SettlementTarget{ChainID: "1", GenesisHash: common.Hash{2}, Address: common.Address{3}, Instance: common.Hash{4}}
+	var frozen []Prepared
+	for _, want := range []struct {
+		start, end, startTime, endTime uint64
+		version                        protocol.ProtocolVersion
+	}{{1, 1, 999, 999, 1}, {2, 3, 1000, 1010, 2}} {
+		p, err := store.Collect(t.Context(), parents[want.start-1], target, schedule, CollectionPolicy{Through: 3, MaxWait: time.Minute}, load)
+		if err != nil {
+			t.Fatal(err)
+		}
+		frozen = append(frozen, p)
+		m := p.Manifest
+		if m.StartHeight != want.start || m.EndHeight != want.end || m.StartExecutionTime != want.startTime || m.EndExecutionTime != want.endTime || m.LastBlockID != parents[want.end].BlockID {
+			t.Fatalf("wrong batch endpoints: %+v", m)
+		}
+		j, err := InstalledSignatureJournal(t.Context(), want.start, want.end, 1, schedule, history)
+		if err != nil || j.ProtocolVersion != want.version || j.AuthListCommitment != m.AuthListCommitment {
+			t.Fatal("incorrect journal for split range", j, err)
+		}
+	}
+	if _, err := InstalledSignatureJournal(t.Context(), 1, 3, 1, schedule, history); err == nil {
+		t.Fatal("accepted a cross-version signature range")
+	}
+
+	// Appending an unimplemented future version must leave both tasks selected.
+	// Changing the codec policy would produce different bytes on a fresh build.
+	extended, err := protocol.NewSchedule(1, 998, append(schedule.Upgrades(), protocol.ProtocolUpgrade{Timestamp: 1100, Version: 3}),
+		protocol.RuleTransition{From: 1, To: 2, Rules: schedule.Rules(2)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	covered, err := store.CoveredHead(first, target, extended, func(h uint64) (protocol.Head, error) { return parents[h], nil })
+	if err != nil || covered != parents[3] {
+		t.Fatal("future upgrade detached prepared history", covered, err)
+	}
+	for _, p := range frozen {
+		reused, err := store.Collect(t.Context(), p.Parent, target, extended, CollectionPolicy{Through: 3, MaxWait: time.Minute, Compress: true}, load)
+		if err != nil || reused.ID != p.ID || !reused.PreparedAt.Equal(p.PreparedAt) {
+			t.Fatal("future upgrade replaced a frozen publication", reused.ID, err)
+		}
+	}
+}
+
+// Recommit the Open and body after each edit. This exercises time checks
+// independently of signature authentication and stale SSZ commitments.
+func TestReplayExecutionTimes(t *testing.T) {
+	base, schedule := upgradeFixture(t)
+	t.Run("zero first execution time", func(t *testing.T) {
+		first := *base
+		first.Open.Parent.Time, first.Open.OpenTime, first.Open.ExecutionTime = 0, 0, 0
+		first.Header.ExecutionTime, first.Header.Time = 0, 1
+		testda.RecommitRecord(t, &first)
+		wire, err := protocol.MarshalSSZ(&first)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := replayManifest([][]byte{wire}, v1Schedule); err == nil || !strings.Contains(err.Error(), "execution time") {
+			t.Fatal("first Open predates the earliest EL successor", err)
+		}
+	})
+	base.Open.ProtocolVersion = 2
+	for _, tc := range []struct {
+		name string
+		edit func(*protocol.Record)
+	}{
+		{"equal execution times", nil},
+		{"interior execution regression", func(r *protocol.Record) {
+			r.Open.ExecutionTime, r.Header.ExecutionTime, r.Open.OpenTime = 1000, 1000, 1000
+		}},
+		{"V2 endpoints with V1 interior", func(r *protocol.Record) {
+			r.Open.ExecutionTime, r.Header.ExecutionTime, r.Open.OpenTime = 999, 999, 999
+			r.Open.ProtocolVersion = 1
+		}},
+		{"forged parent consensus time", func(r *protocol.Record) { r.Open.Parent.Time = 1000 }},
+		{"different signed execution time", func(r *protocol.Record) { r.Header.ExecutionTime = 1002 }},
+		{"premature result", func(r *protocol.Record) {
+			r.Open.ExecutionTime, r.Header.ExecutionTime, r.Open.OpenTime = 1003, 1003, 1003
+		}},
+		{"different interior protocol", func(r *protocol.Record) { r.Open.ProtocolVersion = 1 }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var wires [][]byte
+			parent := base.Open.Parent
+			parent.Time = 1000
+			for i, execution := range []uint64{1001, 1001, 1010} {
+				r := *base
+				r.Open.Height, r.Header.Height = uint64(i+1), uint64(i+1)
+				r.Open.Parent, r.Header.ParentID = parent, parent.BlockID
+				r.Open.OpenTime, r.Open.ExecutionTime, r.Header.ExecutionTime = execution, execution, execution
+				r.Header.Time = max(execution, 1001+uint64(i))
+				if i == 1 && tc.edit != nil {
+					tc.edit(&r)
+				}
+				parent.BlockID = testda.RecommitRecord(t, &r)
+				parent.Time, parent.H = r.Header.Time, r.Header.Height
+				wire, err := protocol.MarshalSSZ(&r)
+				if err != nil {
+					t.Fatal(err)
+				}
+				wires = append(wires, wire)
+			}
+			m, err := replayManifest(wires, schedule)
+			if tc.edit != nil {
+				if err == nil {
+					t.Fatal("accepted invalid middle record")
+				}
+			} else if err != nil || m.StartExecutionTime != 1001 || m.EndExecutionTime != 1010 {
+				t.Fatal("wrong execution time bounds", m, err)
+			}
+		})
+	}
+	// Only the installed parent can rule out a self-consistent but backdated
+	// first Open. These checks precede any changes to the durable collection.
+	r := *base
+	r.Open.Parent.Time, r.Open.OpenTime = 1009, 1009
+	r.Open.ExecutionTime, r.Header.ExecutionTime, r.Header.Time = 1010, 1010, 1011
+	testda.RecommitRecord(t, &r)
+	wire, err := protocol.MarshalSSZ(&r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	batch := batchStream{previous: r.Header.ParentID, previousTime: 1010}
+	if _, err := batch.admit(r.Header.Height, wire, schedule, false); err == nil {
+		t.Fatal("accepted rollback across batch boundary")
+	}
+}
+
+func TestPreparedCoverageAndBlockedSource(t *testing.T) {
+	raw, heads := mixedRecords(t)
+	a, err := OpenArchive(t.TempDir(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = a.Close() }()
+	target := SettlementTarget{Instance: common.Hash{4}}
 	installed := func(h uint64) (protocol.Head, error) { return heads[h], nil }
 	load := func(_ context.Context, h uint64) ([]byte, error) { return raw[h], nil }
 	interrupted := errors.New("interrupted after H2")
-	_, err = a.Collect(t.Context(), heads[0], profile, domain, CollectionPolicy{Through: 3, MaxWait: time.Minute, Compress: true}, func(_ context.Context, h uint64) ([]byte, error) {
+	_, err = a.Collect(t.Context(), heads[0], target, v1Schedule, CollectionPolicy{Through: 3, MaxWait: time.Minute, Compress: true}, func(_ context.Context, h uint64) ([]byte, error) {
 		if h == 3 {
 			return nil, interrupted
 		}
@@ -319,19 +590,19 @@ func TestPreparedCoverageAndBlockedSource(t *testing.T) {
 	}
 	rejectShorterRequest := func() {
 		t.Helper()
-		_, err := a.Collect(t.Context(), heads[0], profile, domain, CollectionPolicy{Through: 1, MaxWait: time.Minute, Compress: true}, load)
+		_, err := a.Collect(t.Context(), heads[0], target, v1Schedule, CollectionPolicy{Through: 1, MaxWait: time.Minute, Compress: true}, load)
 		if err == nil || !strings.Contains(err.Error(), "exceeds requested end height 1") {
 			t.Fatalf("range through H2 returned for H1: %v", err)
 		}
 	}
 	rejectShorterRequest()
-	first, err := a.Collect(t.Context(), heads[0], profile, domain, CollectionPolicy{Through: 2, MaxWait: time.Minute, Compress: true}, load)
+	first, err := a.Collect(t.Context(), heads[0], target, v1Schedule, CollectionPolicy{Through: 2, MaxWait: time.Minute, Compress: true}, load)
 	if err != nil {
 		t.Fatal(err)
 	}
 	rejectShorterRequest()
 	// The origin stalls after H3. Only the deadline can wake this load.
-	_, err = a.Collect(t.Context(), heads[2], profile, domain, CollectionPolicy{Through: 4, MaxWait: 100 * time.Millisecond, Compress: true}, func(ctx context.Context, h uint64) ([]byte, error) {
+	_, err = a.Collect(t.Context(), heads[2], target, v1Schedule, CollectionPolicy{Through: 4, MaxWait: 100 * time.Millisecond, Compress: true}, func(ctx context.Context, h uint64) ([]byte, error) {
 		if h == 3 {
 			return raw[3], nil
 		}
@@ -342,12 +613,12 @@ func TestPreparedCoverageAndBlockedSource(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct{ anchor, want uint64 }{{0, 3}, {1, 1}, {2, 3}} {
-		got, err := a.CoveredHead(heads[tc.anchor], profile, domain, installed)
+		got, err := a.CoveredHead(heads[tc.anchor], target, v1Schedule, installed)
 		if err != nil || got != heads[tc.want] {
 			t.Fatalf("anchor %d: got %+v, %v", tc.anchor, got, err)
 		}
 	}
-	again, err := a.Collect(t.Context(), heads[0], profile, domain, CollectionPolicy{Through: 4, MaxWait: time.Minute, Compress: false}, func(_ context.Context, h uint64) ([]byte, error) {
+	again, err := a.Collect(t.Context(), heads[0], target, v1Schedule, CollectionPolicy{Through: 4, MaxWait: time.Minute, Compress: false}, func(_ context.Context, h uint64) ([]byte, error) {
 		if h != first.Manifest.EndHeight {
 			t.Fatal("duplicate worker rebuilt a frozen prefix")
 		}
@@ -364,10 +635,10 @@ func TestPreparedCoverageAndBlockedSource(t *testing.T) {
 	if err != nil || len(tail.IDs) != 0 {
 		t.Fatal("repeated page", tail, err)
 	}
-	if err = a.db.Delete(taskSlot(1, profile)); err != nil {
+	if err = a.db.Delete(taskSlot(1, target)); err != nil {
 		t.Fatal(err)
 	}
-	got, err := a.CoveredHead(heads[0], profile, domain, installed)
+	got, err := a.CoveredHead(heads[0], target, v1Schedule, installed)
 	if err != nil || got != heads[0] {
 		t.Fatal("jumped missing batch", err)
 	}
@@ -380,11 +651,10 @@ func TestPreparedTailReplanned(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = a.Close() }()
-	var domain protocol.BlockIDDomain
 	var settlement SettlementTarget
 	policy := CollectionPolicy{Through: 1, MaxWait: time.Minute}
 	load := func(_ context.Context, h uint64) ([]byte, error) { return raw[h], nil }
-	origin, err := a.Collect(t.Context(), heads[0], settlement, domain, policy, load)
+	origin, err := a.Collect(t.Context(), heads[0], settlement, v1Schedule, policy, load)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -397,7 +667,7 @@ func TestPreparedTailReplanned(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	next, err := a.Collect(t.Context(), heads[0], settlement, domain, policy, load)
+	next, err := a.Collect(t.Context(), heads[0], settlement, v1Schedule, policy, load)
 	if err != nil || next.ID == origin.ID || next.Manifest.LastBlockID == origin.Manifest.LastBlockID {
 		t.Fatal("stale tail reused", err)
 	}
@@ -432,8 +702,7 @@ func TestPreparedHandoffAfterInterruptedSync(t *testing.T) {
 	}
 	failure := errors.New("freeze sync interrupted")
 	a.db = failPreparedSync{a.db, []byte(sealingKey), failure}
-	var domain protocol.BlockIDDomain
-	_, err = a.Collect(t.Context(), heads[0], SettlementTarget{}, domain, CollectionPolicy{Through: 1, MaxWait: time.Minute, Compress: false}, func(_ context.Context, h uint64) ([]byte, error) { return raw[h], nil })
+	_, err = a.Collect(t.Context(), heads[0], SettlementTarget{}, v1Schedule, CollectionPolicy{Through: 1, MaxWait: time.Minute, Compress: false}, func(_ context.Context, h uint64) ([]byte, error) { return raw[h], nil })
 	if !errors.Is(err, failure) {
 		t.Fatal("missing freeze failure", err)
 	}
@@ -500,7 +769,7 @@ func TestPreparedHandoffAfterInterruptedSync(t *testing.T) {
 		}
 	}
 
-	if err := a.verifyFrozen(p, domain); err != nil {
+	if err := a.verifyFrozen(p, v1Schedule); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -516,7 +785,7 @@ func TestReusedPreparedCustodyRequiresSync(t *testing.T) {
 	load := func(_ context.Context, h uint64) ([]byte, error) { return raw[h], nil }
 	policy := CollectionPolicy{Through: 1, MaxWait: time.Minute, ReadInstalled: load}
 	collect := func(target SettlementTarget) (Prepared, error) {
-		return a.Collect(t.Context(), heads[0], target, protocol.BlockIDDomain{}, policy, load)
+		return a.Collect(t.Context(), heads[0], target, v1Schedule, policy, load)
 	}
 	first, err := collect(SettlementTarget{ChainID: "1"})
 	if err != nil {
@@ -543,16 +812,139 @@ func TestReusedPreparedCustodyRequiresSync(t *testing.T) {
 	}
 }
 
+// Size each replay input with its own NONE framing. An optional random suffix
+// on H2 changes how much of the final Zstd block can be compressed.
+func sizedInvalidRecords(t *testing.T, sizes [3]int, randomTail int) (map[uint64][]byte, map[uint64]protocol.Head, common.Hash) {
+	t.Helper()
+	raw, heads := mixedRecords(t)
+	parent := heads[0].BlockID
+	for i, size := range sizes {
+		h := uint64(i + 1)
+		r, err := protocol.DecodeRecord(raw[h])
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Open.Parent.BlockID, r.Header.ParentID = parent, parent
+		heads[h-1] = r.Open.Parent
+		r.Open.MaxCandidateBytes = protocol.MaxCandidateBytes
+		r.Header.Kind = uint8(protocol.InvalidPayload)
+		r.Decision.Predicate = protocol.InvalidCandidateSSZPredicate
+		r.OriginalInput = nil
+		inputs, err := r.ReplayInputs()
+		if err != nil {
+			t.Fatal(err)
+		}
+		base, err := protocol.SizeSSZ(&inputs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.OriginalInput = make([]byte, size-singleRecordPrefix-base)
+		if h == 2 && randomTail > 0 {
+			rng := rand.NewChaCha8([32]byte{42})
+			_, _ = rng.Read(r.OriginalInput[len(r.OriginalInput)-randomTail:])
+		}
+		r.Winner.Descriptor = protocol.DescribeObject(protocol.CandidateObject, protocol.NativeSSZ, r.OriginalInput)
+		parent = testda.RecommitRecord(t, r)
+		wire, err := protocol.MarshalSSZ(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw[h] = wire
+	}
+	return raw, heads, parent
+}
+
+// Leave less than 16 KiB free in a 16 MiB Segment after H2.
+func segmentLimitRecords(t *testing.T) (map[uint64][]byte, map[uint64]protocol.Head, common.Hash) {
+	t.Helper()
+	return sizedInvalidRecords(t, [3]int{(8 << 20) - 4096, (8 << 20) - 4096, 16384}, 766_000)
+}
+
+// The last buffered Zstd block is less compressible than the earlier blocks.
+// Only closing the Segment to make room for H3 reveals a full enough sixth Blob.
+func TestSoftTargetAtSegmentLimit(t *testing.T) {
+	raw, heads, _ := segmentLimitRecords(t)
+	a, err := OpenArchive(t.TempDir(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = a.Close() }()
+	load := func(_ context.Context, h uint64) ([]byte, error) { return raw[h], nil }
+	policy := CollectionPolicy{Through: 3, MaxWait: time.Minute, Compress: true}
+	first, err := a.Collect(t.Context(), heads[0], SettlementTarget{}, v1Schedule, policy, load)
+	if err != nil || first.Manifest.EndHeight != 2 || first.Manifest.EncodedLength < 764_032 || first.Manifest.EncodedLength > 780_288 {
+		t.Fatalf("expected H1-H2 at the sixth Blob target, got H%d and %d bytes: %v", first.Manifest.EndHeight, first.Manifest.EncodedLength, err)
+	}
+	next, err := a.Collect(t.Context(), heads[2], SettlementTarget{}, v1Schedule, policy, load)
+	if err != nil || next.Manifest.StartHeight != 3 || next.Manifest.EndHeight != 3 || next.Manifest.ParentBlockID != first.Manifest.LastBlockID {
+		t.Fatal("next Batch did not resume at H3", err)
+	}
+}
+
+func TestResumeAcrossChangedSegmentBoundaries(t *testing.T) {
+	t.Run("merged NONE segments", func(t *testing.T) {
+		// Previously H1 and H2 overshot Blobs one and six by one byte.
+		// Saving a 22-byte header now makes H2 meet the soft target.
+		raw, heads, last := sizedInvalidRecords(t, [3]int{BlobCapacity + 1 - emptyCarrierOverhead, 5 * BlobCapacity, 4096}, 0)
+		checkDurablePrefix(t, raw, heads[0], last, false)
+	})
+	t.Run("forced Zstd seal", func(t *testing.T) {
+		// Older Builders admitted H3 even if closing H2's Segment met the target.
+		raw, heads, last := segmentLimitRecords(t)
+		checkDurablePrefix(t, raw, heads[0], last, true)
+	})
+}
+
+func checkDurablePrefix(t *testing.T, raw map[uint64][]byte, parent protocol.Head, last common.Hash, compress bool) {
+	t.Helper()
+	a, err := OpenArchive(t.TempDir(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = a.Close() }()
+	active := collection{Parent: parent, Compress: compress}
+	for h := uint64(1); h <= 3; h++ {
+		if err = active.accept(a, h, raw[h], time.Minute); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p, err := a.Collect(t.Context(), parent, active.Target, v1Schedule, CollectionPolicy{Through: 3, MaxWait: time.Minute}, nil)
+	if err != nil || p.Manifest.EndHeight != 3 || p.Manifest.LastBlockID != last {
+		t.Fatal("truncated durable prefix", p.Manifest.EndHeight, err)
+	}
+}
+
 func TestSoftBlobTargetUsesSealedTail(t *testing.T) {
+	const threshold = 6*BlobCapacity - BlobCapacity/8
+	for _, tc := range []struct {
+		size int
+		full bool
+	}{
+		{BlobCapacity, false}, {2 * BlobCapacity, false}, {3 * BlobCapacity, false},
+		{4 * BlobCapacity, false}, {5 * BlobCapacity, false},
+		{threshold - 1, false}, {threshold, true}, {threshold + 1, true},
+		{6 * BlobCapacity, true}, {6*BlobCapacity + 1, false},
+		{threshold + BlobCapacity - 1, false}, {threshold + BlobCapacity, true},
+		{8*BlobCapacity + 1, false}, {threshold + 3*BlobCapacity, true},
+	} {
+		var batch batchStream
+		full, err := batch.append(make([]byte, tc.size-singleRecordPrefix-emptyCarrierOverhead), false)
+		if err != nil || full != tc.full {
+			t.Fatalf("at %d bytes full=%t, want %t: %v", tc.size, full, tc.full, err)
+		}
+		if tc.size < threshold && len(batch.stream) > 0 {
+			t.Fatalf("premature segment seal at %d bytes", tc.size)
+		}
+	}
 	var batch batchStream
-	// NONE overshoots one Blob by one byte. The next segment should fill the tail.
-	full, err := batch.append(make([]byte, BlobCapacity+1-singleRecordPrefix-emptyCarrierOverhead), false)
-	if err != nil || full || len(batch.stream)+emptyCarrierOverhead != BlobCapacity+1 {
+	// NONE overshoots the target by one byte. Keep the seventh Blob open.
+	full, err := batch.append(make([]byte, 6*BlobCapacity+1-singleRecordPrefix-emptyCarrierOverhead), false)
+	if err != nil || full || len(batch.stream)+emptyCarrierOverhead != 6*BlobCapacity+1 {
 		t.Fatal("premature seal after overshoot", full, len(batch.stream), err)
 	}
 	full, err = batch.append(make([]byte, BlobCapacity-1-singleRecordPrefix), false)
-	if err != nil || !full || len(batch.stream)+emptyCarrierOverhead != 2*BlobCapacity {
-		t.Fatal("expected two complete blobs", full, len(batch.stream), err)
+	if err != nil || !full || len(batch.stream)+emptyCarrierOverhead != 7*BlobCapacity {
+		t.Fatal("expected seven complete blobs", full, len(batch.stream), err)
 	}
 }
 
@@ -606,13 +998,6 @@ func BenchmarkPreparedHistory(b *testing.B) {
 		b.Fatal(err)
 	}
 	heads[tail.H] = tail
-	v, err := jsonfile.Read[struct {
-		BlockDomain common.Hash
-		Manifest    BatchManifest
-	}]("../spec/testvectors/da/segment/manifest.json")
-	if err != nil {
-		b.Fatal(err)
-	}
 	for _, tc := range []struct {
 		name     string
 		compress bool
@@ -628,7 +1013,7 @@ func BenchmarkPreparedHistory(b *testing.B) {
 				head := heads[0]
 				b.StartTimer()
 				for head.H < tail.H {
-					p, err := a.Collect(b.Context(), head, SettlementTarget{Profile: common.Hash{4}}, protocol.BlockIDDomain(v.BlockDomain), CollectionPolicy{Through: tail.H, MaxWait: time.Minute, Compress: tc.compress}, func(_ context.Context, h uint64) ([]byte, error) { return raw[h], nil })
+					p, err := a.Collect(b.Context(), head, SettlementTarget{Instance: common.Hash{4}}, v1Schedule, CollectionPolicy{Through: tail.H, MaxWait: time.Minute, Compress: tc.compress}, func(_ context.Context, h uint64) ([]byte, error) { return raw[h], nil })
 					if err != nil {
 						b.Fatal(err)
 					}
@@ -653,11 +1038,6 @@ func BenchmarkPreparedHistory(b *testing.B) {
 
 func TestOptionalBatchReuseRespectsInstalledPrefix(t *testing.T) {
 	raw, heads := mixedRecords(t)
-	profile, err := jsonfile.Read[struct{ BlockIDDomain common.Hash }]("../genesis/profile.json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	domain := protocol.BlockIDDomain(profile.BlockIDDomain)
 	for _, tc := range []struct {
 		name        string
 		through     uint64
@@ -672,8 +1052,8 @@ func TestOptionalBatchReuseRespectsInstalledPrefix(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer func() { _ = a.Close() }()
-			original := SettlementTarget{Profile: common.Hash{1}}
-			first, err := a.Collect(t.Context(), heads[0], original, domain, CollectionPolicy{Through: 3, MaxWait: time.Minute}, func(_ context.Context, h uint64) ([]byte, error) {
+			original := SettlementTarget{Instance: common.Hash{1}}
+			first, err := a.Collect(t.Context(), heads[0], original, v1Schedule, CollectionPolicy{Through: 3, MaxWait: time.Minute}, func(_ context.Context, h uint64) ([]byte, error) {
 				return raw[h], nil
 			})
 			if err != nil || first.Manifest.EndHeight != 3 {
@@ -687,7 +1067,7 @@ func TestOptionalBatchReuseRespectsInstalledPrefix(t *testing.T) {
 				probed = true
 				return nil, nil
 			}}
-			p, err := a.Collect(t.Context(), heads[0], SettlementTarget{Profile: common.Hash{2}}, domain, policy, func(_ context.Context, h uint64) ([]byte, error) {
+			p, err := a.Collect(t.Context(), heads[0], SettlementTarget{Instance: common.Hash{2}}, v1Schedule, policy, func(_ context.Context, h uint64) ([]byte, error) {
 				switch h {
 				case 1:
 					return raw[h], nil
@@ -707,23 +1087,15 @@ func TestOptionalBatchReuseRespectsInstalledPrefix(t *testing.T) {
 
 func TestCompetingAcceptedPrefixAndReorg(t *testing.T) {
 	raw, heads := mixedRecords(t)
-	vector, err := jsonfile.Read[struct {
-		BlockDomain common.Hash
-		Manifest    BatchManifest
-	}]("../spec/testvectors/da/segment/manifest.json")
-	if err != nil {
-		t.Fatal(err)
-	}
 	dir := t.TempDir()
 	a, err := OpenArchive(dir, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	domain := protocol.BlockIDDomain(vector.BlockDomain)
-	profile := SettlementTarget{Profile: common.Hash{4}}
+	target := SettlementTarget{Instance: common.Hash{4}}
 	local := func(h uint64) (protocol.Head, error) { return heads[h], nil }
 	load := func(_ context.Context, h uint64) ([]byte, error) { return raw[h], nil }
-	whole, err := a.Collect(t.Context(), heads[0], profile, domain, CollectionPolicy{Through: 3, MaxWait: time.Minute, Compress: true}, load)
+	whole, err := a.Collect(t.Context(), heads[0], target, v1Schedule, CollectionPolicy{Through: 3, MaxWait: time.Minute, Compress: true}, load)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -731,11 +1103,11 @@ func TestCompetingAcceptedPrefixAndReorg(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cursor, err := a.CoveredHead(heads[1], profile, domain, local)
+	cursor, err := a.CoveredHead(heads[1], target, v1Schedule, local)
 	if err != nil || cursor != heads[1] {
 		t.Fatalf("overlap: %+v %v", cursor, err)
 	}
-	suffix, err := a.Collect(t.Context(), cursor, profile, domain, CollectionPolicy{Through: 3, MaxWait: time.Minute, Compress: true}, load)
+	suffix, err := a.Collect(t.Context(), cursor, target, v1Schedule, CollectionPolicy{Through: 3, MaxWait: time.Minute, Compress: true}, load)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -751,9 +1123,27 @@ func TestCompetingAcceptedPrefixAndReorg(t *testing.T) {
 	}
 	defer func() { _ = a.Close() }()
 	for _, parent := range []uint64{1, 0} {
-		cursor, err := a.CoveredHead(heads[parent], profile, domain, local)
+		cursor, err := a.CoveredHead(heads[parent], target, v1Schedule, local)
 		if err != nil || cursor != heads[3] {
 			t.Fatalf("parent %d: %+v %v", parent, cursor, err)
+		}
+	}
+	// A future append leaves the selection usable. If activation moves
+	// inside the Batch, restart from the accepted parent without deleting it.
+	for _, tc := range []struct {
+		activation uint64
+		want       protocol.Head
+	}{
+		{whole.Manifest.EndExecutionTime + 1, heads[3]},
+		{whole.Manifest.EndExecutionTime, heads[0]},
+	} {
+		plan, err := protocol.NewSchedule(1, 0, []protocol.ProtocolUpgrade{{Timestamp: tc.activation, Version: 2}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := a.CoveredHead(heads[0], target, plan, local)
+		if err != nil || got != tc.want {
+			t.Fatalf("after activation %d got H%d %v", tc.activation, got.H, err)
 		}
 	}
 	again, err := a.Blob(whole.ID, 0)
@@ -791,7 +1181,7 @@ func TestCompressedHistorySoftEstimate(t *testing.T) {
 	}
 	var b batchStream
 	// Repeat the archived inputs until their uncompressed size crosses the soft target.
-	for i := 0; b.total <= BlobCapacity*7/8; i++ {
+	for i := 0; b.total <= 6*BlobCapacity-BlobCapacity/8; i++ {
 		v := entries[fmt.Sprintf("%d.ssz", i%100+1)]
 		if len(v) == 0 {
 			t.Fatal(i)
@@ -831,8 +1221,23 @@ func TestCompressedHistorySoftEstimate(t *testing.T) {
 	if err := b.seal(); err != nil {
 		t.Fatal(err)
 	}
-	if len(b.stream) >= BlobCapacity*7/8 || b.total <= BlobCapacity*7/8 {
+	if len(b.stream) >= 6*BlobCapacity-BlobCapacity/8 || b.total <= 6*BlobCapacity-BlobCapacity/8 {
 		t.Fatalf("invalid calibration input: raw %d sealed %d", b.total, len(b.stream))
+	}
+}
+
+func TestCompressedOvershootKeepsShortBatchOpen(t *testing.T) {
+	// The final buffered block compresses much better than the preceding
+	// blocks. The estimate reaches Blob six, but only five are occupied.
+	raw := make([]byte, 6*(128<<10)-16)
+	rng := rand.NewChaCha8([32]byte{42})
+	// Keep half of the allowed tail waste free in Blob five.
+	_, _ = rng.Read(raw[:5*BlobCapacity-BlobCapacity/16])
+	var b batchStream
+	full, err := b.append(raw, true)
+	sealed := len(b.stream) + emptyCarrierOverhead
+	if err != nil || full || sealed < 5*BlobCapacity-BlobCapacity/8 || sealed > 5*BlobCapacity {
+		t.Fatalf("expected a well-filled fifth Blob, got %d bytes, full=%t: %v", sealed, full, err)
 	}
 }
 
@@ -853,15 +1258,17 @@ func TestLowCompressionBlobBoundary(t *testing.T) {
 	if emitted == 0 || frame.compressed.Len()-emitted != 7 {
 		t.Fatal("streaming frame close overhead", frame.compressed.Len()-emitted)
 	}
+	raw = make([]byte, 6*BlobCapacity+4096)
+	_, _ = rng.Read(raw)
 	var b batchStream
 	full, err := b.append(raw, true)
 	if err != nil || full || len(b.stream) != singleRecordPrefix+len(raw) || binary.LittleEndian.Uint16(b.stream) != codecNone {
 		t.Fatalf("first segment: %d bytes, full=%t, %v", len(b.stream), full, err)
 	}
-	tail := make([]byte, 2*BlobCapacity-len(b.stream)-singleRecordPrefix-emptyCarrierOverhead)
+	tail := make([]byte, 7*BlobCapacity-len(b.stream)-singleRecordPrefix-emptyCarrierOverhead)
 	_, _ = rng.Read(tail)
 	full, err = b.append(tail, true)
-	if err != nil || !full || len(b.stream)+emptyCarrierOverhead != 2*BlobCapacity || binary.LittleEndian.Uint16(b.stream[singleRecordPrefix+len(raw):]) != codecNone {
+	if err != nil || !full || len(b.stream)+emptyCarrierOverhead != 7*BlobCapacity || binary.LittleEndian.Uint16(b.stream[singleRecordPrefix+len(raw):]) != codecNone {
 		t.Fatalf("second segment: %d bytes, full=%t, %v", len(b.stream), full, err)
 	}
 }
@@ -873,11 +1280,10 @@ func TestPreparedInputRepairAndReuse(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = a.Close() }()
-	var domain protocol.BlockIDDomain
 	load := func(_ context.Context, h uint64) ([]byte, error) { return raw[h], nil }
 	collect := func(t *testing.T, target SettlementTarget) Prepared {
 		t.Helper()
-		p, err := a.Collect(t.Context(), heads[0], target, domain, CollectionPolicy{Through: 1, MaxWait: time.Minute}, load)
+		p, err := a.Collect(t.Context(), heads[0], target, v1Schedule, CollectionPolicy{Through: 1, MaxWait: time.Minute}, load)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -903,7 +1309,7 @@ func TestPreparedInputRepairAndReuse(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := a.verifyFrozen(p, domain); !errors.Is(err, errUnusableArtifact) {
+			if err := a.verifyFrozen(p, v1Schedule); !errors.Is(err, errUnusableArtifact) {
 				t.Fatalf("incomplete prover inputs advertised as reusable: %v", err)
 			}
 			if next := collect(t, SettlementTarget{}); next.ID != p.ID {
@@ -935,7 +1341,7 @@ func TestPreparedInputRepairAndReuse(t *testing.T) {
 	if _, err := a.PreparedInput(p.ID, 1, SignatureInput); !errors.Is(err, errUnusableArtifact) {
 		t.Fatalf("lost witness reported as an unknown height: %v", err)
 	}
-	if _, err := a.Collect(t.Context(), heads[0], SettlementTarget{}, domain, CollectionPolicy{Through: 1, MaxWait: time.Minute}, load); !errors.Is(err, errUnusableArtifact) {
+	if _, err := a.Collect(t.Context(), heads[0], SettlementTarget{}, v1Schedule, CollectionPolicy{Through: 1, MaxWait: time.Minute}, load); !errors.Is(err, errUnusableArtifact) {
 		t.Fatalf("replaced lost signature pin with an unconfirmed alternative: %v", err)
 	}
 }
@@ -956,15 +1362,10 @@ func TestPreparedSignatureRetirement(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = a.Close() }()
-	fixture, err := jsonfile.Read[struct{ BlockDomain common.Hash }]("../spec/testvectors/da/segment/manifest.json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	domain := protocol.BlockIDDomain(fixture.BlockDomain)
 	target := SettlementTarget{ChainID: "1"}
 	second := SettlementTarget{ChainID: "2"}
 	collect := func(end uint64, target SettlementTarget) Prepared {
-		p, err := a.Collect(t.Context(), heads[0], target, domain, CollectionPolicy{Through: end, MaxWait: time.Minute}, load)
+		p, err := a.Collect(t.Context(), heads[0], target, v1Schedule, CollectionPolicy{Through: end, MaxWait: time.Minute}, load)
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -14,14 +14,14 @@ import (
 
 func TestKeyRevealPolicyClassification(t *testing.T) {
 	network := protocol.NetworkInstanceID{1}
-	state := BidState{Tree: *New(network), KeyRevealTimeout: 256}
+	state := BidState{Schedule: testkeys.Schedule, Tree: *New(network), KeyRevealTimeout: 256}
 	if err := state.storePendingKeySequences(PendingKeySequences{}, 0); err != nil {
 		t.Fatal(err)
 	}
 	reveal := protocol.KeyRevealCommitment{Sequence: 1, Algorithm: 2, KeyID: protocol.ConsensusKeyID(network, 2, []byte{3})}
-	request := protocol.HubRequest{Schema: protocol.RequestSchema, Instance: network, Sequence: reveal.Sequence, Kind: protocol.AppointValidator, EnqueuedHeight: 1,
+	request := protocol.HubRequest{EnqueuedExecutionTime: 1, Instance: network, Sequence: reveal.Sequence, Kind: protocol.AppointValidator, EnqueuedHeight: 1,
 		KeyID: reveal.KeyID, Recipient: [20]byte{1}}
-	ctx := RequestContext{Instance: network, Height: 1, Parent: &state, SignaturePolicy: protocol.SignaturePolicyFor(testkeys.Profile)}
+	ctx := RequestContext{Instance: network, Height: 1, Parent: &state, SignaturePolicy: protocol.SignaturePolicyFor(testkeys.Version)}
 	if _, err := state.consumeRequest(ctx, request, false, new(EndBlockResolution)); err != nil {
 		t.Fatal(err)
 	}
@@ -29,9 +29,9 @@ func TestKeyRevealPolicyClassification(t *testing.T) {
 	if err := ctx.AuthenticateKeyRevealCommitments([]protocol.KeyRevealCommitment{reveal}, nil); !errors.Is(err, ErrInvalidKeyReveal) || !errors.Is(err, protocol.ErrUnsupportedSignatureAlgorithm) {
 		t.Fatalf("pending request for an unapproved algorithm: %v", err)
 	}
-	ctx.SignaturePolicy = protocol.SignaturePolicyFor([32]byte{})
-	if err := ctx.AuthenticateKeyRevealCommitments([]protocol.KeyRevealCommitment{reveal}, nil); !errors.Is(err, protocol.ErrUnknownSignatureProfile) || errors.Is(err, ErrInvalidKeyReveal) {
-		t.Fatalf("unknown protocol profile: %v", err)
+	ctx.SignaturePolicy = protocol.SignaturePolicyFor(0)
+	if err := ctx.AuthenticateKeyRevealCommitments([]protocol.KeyRevealCommitment{reveal}, nil); !errors.Is(err, protocol.ErrUnknownProtocolVersion) || errors.Is(err, ErrInvalidKeyReveal) {
+		t.Fatalf("unknown protocol version: %v", err)
 	}
 }
 
@@ -41,8 +41,8 @@ func TestDelayedTopUpUsesEnqueueHeight(t *testing.T) {
 		want   bool
 	}{{3, false}, {4, false}, {5, true}} {
 		m := Member{Owner: Address(requestOwner), CreationHeight: 4, ActiveGwei: 10}
-		parent := BidState{LastSequencerIndex: 3, Members: map[uint64]Member{3: m}}
-		next := BidState{LastSequencerIndex: 3, Tree: *New(protocol.NetworkInstanceID{}), Members: map[uint64]Member{3: m}}
+		parent := BidState{HasSequencerIndex: true, LastSequencerIndex: 3, Members: map[uint64]Member{3: m}}
+		next := BidState{HasSequencerIndex: true, LastSequencerIndex: 3, Tree: *New(protocol.NetworkInstanceID{}), Members: map[uint64]Member{3: m}}
 		next.Custody.BondGwei = m.ActiveGwei
 		r := protocol.HubRequest{Applicant: requestOwner, Recipient: requestOwner, Kind: protocol.TopUp, Entity: 3, GweiAmount: 2, EnqueuedHeight: tc.height}
 		ok, err := next.applyRequest(RequestContext{Parent: &parent, Height: 6}, r, &RequestRecord{}, false, protocol.KeyRecord{})
@@ -78,8 +78,8 @@ func TestDurationParameterBounds(t *testing.T) {
 func TestRestoreSequencerDuringExit(t *testing.T) {
 	for _, exiting := range []bool{false, true} {
 		m := Member{SlashRestricted: true, Exiting: exiting, ActiveGwei: 10}
-		parent := BidState{Registered: []uint64{1}, LastSequencerIndex: 1, Members: map[uint64]Member{1: m}}
-		next := BidState{Registered: []uint64{1}, LastSequencerIndex: 1, Tree: *New(protocol.NetworkInstanceID{}), Members: map[uint64]Member{1: m}}
+		parent := BidState{Registered: []uint64{1}, HasSequencerIndex: true, LastSequencerIndex: 1, Members: map[uint64]Member{1: m}}
+		next := BidState{Registered: []uint64{1}, HasSequencerIndex: true, LastSequencerIndex: 1, Tree: *New(protocol.NetworkInstanceID{}), Members: map[uint64]Member{1: m}}
 		ok, err := next.applyRequest(RequestContext{Parent: &parent}, protocol.HubRequest{EnqueuedHeight: 1, Kind: protocol.RestoreSequencer, Entity: 1}, &RequestRecord{}, false, protocol.KeyRecord{})
 		got := next.Members[1]
 		if err != nil || ok == exiting || got.SlashRestricted != exiting || got.Exiting != exiting {

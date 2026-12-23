@@ -29,18 +29,21 @@ type testRPCRequest struct {
 }
 
 type testL1Pair struct {
-	mu         sync.Mutex
-	chain      []*types.Header
-	fork       *types.Header
-	optimistic bool
-	version    string
-	beaconHash common.Hash
-	beaconSlot uint64
-	filters    [][2]uint64
-	logs       []types.Log
-	onGenesis  func()
-	callResult common.Hash
-	rpcReply   func(testRPCRequest) (any, bool)
+	mu               sync.Mutex
+	chain            []*types.Header
+	fork             *types.Header
+	optimistic       bool
+	version          string
+	beaconHash       common.Hash
+	beaconSlot       uint64
+	filters          [][2]uint64
+	logLimit         uint64
+	limitError       string
+	logs             []types.Log
+	onGenesis        func()
+	genesisAuthority *l1source.Authority
+	callResult       common.Hash
+	rpcReply         func(testRPCRequest) (any, bool)
 }
 
 func (p *testL1Pair) endpoints(t *testing.T) (l1source.Reference, *ethclient.Client) {
@@ -55,7 +58,11 @@ func (p *testL1Pair) endpoints(t *testing.T) (l1source.Reference, *ethclient.Cli
 			if p.onGenesis != nil {
 				p.onGenesis()
 			}
-			result = map[string]any{"data": map[string]any{"genesis_time": "10", "genesis_validators_root": common.Hash{42}}}
+			if p.genesisAuthority != nil {
+				result = map[string]any{"data": p.genesisAuthority.BeaconGenesis}
+			} else {
+				result = map[string]any{"data": map[string]any{"genesis_time": "10", "genesis_validators_root": common.Hash{42}}}
+			}
 		case r.URL.Path == "/eth/v1/beacon/states/head/finality_checkpoints":
 			result = map[string]any{"execution_optimistic": p.optimistic, "data": map[string]any{"current_justified": map[string]any{"root": common.Hash{3}}}}
 		case strings.HasPrefix(r.URL.Path, "/eth/v2/beacon/blocks/"):
@@ -99,6 +106,10 @@ func (p *testL1Pair) endpoints(t *testing.T) (l1source.Reference, *ethclient.Cli
 						return
 					}
 					p.filters = append(p.filters, [2]uint64{uint64(window.FromBlock), uint64(window.ToBlock)})
+					if p.logLimit != 0 && uint64(window.ToBlock-window.FromBlock) >= p.logLimit {
+						result = map[string]any{"jsonrpc": "2.0", "id": req.ID, "error": map[string]any{"code": -32005, "message": p.limitError}}
+						break
+					}
 					events := make([]types.Log, 0)
 					for _, log := range p.logs {
 						if log.BlockNumber >= uint64(window.FromBlock) && log.BlockNumber <= uint64(window.ToBlock) {
@@ -115,7 +126,9 @@ func (p *testL1Pair) endpoints(t *testing.T) (l1source.Reference, *ethclient.Cli
 					}
 				}
 			}
-			result = map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": reply}
+			if result == nil {
+				result = map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": reply}
+			}
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(result)

@@ -18,7 +18,7 @@ import (
 )
 
 // An audit replays the full prefix from each mount. It also checks redundancy
-// when the network is idle and no new Batch can be reclaimed.
+// when the network is idle and no new settlement range can be reclaimed.
 const archiveAuditInterval = time.Hour
 
 func (s *service) maintainSignatureHistory(ctx context.Context) {
@@ -72,7 +72,7 @@ func (s *service) maintainSignatures(ctx context.Context, manual bool) (bool, er
 		return false, nil
 	}
 	if settled.First().StartHeight-1 != through {
-		return false, errors.New("gap in recoverable Batch coverage")
+		return false, errors.New("gap in recoverable settlement ranges")
 	}
 	return s.reclaimSignatures(ctx, view, p, coverage)
 }

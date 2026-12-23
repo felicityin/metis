@@ -42,7 +42,16 @@ func TestMetricsDuringProduction(t *testing.T) {
 # HELP metis_recovery_round Current active recovery round.
 # TYPE metis_recovery_round gauge
 metis_recovery_round 3
-`), "metis_recovery_round")
+# HELP metis_signature_pruned_through_height End height of the last finalized settlement range whose signatures were fully pruned.
+# TYPE metis_signature_pruned_through_height gauge
+metis_signature_pruned_through_height 0
+`), "metis_recovery_round", "metis_signature_pruned_through_height",
+			// No settlement route is configured. Even zero-valued DA
+			// counters and pending counts must be absent.
+			"metis_da_finalized_height", "metis_da_finalized_execution_height",
+			"metis_da_finalized_scan_height", "metis_da_finalized_target_height",
+			"metis_da_finalized_last_success_timestamp_seconds",
+			"metis_da_finalized_pending_batches", "metis_da_finalized_errors_total")
 	}()
 	select {
 	case err := <-done:
@@ -98,7 +107,7 @@ func TestNodeOperationTraces(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Absent source confirmation stops a real attempt before an Open can be signed.
+	// Source confirmation is required before choosing either production path.
 	local.signer, err = testkeys.Open(t.TempDir(), key, l1source.ArchivedFacts{})
 	if err != nil {
 		t.Fatal(err)
@@ -116,16 +125,19 @@ func TestNodeOperationTraces(t *testing.T) {
 	metrics.Close()
 	mu.Lock()
 	defer mu.Unlock()
-	for _, pair := range [][2]string{{"node.produce", "auction.open"}, {"sync.install", "sync.replay_local"}, {"node.sync", "sync.install"}, {"node.sync", "sync.bundle_fetch"}} {
+	for _, pair := range [][2]string{{"node.produce", "production.context"}, {"sync.install", "sync.replay_local"}, {"node.sync", "sync.install"}, {"node.sync", "sync.bundle_fetch"}} {
 		parent, child := spans[pair[0]], spans[pair[1]]
 		if parent == nil || child == nil || !bytes.Equal(parent.SpanId, child.ParentSpanId) || !bytes.Equal(parent.TraceId, child.TraceId) {
 			t.Fatalf("lost trace relationship %v", pair)
 		}
 	}
+	if spans["auction.open"] != nil {
+		t.Fatal("auction started without an authenticated build context")
+	}
 	if spans["sync.replay_verify"] != nil {
 		t.Fatal("ordinary synchronization ran a remote Witness replay")
 	}
-	if spans["auction.open"].Status.GetCode() != tracepb.Status_STATUS_CODE_ERROR || spans["node.produce"].Status.GetCode() != tracepb.Status_STATUS_CODE_ERROR || spans["sync.install"].Status.GetCode() == tracepb.Status_STATUS_CODE_ERROR {
+	if spans["production.context"].Status.GetCode() != tracepb.Status_STATUS_CODE_ERROR || spans["node.produce"].Status.GetCode() != tracepb.Status_STATUS_CODE_ERROR || spans["sync.install"].Status.GetCode() == tracepb.Status_STATUS_CODE_ERROR {
 		t.Fatal("incorrect stage outcomes")
 	}
 }

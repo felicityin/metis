@@ -16,6 +16,9 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 
 	"github.com/metisl2/metis/execution"
+	"github.com/metisl2/metis/genesis"
+	"github.com/metisl2/metis/internal/testgenesis"
+	"github.com/metisl2/metis/internal/testkeys"
 	"github.com/metisl2/metis/protocol"
 	native "github.com/metisl2/metis/state"
 	"github.com/metisl2/metis/storage"
@@ -37,7 +40,7 @@ func TestKeyRevealFeeCancelsStateRead(t *testing.T) {
 		func(context.Context, common.Hash) (*state.StateDB, error) {
 			t.Error("cancelled historical query entered execution state acquisition")
 			return nil, errors.New("unexpected execution state read")
-		}, 0)}
+		}, 0, testkeys.Schedule)}
 	api := nativeAPI{openState: func() (InstalledView, func()) { return view, func() {} }}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
@@ -46,6 +49,10 @@ func TestKeyRevealFeeCancelsStateRead(t *testing.T) {
 		t.Fatalf("fee query returned %v, want context.Canceled", err)
 	}
 }
+
+type requestHeaders struct{ *logHistory }
+
+func (requestHeaders) GetHeader(_ common.Hash, e uint64) *types.Header { return &types.Header{Time: e} }
 
 type requestHistoryView struct {
 	feeHistoryView
@@ -66,9 +73,9 @@ func (v requestHistoryView) LedgerStateAt(_ context.Context, height uint64) (pro
 }
 
 func TestRequestPhaseAtHeight(t *testing.T) {
-	hub, escrow := protocol.RequestHubAddress(), common.Address{0: 2}
+	hub, escrow := protocol.RequestHubAddress(), genesis.DepositEscrowAddress()
 	payer := common.Address{0: 3}
-	r := protocol.HubRequest{Sequence: 1, Schema: protocol.RequestSchema, Instance: common.Hash{1}, Kind: protocol.TopUpBid, EnqueuedHeight: 1, GweiAmount: 3, Applicant: payer, Recipient: payer}
+	r := protocol.HubRequest{Sequence: 1, EnqueuedExecutionTime: 1, Instance: common.Hash{1}, Kind: protocol.TopUpBid, EnqueuedHeight: 1, GweiAmount: 3, Applicant: payer, Recipient: payer}
 	data, err := r.Encode()
 	if err != nil {
 		t.Fatal(err)
@@ -77,16 +84,13 @@ func TestRequestPhaseAtHeight(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	view := requestHistoryView{frozen: execution.NormalContext{Hub: hub, Escrow: escrow}}
-	db.SetCode(hub, []byte{1}, tracing.CodeChangeGenesis)
-	db.SetCode(escrow, []byte{2}, tracing.CodeChangeGenesis)
-	view.frozen.Forks.Releases[2].Hash = db.GetCodeHash(hub)
-	view.frozen.EscrowCodeHash = db.GetCodeHash(escrow)
-	db.SetState(hub, common.Hash{31: 2}, r.Instance)
-	db.SetState(hub, common.Hash{31: 3}, common.Hash{23: 1})
-	db.SetState(hub, common.Hash{31: 5}, common.Hash{31: 2})
-	db.SetState(hub, common.Hash{31: 6}, execution.HubLayoutID)
-	key := crypto.Keccak256Hash(common.Hash{31: 1}.Bytes(), common.Hash{31: 4}.Bytes())
+	view := requestHistoryView{frozen: execution.NormalContext{Schedule: testkeys.Schedule, Hub: hub, Escrow: escrow}}
+	img := testgenesis.Approved(t)
+	db.SetCode(hub, img.FreshExecutionAccount(hub).Code, tracing.CodeChangeGenesis)
+	db.SetCode(escrow, img.FreshExecutionAccount(escrow).Code, tracing.CodeChangeGenesis)
+	db.SetState(hub, common.Hash{31: execution.HubInstanceSlot}, r.Instance)
+	db.SetState(hub, common.Hash{31: execution.HubCursorSlot}, common.Hash{23: 1})
+	key := crypto.Keccak256Hash(common.Hash{31: 1}.Bytes(), common.Hash{31: execution.HubQueueSlot}.Bytes())
 	db.SetState(hub, key, common.Hash{30: 4, 31: 1})
 	start := new(big.Int).SetBytes(crypto.Keccak256(key[:]))
 	for i := 0; i < len(data); i += 32 {
@@ -98,10 +102,10 @@ func TestRequestPhaseAtHeight(t *testing.T) {
 	terms := common.BigToHash(new(big.Int).Add(lock.Big(), big.NewInt(1)))
 	db.SetState(escrow, terms, common.Hash{3: 5, 11: 3, 12: 3})
 	end := db.Copy()
-	end.SetState(hub, common.Hash{31: 3}, common.Hash{23: 1, 31: 1})
+	end.SetState(hub, common.Hash{31: execution.HubCursorSlot}, common.Hash{23: 1, 31: 1})
 	end.SetState(hub, key, common.Hash{})
 	end.SetState(escrow, terms, common.Hash{3: 4, 11: 3, 12: 3})
-	view.chain = execution.NewChain(&logHistory{head: 2}, storage.Execution{}, func(_ context.Context, root common.Hash) (*state.StateDB, error) {
+	view.chain = execution.NewChain(requestHeaders{&logHistory{head: 2}}, storage.Execution{}, func(_ context.Context, root common.Hash) (*state.StateDB, error) {
 		switch root[31] {
 		case 1:
 			return db, nil
@@ -109,7 +113,7 @@ func TestRequestPhaseAtHeight(t *testing.T) {
 			return end, nil
 		}
 		return nil, errors.New("missing execution root")
-	}, 0)
+	}, 0, testkeys.Schedule)
 	record := native.RequestRecord{Sequence: 1, ID: r.ID(hub), Kind: r.Kind, Status: native.Rejected, Applicant: native.Address(payer), Recipient: native.Address(payer), Amount: 3}
 	wire, err := protocol.MarshalSSZ(&record)
 	if err != nil {
@@ -131,7 +135,7 @@ func TestRequestPhaseAtHeight(t *testing.T) {
 	}
 	for _, height := range []hexutil.Uint64{1, 2} {
 		q, err := api.GetRequest(t.Context(), 1, &height)
-		if err != nil || q.Phase != "queued" || q.Original == nil || q.Original.EnqueuedHeight != 1 || q.Head.H != uint64(height) || q.Head.E != 1 || q.Entity != 0 || q.ID != r.ID(hub) || q.DepositStatus == nil || *q.DepositStatus != 5 {
+		if err != nil || q.Phase != "queued" || q.Original == nil || q.Original.EnqueuedHeight != 1 || q.Original.EnqueuedExecutionTime != 1 || q.Head.H != uint64(height) || q.Head.E != 1 || q.Entity != 0 || q.ID != r.ID(hub) || q.DepositStatus == nil || *q.DepositStatus != 5 {
 			t.Fatal("wrong pinned queued result", q, err)
 		}
 		raw, err := json.Marshal(q)
@@ -142,7 +146,7 @@ func TestRequestPhaseAtHeight(t *testing.T) {
 		if err := json.Unmarshal(raw, &fields); err != nil {
 			t.Fatal(err)
 		}
-		for _, field := range []string{"Status", "AcceptedHeight", "AcceptedTime", "MatureAt", "EnqueueE", "QueuePosition"} {
+		for _, field := range []string{"Status", "AcceptedHeight", "AcceptedTime", "MatureAt", "EnqueueE", "QueuePosition", "rejectionReason"} {
 			if string(fields[field]) != "null" {
 				t.Fatal("fabricated disposition", field, string(fields[field]))
 			}
@@ -156,23 +160,23 @@ func TestRequestPhaseAtHeight(t *testing.T) {
 	if _, err := api.GetRequest(t.Context(), 1, nil); err == nil {
 		t.Fatal("refundable member deposit accepted")
 	}
-	end.SetState(hub, common.Hash{31: 3}, common.Hash{23: 1})
+	end.SetState(hub, common.Hash{31: execution.HubCursorSlot}, common.Hash{23: 1})
 	var missing *execution.MissingHistory
 	if _, err := api.GetRequest(t.Context(), 2, nil); err == nil || errors.As(err, &missing) {
 		t.Fatal("cursor mismatch hidden by null result")
 	}
-	end.SetState(hub, common.Hash{31: 6}, common.Hash{})
+	end.SetCode(hub, []byte{0}, tracing.CodeChangeUnspecified)
 	if _, err := api.GetRequest(t.Context(), 2, nil); !errors.As(err, &missing) || missing.Height != 3 || missing.Unit != "H" || missing.ErrorCode() != storage.HistoryUnavailableCode {
-		t.Fatal("unavailable historical layout", err)
+		t.Fatal("unavailable historical implementation", err)
 	}
 	db.SetState(hub, key, common.Hash{})
 	if _, err := api.GetRequest(t.Context(), 1, new(hexutil.Uint64(1))); err == nil {
 		t.Fatal("missing queue preimage")
 	}
 	unavailable := execution.HistoryUnavailable("execution state", "E", 2)
-	view.chain = execution.NewChain(&logHistory{head: 2}, storage.Execution{}, func(context.Context, common.Hash) (*state.StateDB, error) {
+	view.chain = execution.NewChain(requestHeaders{&logHistory{head: 2}}, storage.Execution{}, func(context.Context, common.Hash) (*state.StateDB, error) {
 		return nil, unavailable
-	}, 0)
+	}, 0, testkeys.Schedule)
 	if _, err := api.GetRequest(t.Context(), 1, new(hexutil.Uint64(1))); !errors.Is(err, unavailable) {
 		t.Fatal("missing historical execution state", err)
 	}
@@ -186,8 +190,8 @@ type retainedRolesView struct {
 func (retainedRolesView) Head() protocol.Head { return protocol.Head{H: 3} }
 func (retainedRolesView) NativeStateAt(h uint64) (protocol.Head, native.BidState, error) {
 	return protocol.Head{H: h}, native.BidState{
-		Tree:               *native.New(protocol.NetworkInstanceID{1}),
-		LastSequencerIndex: 1, Registered: []uint64{0},
+		Tree:              *native.New(protocol.NetworkInstanceID{1}),
+		HasSequencerIndex: true, LastSequencerIndex: 1, Registered: []uint64{0},
 		Members: map[uint64]native.Member{0: {ActiveGwei: 100}},
 	}, nil
 }

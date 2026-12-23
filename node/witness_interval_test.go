@@ -44,7 +44,6 @@ func TestBlockEndWitness(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	manifest.HubUpgrades = [2]uint64{3, 4}
 	manifest.ExecutionGenesisHeight = executionGenesis
 	rawManifest, err := json.Marshal(manifest)
 	if err != nil {
@@ -123,7 +122,7 @@ func TestBlockEndWitness(t *testing.T) {
 			t.Fatal(err)
 		}
 		winner := signed.Winner.Bid
-		if _, err = round.BeginNormal(&frozen, h, signed.Open.Height, winner.SequencerIndex, winner.Amount); err != nil {
+		if _, err = round.BeginNormal(&frozen, h, signed.Open.Height, &protocol.Bid{SequencerIndex: winner.SequencerIndex, Amount: winner.Amount}); err != nil {
 			t.Fatal(err)
 		}
 		_, err = execution.ExecuteNormal(t.Context(), f.n, parent, sparse, h, block.Transactions()[:prefix], frozen, false)
@@ -149,9 +148,9 @@ func TestBlockEndWitness(t *testing.T) {
 		if h.ParentHash != parentHead.ExecutionHash {
 			t.Fatal("installed parent changed")
 		}
-		_, profile := image.ProfilesAt(*h.SlotNumber)
-		if interval.Public.Profile != profile {
-			t.Fatal("RPC returned the wrong historical execution profile")
+		version := image.Schedule.VersionAt(h.Time)
+		if interval.Public.ProtocolVersion != version {
+			t.Fatal("RPC returned the wrong historical execution rules")
 		}
 		if _, err := f.replica.trie.NodeReader(interval.Public.PreRoot); err == nil {
 			t.Fatal("interval root leaked into the installed PathDB")
@@ -194,7 +193,6 @@ func TestBlockEndWitness(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "BLOCKHASH ancestor unavailable") {
 		t.Fatalf("prefix replay without its accessed historical header: %v", err)
 	}
-	f.steps[2].ReleaseCode = []hexutil.Bytes{f.n.frozen.Forks.Releases[1].Code}
 	if !f.el().GetBalance(target).IsUint64() || f.el().GetBalance(target).Uint64() == 0 || f.el().GetNonce(target) != 0 {
 		t.Fatal("deleted account was not recreated as a balance-only account")
 	}
@@ -205,7 +203,6 @@ func TestBlockEndWitness(t *testing.T) {
 		t.Fatal("Amsterdam must retain balance and reset the rest of the account")
 	}
 	step := &f.steps[len(f.steps)-1]
-	step.ReleaseCode = []hexutil.Bytes{f.n.frozen.Forks.Releases[2].Code}
 	var w consensus.Witness
 	if err := rlp.DecodeBytes(step.Witness, &w); err != nil {
 		t.Fatal(err)

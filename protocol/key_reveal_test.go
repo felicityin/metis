@@ -17,11 +17,12 @@ import (
 func TestKeyRevealCommitment(t *testing.T) {
 	var vector struct {
 		Network, KeyID, PoPCommitment, EmptyPoPCommitment, SidecarSHA256, RequestsHash common.Hash
-		RevealSSZ, SidecarHeaderSSZ, FaultLocatorSSZ                                   hexutil.Bytes
+		RevealSSZ, SidecarHeaderSSZ, FaultLocatorSSZ, Candidate17SSZ                   hexutil.Bytes
 	}
 	var signatures struct {
 		ProofOfPossession struct {
-			Profile, Digest  common.Hash
+			ProtocolVersion  ProtocolVersion
+			Digest           common.Hash
 			Algorithm        uint16
 			PublicKey, Proof hexutil.Bytes
 		}
@@ -73,6 +74,24 @@ func TestKeyRevealCommitment(t *testing.T) {
 			t.Fatalf("list of %d, got %d bytes and %v", count, len(raw), err)
 		}
 	}
+	full := vector.Candidate17SSZ
+	if len(full) != 1266 {
+		t.Fatalf("17-reveal candidate length %d", len(full))
+	}
+	var input CandidateInput
+	if err := UnmarshalSSZ(&input, full[:1192]); err != nil || len(input.Transactions) != 0 || len(input.KeyReveals) != 16 {
+		t.Fatal("invalid 16-reveal candidate", err)
+	}
+	for i, item := range input.KeyReveals {
+		want := reveal
+		want.Sequence = uint64(i + 1)
+		if item != want {
+			t.Fatalf("wrong commitment at %d", i)
+		}
+	}
+	if err := UnmarshalSSZ(new(CandidateInput), full); err == nil {
+		t.Fatal("accepted a 17-reveal candidate")
+	}
 	for _, malformed := range [][]byte{wire[:len(wire)-1], append(bytes.Clone(wire), 0)} {
 		var decoded KeyRevealCommitment
 		if UnmarshalSSZ(&decoded, malformed) == nil {
@@ -94,9 +113,9 @@ func TestKeyRevealCommitment(t *testing.T) {
 	if _, err := KeyRevealPoPCommitment(make([]byte, MaxKeyProofBytes+1)); !errors.Is(err, ErrKeyRevealUnavailable) {
 		t.Fatalf("oversized PoP: %v", err)
 	}
-	policy := SignaturePolicyFor(proof.Profile)
-	if _, err := SignaturePolicyFor(common.Hash{}).VerifyKeyRevealWitness(network, reveal, SignDigest(proof.Digest), &sidecar); !errors.Is(err, ErrUnknownSignatureProfile) {
-		t.Fatalf("unknown source profile: %v", err)
+	policy := SignaturePolicyFor(proof.ProtocolVersion)
+	if _, err := SignaturePolicyFor(0).VerifyKeyRevealWitness(network, reveal, SignDigest(proof.Digest), &sidecar); !errors.Is(err, ErrUnknownProtocolVersion) {
+		t.Fatalf("unknown protocol version: %v", err)
 	}
 	disabled := reveal
 	disabled.Algorithm++
@@ -150,7 +169,8 @@ func BenchmarkReplayAuthentication(b *testing.B) {
 	var vector struct {
 		KeyRecord         struct{ Network common.Hash }
 		ProofOfPossession struct {
-			Profile, Digest  common.Hash
+			ProtocolVersion  ProtocolVersion
+			Digest           common.Hash
 			Algorithm        uint16
 			PublicKey, Proof hexutil.Bytes
 		}
@@ -163,7 +183,7 @@ func BenchmarkReplayAuthentication(b *testing.B) {
 		b.Fatal(err)
 	}
 	v := vector.ProofOfPossession
-	policy := SignaturePolicyFor(v.Profile)
+	policy := SignaturePolicyFor(v.ProtocolVersion)
 	key := SigningKey{Algorithm: v.Algorithm, PublicKey: v.PublicKey}
 	digest := SignDigest(v.Digest)
 	for _, size := range []int{1, 16} {

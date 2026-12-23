@@ -1,9 +1,10 @@
-// Package publication publishes certified Executor objects to S3 origins.
+// Package publication publishes certified Executor objects to an S3 origin.
 package publication
 
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,8 +14,11 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/smithy-go"
+	"github.com/cockroachdb/pebble/v2"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
+
+	"github.com/metisl2/metis/protocol"
 )
 
 type Store struct {
@@ -89,22 +93,25 @@ const (
 	rootObjectPath     = "v1/roots/%s/root.bin"
 	rootRefObjectPath  = "v1/rootrefs/%s.bin"
 	evidenceObjectPath = "v1/root-evidence/%s/%s.bin"
-	finalityObjectPath = "v1/finality/%s/%s.bin"
 	acceptedObjectPath = "v1/accepted/%s/record.bin"
 )
 
 type Manifest struct {
-	Tree         common.Hash `json:"tree"`
-	Epoch        uint64      `json:"epoch,string"`
-	Count        uint64      `json:"count,string"`
-	Profile      common.Hash `json:"profile"`
-	RootIdentity common.Hash `json:"rootIdentity"`
-	Evidence     common.Hash `json:"evidence"`
-	RootRef      common.Hash `json:"rootRef"`
+	Tree              common.Hash                `json:"tree"`
+	Epoch             uint64                     `json:"epoch,string"`
+	Count             uint64                     `json:"count,string"`
+	TileFormatVersion protocol.TileFormatVersion `json:"tileFormatVersion"`
+	RootIdentity      common.Hash                `json:"rootIdentity"`
+	Evidence          common.Hash                `json:"evidence"`
+	RootRef           common.Hash                `json:"rootRef"`
 }
 
 func (m Manifest) refBytes() []byte {
-	return bytes.Join([][]byte{m.RootIdentity[:], m.Profile[:], m.Evidence[:]}, nil)
+	raw := make([]byte, 3*common.HashLength)
+	copy(raw, m.RootIdentity[:])
+	binary.BigEndian.PutUint32(raw[60:64], uint32(m.TileFormatVersion))
+	copy(raw[64:], m.Evidence[:])
+	return raw
 }
 
 type catalogHead struct {
@@ -139,7 +146,7 @@ func (s Store) update(ctx context.Context, key string, change func([]byte) ([]by
 
 // Record the head preceding the first append attempt. On an uncertain CAS we
 // only inspect pages newer than that head to recover exact membership.
-func (s Store) catalog(ctx context.Context, dir string, ref common.Hash) error {
+func (s Store) catalog(ctx context.Context, ledger *pebble.DB, dir string, ref common.Hash) error {
 	memberKey := dir + "/members/" + ref.Hex()
 	marker, _, err := s.read(ctx, memberKey, common.HashLength)
 	if err == nil {
@@ -152,7 +159,7 @@ func (s Store) catalog(ctx context.Context, dir string, ref common.Hash) error {
 		return err
 	}
 	err = s.update(ctx, dir+"/index.json", func(raw []byte) ([]byte, error) {
-		return s.appendPage(ctx, dir, ref, raw)
+		return s.appendPage(ctx, ledger, dir, ref, raw)
 	})
 	if err != nil {
 		return err
@@ -164,22 +171,17 @@ func catalogDirs(m Manifest) [2]string {
 	return [2]string{"v1/root-evidence/" + m.RootIdentity.Hex(), fmt.Sprintf("v1/trees/%s/epochs/%d/roots", m.Tree, m.Epoch)}
 }
 
-// Discover exposes already replicated dependencies. Only append operations
+// Discover exposes verified dependencies. Only append operations
 // update history. An older task can fill history without replacing latest.
-func (s Store) Discover(ctx context.Context, m Manifest) error { return s.discover(ctx, m, true) }
-
-func (s Store) discover(ctx context.Context, m Manifest, preferred bool) error {
+func (s Store) Discover(ctx context.Context, ledger *pebble.DB, m Manifest) error {
 	epoch := fmt.Sprintf("v1/trees/%s/epochs/%d", m.Tree.Hex(), m.Epoch)
 	if err := s.Immutable(ctx, fmt.Sprintf("%s/counts/%d", epoch, m.Count), m.RootIdentity[:]); err != nil {
 		return err
 	}
 	for _, dir := range catalogDirs(m) {
-		if err := s.catalog(ctx, dir, m.RootRef); err != nil {
+		if err := s.catalog(ctx, ledger, dir, m.RootRef); err != nil {
 			return err
 		}
-	}
-	if !preferred {
-		return nil
 	}
 	return s.prefer(ctx, epoch, m)
 }
@@ -205,7 +207,7 @@ func (s Store) prefer(ctx context.Context, epoch string, m Manifest) error {
 	})
 }
 
-func (s Store) appendPage(ctx context.Context, dir string, ref common.Hash, raw []byte) ([]byte, error) {
+func (s Store) appendPage(ctx context.Context, ledger *pebble.DB, dir string, ref common.Hash, raw []byte) ([]byte, error) {
 	var head catalogHead
 	var page catalogPage
 	page.RootRef = ref
@@ -226,15 +228,28 @@ func (s Store) appendPage(ctx context.Context, dir string, ref common.Hash, raw 
 			return nil, err
 		}
 	}
+	return s.writePage(ctx, ledger, dir, page)
+}
+
+// Save the exact link before exposing its digest. Concurrent catalog writers
+// can change the predecessor, so replaying a task alone cannot restore the page.
+func (s Store) writePage(ctx context.Context, ledger *pebble.DB, dir string, page catalogPage) ([]byte, error) {
 	data, err := json.Marshal(page)
 	if err != nil {
 		return nil, err
 	}
 	id := crypto.Keccak256Hash(data)
+	if err = ledger.Set(pageKey(id), data, pebble.Sync); err != nil {
+		return nil, err
+	}
 	if err = s.Immutable(ctx, dir+"/pages/"+id.Hex()+".json", data); err != nil {
 		return nil, err
 	}
 	return json.Marshal(catalogHead{id})
+}
+
+func pageKey(id common.Hash) []byte {
+	return append([]byte("catalog-page/"), id[:]...)
 }
 
 func (s Store) appendApplied(ctx context.Context, dir, begin string, at *common.Hash, ref common.Hash) (bool, error) {
@@ -267,4 +282,45 @@ func (s Store) appendApplied(ctx context.Context, dir, begin string, at *common.
 		return false, errors.New("catalog lost append anchor")
 	}
 	return false, nil
+}
+
+func livePath(m Manifest) string {
+	return fmt.Sprintf("v1/trees/%s/epochs/%d/live.json", m.Tree, m.Epoch)
+}
+
+// SetLive retries version races only after rechecking both pointer identity
+// and canonicality. A delayed withdrawal must not erase a replacement.
+func (s Store) SetLive(ctx context.Context, expected Manifest, next *Manifest, canonical func() error) error {
+	return s.setLive(ctx, expected, next, next == nil, canonical)
+}
+
+// ReplaceLive rolls back the displaced reference only, even across CAS retries.
+func (s Store) ReplaceLive(ctx context.Context, expected Manifest, next *Manifest, canonical func() error) error {
+	return s.setLive(ctx, expected, next, true, canonical)
+}
+
+func (s Store) setLive(ctx context.Context, expected Manifest, next *Manifest, conditional bool, canonical func() error) error {
+	return s.update(ctx, livePath(expected), func(raw []byte) ([]byte, error) {
+		var prior *Manifest
+		if len(raw) > 0 {
+			if err := json.Unmarshal(raw, &prior); err != nil {
+				return nil, err
+			}
+		}
+		if conditional && (prior == nil || prior.RootRef != expected.RootRef) {
+			return nil, nil
+		}
+		if prior != nil && next != nil {
+			if prior.Tree != next.Tree || prior.Epoch != next.Epoch || prior.Count == next.Count && prior.RootIdentity != next.RootIdentity {
+				return nil, errors.New("conflicting live root")
+			}
+			if *prior == *next {
+				return nil, nil
+			}
+		}
+		if err := canonical(); err != nil {
+			return nil, err
+		}
+		return json.Marshal(next)
+	})
 }

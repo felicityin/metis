@@ -318,8 +318,8 @@ func TestCandidateByteLimit(t *testing.T) {
 		for i := range txs {
 			txs[i] = make([]byte, protocol.MaxEncodedTxBytes)
 		}
-		txs[0] = txs[0][:protocol.MaxEncodedTxBytes-16-4*len(txs)+size-protocol.MaxCandidateBytes]
-		raw, err := protocol.MarshalSSZ(&protocol.Input{BidGwei: 1, Transactions: txs})
+		txs[0] = txs[0][:protocol.MaxEncodedTxBytes-8-4*len(txs)+size-protocol.MaxCandidateBytes]
+		raw, err := protocol.MarshalSSZ(&protocol.CandidateInput{Transactions: txs})
 		if err != nil || len(raw) != size {
 			t.Fatalf("candidate length %d: %v", len(raw), err)
 		}
@@ -412,7 +412,7 @@ func TestBidHandoffDrain(t *testing.T) {
 }
 func reserveTestOpen(t *testing.T, s *rolesigner.Signer, o *protocol.Open) {
 	t.Helper()
-	o.ProtocolProfile = testkeys.Profile
+	o.ProtocolVersion = testkeys.Version
 	if _, err := s.SignOpen(t.Context(), o, nil); err != nil {
 		t.Fatal(err)
 	}

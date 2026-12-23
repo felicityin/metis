@@ -6,19 +6,24 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 
-	"github.com/metisl2/metis/executor/txmanager"
+	"github.com/metisl2/metis/protocol"
 	"github.com/metisl2/metis/protocol/bridge"
+	"github.com/metisl2/metis/txmanager"
 )
 
 type Configuration struct {
+	BalanceWarningWei                     *big.Int
+	StatusFile, MetricsListen             string
+	Recovery                              txmanager.RecoveryConfig
 	MaxRetrySeconds                       uint32
 	ReserveDirectory                      string
 	DailyBudgetWei, MinBalanceWei         *big.Int
-	RPC, Journal, DispatcherArtifact      string
+	RPC, JournalRoot, DispatcherArtifact  string
 	Domain                                txmanager.Domain
 	Source                                bridge.SourceDomain
 	Dispatcher, FeeLedger                 common.Address
-	DispatcherCodeHash, ProtocolProfile   common.Hash
+	DispatcherCodeHash                    common.Hash
+	ProtocolVersion                       protocol.ProtocolVersion
 	KeystoreFile, PasswordFile, KMSKeyARN string
 	Indexed                               *IndexConfig
 }
@@ -27,12 +32,14 @@ type Task struct {
 	Call            Prepared
 	AssetServiceGas uint64
 }
+
 type Cancellation struct {
 	Nonce  uint64
 	Intent common.Hash
 }
 
 type Permission struct {
+	AllowAutoReplace, AllowRebroadcast      bool
 	CumulativeBudgetWei                     *big.Int
 	AcceptUnboundedDA                       bool
 	DAReserveMarginWei                      *big.Int

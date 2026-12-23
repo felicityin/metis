@@ -35,7 +35,9 @@ test("stop retired Bridge workers on startup and remaining workers on shutdown",
   const generator = join(work, "ethgen");
   writeFileSync(generator, "#!/bin/sh\nexit 42\n", { mode: 0o700 });
   writeFileSync(join(work, "docker"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
-  for (const name of names) await worker("start", name, "sleep", "60");
+  for (const name of names.slice(0, 2)) await worker("start", name, "sleep", "60");
+  await worker("start", "site", "node", "-e", "setTimeout(() => {}, 60000)");
+  const site = JSON.parse(readFileSync(join(work, "site.process.json")));
   const bridge = (action) =>
     invoke("bash", ["tools/devnet/bridge.sh", action], {
       cwd,
@@ -53,6 +55,7 @@ test("stop retired Bridge workers on startup and remaining workers on shutdown",
   assert.equal((await worker("status", "site")).stdout.trim(), "running");
   await bridge("down");
   assert.equal((await worker("status", "site")).stdout.trim(), "stopped");
+  assert.throws(() => process.kill(site.pid, 0), { code: "ESRCH" });
 });
 
 test("wait for both Sequencers to apply the target through a transient RPC failure", async (t) => {
@@ -101,7 +104,7 @@ test("wait for both Sequencers to apply the target through a transient RPC failu
   assert.equal(referenceAttempts, 3);
 });
 
-test("serve the historical opening from the archive Ethereum node", async (t) => {
+test("serve the historical opening and static proofs from their configured sources", async (t) => {
   const work = mkdtempSync(join(tmpdir(), "bridge-rpc-"));
   t.after(() => rmSync(work, { recursive: true, force: true }));
   const request = {
@@ -118,6 +121,12 @@ test("serve the historical opening from the archive Ethereum node", async (t) =>
   const archive = await listen(
     t,
     createServer(async (req, res) => {
+      if (req.method === "GET") {
+        if (req.url === "/proof-bucket/v1/trees/latest.json")
+          res.end(JSON.stringify({ count: 17 }));
+        else res.writeHead(404).end();
+        return;
+      }
       const query = await json(req);
       if (req.url === "/archive" && isDeepStrictEqual(query, request)) {
         res.end(JSON.stringify(response));
@@ -130,11 +139,17 @@ test("serve the historical opening from the archive Ethereum node", async (t) =>
   );
   mkdirSync(join(work, "sequencer-a"));
   writeFileSync(join(work, "sequencer-a/network.json"), JSON.stringify({ RPC: { HTTPPort: 1 } }));
-  writeFileSync(join(work, "stores.json"), JSON.stringify([archive]));
+  writeFileSync(
+    join(work, "store.json"),
+    JSON.stringify({ Endpoint: archive, Bucket: "proof-bucket" }),
+  );
   const site = await listen(t, createBridgeSite(work));
   const result = await fetch(site + "/rpc/l1", { method: "POST", body: JSON.stringify(request) });
   assert.equal(result.status, 200);
   assert.deepEqual(await result.json(), response);
+  const published = await fetch(site + "/proofs/v1/trees/latest.json");
+  assert.equal(published.status, 200);
+  assert.deepEqual(await published.json(), { count: 17 });
 });
 
 test("recover the exact activation receipt after inclusion without submitting again", async (t) => {
@@ -185,7 +200,7 @@ test("recover the exact activation receipt after inclusion without submitting ag
     "bridge.json": {
       l1Dispatcher: receiver,
       l1HubFromBlock: "7",
-      outboxInstances: { m2e: [{ domain }] },
+      outboxInstances: { m2e: { domain, bridgeVersion: 1 } },
     },
     "asset-bootstrap.accepted.json": { height: 24, acceptedID },
     "sources.json": { el0: eth },
@@ -248,4 +263,65 @@ esac
   });
   assert.deepEqual(JSON.parse(readFileSync(join(work, "user-7.inputs.json"))), inputs);
   assert.deepEqual(JSON.parse(readFileSync(join(work, "last-settlement.json"))), pending);
+});
+
+test("retry worker initialization after a failed tx init, then preserve the journal", async (t) => {
+  const work = mkdtempSync(join(tmpdir(), "bridge-init-"));
+  t.after(() => rmSync(work, { recursive: true, force: true }));
+  const rpc = await listen(
+    t,
+    createServer(async (req, res) => {
+      const { id, method } = await json(req);
+      const result = {
+        eth_getTransactionCount: "0x7",
+        eth_getCode: "0x01",
+        metis_estimateTransactionFees: { protocolVersion: "0x1" },
+      }[method];
+      assert.ok(result, method);
+      res.end(JSON.stringify({ jsonrpc: "2.0", id, result }));
+    }),
+  );
+  for (const dir of ["source", "sequencer-a"]) mkdirSync(join(work, dir));
+  for (const [name, value] of Object.entries({
+    "bridge.json": {},
+    "route.json": {},
+    "source/manifest.json": {
+      ChainID: 10,
+      GenericBridge: {
+        L1ChainID: 1,
+        L1BridgeVersion: 1,
+        L1OutboxInstanceID: toHex(5, { size: 32 }),
+      },
+    },
+    "source/commitments.json": {},
+    "sources.json": { el0: rpc },
+    "store.json": { Region: "us-east-1", Bucket: "metis-bridge", Endpoint: rpc },
+    "sequencer-a/network.json": { RPC: { HTTPPort: Number(new URL(rpc).port) } },
+  }))
+    writeFileSync(join(work, name), JSON.stringify(value));
+  const attempts = join(work, "attempts");
+  writeFileSync(
+    join(work, "metis-executor"),
+    `#!/bin/sh
+[ "$1 $2 $3" = "tx init --config" ] && test -s "$4" || exit 2
+echo init >> "${attempts}"
+test "$(wc -l < "${attempts}")" -eq 2
+`,
+    { mode: 0o700 },
+  );
+  const run = () =>
+    promisify(execFile)(process.execPath, ["tools/devnet/bridge-network.mjs", work, "executor"], {
+      cwd: fileURLToPath(new URL("../..", import.meta.url)),
+    });
+  await assert.rejects(run());
+  await run();
+  await run();
+  assert.equal(readFileSync(attempts, "utf8"), "init\ninit\n");
+  const config = JSON.parse(readFileSync(join(work, "worker.json")));
+  const { Proof } = JSON.parse(readFileSync(join(work, "executor.json")));
+  assert.deepEqual(Proof.Store, { Region: "us-east-1", Bucket: "metis-bridge", Endpoint: rpc });
+  assert.equal(config.Domain.FirstNonce, 7);
+  assert.equal(config.ProtocolVersion, 1);
+  assert.equal(config.Source.BridgeVersion, 1);
+  assert.equal(config.Source.OutboxInstanceId, toHex(5, { size: 32 }));
 });

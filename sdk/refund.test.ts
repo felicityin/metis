@@ -54,19 +54,25 @@ const originType = "(uint64,uint64,bytes32,bytes32,bytes32,bytes32)";
 const entitlementType = "(bytes32,bytes32,bytes32,uint32,uint256,address,bytes32,bytes32)";
 const sourceAccount = toHex(1, { size: 20 }),
   targetAccount = toHex(2, { size: 20 });
-const proofNodes = ["0x1234"];
+const proofNodes = ["0x1234"],
+  statusNodes = ["0x5678"],
+  entitlementNodes = ["0x9abc"];
+// Independent openings for the two asset vectors. Use cast index bytes32 <id> 0
+// and cast keccak on the ABI words keccak256("METIS_REFUND_ENTITLEMENT_SLOT_V1"), id.
+const refundKeys = {
+  e2m: [
+    "0x5b9f150c31ec279122c2f1633bc6694cbd652c23393145b1c93cd767729d686a",
+    "0x203486f6d72cc09a30db7717544d2dae4461105c109d694074834dd9982a7566",
+  ],
+  m2e: [
+    "0x6f1a92b5f9774b530b7b2d21053207c3580e2621d257278cb7ea7f25f41814ea",
+    "0x8336040b2041eb86955749cddb4f9b431bac5af0be6e9d83d295a8bc81d51c7e",
+  ],
+};
 const messageTopic = toEventSelector("MessageAppended(bytes32,bytes32,uint64,bytes)");
 const entitlementTopic = toEventSelector(
   "RefundEntitlementCreated(bytes32," + entitlementType + ")",
 );
-const rangeTopic = toEventSelector(
-  "RangeAccepted(uint64,uint64,bytes32,bytes32,bytes32[]," + postType + "," + postType + ")",
-);
-const rangeData = encodeAbiParameters(
-  parseAbiParameters("uint64,uint64,bytes32[]," + postType + "," + postType),
-  [38n, 40n, [], post, post],
-);
-const implementationSlot = "0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc";
 
 for (const direction of ["e2m", "m2e"] as const) {
   test(
@@ -116,12 +122,7 @@ for (const direction of ["e2m", "m2e"] as const) {
                     },
                   ];
                 }
-                assert.equal(params[0].topics[0], rangeTopic);
-                return [accepted, later].map((id) => ({
-                  address: zeroAddress,
-                  topics: [rangeTopic, id, zeroHash],
-                  data: rangeData,
-                }));
+                throw Error("unexpected log discovery");
               }
               assert.equal(method, "eth_call");
               assert.deepEqual(params[1], { blockHash: headHash, requireCanonical: true });
@@ -129,8 +130,8 @@ for (const direction of ["e2m", "m2e"] as const) {
               switch (data.slice(0, 10)) {
                 case getFunctionSelector("refundPaid(bytes32)"):
                   return word(paid ? 1 : 0);
-                case getFunctionSelector("isAcceptedFinalized(bytes32)"):
-                  return word(data.endsWith(accepted.slice(2)) ? 1 : 0);
+                case getFunctionSelector("latestAcceptedHeight()"):
+                  return word(40);
                 case getFunctionSelector("readAcceptedRecord(uint64)"):
                   return encodeAbiParameters(
                     parseAbiParameters("(bytes32,bytes32," + postType + "),bytes32"),
@@ -143,9 +144,7 @@ for (const direction of ["e2m", "m2e"] as const) {
                 case getFunctionSelector("getOrigin(bytes32)"):
                   return encodeAbiParameters(parseAbiParameters(originType), [targetOrigin]);
                 default: {
-                  const tail = inbound
-                    ? "uint64,bytes32,bytes[]"
-                    : "bytes32,(bytes[],bytes[],bytes[])";
+                  const tail = inbound ? "uint64,bytes32,bytes[]" : "bytes32,bytes[]";
                   // Decode the source transaction using the Solidity wire layout independently of the builder.
                   const signature =
                     "refund(bytes," + entitlementType + "," + tail + ",(bytes[],bytes[]))";
@@ -156,7 +155,8 @@ for (const direction of ["e2m", "m2e"] as const) {
                   );
                   assert.equal(args[0], v.canonical);
                   assert.equal(args[2], inbound ? 40n : originID);
-                  assert.deepEqual(args.at(-1), [proofNodes, proofNodes]);
+                  assert.deepEqual(args.at(-2), proofNodes);
+                  assert.deepEqual(args.at(-1), [statusNodes, entitlementNodes]);
                   simulationCount++;
                   if (simulationFails) throw Error("invalid source principal");
                   return "0x";
@@ -190,8 +190,8 @@ for (const direction of ["e2m", "m2e"] as const) {
               assert.equal(method, "eth_getProof");
               const [address, keys, ref] = params;
               assert.deepEqual(ref, { blockHash: targetHash, requireCanonical: true });
-              if (address === targetAccount) assert.equal(keys.length, inbound ? 2 : 3);
-              else assert.deepEqual([address, keys], [toHex(7, { size: 20 }), []]);
+              assert.equal(address, targetAccount);
+              assert.deepEqual(keys, refundKeys[direction]);
               return {
                 address,
                 balance: "0x0",
@@ -199,11 +199,10 @@ for (const direction of ["e2m", "m2e"] as const) {
                 codeHash: zeroHash,
                 storageHash: zeroHash,
                 accountProof: proofNodes,
-                storageProof: keys.map((key: Hash) => ({
-                  key,
-                  proof: proofNodes,
-                  value: key === implementationSlot ? "0x7" : "0x1",
-                })),
+                storageProof: [
+                  { key: keys[0], proof: statusNodes, value: "0x2" },
+                  { key: keys[1], proof: entitlementNodes, value: "0x1" },
+                ],
               };
             },
           },
@@ -218,7 +217,6 @@ for (const direction of ["e2m", "m2e"] as const) {
         sourceDispatcher: sourceAccount,
         targetDispatcher: targetAccount,
         settlement: zeroAddress,
-        finality: zeroAddress,
         l1Origin: zeroAddress,
         sourceFromBlock: 0n,
         targetFromBlock: 0n,
@@ -249,7 +247,7 @@ for (const direction of ["e2m", "m2e"] as const) {
       if (inbound)
         await assert.rejects(
           () => prepareRefund(route, v.messageID, { height: 41n, acceptedID: later }),
-          /finality missing/,
+          /differs from refund anchor/,
         );
       simulationFails = true;
       await assert.rejects(build, /invalid source principal/);

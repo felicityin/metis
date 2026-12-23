@@ -71,7 +71,7 @@ pub fn key_reveal_pop_commitment(proof: &[u8]) -> Result<[u8; 32]> {
 }
 
 impl SignaturePolicy {
-    /// The authenticated request and source profile determine the digest and
+    /// The authenticated request and enrollment policy determine the digest and
     /// algorithm. Only matching preimages can establish a negative result.
     pub fn verify_key_reveal_witness(
         &self,
@@ -128,8 +128,10 @@ mod tests {
         let pop = &native["proofOfPossession"];
         let network = bytes(&vector["network"]).try_into().unwrap();
         let digest = bytes(&pop["digest"]).try_into().unwrap();
-        let policy =
-            SignaturePolicy::for_profile(bytes(&pop["profile"]).try_into().unwrap()).unwrap();
+        let policy = SignaturePolicy::enrollment(
+            serde_json::from_value(pop["protocolVersion"].clone()).unwrap(),
+        )
+        .unwrap();
         let public_key = VariableList::new(bytes(&pop["publicKey"])).unwrap();
         let proof = VariableList::new(bytes(&pop["proof"])).unwrap();
         let algorithm = pop["algorithm"].as_u64().unwrap().try_into().unwrap();
@@ -163,6 +165,18 @@ mod tests {
         assert!(
             VariableList::<KeyRevealCommitment, U16>::from_ssz_bytes(&wire.repeat(17)).is_err()
         );
+
+        let full = bytes(&vector["candidate17SSZ"]);
+        assert_eq!(full.len(), 1266);
+        let input = crate::normal::Input::from_ssz_bytes(&full[..1192]).unwrap();
+        assert!(input.transactions.is_empty());
+        assert_eq!(input.key_reveals.len(), 16);
+        for (i, item) in input.key_reveals.iter().enumerate() {
+            let mut expected = reveal.clone();
+            expected.sequence = (i + 1) as u64;
+            assert_eq!(item, &expected);
+        }
+        assert!(crate::normal::Input::from_ssz_bytes(&full).is_err());
 
         let request = [&[0x72], wire.as_slice()].concat();
         assert_eq!(

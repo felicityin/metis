@@ -51,7 +51,7 @@ func TestKeyRevealPropagation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var input protocol.Input
+	var input protocol.CandidateInput
 	if err := p2p.Decode(rotated.OriginalInput, &input); err != nil || len(input.KeyReveals) == 0 {
 		t.Fatalf("rotation fixture lacks the reveal: %v", err)
 	}
@@ -211,8 +211,8 @@ func TestKeyRevealPropagation(t *testing.T) {
 	if err != nil || len(validatorKeys) != 1 || validatorKeys[0].Reference != validatorRef {
 		t.Fatalf("registered Validator failed to retrieve its key from the gateway: %v", err)
 	}
-	if _, err := validator.host.FetchKeyRevealInventory(ctx, gateways[1].ID, protocol.KeyRevealCommitment{}); err == nil {
-		t.Fatal("registered Validator was admitted to pending reveal inventory")
+	if _, err := validator.host.FetchKeyRevealInventory(ctx, gateways[1].ID, protocol.KeyRevealCommitment{}); err != nil {
+		t.Fatal("registered Validator cannot synchronize pending reveals", err)
 	}
 	start(a)
 	register(a, protocol.SequencerRoute(0), 2, gateways[1])
@@ -245,13 +245,13 @@ func TestKeyRevealPropagation(t *testing.T) {
 	if !bytes.Equal(secret.PublicKey().Bytes(), reveal.PublicKey) {
 		t.Fatal("fixture H2 must first reveal the successor validator")
 	}
-	instance := protocol.NetworkInstanceID(rotated.Open.Instance)
-	profile, err := genesis.BuildApproved(genesisDir, developmentArtifacts)
+	instance := protocol.NetworkInstanceID(rotated.Open.NetworkInstanceID)
+	image, err := genesis.BuildApproved(genesisDir, developmentArtifacts)
 	if err != nil {
 		t.Fatal(err)
 	}
 	request := protocol.HubRequest{Sequence: reveal.Reveal.Sequence, Instance: instance, KeyID: reveal.Reveal.KeyID}
-	digest := request.ProofDigest(profile.FrozenExecution().Hub)
+	digest := request.ProofDigest(image.FrozenExecution().Hub)
 	newProof, err := secret.Sign(nil, digest[:], nil)
 	if err != nil {
 		t.Fatal(err)

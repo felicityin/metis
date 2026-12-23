@@ -16,11 +16,13 @@ import (
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/rlp"
 	"github.com/ethereum/go-ethereum/rpc"
 	"github.com/holiman/uint256"
 
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/da"
+	"github.com/metisl2/metis/execution"
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/internal/testgenesis"
 	"github.com/metisl2/metis/l1source/checkpoint"
@@ -83,7 +85,7 @@ func TestSnapshotPublicKeyOpenings(t *testing.T) {
 	validator := validatorSigner(t, t.TempDir(), 7)
 	t.Cleanup(func() { _ = validator.Close() })
 	f.normal(f.tx(3, crypto.PubkeyToAddress(admin.PublicKey), 30000000, ""),
-		f.tx(4, f.n.frozen.Hub, 0, "appointValidator", fixtureAddress(f.other), f.keyID(validator.PublicKey())))
+		f.tx(4, f.n.frozen.Hub, 0, "appointValidator", fixtureAddress(f.other), f.revealPayment(4, f.keyID(validator.PublicKey()))))
 	var snapshot chainsnapshot.Snapshot
 	if err := snapshot.CaptureNative(*f.replica.native); err != nil {
 		t.Fatal(err)
@@ -99,8 +101,19 @@ func TestSnapshotPublicKeyOpenings(t *testing.T) {
 		}
 		snapshot.PublicKeys = append(snapshot.PublicKeys, chainsnapshot.PublicKeyOpening{Key: ref, PublicKey: raw})
 	}
-	key := validator.Key().Record(protocol.NetworkInstanceID(f.n.profile.Instance))
+	key := validator.Key().Record(protocol.NetworkInstanceID(f.n.image.NetworkInstanceID()))
 	snapshot.PendingPublicKeys = []chainsnapshot.PublicKeyOpening{{Key: key, PublicKey: validator.PublicKey()}}
+	enqueued := f.replica.CurrentHeader().Time
+	for _, activation := range []uint64{enqueued, enqueued + 1} {
+		schedule, err := protocol.NewSchedule(1, f.n.image.Execution.Timestamp, []protocol.ProtocolUpgrade{{Timestamp: activation, Version: 2}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids, err := snapshot.PendingKeyIDs(schedule)
+		if activation == enqueued && err == nil || activation > enqueued && (err != nil || !ids[key.KeyID]) {
+			t.Fatalf("snapshot pending request decoder at %d: %v", activation, err)
+		}
+	}
 	for _, tc := range []struct {
 		name   string
 		mutate func(*chainsnapshot.Snapshot)
@@ -116,7 +129,7 @@ func TestSnapshotPublicKeyOpenings(t *testing.T) {
 			bad := snapshot
 			bad.PendingPublicKeys = append([]chainsnapshot.PublicKeyOpening(nil), snapshot.PendingPublicKeys...)
 			tc.mutate(&bad)
-			if err := f.replica.restoreSnapshotPublicKeys(&bad, f.replica.Head().H); err == nil {
+			if err := f.replica.restoreSnapshotPublicKeys(&bad); err == nil {
 				t.Fatal("accepted an invalid snapshot key opening")
 			}
 		})
@@ -124,7 +137,7 @@ func TestSnapshotPublicKeyOpenings(t *testing.T) {
 	if _, err := f.replica.PublicKey(key); !errors.Is(err, protocol.ErrPublicKeyUnavailable) {
 		t.Fatalf("rejected inputs produced a stored pending key: %v", err)
 	}
-	if err := f.replica.restoreSnapshotPublicKeys(&snapshot, f.replica.Head().H); err != nil {
+	if err := f.replica.restoreSnapshotPublicKeys(&snapshot); err != nil {
 		t.Fatal(err)
 	}
 	if raw, err := f.replica.PublicKey(key); err != nil || !bytes.Equal(raw, validator.PublicKey()) || requestAt(t, f.replica.native, 1).Status != state.PendingKey {
@@ -174,7 +187,7 @@ func TestSnapshotExecutionTargetWithoutOutbox(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		head.BlockID = common.Hash(protocol.DeriveBlockID(protocol.HeaderRoot(root), protocol.BlockIDDomain(f.n.profile.BlockDomain)))
+		head.BlockID = common.Hash(protocol.DeriveBlockID(protocol.HeaderRoot(root)))
 		encoded, err := json.Marshal(saved)
 		if err != nil {
 			t.Fatal(err)
@@ -307,7 +320,7 @@ func TestFinalizedSnapshot(t *testing.T) {
 			}
 		}
 		var quote protocol.DAFeeConfig
-		if err := client.CallContext(ctx, &quote, "metis_getDAFeeConfig", hexutil.Uint64(base.Head.H)); err != nil || quote.Source.Head != base.Head || quote.Charged != nil {
+		if err := client.CallContext(ctx, &quote, "metis_getDAFeeConfig", hexutil.Uint64(base.Head.H)); err != nil || quote.Source.Head != base.Head || quote.Charged != nil || quote.ChargeUnavailable {
 			t.Fatalf("fee quote at CL-only snapshot base: %+v, %v", quote, err)
 		}
 		var head protocol.Head
@@ -617,6 +630,66 @@ func TestSnapshotSourceContinuation(t *testing.T) {
 	}
 }
 
+// Use the installed head as the trusted checkpoint. This exercises state
+// export, execution installation and Hub reconciliation independently of L1.
+func restoreSnapshotAtHead(t *testing.T, src *Node, result protocol.ResultHeader) (*Node, *chainsnapshot.Base) {
+	t.Helper()
+	head := src.Head()
+	var snap chainsnapshot.Snapshot
+	snap.Header = result
+	if err := snap.CaptureNative(*src.native); err != nil {
+		t.Fatal(err)
+	}
+	if err := collectSnapshotSources(&snap.Base, src.History(), head.H); err != nil {
+		t.Fatal(err)
+	}
+	for header := src.CurrentHeader(); header != nil; header = src.GetHeader(header.ParentHash, header.Number.Uint64()-1) {
+		snap.Headers = append(snap.Headers, header)
+		if header.Number.Uint64() == src.image.Execution.Number {
+			break
+		}
+	}
+	var err error
+	snap.Body, err = rlp.EncodeToBytes(rawdb.ReadBody(src.el, head.ExecutionHash, head.E))
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap.Accounts, err = execution.ExportState(src.el, src.trie, head.ExecutionRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.Marshal(snap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var loaded chainsnapshot.Snapshot
+	if err := json.Unmarshal(data, &loaded); err != nil {
+		t.Fatal(err)
+	}
+	restored := installed(t, t.TempDir(), src.image)
+	t.Cleanup(func() {
+		if err := restored.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	if err := restored.installExecutionSnapshot(head, &loaded); err != nil {
+		t.Fatal(err)
+	}
+	base, err := restored.authenticateSnapshot(&loaded.Base, chainsnapshot.Trust{}, checkpoint.VerifiedAccepted{Head: head}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restored.useBase(base)
+	restored.historyBase = base
+	if err := restored.publishInstalledView(); err != nil {
+		t.Fatal(err)
+	}
+	if restored.Head() != head {
+		t.Fatal("restored snapshot changed the common head")
+	}
+	return restored, &loaded.Base
+}
+
 func TestKeyRevealFeeAtNormalSnapshot(t *testing.T) {
 	t.Parallel()
 	f := newRequestNodes(t, testgenesis.Approved(t))
@@ -645,13 +718,24 @@ func TestKeyRevealFeeAtNormalSnapshot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	before, err := n.InstalledView().DAFeeConfig(head.H)
+	if err != nil || before.Charged == nil {
+		t.Fatal("missing NORMAL charge before snapshot", err)
+	}
 	n.useBase(base)
 	n.historyBase = base
-	n.publishInstalledView()
+	if err := n.publishInstalledView(); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := n.InstalledView().InstalledHeadAt(head.H - 1); err == nil {
 		t.Fatal("snapshot must hide pre-anchor history")
 	}
 	client := f.rpcClient()
+	var config protocol.DAFeeConfig
+	if err := client.CallContext(t.Context(), &config, "metis_getDAFeeConfig", hexutil.Uint64(head.H)); err != nil ||
+		config.Source.Head != head || config.ProtocolVersion != before.ProtocolVersion || config.PriceWei == nil || *config.PriceWei != *before.PriceWei || config.Charged != nil || !config.ChargeUnavailable {
+		t.Fatal("snapshot lost next DA quote or reported an unverifiable charge", err, config)
+	}
 	getter, err := f.hub.Pack("keyRevealDAFee")
 	if err != nil {
 		t.Fatal(err)
@@ -691,15 +775,46 @@ func TestFinalizedSnapshotSignatureRange(t *testing.T) {
 	ctx := t.Context()
 	native := installed(t, t.TempDir(), img)
 	defer func() { _ = native.Close() }()
+	t.Run("preserve existing signer", func(t *testing.T) {
+		dir := t.TempDir()
+		journal := filepath.Join(dir, "signer")
+		validator := signerWithSource(t, journal, 1, true, img.Schedule)
+		if err := native.CheckSigningHistory(validator); err != nil {
+			t.Fatal(err)
+		}
+		o, err := native.open(native.Head().Time+1, protocol.FirstAttempt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		plan, err := native.PublicPlan(o.PublicationPlan)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := validator.SignOpen(ctx, &o, plan); err != nil {
+			t.Fatal(err)
+		}
+		if err := validator.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := InstallSnapshot(dir, img, &snap, trust); err == nil || !strings.Contains(err.Error(), "fresh node directory: found signer") {
+			t.Fatal("snapshot accepted a prior journal", err)
+		}
+		validator = signerWithSource(t, journal, 1, true, img.Schedule)
+		defer func() { _ = validator.Close() }()
+		duty, err := validator.AuctionDuty(o.Height, o.Attempt)
+		if err != nil || duty.Open == nil || *duty.Open != o {
+			t.Fatal("snapshot lost the previous signing duty", err)
+		}
+	})
 	if err := native.ReplayDirectory(ctx, filepath.Join(work, "history"), 5, nil); err != nil {
 		t.Fatal(err)
 	}
-	profile := common.Hash{5}
-	j, err := da.InstalledSignatureJournal(ctx, 1, 5, profile, protocol.BlockIDDomain(img.ConsensusProfile().BlockDomain), img.ProfilesAt, native.Records())
+	routeID := common.Hash{5}
+	j, err := da.InstalledSignatureJournal(ctx, 1, 5, 1, img.Schedule, native.Records())
 	if err != nil {
 		t.Fatal(err)
 	}
-	proof := protocol.ProofArtifact{Kind: protocol.SignatureRangeProof, ProgramID: profile, VerifyingKeyID: profile, FormatID: profile, PublicValues: j.Bytes(), Proof: []byte{1}}
+	proof := protocol.ProofArtifact{Kind: protocol.SignatureRangeProof, ProgramID: routeID, VerifyingKeyID: routeID, FormatID: routeID, PublicValues: j.Bytes(), Proof: []byte{1}}
 	dst, err := OpenNode(path, img)
 	if err != nil {
 		t.Fatal(err)
@@ -712,14 +827,58 @@ func TestFinalizedSnapshotSignatureRange(t *testing.T) {
 	if dst.Head().H != 2 || dst.Records().FirstRecord() != 0 {
 		t.Fatal("expected H2 checkpoint with no installed records")
 	}
-	if err := dst.InstallSignatureRange(ctx, profile, testRangeVerifier{j}, &proof, func(h uint64) (EvidenceHeight, error) {
+	// Build a delayed, signed Open against the actual checkpoint parent.
+	next, err := native.Records().InstalledReplay(dst.Head().H + 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o, err := dst.open(next.Open.OpenTime+1, next.Open.Attempt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	validator := signerWithSource(t, t.TempDir(), 1, true, img.Schedule)
+	defer func() { _ = validator.Close() }()
+	late := protocol.PublicAuction{Open: o, OpenSignature: auctionTestSignature(t, validator, protocol.OpenSigning, &o)}
+	load := func(h uint64) (EvidenceHeight, error) {
 		b, err := native.ExportBundle(h)
 		if err != nil {
 			return EvidenceHeight{}, err
 		}
 		r, err := native.Records().InstalledReplay(h)
 		return EvidenceHeight{Record: r, Source: b.Source, Witness: b.Witness}, err
-	}); err != nil {
+	}
+	t.Run("preserve observed Open on reinstall", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := InstallSnapshot(dir, img, &snap, trust); err != nil {
+			t.Fatal(err)
+		}
+		n, err := OpenNode(dir, img)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := n.ObserveSignedOpen(&protocol.SignedOpen{Open: o, Signature: late.OpenSignature}); err != nil {
+			t.Fatal(err)
+		}
+		if err := n.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := InstallSnapshot(dir, img, &snap, trust); err == nil || !strings.Contains(err.Error(), "fresh node directory") {
+			t.Fatal("accepted reinstall over an observed Open", err)
+		}
+		n, err = OpenNode(dir, img)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = n.Close() }()
+		if err := n.InstallSignatureRange(ctx, testRangeVerifier{j}, &proof, load); !errors.Is(err, consensus.ErrSafetyHalt) || !n.Halted() || n.Head() != dst.Head() {
+			t.Fatal("proof crossed an observed Open at the checkpoint", err)
+		}
+		evidence, err := storage.ReadConflictEvidence(n.cl)
+		if err != nil || len(evidence) == 0 {
+			t.Fatal("missing proof conflict evidence", err)
+		}
+	})
+	if err := dst.InstallSignatureRange(ctx, testRangeVerifier{j}, &proof, load); err != nil {
 		t.Fatal(err)
 	}
 	if err := dst.Close(); err != nil {
@@ -732,9 +891,14 @@ func TestFinalizedSnapshotSignatureRange(t *testing.T) {
 	if dst.Records().FirstRecord() != 3 || dst.Head() != native.Head() || dst.SourceStatus() != native.SourceStatus() {
 		t.Fatal("proof suffix differs from native or changed the snapshot history boundary")
 	}
-	validator := validatorSigner(t, t.TempDir(), 1)
-	defer func() { _ = validator.Close() }()
 	if err := dst.CheckSigningHistory(validator); err == nil {
 		t.Fatal("checkpoint suffix opened signing")
+	}
+	if err := dst.ObserveInstalledAuction(&late); !errors.Is(err, consensus.ErrSafetyHalt) || !dst.Halted() || dst.Head() != native.Head() {
+		t.Fatal("missing late Open conflict after snapshot and proof recovery", err)
+	}
+	evidence, err := storage.ReadConflictEvidence(dst.cl)
+	if err != nil || !bytes.Contains(evidence, late.OpenSignature) {
+		t.Fatal("missing delayed Open after snapshot recovery", err)
 	}
 }

@@ -6,30 +6,48 @@ export METIS_CHECK_ARCHIVE_GATE=1
 route="$work/route.json"
 for name in fulu gloas; do
   through=2; if [[ "$name" == gloas ]]; then through=5; fi
-  bash tools/da/prepare-range.sh "$work" "$name" "$through"
+  if [[ ${2:-} != snapshot || $name == fulu ]]; then
+    bash tools/da/prepare-range.sh "$work" "$name" "$through"
+  fi
+  if [[ ${2:-} == snapshot && $name == fulu ]]; then
+    # Publish the successor before its parent is accepted.
+    bash tools/da/prepare-range.sh "$work" gloas 5
+  fi
   node tools/genesis/register-checkpoint.mjs "$work" "settlement-$name" --range "$name"
   if [[ "$name" == fulu ]]; then
     payer=$(jq -er .registrar "$route")
     el=$(jq -er .el0 "$work/sources.json")
     nonce=$(cast nonce "$payer" --rpc-url "$el")
     node tools/genesis/register-checkpoint.mjs "$work" settlement-fulu --range fulu
-    jq '.Facts[0].ExecutionHash = .Prepared.ID' "$work/fulu.inputs.json" > "$work/conflicting-facts.inputs.json"
+    jq '.Facts[0].ExecutionHash = .Prepared[0].ID' "$work/fulu.inputs.json" > "$work/conflicting-facts.inputs.json"
     if node tools/genesis/register-checkpoint.mjs "$work" settlement-fulu --range conflicting-facts >"$work/conflicting-facts.log" 2>&1; then exit 1; fi
     grep -q 'frozen range history facts changed' "$work/conflicting-facts.log"
     test "$(cast nonce "$payer" --rpc-url "$el")" = "$nonce"
   fi
+  if [[ ${2:-} == safe && $name == gloas ]]; then
+    source tools/da/archive-fixture.sh "$work"
+  fi
   node tools/da/accept-local.mjs "$work" "$name"
+  if [[ ${2:-} == snapshot && $name == fulu ]]; then
+    block=$(cast receipt "$(jq -er .transactionHash "$work/fulu.accepted.json")" blockNumber --rpc-url "$el")
+    jq -e --argjson block "$block" '(.carriers|length)>0 and all(.carriers[]; .blockNumber < $block)' "$work/gloas.publication.json" >/dev/null
+    node tools/genesis/register-checkpoint.mjs "$work" consume-accepted "$(jq -er .acceptedID "$work/fulu.accepted.json")"
+    METIS_DA_PREFIX="$PWD/$work" go test -v -count=1 ./internal/noderun -run '^TestDAFinalizedColdPrefix$'
+    node tools/da/check-finalized.mjs "$work" prefix
+    jq -e '.restart.Result.Finalized.H==2 and .restart.Result.daFinalized.H==5' "$work/da-prefix.json" >/dev/null
+  fi
 done
 if [[ ${2:-} == safe ]]; then
-  source tools/da/archive-fixture.sh "$work"
-  METIS_SAFE_REPLAY_RUN="$PWD/$work" go test -v -count=1 ./cmd/metis-node -run '^TestSafeDAReplayOnEthereum$'
+  (export METIS_SAFE_REPLAY_RUN="$PWD/$work"
+   cd cmd/metis-node
+   "$METIS_SAFE_REPLAY_RUN/safe.test" -test.v -test.run '^TestSafeDAReplayOnEthereum$')
 fi
 accepted=$(jq -er .acceptedID "$work/gloas.accepted.json")
 node tools/genesis/register-checkpoint.mjs "$work" consume-accepted "$accepted"
 for name in fulu gloas; do
   id=$(jq -er .acceptedID "$work/$name.accepted.json")
   node tools/genesis/register-checkpoint.mjs "$work" consume-accepted "$id"
-  jq -e --arg id "$id" '.acceptedID==$id and .checkpoint.id!=null and .completed.blockHash!=null' "$work/window/accepted-$id.json" >/dev/null
+  jq -e --arg id "$id" '.acceptedID==$id and .checkpoint.id!=null and .completed.checkpoint==.checkpoint.id and .completed.height==.height' "$work/window/accepted-$id.json" >/dev/null
 done
 jq -e .checkpoint "$work/window/accepted-$accepted.json" > "$work/window/settlement-gloas.json"
 registrar=$(jq -er .registrar "$route")
@@ -59,5 +77,21 @@ sender=$(cast rpc eth_getTransactionByHash "$inclusion" --rpc-url "$el" | jq -er
 test "$(cast to-check-sum-address "$sender")" = "$payer"
 jq -e '.pending==[] and .alerts==[] and .nonce>=2' "$work/window/registration-status.json" >/dev/null
 
-METIS_RETENTION_FIXTURE="$PWD/$work" go test -count=1 ./internal/noderun -run '^TestFinalizedArchiveMaintenance$'
+METIS_RETENTION_FIXTURE="$PWD/$work" go test -v -count=1 ./internal/noderun -run '^TestFinalizedArchiveMaintenance$'
 METIS_SETTLEMENT_GAP="$PWD/$work" go test -count=1 ./internal/noderun -run '^TestSettlementWithoutBlobAccess$'
+if [[ -z ${2:-} || ${2:-} == safe ]]; then
+  node tools/da/export-accepted-range.mjs "$work"
+  # A valid prefix can change the stream while preserving the receipt and all padding.
+  altered=$(mktemp -d "$work/altered-export.XXXXXX")
+  ln -s "$PWD/$work"/{head.json,route.json,recovered.json,publication-evidence-gloas,source} \
+    "$PWD/$work"/{fulu,gloas}.{inputs,accepted}.json "$PWD/$work/gloas.blobs" "$altered/"
+  node -e '
+    const fs = require("node:fs");
+    const blob = fs.readFileSync(process.argv[1]);
+    blob[0] ^= 1;
+    fs.writeFileSync(process.argv[2], blob);
+  ' "$work/fulu.blobs" "$altered/fulu.blobs"
+  if node tools/da/export-accepted-range.mjs "$altered" >"$altered/rejection.log" 2>&1; then exit 1; fi
+  grep -q 'Blob KZG commitment differs from versioned hash' "$altered/rejection.log"
+  test ! -e "$altered/accepted-range.json"
+fi

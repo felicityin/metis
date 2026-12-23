@@ -32,9 +32,8 @@ const e2m = {
   sourceNetworkInstanceId: route.genesisHash,
   targetChainId: BigInt(m.ChainID),
   targetNetworkInstanceId: m.Instance,
-  outboxInstanceId: b.L1OutboxInstance,
-  messageVersion: 1,
-  commitmentVersion: 1,
+  outboxInstanceId: b.L1OutboxInstanceID,
+  bridgeVersion: b.L1BridgeVersion,
   direction: 0,
 };
 const m2e = {
@@ -43,16 +42,16 @@ const m2e = {
   sourceNetworkInstanceId: m.Instance,
   targetChainId: e2m.sourceChainId,
   targetNetworkInstanceId: route.genesisHash,
-  outboxInstanceId: b.L2OutboxInstance,
+  outboxInstanceId: b.L2OutboxInstanceID,
+  bridgeVersion: b.L2BridgeVersion,
   direction: 1,
 };
-function instances(descriptor, t) {
-  const ids = [descriptor.outboxInstanceId];
-  if (t?.ActivationBlock) ids.push(t.SuccessorInstance);
-  return ids.map((id) => ({
-    id,
-    domain: bridgeSourceDomain({ ...descriptor, outboxInstanceId: id }),
-  }));
+function instance(descriptor) {
+  return {
+    id: descriptor.outboxInstanceId,
+    domain: bridgeSourceDomain(descriptor),
+    bridgeVersion: descriptor.bridgeVersion,
+  };
 }
 const settlementDir = resolve(work, "settlement-deployment");
 const issuance = parseGwei(String(m.ReserveGwei));
@@ -117,12 +116,11 @@ console.log(
     l1Escrow: escrow.address,
     l1Factory: factory.address,
     settlement: route.address,
-    finality: route.finality,
+    Settlement: b.Settlement,
     epochCapacity: b.EpochCapacity,
-    outboxInstances: { e2m: instances(e2m, b.L1Transition), m2e: instances(m2e, b.L2Transition) },
-    l1OutboxInstance: b.L1OutboxInstance,
-    l2OutboxInstance: b.L2OutboxInstance,
-    Hub: { Proxy: binding(hub), Implementation: binding(c.HubImplementation) },
-    Receiver: { Proxy: binding(receiver), Implementation: binding(c.DispatcherImplementation) },
+    outboxInstances: { e2m: instance(e2m), m2e: instance(m2e) },
+    Hub: binding(hub),
+    Receiver: binding(receiver),
+    Escrow: binding(escrow),
   }),
 );

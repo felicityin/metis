@@ -59,6 +59,7 @@ func (s *service) startL1Settlement(ctx context.Context, dir string) error {
 	s.settlement = syncer
 	s.workers.Go(func() { s.pollL1Settlement(ctx, "settlement", syncer.PollSettlement) })
 	s.workers.Go(func() { s.pollL1Settlement(ctx, "safe settlement", syncer.PollSafe) })
+	s.workers.Go(func() { s.pollL1Settlement(ctx, "DA publication", syncer.PollDA) })
 	return nil
 }
 
@@ -251,6 +252,10 @@ func (s *service) offeredWitness(id common.Hash) ([]byte, error) {
 
 func (s *service) l1SigningIntent(height, attempt uint64) (bool, error) {
 	if s.role == ValidatorRole {
+		if attempt == 0 {
+			body, _, err := s.signer.Intent(height, protocol.ResultSigning)
+			return body != nil, err
+		}
 		active, err := s.signer.ActiveAttempt(height, protocol.FirstAttempt)
 		if err != nil || attempt < active {
 			return false, err

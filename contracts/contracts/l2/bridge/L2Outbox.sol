@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.39;
 import {LegacyDisposition} from "./LegacyDisposition.sol";
-import {InstanceTransition} from "../../shared/bridge/OutboxInstances.sol";
 import {AssetMappingRegistry} from "../../shared/bridge/AssetMappingRegistry.sol";
 import {AssetDisposition} from "../../shared/bridge/AssetDisposition.sol";
 import {assetPreparationSlot} from "../../shared/bridge/AssetEndpoint.sol";
@@ -15,7 +14,7 @@ import {GenericOutbox} from "../../shared/bridge/GenericOutbox.sol";
 import {genericPreparationSlot} from "../../shared/bridge/GenericDelivery.sol";
 import {BridgeCodec as B} from "../../shared/bridge/BridgeCodec.sol";
 import {EpochIMT} from "../../shared/proofs/EpochIMT.sol";
-import {HistoricalDeployment} from "../../shared/proofs/HistoricalDeployment.sol";
+import {DeploymentProof} from "../../shared/proofs/DeploymentProof.sol";
 import {StateProof} from "../../shared/proofs/StateProof.sol";
 import {AcceptedStorage} from "../../shared/proofs/AcceptedStorage.sol";
 import {AcceptedRecord} from "../../l1/SettlementRange.sol";
@@ -31,7 +30,8 @@ contract L2Outbox is GenericOutbox, BusinessOwner {
     event BridgeFeeCollected(bytes32 indexed messageId, uint256 amountWei);
 
     AcceptedStorage.Route private settlement;
-    HistoricalDeployment.Proxy private receiver;
+    DeploymentProof.Deployment private receiver;
+
     /// @notice Metis genesis execution height excluded from bootstrap evidence.
     uint64 public immutable genesisExecutionHeight;
     /// @notice Records the source domain, Accepted ID and L1 origin used to enable Generic sending.
@@ -49,39 +49,50 @@ contract L2Outbox is GenericOutbox, BusinessOwner {
         uint256 fixedFee;
     }
 
-    /// @notice Configure the Metis-to-Ethereum route, its historical proof sources and optional successor Outbox.
+    /// @notice Configure the Metis-to-Ethereum route, its historical proof sources.
     /// @param admin Initial business owner.
-    /// @param descriptor Initial source domain descriptor.
+    /// @param descriptor Fixed source domain descriptor.
     /// @param cfg Source limits, tree capacity, genesis height and fixed fee in wei.
     /// @param route Approved Ethereum settlement deployment and identity.
-    /// @param target Approved Ethereum Dispatcher proxy and implementation.
-    /// @param transition Optional execution-height successor schedule.
+    /// @param target Approved Ethereum Dispatcher proxy.
     constructor(
         address admin,
         B.SourceDomain memory descriptor,
         Config memory cfg,
         AcceptedStorage.Route memory route,
-        HistoricalDeployment.Proxy memory target,
-        InstanceTransition memory transition
-    ) GenericOutbox(descriptor, cfg.maxTargetGas, cfg.maxDataBytes, transition) BusinessOwner(admin) {
+        DeploymentProof.Deployment memory target
+    ) GenericOutbox(descriptor, cfg.maxTargetGas, cfg.maxDataBytes) BusinessOwner(admin) {
         require(
             descriptor.direction == B.Direction.MetisToEthereum && route.network == descriptor.sourceNetworkInstanceId
-                && route.instance != 0 && route.profile != 0 && target.proxy.account != address(0)
-                && target.implementation.account != address(0) && target.proxy.codeHash != 0
-                && target.implementation.codeHash != 0,
+                && route.instance != 0 && route.deployment.account != address(0) && route.deployment.codeHash != 0
+                && target.account != address(0) && target.codeHash != 0,
             InvalidSend()
         );
         settlement = route;
         receiver = target;
         genesisExecutionHeight = cfg.genesisE;
-        _initializeTrees(cfg.capacity);
+        _initializeTree(cfg.capacity);
         _setFee(cfg.fixedFee, 0, 0);
     }
 
     /// @dev Proof of the receiver deployment and its Generic or asset preparation slot.
     struct ReceiveProof {
-        HistoricalDeployment.ProxyProof deployment;
+        bytes[] account;
         bytes[] prepared;
+    }
+
+    /// @dev Bind post-genesis settlement and the receiver deployment to the same applied L1 origin.
+    function _receiverStorageRoot(
+        bytes32 originIdentity,
+        bytes32 id,
+        AcceptedRecord calldata record,
+        AcceptedStorage.Proof calldata bootstrap,
+        bytes[] calldata account
+    ) private view returns (bytes32) {
+        require(record.postAnchor.executionHeight > genesisExecutionHeight, InvalidSend());
+        bytes32 stateRoot = L1Origin(L1_ORIGIN).getStateRoot(originIdentity);
+        AcceptedStorage.verify(stateRoot, settlement, record, id, bootstrap);
+        return DeploymentProof.storageRoot(receiver, stateRoot, account);
     }
 
     /// @notice As owner, enable Generic sending using proven Ethereum receive preparation and post-genesis settlement.
@@ -99,10 +110,7 @@ contract L2Outbox is GenericOutbox, BusinessOwner {
         AcceptedStorage.Proof calldata bootstrap,
         ReceiveProof calldata proof
     ) external onlyOwner {
-        require(record.postAnchor.executionHeight > genesisExecutionHeight, InvalidSend());
-        bytes32 root = L1Origin(L1_ORIGIN).getStateRoot(originIdentity);
-        AcceptedStorage.verify(root, settlement, record, id, bootstrap);
-        bytes32 storageRoot = HistoricalDeployment.proxyStorageRoot(receiver, root, proof.deployment);
+        bytes32 storageRoot = _receiverStorageRoot(originIdentity, id, record, bootstrap, proof.account);
         (, uint256 ready) = StateProof.storageSlot(storageRoot, genericPreparationSlot(domain), proof.prepared);
         require(ready == 1, InvalidSend());
         _enableGeneric(domain);
@@ -128,10 +136,7 @@ contract L2Outbox is GenericOutbox, BusinessOwner {
         AcceptedStorage.Proof calldata bootstrap,
         ReceiveProof calldata proof
     ) external nonReentrant onlyOwner {
-        require(record.postAnchor.executionHeight > genesisExecutionHeight, InvalidSend());
-        bytes32 root = L1Origin(L1_ORIGIN).getStateRoot(originIdentity);
-        AcceptedStorage.verify(root, settlement, record, id, bootstrap);
-        bytes32 storageRoot = HistoricalDeployment.proxyStorageRoot(receiver, root, proof.deployment);
+        bytes32 storageRoot = _receiverStorageRoot(originIdentity, id, record, bootstrap, proof.account);
         (, uint256 commitment) =
             StateProof.storageSlot(storageRoot, assetPreparationSlot(domain, asset, version), proof.prepared);
         _enableAsset(domain, asset, version, bytes32(commitment));
@@ -155,7 +160,7 @@ contract L2Outbox is GenericOutbox, BusinessOwner {
     /// @return root Current epoch root.
     /// @return count Total leaves across epochs for the selected domain.
     function executionCheckpoint() external view returns (bytes32 identity, bytes32 root, uint64 count) {
-        bytes32 domain = sourceDomain();
+        bytes32 domain = sourceDomain;
         if (enabled[domain] || hasEnabledAsset[domain]) {
             EpochIMT.Tree storage tree = EpochIMT.treeAt(domain);
             return (domain, tree.root, tree.globalCount);
@@ -176,14 +181,10 @@ contract L2Outbox is GenericOutbox, BusinessOwner {
 
     /// @notice Open the approved Ethereum Dispatcher proxy under an applied L1 origin.
     /// @param origin Retained L1 origin identity.
-    /// @param proof Receiver proxy account, implementation slot and implementation account proofs.
+    /// @param proof Receiver proxy account proof.
     /// @return Authenticated receiver storage root.
-    function remoteReceiverStorageRoot(bytes32 origin, HistoricalDeployment.ProxyProof calldata proof)
-        external
-        view
-        returns (bytes32)
-    {
-        return HistoricalDeployment.proxyStorageRoot(receiver, L1Origin(L1_ORIGIN).getStateRoot(origin), proof);
+    function remoteReceiverStorageRoot(bytes32 origin, bytes[] calldata proof) external view returns (bytes32) {
+        return DeploymentProof.storageRoot(receiver, L1Origin(L1_ORIGIN).getStateRoot(origin), proof);
     }
 
     /// @dev Return the fixed Metis asset registry.
@@ -220,9 +221,8 @@ contract LegacyL2Outbox is L2Outbox, LegacyDisposition {
         B.SourceDomain memory descriptor,
         Config memory cfg,
         AcceptedStorage.Route memory route,
-        HistoricalDeployment.Proxy memory target,
-        InstanceTransition memory transition
-    ) L2Outbox(admin, descriptor, cfg, route, target, transition) {}
+        DeploymentProof.Deployment memory target
+    ) L2Outbox(admin, descriptor, cfg, route, target) {}
 
     function _takePrincipal(AssetDisposition memory ctx) internal override {
         if (!_beginLegacy(ctx, activeAssetDisposition)) {

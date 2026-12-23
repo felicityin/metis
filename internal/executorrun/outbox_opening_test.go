@@ -22,7 +22,6 @@ import (
 	"github.com/ethereum/go-ethereum/triedb"
 	"github.com/holiman/uint256"
 
-	"github.com/metisl2/metis/executor/publication"
 	"github.com/metisl2/metis/l1source/checkpoint"
 	"github.com/metisl2/metis/protocol/bridge"
 )
@@ -35,40 +34,40 @@ func TestHistoricalOutboxOpening(t *testing.T) {
 	}{
 		{"active full epoch", 3, 3, false},
 		{"sealed epoch", 6, 3, true},
-		{"closed partial epoch", 2, 2, false},
+		{"current partial epoch", 2, 2, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := bridge.RootIdentity{SourceDomain: common.Hash{1}, EpochCapacity: 3, EpochCount: tc.rootCount,
 				RootGlobalCount: tc.rootCount, Root: common.Hash{2}}
 			outbox, code := common.Address{3}, common.Hash{4}
 			state, opening := outboxProof(t, outbox, code, root, tc.count, tc.sealed)
-			got, err := verifyOutboxOpening(state, outbox, code, root, opening)
+			got, err := bridge.VerifyOutboxOpening(state, outbox, code, root, opening)
 			if err != nil || got != tc.count {
 				t.Fatalf("historical opening = %d, %v; want %d", got, err, tc.count)
 			}
 			bad := opening
 			bad.Count = slices.Clone(opening.Count)
 			slices.Reverse(bad.Count)
-			if _, err := verifyOutboxOpening(state, outbox, code, root, bad); err == nil {
+			if _, err := bridge.VerifyOutboxOpening(state, outbox, code, root, bad); err == nil {
 				t.Fatal("accepted reversed MPT nodes")
 			}
 			bad.Root = append(slices.Clone(opening.Root), opening.Root[0])
 			bad.Count = opening.Count
-			if _, err := verifyOutboxOpening(state, outbox, code, root, bad); err == nil {
+			if _, err := bridge.VerifyOutboxOpening(state, outbox, code, root, bad); err == nil {
 				t.Fatal("accepted extra MPT node")
 			}
-			if _, err := verifyOutboxOpening(state, outbox, common.Hash{5}, root, opening); err == nil {
+			if _, err := bridge.VerifyOutboxOpening(state, outbox, common.Hash{5}, root, opening); err == nil {
 				t.Fatal("accepted wrong Outbox code")
 			}
 			root.Root[0] ^= 1
-			if _, err := verifyOutboxOpening(state, outbox, code, root, opening); err == nil {
+			if _, err := bridge.VerifyOutboxOpening(state, outbox, code, root, opening); err == nil {
 				t.Fatal("accepted wrong epoch root")
 			}
 		})
 	}
 }
 
-func outboxProof(t *testing.T, outbox common.Address, code common.Hash, root bridge.RootIdentity, count uint64, sealed bool) (common.Hash, publication.OutboxOpening) {
+func outboxProof(t *testing.T, outbox common.Address, code common.Hash, root bridge.RootIdentity, count uint64, sealed bool) (common.Hash, bridge.OutboxOpening) {
 	t.Helper()
 	db := triedb.NewDatabase(rawdb.NewMemoryDatabase(), nil)
 	t.Cleanup(func() { _ = db.Close() })
@@ -111,7 +110,7 @@ func outboxProof(t *testing.T, outbox common.Address, code common.Hash, root bri
 		t.Fatal(err)
 	}
 	state.MustUpdate(crypto.Keccak256(outbox[:]), account)
-	return state.Hash(), publication.OutboxOpening{
+	return state.Hash(), bridge.OutboxOpening{
 		Account: prove(state, outbox[:]), Count: prove(storage, countKey[:]), Root: prove(storage, rootKey[:]),
 	}
 }
@@ -174,7 +173,7 @@ func TestHistoricalOutboxArchiveFallback(t *testing.T) {
 	primary, unavailable := serve(errors.New("pruned state"))
 	archive, available := serve(nil)
 	bundle := demandBundle{accepted: post, outbox: outbox, outboxCode: code}
-	if _, err := bundle.openHistorical(t.Context(), proofConfig{RPC: primary, ArchiveRPC: archive}, id, 6, true); err != nil || unavailable.calls.Load() != 1 || available.calls.Load() != 1 {
+	if _, err := bundle.openHistorical(t.Context(), proofConfig{RPC: primary, ArchiveRPC: archive}, id, 6); err != nil || unavailable.calls.Load() != 1 || available.calls.Load() != 1 {
 		t.Fatalf("primary %d, Archive %d: %v", unavailable.calls.Load(), available.calls.Load(), err)
 	}
 }

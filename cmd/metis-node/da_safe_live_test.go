@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -97,11 +98,11 @@ func TestSafeDAReplayOnEthereum(t *testing.T) {
 	refs.EL1 = secondary.URL
 	referenceFile := filepath.Join(t.TempDir(), "refs.json")
 	writeTestJSON(t, referenceFile, refs)
-	archives, err := jsonfile.Read[[]dastore.Target](os.Getenv("METIS_DA_ARCHIVE_CONFIG"))
-	if err != nil || len(archives) != 1 {
+	target, err := jsonfile.Read[dastore.Target](os.Getenv("METIS_DA_ARCHIVE_CONFIG"))
+	if err != nil {
 		t.Fatalf("expected one development archive: %v", err)
 	}
-	store := newSafeTestProxy(t, archives[0].Endpoint)
+	store := newSafeTestProxy(t, target.Endpoint)
 	archive := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if inject.Load() && r.Method == http.MethodGet {
 			reorg.Store(true)
@@ -109,9 +110,9 @@ func TestSafeDAReplayOnEthereum(t *testing.T) {
 		store.ServeHTTP(w, r)
 	}))
 	t.Cleanup(archive.Close)
-	archives[0].Endpoint = archive.URL
+	target.Endpoint = archive.URL
 	archiveFile := filepath.Join(t.TempDir(), "archive.json")
-	writeTestJSON(t, archiveFile, archives)
+	writeTestJSON(t, archiveFile, target)
 	history := t.TempDir()
 	witnesses, err := filepath.Glob(filepath.Join(work, "history", "*.history.json"))
 	if err != nil {
@@ -173,7 +174,37 @@ func TestSafeDAReplayOnEthereum(t *testing.T) {
 	}
 	inject.Store(false)
 	reorg.Store(false)
-	out, err := run(accepted.AcceptedID, archiveFile)
+	// After removing the fault, both Beacon references must have a usable
+	// finality update before the command can compare IDs. A pending reference
+	// proves neither the positive nor the negative case. Only retry an empty
+	// response under the same deadline, and never retry the injected reorg.
+	confirmed := func(id common.Hash, config string) (string, error) {
+		for {
+			out, err := run(id, config)
+			if out != "" || !errors.Is(err, l1source.ErrReferencePending) {
+				return out, err
+			}
+			select {
+			case <-ctx.Done():
+				return out, err
+			case <-time.After(time.Second):
+			}
+		}
+	}
+	// The three checks have independent commands and scratch directories.
+	// Start all of them after the injected withdrawal is cleared so neither
+	// full replay consumes the other checks' window for a usable reference.
+	type response struct {
+		out string
+		err error
+	}
+	var archived, beacon, wrong response
+	var checks sync.WaitGroup
+	checks.Go(func() { archived.out, archived.err = confirmed(accepted.AcceptedID, archiveFile) })
+	checks.Go(func() { beacon.out, beacon.err = confirmed(accepted.AcceptedID, "") })
+	checks.Go(func() { wrong.out, wrong.err = confirmed(common.Hash{42}, archiveFile) })
+	checks.Wait()
+	out, err := archived.out, archived.err
 	type safeReplayResult struct {
 		SafeView, TargetAcceptedID common.Hash
 		ProvisionalHead            protocol.Head
@@ -186,12 +217,12 @@ func TestSafeDAReplayOnEthereum(t *testing.T) {
 	if err != nil || reported.Number.Cmp(inclusion.Number) < 0 {
 		t.Fatalf("reported Ethereum block predates the selected acceptance: %v", err)
 	}
-	beaconOnly, err := run(accepted.AcceptedID, "")
+	beaconOnly, err := beacon.out, beacon.err
 	var fromBeacon safeReplayResult
 	if err != nil || json.Unmarshal([]byte(beaconOnly), &fromBeacon) != nil || fromBeacon.SafeView == (common.Hash{}) || fromBeacon.TargetAcceptedID != accepted.AcceptedID || fromBeacon.ProvisionalHead != want {
 		t.Fatalf("Beacon-only replay differs from signed head: %q, %v", beaconOnly, err)
 	}
-	if out, err := run(common.Hash{42}, archiveFile); err == nil || !strings.Contains(err.Error(), "different AcceptedID") || out != "" {
+	if out, err := wrong.out, wrong.err; err == nil || !strings.Contains(err.Error(), "different AcceptedID") || out != "" {
 		t.Fatalf("wrong AcceptedID produced a result %q: %v", out, err)
 	}
 	if entries, err := os.ReadDir(scratch); err != nil || len(entries) != 0 {

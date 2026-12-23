@@ -170,7 +170,7 @@ func (r *StateRotation) replay(ctx context.Context, target protocol.Head) error 
 
 func (n *Node) replayStateRotationRecord(ctx context.Context) error {
 	h := n.head.H + 1
-	next, err := n.verifyStoredTransition(ctx, h)
+	next, _, err := n.verifyStoredTransition(ctx, h)
 	if err != nil {
 		return fmt.Errorf("state rotation at %d: %w", h, err)
 	}
@@ -238,7 +238,7 @@ func (n *Node) PublishStateRotation(ctx context.Context, r *StateRotation) (func
 	}
 	old := n.installedBackend
 	n.installedBackend = r.working.installedBackend
-	n.publishInstalledView()
+	publishErr := n.publishInstalledView()
 	r.dir = ""
 	cleanup := func() error {
 		closeErr := storage.ClosePathState(old.stateDB, old.trie)
@@ -247,7 +247,7 @@ func (n *Node) PublishStateRotation(ctx context.Context, r *StateRotation) (func
 		}
 		return os.RemoveAll(old.stateDir) // #nosec G703 -- retired state generation, with readers drained.
 	}
-	return cleanup, syncErr
+	return cleanup, errors.Join(syncErr, publishErr)
 }
 
 // Sync the freezer and Pebble directory entries before making their
@@ -288,7 +288,7 @@ func (n *Node) verifyStateRotationCoverage(r *StateRotation) error {
 		if record.ID != trust.AcceptedID {
 			return view.haltOnSettlementConflict(settlement)
 		}
-		covered = covered || record.RegisteredID == trust.RegisteredID
+		covered = covered || (record.RegisteredID == trust.RegisteredID && record.HistoryVersion == trust.HistoryVersion)
 	}
 	if !covered {
 		return errors.New("waiting for the verified finalized checkpoint in the current settlement view")

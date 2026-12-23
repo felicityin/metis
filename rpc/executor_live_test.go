@@ -2,6 +2,7 @@ package rpc_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"math/big"
@@ -23,20 +24,42 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/ethclient"
 
-	"github.com/metisl2/metis/internal/signing/keystore"
-
 	"github.com/metisl2/metis/executor/indexer"
 	"github.com/metisl2/metis/executor/scheduler"
-	"github.com/metisl2/metis/executor/txmanager"
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/jsonfile"
+	"github.com/metisl2/metis/internal/signing/keystore"
 	"github.com/metisl2/metis/l1source"
 	metisnode "github.com/metisl2/metis/node"
-	"github.com/metisl2/metis/protocol"
 	"github.com/metisl2/metis/protocol/bridge"
 	metisrpc "github.com/metisl2/metis/rpc"
+	"github.com/metisl2/metis/txmanager"
 	"github.com/metisl2/metis/txpool"
 )
+
+// A live Beacon node can briefly return a finality update without quorum.
+// Wait for usable evidence before checking the exact applied origin.
+func deliverySnapshot(ctx context.Context, x *indexer.Index, img *genesis.Image, reference l1source.Reference, number uint64) (indexer.EthereumSnapshot, error) {
+	snapshot, err := x.EthereumAt(number)
+	if !errors.Is(err, pebble.ErrNotFound) {
+		return snapshot, err
+	}
+	deadline := time.Now().Add(time.Minute)
+	for {
+		_, err = x.SyncEthereum(ctx, img, reference)
+		if err == nil {
+			return x.EthereumAt(number)
+		}
+		if !errors.Is(err, l1source.ErrReferencePending) || time.Now().After(deadline) {
+			return snapshot, err
+		}
+		select {
+		case <-ctx.Done():
+			return snapshot, ctx.Err()
+		case <-time.After(time.Second):
+		}
+	}
+}
 
 func executorDelivery(t *testing.T, work, url string, n *metisnode.Node, img *genesis.Image, pool *txpool.Pool, reference l1source.Reference) [][]byte {
 	t.Helper()
@@ -51,7 +74,7 @@ func executorDelivery(t *testing.T, work, url string, n *metisnode.Node, img *ge
 		t.Fatal(err)
 	}
 	number := uint64(origin.BlockNumber)
-	_, domain, _, ok := img.HubProfile(number)
+	_, domain, _, ok := img.HubProfile()
 	if !ok {
 		t.Fatal("missing historical Ethereum hub")
 	}
@@ -60,12 +83,7 @@ func executorDelivery(t *testing.T, work, url string, n *metisnode.Node, img *ge
 	if err != nil {
 		t.Fatal(err)
 	}
-	snapshot, err := x.EthereumAt(number)
-	if errors.Is(err, pebble.ErrNotFound) {
-		if _, err = x.SyncEthereum(ctx, img, reference); err == nil {
-			snapshot, err = x.EthereumAt(number)
-		}
-	}
+	snapshot, err := deliverySnapshot(ctx, x, img, reference, number)
 	closeErr := x.Close()
 	if err != nil || closeErr != nil || snapshot.Number < number {
 		t.Fatalf("Ethereum index has not covered applied origin %d: %+v %v %v", number, snapshot, err, closeErr)
@@ -74,12 +92,7 @@ func executorDelivery(t *testing.T, work, url string, n *metisnode.Node, img *ge
 	if err != nil {
 		t.Fatal(err)
 	}
-	addresses, err := jsonfile.Read[struct {
-		SystemAddresses struct{ L2BridgeDispatcher, L2FeeLedger common.Address }
-	}]("../genesis/profile.json")
-	if err != nil {
-		t.Fatal(err)
-	}
+	addresses := genesis.SystemAddresses()
 	retired := os.Getenv("METIS_BRIDGE_STEP") == "asset-retirement-delivery"
 	prefix := "executor-"
 	keyNumber := byte(9)
@@ -111,16 +124,16 @@ func executorDelivery(t *testing.T, work, url string, n *metisnode.Node, img *ge
 	if err != nil {
 		t.Fatal(err)
 	}
-	profile, _ := img.ProfilesAt(n.Head().H + 1)
-	dispatcher := addresses.SystemAddresses.L2BridgeDispatcher
+	version := manifest.ProtocolVersion
+	dispatcher := addresses.L2BridgeDispatcher
 	code, err := client.CodeAtHash(ctx, dispatcher, n.Head().ExecutionHash)
 	if err != nil {
 		t.Fatal(err)
 	}
 	cfg := scheduler.Configuration{MaxRetrySeconds: 60, ReserveDirectory: filepath.Join(work, "reserve-incidents"), DailyBudgetWei: big.NewInt(2e18), MinBalanceWei: new(big.Int),
-		RPC: url, Journal: filepath.Join(work, prefix+"nonce"), DispatcherArtifact: "contracts/out/L2BridgeDispatcher.sol/L2BridgeDispatcher.json",
+		RPC: url, JournalRoot: filepath.Join(work, prefix+"nonce"), DispatcherArtifact: "contracts/out/L2BridgeDispatcher.sol/L2BridgeDispatcher.json",
 		Domain: txmanager.Domain{GenesisHeight: manifest.ExecutionGenesisHeight, Genesis: img.Commitments.ExecutionBlockHash, ChainID: img.Execution.Config.ChainID, Sender: sender, FirstNonce: first},
-		Source: domain, Dispatcher: dispatcher, FeeLedger: addresses.SystemAddresses.L2FeeLedger, DispatcherCodeHash: crypto.Keccak256Hash(code), ProtocolProfile: profile,
+		Source: domain, Dispatcher: dispatcher, FeeLedger: addresses.L2FeeLedger, DispatcherCodeHash: crypto.Keccak256Hash(code), ProtocolVersion: version,
 		KeystoreFile: keyFile, PasswordFile: password, Indexed: &scheduler.IndexConfig{Network: filepath.Join(work, "source"), Contracts: "contracts/out", EthereumRPC: reference.ExecutionURL, BeaconURL: reference.BeaconURL, Directory: indexDir, Queue: filepath.Join(work, "executor-schedule"), ScanLimit: 8, RetrySeconds: 1},
 	}
 	permit := scheduler.Permission{CumulativeBudgetWei: big.NewInt(2e18), AcceptUnboundedDA: true, Indexed: true, Authorization: common.HexToHash("0x01"), Expires: time.Now().Add(time.Hour), MaxNetworkFeeWei: big.NewInt(1e18), FeeCapWei: big.NewInt(2000000000), TipCapWei: big.NewInt(1), GasLimit: 8000000}
@@ -146,8 +159,13 @@ func executorDelivery(t *testing.T, work, url string, n *metisnode.Node, img *ge
 		t.Fatal(err)
 	}
 	save(prefix+"permission.json", permitBytes)
+	initCmd := exec.CommandContext(ctx, "go", "run", "./cmd/metis-executor", "tx", "init", "--config", filepath.Join(work, prefix+"config.json"))
+	initCmd.Dir = ".."
+	if b, e := initCmd.CombinedOutput(); e != nil {
+		t.Fatal(e, string(b))
+	}
 	if retired {
-		cmd := exec.CommandContext(ctx, "go", "run", "./cmd/metis-executor", "transactions", "--config", filepath.Join(work, prefix+"config.json"), "--permission", filepath.Join(work, prefix+"permission.json"))
+		cmd := exec.CommandContext(ctx, "go", "run", "./cmd/metis-executor", "run", "--once", "--config", filepath.Join(work, prefix+"config.json"), "--permission", filepath.Join(work, prefix+"permission.json"))
 		cmd.Dir = ".."
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("retirement delivery %v %s", err, out)
@@ -260,7 +278,7 @@ func checkExecutorDelivery(t *testing.T, work, url string) {
 	defer client.Close()
 	// Re-run the real scheduler after installation. Accounting must finish even
 	// though the next nonce was occupied by the deliberately independent duplicate.
-	cmd := exec.CommandContext(t.Context(), "go", "run", "./cmd/metis-executor", "transactions", "--config", filepath.Join(work, prefix+"config.json"), "--permission", filepath.Join(work, prefix+"permission.json"))
+	cmd := exec.CommandContext(t.Context(), "go", "run", "./cmd/metis-executor", "run", "--once", "--config", filepath.Join(work, prefix+"config.json"), "--permission", filepath.Join(work, prefix+"permission.json"))
 	cmd.Dir = ".."
 	out, err := cmd.CombinedOutput()
 	if err == nil || !strings.Contains(string(out), txmanager.ErrUnknownNonce.Error()) {
@@ -329,7 +347,7 @@ func checkExecutorDelivery(t *testing.T, work, url string) {
 		t.Fatal(err)
 	}
 	defer func() { _ = x.Close() }()
-	m, err := txmanager.Open(cfg.Journal, cfg.Domain, client, nil, nil)
+	m, err := txmanager.Open(cfg.JournalRoot, cfg.Domain, client, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -360,21 +378,21 @@ func checkExecutorDelivery(t *testing.T, work, url string) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		want := scheduler.Succeeded
+		want := bridge.StatusSucceeded
 		if retired {
-			want = scheduler.FailedFinal
+			want = bridge.StatusFailed
 		}
 		if mixed && !retired && ((i == 0 && envelope.MessageType != bridge.AssetTransferKind) || (i > 0 && envelope.MessageType != bridge.GenericCallKind)) {
 			t.Fatal("mixed execution needs one asset and one Generic")
 		}
 		if i == 1 && !mixed || i == 2 && mixed {
-			want = scheduler.GenericFailedFinal
+			want = bridge.StatusFailed
 		}
 		wantEarned := envelope.SourceFee.AmountWei.String()
 		if mixed && !retired && i == 0 {
 			wantEarned = "0"
 		}
-		if settled.Message != commitments.MessageID || settled.Message != id || settled.Outcome != want || settled.EarnedWei != wantEarned || settled.ExecutionFeeWei != r.Included.ExecutionFee.String() || settled.DAFeeWei == "0" {
+		if settled.Message != commitments.MessageID || settled.Message != id || settled.Status != want || settled.EarnedWei != wantEarned || settled.ExecutionFeeWei != r.Included.ExecutionFee.String() || settled.DAFeeWei == "0" {
 			t.Fatal("wrong per-message outcome or fees", settled)
 		}
 		if retired {
@@ -417,19 +435,14 @@ func checkRetiredPrincipal(t *testing.T, work string, c *ethclient.Client, cfg s
 	if err != nil {
 		t.Fatal(err)
 	}
-	profile, err := jsonfile.Read[struct {
-		SystemAddresses struct{ L2NativeReserve common.Address }
-	}]("../genesis/profile.json")
-	if err != nil {
-		t.Fatal(err)
-	}
+	addresses := genesis.SystemAddresses()
 	header, err := c.HeaderByHash(t.Context(), r.Included.Block)
 	if err != nil {
 		t.Fatal(err)
 	}
 	balance := func(hash common.Hash) *big.Int {
 		t.Helper()
-		if info.Token == profile.SystemAddresses.L2NativeReserve {
+		if info.Token == addresses.L2NativeReserve {
 			b, err := c.BalanceAtHash(t.Context(), asset.Recipient, hash)
 			if err != nil {
 				t.Fatal(err)
@@ -471,22 +484,18 @@ func submitDuringProofOutage(t *testing.T, work string) {
 	db := filepath.Join(work, "unavailable-proof")
 	type proof struct {
 		Database, Inbox, Network, Contracts, RPC string
-		Stores                                   struct {
-			Region    string
-			Buckets   [2]string
-			Endpoints [2]string
-		}
+		Store                                    struct{ Region, Bucket, Endpoint string }
 	}
 	cfg := struct {
 		Proof     proof
 		Execution map[string]string
 	}{
-		Execution: map[string]string{"Config": filepath.Join(work, "executor-config.json"), "Permission": filepath.Join(work, "executor-permission.json")},
+		Execution: map[string]string{"Config": filepath.Join(work, "executor-config.json")},
 		Proof:     proof{Database: db, Inbox: db + ".inbox", Network: filepath.Join(work, "source"), Contracts: "contracts/out", RPC: outage.URL},
 	}
-	cfg.Proof.Stores.Region = "us-east-1"
-	cfg.Proof.Stores.Buckets = [2]string{"isolated-origin", "isolated-mirror"}
-	cfg.Proof.Stores.Endpoints = [2]string{outage.URL, outage.URL}
+	cfg.Proof.Store.Region = "us-east-1"
+	cfg.Proof.Store.Bucket = "isolated-origin"
+	cfg.Proof.Store.Endpoint = outage.URL
 	input, err := json.Marshal(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -495,19 +504,33 @@ func submitDuringProofOutage(t *testing.T, work string) {
 	if err = os.WriteFile(file, input, 0600); err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.CommandContext(t.Context(), "go", "run", "./cmd/metis-executor", "run", "--once", "--config", file)
+	if run := os.Getenv("METIS_JOINT_RUN"); run != "" {
+		// Keep both services running while the DA account recovers. Repeat
+		// the one-shot probe below to check the restart and its exit status.
+		joint := exec.CommandContext(t.Context(), "bash", "tools/bridge/joint-executor.sh", work, run)
+		joint.Dir = ".."
+		if out, err := joint.CombinedOutput(); err != nil {
+			t.Fatalf("joint worker delivery: %v %s", err, out)
+		}
+	}
+	cmd := exec.CommandContext(t.Context(), "go", "run", "./cmd/metis-executor", "run", "--once", "--config", file, "--permission", filepath.Join(work, "executor-permission.json"))
 	cmd.Dir = ".."
 	output, err := cmd.CombinedOutput()
 	if err == nil {
 		t.Fatal("executor failed to report the injected RPC outage")
 	}
 	account, err := jsonfile.Read[struct {
-		Head            *protocol.Head
-		NextNonce       *uint64
-		PendingExposure *txmanager.PendingExposure
-		LastError       string
+		Height      *uint64
+		NextNonce   *uint64
+		Pending     *txmanager.PublicRecord
+		ReservedWei string
+		LastError   string
 	}](filepath.Join(work, "executor-nonce.status.json"))
-	if err != nil || account.LastError != "" || account.Head == nil || account.NextNonce == nil || account.PendingExposure == nil || !account.PendingExposure.UnboundedDA || account.PendingExposure.OperatingTotalWei == nil || account.PendingExposure.OperatingTotalWei.Sign() <= 0 {
+	if err != nil || account.LastError != "" || account.Height == nil || account.NextNonce == nil || account.Pending == nil || len(account.Pending.Versions) != 1 {
+		t.Fatalf("missing pending version during proof outage: %+v %v", account, err)
+	}
+	exposure := account.Pending.Versions[0].Reservation
+	if exposure == nil || exposure.DAExposure != txmanager.UnboundedDA || exposure.OperatingTotalWei == nil || exposure.OperatingTotalWei.Sign() <= 0 || exposure.OperatingTotalWei.String() != account.ReservedWei {
 		t.Fatalf("execution account did not reserve its signed fee exposure during proof source outage: %+v %v; executor output: %s", account, err, output)
 	}
 	observed, err := json.Marshal(account)

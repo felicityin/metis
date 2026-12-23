@@ -128,11 +128,11 @@ func TestRewardPoolBoundaries(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		next, _, err := s.BeginNormal(0, 1, 1)
+		next, _, err := s.BeginNormal(&protocol.Bid{SequencerIndex: 0, Amount: 1}, 1)
 		if err != nil {
 			t.Fatal(err)
 		}
-		out, err := next.EndNormal(state.RequestContext{Parent: &s, Height: 1, ExecutionHeight: 1}, 0, 1, nil)
+		out, err := next.EndNormal(state.RequestContext{Parent: &s, Height: 1, ExecutionHeight: 1}, &protocol.Bid{SequencerIndex: 0, Amount: 1}, nil)
 		want := uint64(0)
 		if pool == 5 {
 			want = 5
@@ -201,13 +201,13 @@ func TestRejectGenesisInputs(t *testing.T) {
 		edit       func(*Manifest)
 	}{
 		{"bond below minimum", "genesis bond below minimum", func(m *Manifest) { setAllBonds(m, m.MinBondGwei-1) }},
-		{"jail duration outside profile", "genesis duration outside profile range", func(m *Manifest) { m.Economics.JailSeconds = state.MaxDurationSeconds + 1 }},
-		{"principal delay outside profile", "genesis duration outside profile range", func(m *Manifest) { m.Economics.WithdrawalDelaySeconds = state.MaxDurationSeconds + 1 }},
+		{"jail duration outside protocol range", "genesis duration outside protocol range", func(m *Manifest) { m.Economics.JailSeconds = state.MaxDurationSeconds + 1 }},
+		{"principal delay outside protocol range", "genesis duration outside protocol range", func(m *Manifest) { m.Economics.WithdrawalDelaySeconds = state.MaxDurationSeconds + 1 }},
 		{"missing operations owner", "missing genesis role", func(m *Manifest) { m.OperationsVaultOwner = common.Address{} }},
 		{"missing key reveal fee", "invalid genesis key reveal fee or timeout", func(m *Manifest) { m.KeyRevealDAFeeWei = nil }},
 		{"zero key reveal timeout", "invalid genesis key reveal fee or timeout", func(m *Manifest) { m.Economics.KeyRevealTimeout = 0 }},
 		{"one-height key reveal timeout", "invalid genesis key reveal fee or timeout", func(m *Manifest) { m.Economics.KeyRevealTimeout = 1 }},
-		{"key reveal timeout outside profile", "invalid genesis key reveal fee or timeout", func(m *Manifest) {
+		{"key reveal timeout outside protocol range", "invalid genesis key reveal fee or timeout", func(m *Manifest) {
 			m.Economics.KeyRevealTimeout = state.MaxKeyRevealTimeout + 1
 		}},
 		{"no positive bid", "invalid genesis auction parameters", func(m *Manifest) { m.MaxBidGwei = 0 }},
@@ -345,7 +345,7 @@ func TestRejectInvalidCommittedPredeploy(t *testing.T) {
 			}
 			i.Commitments.ExecutionStateRoot = b.Root()
 			i.Commitments.ExecutionBlockHash = b.Hash()
-			configRoot, err := protocol.HashTreeRoot(&development.ExecutionConfig)
+			configRoot, err := protocol.HashTreeRoot(&initialExecutionConfig)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -439,21 +439,21 @@ func TestManifestSlashPresence(t *testing.T) {
 			}
 			dir := t.TempDir()
 			file := filepath.Join(dir, "manifest.json")
-			const slashField = "Economics.SlashGwei"
+			const slashField = "Economics.SlashBPS"
 			const invalidBounds = "invalid genesis auction parameters"
 			for _, tc := range []struct{ name, field, value, wantErr string }{
 				{"no economics", "Economics", "", slashField},
 				{"null economics", "Economics", "null", slashField},
 				{"invalid economics", "Economics", "[]", slashField},
-				{"missing", "SlashGwei", "", slashField},
-				{"null", "SlashGwei", "null", slashField},
-				{"negative", "SlashGwei", "-1", slashField},
-				{"string", "SlashGwei", `"1"`, slashField},
-				{"fraction", "SlashGwei", "1.25", slashField},
-				{"overflow", "SlashGwei", "18446744073709551616", slashField},
-				{"zero", "SlashGwei", "0", ""},
-				{"minimum", "SlashGwei", strconv.FormatUint(base.MinBondGwei, 10), ""},
-				{"above minimum", "SlashGwei", strconv.FormatUint(base.MinBondGwei+1, 10), invalidBounds},
+				{"missing", "SlashBPS", "", slashField},
+				{"null", "SlashBPS", "null", slashField},
+				{"negative", "SlashBPS", "-1", slashField},
+				{"string", "SlashBPS", `"1"`, slashField},
+				{"fraction", "SlashBPS", "1.25", slashField},
+				{"overflow", "SlashBPS", "18446744073709551616", slashField},
+				{"zero", "SlashBPS", "0", ""},
+				{"minimum", "SlashBPS", strconv.FormatUint(base.MinBondGwei, 10), ""},
+				{"full rate", "SlashBPS", "10000", ""}, {"above 100 percent", "SlashBPS", "10001", invalidBounds},
 				{"missing minimum", "MinBondGwei", "", invalidBounds},
 				{"missing maximum", "MaxBidGwei", "", invalidBounds},
 				{"missing cap", "MaxBondGwei", "", invalidBounds},
@@ -465,7 +465,7 @@ func TestManifestSlashPresence(t *testing.T) {
 						t.Fatal(err)
 					}
 					target := manifest
-					if tc.field == "SlashGwei" {
+					if tc.field == "SlashBPS" {
 						if err := json.Unmarshal(manifest["Economics"], &econ); err != nil {
 							t.Fatal(err)
 						}
@@ -505,7 +505,7 @@ func TestManifestSlashPresence(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					if tc.field == "SlashGwei" && strconv.FormatUint(m.Economics.SlashGwei, 10) != tc.value {
+					if tc.field == "SlashBPS" && strconv.FormatUint(m.Economics.SlashBPS, 10) != tc.value {
 						t.Fatal("changed slash")
 					}
 					_, err = m.validateNativeGenesis()

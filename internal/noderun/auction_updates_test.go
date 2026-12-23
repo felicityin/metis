@@ -153,7 +153,7 @@ func sparseAuctionParent(t *testing.T, n *node.Node, replicas []*node.Node, v, s
 		return raw
 	}
 	clock := nativeSigningClock(n.Head().Time)
-	block := func(input protocol.Input, reveals ...protocol.KeyRevealSidecar) {
+	block := func(input protocol.Quote, reveals ...protocol.KeyRevealSidecar) {
 		t.Helper()
 		raw, err := n.Produce(t.Context(), &clock, v, seq, input, reveals...)
 		if err != nil {
@@ -168,10 +168,10 @@ func sparseAuctionParent(t *testing.T, n *node.Node, replicas []*node.Node, v, s
 			}
 		}
 	}
-	block(protocol.Input{Transactions: [][]byte{
+	block(protocol.Quote{Transactions: [][]byte{
 		tx(3, auctionFixtureKey(t, 65).Address(), 35000000, ""),
 		tx(3, m.HubOwner, 35000000, ""),
-		tx(65, address, 0, "request", protocol.Exit, uint64(63), common.Address{}, uint64(0)),
+		tx(65, address, 0, "exitSequencer", uint64(63)),
 		tx(4, address, 0, "authorizeSequencerCreation", m.LiquidRecipient),
 	}})
 	if len(n.RouteAuthority().Sequencers) != 63 {
@@ -181,7 +181,14 @@ func sparseAuctionParent(t *testing.T, n *node.Node, replicas []*node.Node, v, s
 	pub := newKey.PublicKey()
 	network := protocol.NetworkInstanceID(m.Instance)
 	bond := m.Sequencers[0].BondGwei
-	block(protocol.Input{Transactions: [][]byte{tx(3, address, bond, "createSequencer", m.LiquidRecipient, newKey.Address(), pub.ID(network), bond, new(big.Int))}})
+	reveal := struct {
+		KeyID  [32]byte
+		Refund common.Address
+		TipWei *big.Int
+	}{pub.ID(network), m.LiquidRecipient, new(big.Int)}
+	block(protocol.Quote{Transactions: [][]byte{
+		tx(3, address, bond, "createSequencer", newKey.Address(), bond, reveal),
+	}})
 	_, before, err := n.InstalledView().NativeStateAt(n.Head().H)
 	if err != nil {
 		t.Fatal(err)
@@ -199,8 +206,8 @@ func sparseAuctionParent(t *testing.T, n *node.Node, replicas []*node.Node, v, s
 	if err != nil {
 		t.Fatal(err)
 	}
-	block(protocol.Input{KeyReveals: []protocol.KeyRevealCommitment{sidecar.Reveal}}, sidecar)
-	block(protocol.Input{Transactions: [][]byte{
+	block(protocol.Quote{KeyReveals: []protocol.KeyRevealCommitment{sidecar.Reveal}}, sidecar)
+	block(protocol.Quote{Transactions: [][]byte{
 		tx(4, address, 0, "authorizeSequencer", uint64(64), true),
 		tx(3, address, 300, "topUpBid", uint64(64)),
 	}})
@@ -247,12 +254,11 @@ func runRelayAuction(t *testing.T, tc auctionCase) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = n.Close() })
-	// Share the execution state across peers, with distinct signers,
-	// journals and circuits. The continuous raise run splits the 64
-	// clients into four groups so one coordinator does not serialize
-	// every client’s update against every other client’s first bid.
+	// Keep distinct signers, journals and circuits. Split every full
+	// roster across four replicas so a single test coordinator does not
+	// serialize all 64 clients' first bids within the signed window.
 	replicaCount := 1
-	if tc.saturate {
+	if tc.count == 64 {
 		replicaCount = 4
 	}
 	replicas := make([]*node.Node, replicaCount)
@@ -417,7 +423,7 @@ func runRelayAuction(t *testing.T, tc auctionCase) {
 		relays[1].Update(changed)
 		awaitRemoteHead(t, vh, gateways[1].ID, changed.Head)
 		n.BeforeOpen = func() error { return local.checkOpenProgress(q) }
-		_, blocked := n.ProduceAuction(ctx, wallClock{}, v, offers)
+		_, blocked := n.ProduceBlock(ctx, wallClock{}, v, offers, nil)
 		n.BeforeOpen = nil
 		duty, err := v.AuctionDuty(a.Head.H+1, protocol.FirstAttempt)
 		if !errors.Is(blocked, errSyncing) || err != nil || duty.Open != nil {
@@ -450,7 +456,7 @@ func runRelayAuction(t *testing.T, tc auctionCase) {
 		n.OnPublicAuction = func(a protocol.PublicAuction) { observed = a.Open }
 	}
 	started := time.Now()
-	raw, err := n.ProduceAuction(ctx, wallClock{}, v, offers)
+	raw, err := n.ProduceBlock(ctx, wallClock{}, v, offers, nil)
 	var arrival, durable time.Time
 	for i, offer := range offers {
 		d := offer.Direct.(*measuredOffer)

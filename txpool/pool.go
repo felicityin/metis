@@ -39,14 +39,11 @@ type Pool struct {
 	pool                     *legacypool.LegacyPool
 	parent                   protocol.Head
 	header                   *types.Header
-	price                    *uint64
 	index                    *uint64
 	globalSlots, globalQueue uint64
 	Telemetry                *telemetry.Node
 	OnAdmission              func(common.Hash)
 }
-
-func (p *Pool) CanEstimateFees() bool { return p.index != nil }
 
 // View supplies execution and fee inputs from a single installed parent.
 type View interface {
@@ -56,9 +53,9 @@ type View interface {
 	OpenExecutionPublication(*types.Header) (*protocol.SourcePublication, []byte, error)
 	ParentProjection(*types.Header, common.Hash, []byte) ([]byte, error)
 	NextDAPrice(*protocol.SourcePublication) uint64
-	EstimateOpen(*types.Header, common.Hash, uint64) (protocol.Open, error)
+	EstimateBuild(*types.Header, common.Hash, uint64) (protocol.BuildContext, error)
 	EstimateContext() execution.NormalContext
-	SequencerBeneficiary(index, openTime uint64) (common.Address, error)
+	EstimateProducer(*uint64, uint64) (string, common.Address, error)
 }
 
 type poolChain struct{ current func() View }
@@ -138,7 +135,7 @@ func (p *Pool) SwitchState(publish func() (func() error, error)) error {
 	view := p.current()
 	p.header = view.ExecutionChain().CurrentHeader()
 	p.pool.Reset(nil, p.header)
-	p.parent, p.price = view.Head(), nil
+	p.parent = view.Head()
 	return errors.Join(err, cleanup())
 }
 
@@ -151,7 +148,7 @@ func (p *Pool) refresh(view View) {
 		header = view.ExecutionChain().CurrentHeader()
 		p.pool.Reset(p.header, header)
 	}
-	p.parent, p.header, p.price = view.Head(), header, nil
+	p.parent, p.header = view.Head(), header
 }
 
 // installedSource shares authenticated source data between admission and
@@ -186,17 +183,36 @@ func (p *Pool) installedSource(view View, header *types.Header, withProjection b
 	return source, nil
 }
 
-// daPrice applies the native fee parameters of the refreshed common head.
-func (p *Pool) daPrice(view View) (uint64, error) {
-	if p.price == nil {
-		source, err := p.installedSource(view, p.header, false)
-		if err != nil {
-			return 0, err
-		}
-		price := view.NextDAPrice(source.publication)
-		p.price = &price
+type daTerms struct {
+	price         uint64
+	envelopeUnits uint32
+}
+
+// Only source facts are cached. Select the meter and price again for
+// each prediction or actual attempt on the installed parent.
+func (p *Pool) daTerms(view View, candidate *types.Header) (daTerms, error) {
+	source, err := p.installedSource(view, p.header, false)
+	if err != nil {
+		return daTerms{}, err
 	}
-	return *p.price, nil
+	var at uint64
+	if candidate == nil {
+		o, err := view.EstimateBuild(p.header, source.publication.AnchorRoot, uint64(time.Now().Unix())) // #nosec G115 -- current Unix time
+		if err != nil {
+			return daTerms{}, err
+		}
+		at = o.ExecutionTime
+	} else {
+		if candidate.ParentHash != p.parent.ExecutionHash {
+			return daTerms{}, errors.New("stale candidate execution context")
+		}
+		at = candidate.Time
+	}
+	frozen := view.EstimateContext()
+	if _, err := frozen.ExecutionUpgrades(view.ExecutionChain().Config(), p.header, at); err != nil {
+		return daTerms{}, err
+	}
+	return daTerms{view.NextDAPrice(source.publication), frozen.Schedule.RulesAt(at).DAEnvelopeUnits}, nil
 }
 
 // Submit accounts for the remaining signed transactions of this sender, including replacements.
@@ -253,7 +269,7 @@ func (p *Pool) admit(tx *types.Transaction) (common.Hash, error) {
 	if err != nil {
 		return common.Hash{}, err
 	}
-	price, err := p.daPrice(view)
+	terms, err := p.daTerms(view, nil)
 	if err != nil {
 		return common.Hash{}, err
 	}
@@ -261,7 +277,7 @@ func (p *Pool) admit(tx *types.Transaction) (common.Hash, error) {
 	if err := db.Error(); err != nil {
 		return common.Hash{}, err
 	}
-	if err := reserveTxBudget(tx, balance, price); err != nil {
+	if err := terms.reserveTxBudget(tx, balance); err != nil {
 		return common.Hash{}, err
 	}
 	pending, queued := p.pool.ContentFrom(from)
@@ -270,7 +286,7 @@ func (p *Pool) admit(tx *types.Transaction) (common.Hash, error) {
 			if other.Nonce() == tx.Nonce() {
 				continue
 			}
-			if err := reserveTxBudget(other, balance, price); err != nil {
+			if err := terms.reserveTxBudget(other, balance); err != nil {
 				return common.Hash{}, err
 			}
 		}
@@ -294,12 +310,12 @@ func (p *Pool) Select(parent protocol.Head, header *types.Header, maxBytes uint6
 	if err != nil {
 		return nil, err
 	}
-	price, err := p.daPrice(view)
+	terms, err := p.daTerms(view, header)
 	if err != nil {
 		return nil, err
 	}
 	policy := view.ExecutionParameters()
-	return p.pending(min(maxBytes, policy.MaxCandidateBytes), policy.MaxTransactions, db, header, price)
+	return p.pending(min(maxBytes, policy.MaxCandidateBytes), policy.MaxTransactions, db, header, terms)
 }
 
 type accountHead struct {
@@ -331,7 +347,7 @@ func (q *accountHeap) Pop() any {
 	return item
 }
 
-func (p *Pool) pending(maxBytes, maxCount uint64, db *elstate.StateDB, h *types.Header, price uint64) ([][]byte, error) {
+func (p *Pool) pending(maxBytes, maxCount uint64, db *elstate.StateDB, h *types.Header, terms daTerms) ([][]byte, error) {
 	pending, _ := p.pool.Pending(txpool.PendingFilter{MinTip: common.U2560, BaseFee: uint256.MustFromBig(h.BaseFee)})
 	q := make(accountHeap, 0, len(pending))
 	advance := func(a *accountHead) {
@@ -352,7 +368,7 @@ func (p *Pool) pending(maxBytes, maxCount uint64, db *elstate.StateDB, h *types.
 	for addr, list := range pending {
 		advance(&accountHead{balance: db.GetBalance(addr).ToBig(), rest: list})
 	}
-	fixed, err := protocol.SizeSSZ(&protocol.Input{})
+	fixed, err := protocol.SizeSSZ(&protocol.CandidateInput{})
 	if err != nil {
 		return nil, err
 	}
@@ -381,7 +397,7 @@ func (p *Pool) pending(maxBytes, maxCount uint64, db *elstate.StateDB, h *types.
 		if size > protocol.MaxEncodedTxBytes || gasLeft < tx.Gas() || used+size+4 > maxBytes || rlp.ListSize(overhead+rlp.ListSize(txBytes+extent)) > params.MaxBlockSize {
 			continue
 		}
-		if err := reserveTxBudget(tx, a.balance, price); err != nil {
+		if err := terms.reserveTxBudget(tx, a.balance); err != nil {
 			if errors.Is(err, core.ErrInsufficientFunds) {
 				continue
 			}
@@ -423,10 +439,11 @@ func (p *Pool) PendingAccount(addr common.Address) (uint64, types.Transactions, 
 }
 
 type pendingView struct {
-	db              *elstate.StateDB
-	baseFee         *big.Int
-	price, gasLimit uint64
-	policy          protocol.ExecutionParameters
+	db       *elstate.StateDB
+	baseFee  *big.Int
+	terms    daTerms
+	gasLimit uint64
+	policy   protocol.ExecutionParameters
 }
 
 // The caller holds p.mu while using the refreshed pool and its parent state.
@@ -437,7 +454,7 @@ func (p *Pool) pendingView() (pendingView, error) {
 	if err != nil {
 		return pendingView{}, err
 	}
-	price, err := p.daPrice(n)
+	terms, err := p.daTerms(n, nil)
 	if err != nil {
 		return pendingView{}, err
 	}
@@ -446,7 +463,7 @@ func (p *Pool) pendingView() (pendingView, error) {
 	if err != nil {
 		return pendingView{}, err
 	}
-	return pendingView{db, eip1559.CalcBaseFee(n.ExecutionChain().Config(), p.header), price, min(next, params.MaxTxTotalGas), policy}, nil
+	return pendingView{db, eip1559.CalcBaseFee(n.ExecutionChain().Config(), p.header), terms, min(next, params.MaxTxTotalGas), policy}, nil
 }
 
 // geth supplies a nonce-contiguous list. The first ineligible entry blocks its suffix.
@@ -456,7 +473,7 @@ func (v pendingView) executablePrefix(addr common.Address, ready types.Transacti
 		if tx.Gas() > v.gasLimit || tx.GasFeeCapIntCmp(v.baseFee) < 0 {
 			return uint64(i), v.db.Error()
 		}
-		err := reserveTxBudget(tx, balance, v.price)
+		err := v.terms.reserveTxBudget(tx, balance)
 		if errors.Is(err, core.ErrInsufficientFunds) {
 			return uint64(i), v.db.Error()
 		}
@@ -468,12 +485,12 @@ func (v pendingView) executablePrefix(addr common.Address, ready types.Transacti
 }
 
 // reserveTxBudget consumes one nonce's execution, value and DA reservation.
-func reserveTxBudget(tx *types.Transaction, balance *big.Int, price uint64) error {
-	units, err := execution.MeterDA(tx)
+func (terms daTerms) reserveTxBudget(tx *types.Transaction, balance *big.Int) error {
+	units, err := execution.MeterDA(tx, terms.envelopeUnits)
 	if err != nil {
 		return err
 	}
-	cost := execution.DAFee(units, price)
+	cost := execution.DAFee(units, terms.price)
 	cost.Add(cost, tx.Cost())
 	if balance.Cmp(cost) < 0 {
 		return core.ErrInsufficientFunds
@@ -482,40 +499,37 @@ func reserveTxBudget(tx *types.Transaction, balance *big.Int, price uint64) erro
 	return nil
 }
 
-// Estimate accepts the sender and canonical envelope (the signature may be empty).
-func (p *Pool) Estimate(ctx context.Context, from common.Address, raw []byte, now uint64) (protocol.Open, *execution.FeeEstimate, error) {
+// Estimate simulates a signed or unsigned envelope on the caller's pinned view.
+func (p *Pool) Estimate(ctx context.Context, view View, from common.Address, raw []byte, now uint64) (protocol.BuildContext, *execution.FeeEstimate, error) {
 	tx := new(types.Transaction)
 	if err := tx.UnmarshalBinary(raw); err != nil {
-		return protocol.Open{}, nil, err
+		return protocol.BuildContext{}, nil, err
 	}
-	view := p.current()
 	parent := view.ExecutionChain().CurrentHeader()
 	source, err := p.installedSource(view, parent, true)
 	if err != nil {
-		return protocol.Open{}, nil, err
+		return protocol.BuildContext{}, nil, err
 	}
-	o, err := view.EstimateOpen(parent, source.publication.AnchorRoot, now)
+	o, err := view.EstimateBuild(parent, source.publication.AnchorRoot, now)
 	if err != nil {
-		return protocol.Open{}, nil, err
+		return protocol.BuildContext{}, nil, err
 	}
-	if p.index == nil {
-		return protocol.Open{}, nil, errors.New("fee estimation requires a sequencer")
-	}
-	beneficiary, err := view.SequencerBeneficiary(*p.index, o.OpenTime)
+	producer, beneficiary, err := view.EstimateProducer(p.index, o.OpenTime)
 	if err != nil {
-		return protocol.Open{}, nil, err
+		return protocol.BuildContext{}, nil, err
 	}
 	header, err := execution.NormalHeader(view.ExecutionChain().Config(), parent, protocol.ConsensusHeight(o.Parent.H), o.Parent.BlockID, o.ExecutionTime, beneficiary, view.ExecutionParameters())
 	if err != nil {
-		return protocol.Open{}, nil, err
+		return protocol.BuildContext{}, nil, err
 	}
 	frozen := view.EstimateContext()
 	frozen.Price = uint256.NewInt(view.NextDAPrice(source.publication))
 	frozen.ParentProjection = source.projection
 	estimate, err := view.ExecutionChain().EstimateFees(ctx, parent, header, frozen, from, tx)
 	if err != nil {
-		return protocol.Open{}, nil, err
+		return protocol.BuildContext{}, nil, err
 	}
+	estimate.ProductionSource, estimate.Coinbase = producer, beneficiary
 	return o, estimate, nil
 }
 

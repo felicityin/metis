@@ -132,7 +132,7 @@ func TestSourceUpdateFees(t *testing.T) {
 			t.Cleanup(func() { _ = validator.Close(); _ = sequencer.Close() })
 			fixtureFor(validator).source, fixtureFor(sequencer).source = facts, facts
 			clock := testClock(signed.head.Time + 1)
-			raw, err = signed.Produce(t.Context(), &clock, validator, sequencer, protocol.Input{
+			raw, err = signed.Produce(t.Context(), &clock, validator, sequencer, protocol.Quote{
 				BidGwei:      50,
 				Transactions: [][]byte{originReader(t, signed, sequencer, 2)},
 			})
@@ -170,12 +170,12 @@ func TestSourceUpdateFees(t *testing.T) {
 		}
 		var decoded protocol.ReplayRecord
 		if height >= firstFeeHeight {
-			domain := protocol.BlockIDDomain(image.ConsensusProfile().BlockDomain)
-			manifest, blobs, err := da.BuildBatch([][]byte{raw}, domain)
+			schedule := image.Schedule
+			manifest, blobs, err := da.BuildBatch([][]byte{raw}, schedule)
 			if err != nil {
 				t.Fatal(err)
 			}
-			recovered, err := da.RecoverBatch(manifest, blobs, domain)
+			recovered, err := da.RecoverBatch(manifest, blobs, schedule)
 			if err != nil || len(recovered) != 1 {
 				t.Fatalf("H%d DA recovery: %d records, %v", height, len(recovered), err)
 			}

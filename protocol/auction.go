@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"math"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
@@ -16,15 +17,20 @@ type Head struct {
 
 type Open struct {
 	ValidatorKeyID                                                                                 Hash
-	Instance, ProtocolProfile, ExecutionProfile                                                    common.Hash
+	NetworkInstanceID                                                                              common.Hash
+	ProtocolVersion                                                                                ProtocolVersion
 	Parent                                                                                         Head
 	Height, Attempt, OpenTime, ExecutionTime, BidDeadline, SelectionDeadline, RevealWindow, Pacing uint64
-	PublicationPlan, HeightContext                                                                 common.Hash
+	PublicationPlan                                                                                common.Hash
 	MaxCandidateBytes                                                                              uint64
 }
 
-type Input struct {
+// Quote is local to a bidding attempt. Only CandidateInput is delivered.
+type Quote struct {
 	BidGwei uint64
+	CandidateInput
+}
+type CandidateInput struct {
 	// Each element is an EIP-2718 signed transaction in canonical binary form.
 	Transactions [][]byte              `ssz-max:"65536,1048576"`
 	KeyReveals   []KeyRevealCommitment `ssz-max:"16"`
@@ -69,9 +75,9 @@ type Selection struct {
 	SignedTime, RevealDeadline uint64
 }
 type ResultHeader struct {
-	NetworkID                                        common.Hash
+	NetworkInstanceID                                common.Hash
 	Kind                                             uint8
-	Height, Time                                     uint64
+	Height, Time, ExecutionTime                      uint64
 	ParentID, ConsensusRoot, ExecutionHash, BodyRoot common.Hash
 }
 
@@ -81,11 +87,12 @@ type SignedHeader struct {
 	Signature NativeSignature `ssz-max:"65536"`
 }
 type Record struct {
+	Validator          *ValidatorBuild
 	Open               Open
 	Winner             SignedBid
 	Selection          Selection
 	OriginalInput      []byte `ssz-max:"8388608"`
-	Body               ResultBody
+	Decision           AuctionDecision
 	Header             ResultHeader
 	Signature          NativeSignature    `ssz-max:"65536"`
 	KeyRevealWitnesses []KeyRevealSidecar `ssz-max:"16"`
@@ -121,7 +128,7 @@ func (b *Bid) BidID() (common.Hash, error) {
 	return auctionObjectID("METIS_BID_ID", b)
 }
 
-// Both objects include AuctionID, which binds the network, profile, parent and attempt.
+// Both objects include AuctionID, which binds the network, protocol version, parent and attempt.
 func auctionObjectID[T Bid | Selection](domain string, object *T) (common.Hash, error) {
 	root, err := HashTreeRoot(object)
 	if err != nil {
@@ -183,7 +190,7 @@ func (o *Open) AuctionID() (common.Hash, error) {
 		return common.Hash{}, err
 	}
 	build := domainID("METIS_BUILD_CONTEXT", data)
-	buf := append([]byte{}, o.Instance[:]...)
+	buf := append([]byte{}, o.NetworkInstanceID[:]...)
 	buf = binary.LittleEndian.AppendUint64(buf, o.Height)
 	buf = append(buf, o.Parent.BlockID[:]...)
 	buf = binary.LittleEndian.AppendUint64(buf, o.Attempt)
@@ -200,6 +207,9 @@ func DecodeRecord(data []byte) (*Record, error) {
 	if err := UnmarshalSSZ(&r, data); err != nil {
 		return nil, err
 	}
+	if len(r.SignerKeys) != r.SignatureCount() {
+		return nil, errors.New("incorrect role key count")
+	}
 	canonical, err := MarshalSSZ(&r)
 	if err != nil || !bytes.Equal(canonical, data) {
 		return nil, errors.New("noncanonical replay record")
@@ -207,21 +217,17 @@ func DecodeRecord(data []byte) (*Record, error) {
 	return &r, nil
 }
 
-func HeightContext(parent Head, protocolProfile, executionProfile common.Hash) (common.Hash, error) {
-	contextBytes, err := MarshalSSZ(&struct {
-		Parent             Head
-		Profile, Execution common.Hash
-	}{parent, protocolProfile, executionProfile})
-	if err != nil {
-		return common.Hash{}, err
-	}
-	return domainID("METIS_HEIGHT_CONTEXT", contextBytes), nil
-}
-
-func RecoveryParametersID(lead, window uint64) Hash {
-	params := binary.LittleEndian.AppendUint64(nil, lead)
-	params = binary.LittleEndian.AppendUint64(params, window)
-	return Hash(domainID("METIS_RECOVERY_PARAMETERS", params))
-}
-
 const FirstAttempt = 1
+
+// ExecutionTime is shared by actual Opens and simulations. A prebuild
+// can reach the next second but cannot jump over a clock gap.
+func ExecutionTime(parentEL, openTime uint64) (uint64, error) {
+	if parentEL == math.MaxUint64 || openTime == math.MaxUint64 {
+		return 0, errors.New("execution time overflow")
+	}
+	t := max(parentEL+1, openTime)
+	if t > openTime+1 {
+		return 0, errors.New("execution time outside prebuild window")
+	}
+	return t, nil
+}

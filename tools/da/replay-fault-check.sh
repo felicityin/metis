@@ -12,7 +12,7 @@ run=$(mktemp -d "$work/replay-fault.XXXXXX")
 go build -o "$run/" ./cmd/metis-node ./cmd/metis-da
 common=(--network "$work/source" --route "$work/route.json" --accepted-id "$accepted" --through "$through")
 cp -R "$evidence" "$run/corrupt"
-publication=$(jq -er '.Ranges[0].Members[0].Register.blockNumber' "$evidence/publications.json")
+publication=$(jq -er '.Ranges[0].Batches[0].Register.blockNumber' "$evidence/publications.json")
 receipt="$run/corrupt/$((publication)).block.json"
 jq '.Receipts[0].cumulativeGasUsed = "0x1"' "$receipt" > "$receipt.tmp"
 mv "$receipt.tmp" "$receipt"
@@ -21,6 +21,16 @@ if "$run/metis-da" settlement publications verify "${common[@]}" --l1-evidence "
   exit 1
 fi
 rg 'transactions or receipts differ from canonical header' "$run/corrupt.log" >/dev/null
+# Mutate only the selected log. The authenticated block and receipts stay intact.
+for field in data logIndex; do
+  copy="$run/changed-$field"
+  cp -R "$evidence" "$copy"
+  jq --arg field "$field" '.Ranges[0].Batches[0].Blobs[0][$field] =
+    (if $field=="data" then "0x"+("0"*63)+"1" else "0xffff" end)' \
+    "$evidence/publications.json" > "$copy/publications.json"
+  if "$run/metis-da" settlement publications verify "${common[@]}" --l1-evidence "$copy" > "$copy.log" 2>&1; then exit 1; fi
+  rg 'settlement event is absent from its receipt' "$copy.log" >/dev/null
+done
 cp -R "$work/history" "$run/interrupted-history"
 printf '{' > "$run/interrupted-history/$through.history.json"
 replay=("$run/metis-node" replay finalized "${common[@]}" --l1-evidence "$evidence" --archive-config "$METIS_DA_ARCHIVE_CONFIG" --datadir "$run/replay")

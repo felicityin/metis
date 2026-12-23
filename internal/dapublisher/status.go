@@ -1,23 +1,19 @@
-// Publication observations are local operational evidence for one sender and frozen position.
+// Publication observations are local operational evidence for one sender and frozen group.
 package dapublisher
 
 import (
-	"io"
-
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"slices"
 	"time"
 
+	"github.com/cockroachdb/pebble/v2"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
-	"github.com/ethereum/go-ethereum/ethdb"
-	"github.com/ethereum/go-ethereum/ethdb/pebble"
 
 	"github.com/metisl2/metis/da"
+	"github.com/metisl2/metis/txmanager"
 )
 
 type broadcastObservation struct {
@@ -33,72 +29,180 @@ type inclusionObservation struct {
 	NoLongerObservedAt *time.Time `json:",omitempty"`
 }
 
+// A candidate is a lookup hint. Its receipt and Blob evidence must
+// still be verified at the next observation.
+type carrierCandidate struct {
+	TxHash, BlockHash common.Hash
+}
+
+// A descending search can outlive the observation deadline. The initial
+// head authenticates the history already searched when the next round starts.
+type carrierSearch struct {
+	AnchorHeight uint64
+	AnchorHash   common.Hash
+	Next         uint64
+	Window       uint64
+	NextVersion  int
+	NextLog      int
+	Retry        *carrierCandidate `json:",omitempty"`
+}
+
 type publicationObservation struct {
-	Target                 da.SettlementTarget
-	Network                common.Hash
-	BatchHashes            []common.Hash `json:",omitempty"`
-	BlobHashes             []common.Hash `json:",omitempty"`
-	SignedVersions         []common.Hash `json:",omitempty"`
-	BatchID                common.Hash
-	Index                  uint32
-	BatchBlobCount         int
-	Publisher              common.Address
-	PreparedAt             time.Time
-	FirstBroadcastAttempt  *broadcastObservation
-	FirstBroadcastObserved *broadcastObservation
-	Included               *inclusionObservation
-	PastInclusions         []inclusionObservation
-	LastCheckedAt          time.Time
+	Indexed          bool           `json:",omitempty"`
+	Search           *carrierSearch `json:",omitempty"`
+	ProvisionalNonce *uint64        `json:",omitempty"`
+	LatestNonce      *uint64        `json:",omitempty"`
+	PreviousNonces   []uint64       `json:",omitempty"`
+	Nonce            *uint64
+	Authorization    common.Hash
+	Target           da.SettlementTarget
+	Network          common.Hash
+	Manifest         da.BatchManifest `json:"-"`
+	BatchHashes      []common.Hash    `json:"-"`
+
+	SignedVersions           []common.Hash `json:",omitempty"`
+	BatchID                  common.Hash
+	GroupIndex               uint32
+	BatchBlobCount           int
+	Publisher                common.Address
+	PreparedAt               time.Time
+	FirstBroadcastAttempt    *broadcastObservation
+	FirstBroadcastObserved   *broadcastObservation
+	Included                 *inclusionObservation
+	PastInclusions           []inclusionObservation
+	LastCheckedAt            time.Time
+	RegistrationMissingSince time.Time `json:",omitzero"`
+
+	// Derived from this round's coverage and local nonce, never journaled.
+	operatorRecoveryRequired bool
+	pendingSince             time.Time
 }
 
-func (o *publicationObservation) key() []byte {
-	return fmt.Appendf(nil, "observation/%s/%s/%d", o.BatchID, o.Target.Key(), o.Index)
+func (o *publicationObservation) bindIndex(manifest da.BatchManifest, hashes []common.Hash, preparedAt time.Time) {
+	o.Manifest = manifest
+	o.BatchHashes = hashes
+	o.BatchBlobCount = len(hashes)
+	o.PreparedAt = preparedAt
 }
 
-func (o *publicationObservation) load(db ethdb.KeyValueReader) error {
-	found, err := db.Has(o.key())
-	if err != nil || !found {
+func (o *publicationObservation) key() string {
+	return fmt.Sprintf("publication/%s/%s/%s/group/%03d", o.Network, o.Target.Key(), o.BatchID, o.GroupIndex)
+}
+
+func (o *publicationObservation) load(m *txmanager.Manager) error {
+	b, err := m.Task(o.key())
+	if err == nil {
+		var stored publicationObservation
+		if err = json.Unmarshal(b, &stored); err != nil {
+			return err
+		}
+		if o.key() != stored.key() || o.Publisher != stored.Publisher {
+			return errors.New("publication task identity mismatch")
+		}
+		*o = stored
+	} else if !errors.Is(err, pebble.ErrNotFound) {
 		return err
 	}
-	raw, err := db.Get(o.key())
-	if err != nil {
-		return err
+	data, e := m.Task(o.indexKey())
+	if errors.Is(e, pebble.ErrNotFound) && o.BatchBlobCount == 0 {
+		return nil
 	}
-	expected := *o
-	if err := json.Unmarshal(raw, o); err != nil {
-		return err
+	if e != nil {
+		return e
 	}
-	if o.Target != expected.Target || o.Network != expected.Network || o.BatchID != expected.BatchID ||
-		o.Index != expected.Index || o.Publisher != expected.Publisher {
-		return errors.New("stored publication task differs from current target")
+	var index batchIndex
+	if e = json.Unmarshal(data, &index); e != nil {
+		return e
+	}
+	id, e := index.Manifest.ID()
+	if e != nil || id != o.BatchID || index.Manifest.NetworkInstanceID != o.Network || index.Manifest.VerifyBlobHashes(index.Hashes) != nil || (o.BatchBlobCount != 0 && len(index.Hashes) != o.BatchBlobCount) {
+		return errors.New("invalid frozen publication index")
+	}
+	if int(o.GroupIndex) >= da.GroupCount(len(index.Hashes)) {
+		return errInvalidRange
+	}
+	o.bindIndex(index.Manifest, index.Hashes, index.PreparedAt)
+	// A crash can leave a proposed nonce without a signing request. Keep
+	// the consumed round until the journal confirms this task owns the new one.
+	if n := o.ProvisionalNonce; n != nil {
+		r, e := m.Record(*n)
+		if e != nil && !errors.Is(e, pebble.ErrNotFound) {
+			return e
+		}
+		if o.matches(r.Intent.Publication) {
+			o.adopt(*n, r)
+		}
+		o.ProvisionalNonce = nil
 	}
 	return nil
 }
 
-func (o *publicationObservation) put(w ethdb.KeyValueWriter) error {
+func (o *publicationObservation) matches(p *txmanager.Publication) bool {
+	return p != nil && p.BatchID == o.BatchID && p.Target == o.Target.Key() && p.Network == o.Network &&
+		len(o.BatchHashes) > 0 && p.Offset == o.span().Offset && slices.Equal(o.hashes(), p.VersionedHashes)
+}
+
+type batchIndex struct {
+	Manifest   da.BatchManifest
+	Hashes     []common.Hash
+	PreparedAt time.Time
+}
+
+func (o *publicationObservation) indexKey() string { return "batch-index/" + o.BatchID.Hex() }
+
+// Persist the immutable index once per Batch, before any group can reference it.
+func (o *publicationObservation) saveIndex(m *txmanager.Manager) error {
+	if len(o.BatchHashes) == 0 {
+		return nil
+	}
+	if _, err := m.Task(o.indexKey()); !errors.Is(err, pebble.ErrNotFound) {
+		return err
+	}
+	b, err := json.Marshal(batchIndex{o.Manifest, o.BatchHashes, o.PreparedAt})
+	if err != nil {
+		return err
+	}
+	return m.SaveTask(o.indexKey(), b)
+}
+
+func (o *publicationObservation) save(m *txmanager.Manager) error {
+	if err := o.saveIndex(m); err != nil {
+		return err
+	}
 	b, err := json.Marshal(o)
 	if err != nil {
 		return err
 	}
-	return w.Put(o.key(), b)
+	return m.SaveTask(o.key(), b)
 }
 
-func (o *publicationObservation) save(db ethdb.KeyValueStore) error {
-	if err := o.put(db); err != nil {
-		return err
-	}
-	return db.SyncKeyValue()
+func (o *publicationObservation) tracked(active bool) (txmanager.TrackedTask, error) {
+	b, err := json.Marshal(o)
+	return txmanager.TrackedTask{Key: o.key(), Data: b, Active: active}, err
 }
 
-func (o *publicationObservation) reportIncluded(store ethdb.KeyValueStore, out io.Writer) error {
-	if err := o.save(store); err != nil {
+func savePositions(m *txmanager.Manager, positions []*publicationObservation, active bool) error {
+	if err := positions[0].saveIndex(m); err != nil {
 		return err
 	}
-	_, err := fmt.Fprintln(out, o.Included.TxHash)
-	return err
+	updates := make([]txmanager.TrackedTask, 0, len(positions))
+	for _, o := range positions {
+		update, err := o.tracked(active)
+		if err != nil {
+			return err
+		}
+		updates = append(updates, update)
+	}
+	return m.SaveTrackedTasks(updates...)
+}
+
+func (o *publicationObservation) saveTracked(m *txmanager.Manager, active bool) error {
+	return savePositions(m, []*publicationObservation{o}, active)
 }
 
 func (o *publicationObservation) reconcile(receipt *types.Receipt) {
+	// Only a completed observation can discard the search after a match.
+	o.Search = nil
 	now := time.Now().UTC()
 	o.LastCheckedAt = now
 	if o.Included != nil {
@@ -116,39 +220,4 @@ func (o *publicationObservation) reconcile(receipt *types.Receipt) {
 		o.Included = &inclusionObservation{broadcastObservation: broadcastObservation{receipt.TxHash, now},
 			BlockHash: receipt.BlockHash, BlockNumber: receipt.BlockNumber.Uint64(), TransactionIndex: receipt.TransactionIndex}
 	}
-}
-
-func Status(writer io.Writer, dir string, genesis common.Hash, contract common.Address, id common.Hash) error {
-	base := filepath.Join(dir, genesis.Hex(), contract.Hex())
-	accounts, err := os.ReadDir(base)
-	if err != nil {
-		return err
-	}
-	out := json.NewEncoder(writer)
-	for _, account := range accounts {
-		if !account.IsDir() || !common.IsHexAddress(account.Name()) {
-			continue
-		}
-		if err := writeObservations(filepath.Join(base, account.Name()), id, out); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func writeObservations(dir string, id common.Hash, out *json.Encoder) (err error) {
-	db, err := pebble.New(dir, 16, 16, "", true)
-	if err != nil {
-		return fmt.Errorf("open offline journal for %s (this sender’s publish command must have exited): %w", filepath.Base(dir), err)
-	}
-	defer func() { err = errors.Join(err, db.Close()) }()
-	prefix := []byte("observation/" + id.Hex() + "/")
-	it := db.NewIterator(prefix, nil)
-	defer it.Release()
-	for it.Next() {
-		if err := out.Encode(json.RawMessage(it.Value())); err != nil {
-			return err
-		}
-	}
-	return it.Error()
 }

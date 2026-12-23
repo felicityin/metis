@@ -49,7 +49,9 @@ const route = load("route.json"),
   genesis = load("source/commitments.json");
 const sequencers = ["sequencer-a", "sequencer-b"];
 const roles = ["validator", ...sequencers];
-const system = JSON.parse(readFileSync("genesis/profile.json")).SystemAddresses;
+const { SystemAddresses: system, ProtocolVersion } = JSON.parse(
+  readFileSync("spec/protocol/v1.json"),
+);
 const endpoint = (name) => "http://127.0.0.1:" + load(name + "/network.json").RPC.HTTPPort;
 const appliedOrigin = (role) =>
   createPublicClient({ transport: http(endpoint(role), { retryCount: 0 }) }).request({
@@ -220,13 +222,21 @@ if (action === "init") {
     method: "metis_estimateTransactionFees",
     params: [worker, tx],
   });
+  assert.equal(
+    BigInt(estimate.protocolVersion),
+    BigInt(ProtocolVersion),
+    "estimate outside approved protocol version",
+  );
   const config = "worker.json";
-  const first = existsSync(path(config))
+  const initialize = !existsSync(path(config));
+  const first = !initialize
     ? load(config).Domain.FirstNonce
     : await l2.getTransactionCount({ address: worker });
-  save(config, {
+  // Publish worker.json only once its account journal has been initialized.
+  const candidate = initialize ? "worker.init.json" : config;
+  save(candidate, {
     RPC: endpoint("sequencer-a"),
-    Journal: path("worker-nonces"),
+    JournalRoot: path("worker-nonces"),
     DispatcherArtifact: "contracts/out/L2BridgeDispatcher.sol/L2BridgeDispatcher.json",
     Domain: {
       GenesisHeight: m.ExecutionGenesisHeight ?? 0,
@@ -240,15 +250,14 @@ if (action === "init") {
       TargetChainId: m.ChainID,
       SourceNetworkInstanceId: route.genesisHash,
       TargetNetworkInstanceId: m.Instance,
-      OutboxInstanceId: m.GenericBridge.L1OutboxInstance,
-      MessageVersion: 1,
-      CommitmentVersion: 1,
+      OutboxInstanceId: m.GenericBridge.L1OutboxInstanceID,
+      BridgeVersion: m.GenericBridge.L1BridgeVersion,
       Direction: 0,
     },
     Dispatcher: system.L2BridgeDispatcher,
     DispatcherCodeHash: keccak256(await l2.getCode({ address: system.L2BridgeDispatcher })),
     FeeLedger: system.L2FeeLedger,
-    ProtocolProfile: estimate.protocolProfileId,
+    ProtocolVersion,
     KeystoreFile: path(keyFile),
     PasswordFile: path("operator.password"),
     MinBalanceWei: 0,
@@ -277,9 +286,13 @@ if (action === "init") {
     TipCapWei: 1,
     GasLimit: 8000000,
   });
-  const stores = load("stores.json");
+  if (initialize) {
+    run(path("metis-executor"), ["tx", "init", "--config", path(candidate)], { stdio: "inherit" });
+    renameSync(path(candidate), path(config));
+  }
+  const store = load("store.json");
   save("executor.json", {
-    Execution: { Config: path(config), Permission: path("permission.json") },
+    Execution: { Config: path(config) },
     Proof: {
       Database: path("proof-index"),
       Inbox: path("publication-inbox"),
@@ -288,7 +301,7 @@ if (action === "init") {
       Contracts: "contracts/out",
       RPC: endpoint("sequencer-a"),
       CollectSeconds: 0,
-      Stores: { Region: "us-east-1", Endpoints: stores, Buckets: ["metis-bridge", "metis-bridge"] },
+      Store: store,
     },
   });
 } else if (action === "height") {
@@ -320,38 +333,35 @@ if (action === "init") {
       functionName: "checkpoint",
     }),
   ]);
-  const last = logs.at(-1);
+  const { executionSummary, messageStatus } = await import("./bridge-message.mjs");
   const status = {
     ethereum: ethHead,
     metis: metisHead.H,
     accepted: accepted.consensusHeight,
-    e2m: {
-      delivered: logs.length,
-      lastMessage: last?.args.messageID,
-      transaction: last?.transactionHash,
-    },
+    e2m: executionSummary(logs),
     m2e: { outboxCount: checkpoint[1] },
     routesReady: existsSync(path("routes-ready")),
   };
-  if (checkpoint[1] > 0n && existsSync(path("stores.json"))) {
-    const instance = suite.outboxInstances.m2e[0],
+  if (checkpoint[1] > 0n && existsSync(path("store.json"))) {
+    const instance = suite.outboxInstances.m2e,
       capacity = BigInt(m.GenericBridge.EpochCapacity);
     const tree = bridgeTreeID({
       sourceDomain: instance.domain,
       outboxInstanceId: instance.id,
-      commitmentVersion: 1,
+      bridgeVersion: instance.bridgeVersion,
       epochCapacity: capacity,
     });
-    const origin = load("stores.json")[0];
+    const store = load("store.json");
+    const origin = store.Endpoint + "/" + store.Bucket;
     try {
       // New messages can open an epoch before its first authenticated root is visible.
       for (let epoch = (checkpoint[1] - 1n) / capacity; epoch >= 0n; epoch--) {
         const res = await fetch(
-          origin + "/metis-bridge/v1/trees/" + tree + "/epochs/" + epoch + "/latest.json",
+          origin + "/v1/trees/" + tree + "/epochs/" + epoch + "/latest.json",
           { signal: AbortSignal.timeout(5000) },
         );
         if (res.status === 404) continue;
-        if (!res.ok) throw Error("mirror returned " + res.status);
+        if (!res.ok) throw Error("proof store returned " + res.status);
         status.m2e.latestPublication = { ...(await res.json()), epoch };
         break;
       }
@@ -368,7 +378,8 @@ if (action === "init") {
       status[key] = {
         updatedAt: monitor.updatedAt,
         error: monitor.lastError,
-        head: monitor.head?.H ?? monitor.metis?.Head.H,
+        head: monitor.metis?.Head.H,
+        executionHeight: monitor.height,
       };
     }
   }
@@ -383,7 +394,6 @@ if (action === "init") {
     ),
   );
   if (arg) {
-    const { messageStatus } = await import("./bridge-message.mjs");
     const pair = load("site/bridge-config.json").pairs[0];
     status.message = await messageStatus(arg, pair, l1, l2, accepted.executionHeight);
   }

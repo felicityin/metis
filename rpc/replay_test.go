@@ -231,7 +231,7 @@ func TestReplayInputRPC(t *testing.T) {
 
 		// The publication matches the node's replayed source and opens its SSZ input.
 		p, status := in.Published, n.SourceStatus()
-		if p.AnchorRoot != status.Published || uint64(p.Slot) != status.BeaconSlot || uint64(p.Number) != status.ExecutionNumber || uint64(p.Time) != status.ExecutionTime {
+		if p.AnchorRoot != status.Published || uint64(p.Slot) != status.BeaconSlot || uint64(p.Number) != status.ExecutionNumber || uint64(p.Time) != status.L1ExecutionTime {
 			t.Fatalf("height %d publication differs from replay", h)
 		}
 		if root, err := genesis.AnchorInputRoot(p.Input); err != nil || root != p.AnchorRoot {
@@ -267,7 +267,7 @@ func TestReplayInputRPC(t *testing.T) {
 		}
 
 		equalJSON(t, "pending history "+itoa(h), in.PendingHistory, wantPending)
-		instance = r.Open.Instance
+		instance = r.Open.NetworkInstanceID
 		checkReplayParent(t, client, instance, in.Head, r.Header, p.AnchorRoot)
 		pending = pending || wantPending != nil
 	}

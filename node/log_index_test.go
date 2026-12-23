@@ -55,7 +55,7 @@ func TestLogIndexSnapshotContinuation(t *testing.T) {
 	clock := testClock(n.Head().Time)
 	install := func(transactions ...[]byte) {
 		t.Helper()
-		input := protocol.Input{BidGwei: 10, Transactions: transactions}
+		input := protocol.Quote{BidGwei: 10, Transactions: transactions}
 		signed, err := archive.Produce(t.Context(), &clock, validator, sequencer, input)
 		if err == nil {
 			err = archive.Import(t.Context(), signed)
@@ -73,7 +73,9 @@ func TestLogIndexSnapshotContinuation(t *testing.T) {
 	base := n.head
 	n.useBase(&installedBase{Head: base, Source: n.source, Native: *n.native, OriginStorageRoot: n.frozen.OriginStorageRoot})
 	n.historyBase = n.base
-	n.publishInstalledView()
+	if err := n.publishInstalledView(); err != nil {
+		t.Fatal(err)
+	}
 	rawdb.DeleteReceipts(n.el, base.ExecutionHash, base.E)
 	n.StartLogIndex()
 	install()

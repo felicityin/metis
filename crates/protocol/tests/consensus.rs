@@ -13,7 +13,7 @@ use hash::tagged;
 #[path = "support/signature.rs"]
 mod signing;
 use metis_protocol::{
-    BlockIDDomain, Hash, HeaderRoot, derive_block_id, keccak256,
+    Hash, HeaderRoot, ProtocolVersion, addresses, derive_block_id, keccak256,
     normal::{Bid, Head, Input, ReplayRecord},
     payload::{ObjectDescriptor, payload_commitment},
 };
@@ -109,22 +109,11 @@ fn vector(name: &str) -> Vec<u8> {
     HISTORY.read(name).unwrap()
 }
 // Check the frozen development Open against the last committed CL and EL times.
-fn verify_open_context(
-    r: &ReplayRecord,
-    profile: &Value,
-    plan_root: Root,
-    parent_time: u64,
-    execution_time: u64,
-) {
-    let o = &r.open;
-    assert_eq!(
-        o.protocol_profile.as_slice(),
-        bytes(&profile["ProtocolProfileID"])
-    );
-    assert_eq!(
-        o.execution_profile.as_slice(),
-        bytes(&profile["ExecutionProfileID"])
-    );
+fn verify_open_context(r: &ReplayRecord, plan_root: Root, parent_time: u64, execution_time: u64) {
+    let o = &r.body.auction().unwrap().open(&r.body.context);
+    assert_eq!(o.protocol_version, ProtocolVersion::V1);
+    assert_eq!(r.header.execution_time, o.execution_time);
+    assert!(r.header.time >= r.header.execution_time);
     assert_eq!(o.publication_plan, plan_root);
     assert_eq!(o.parent.time, parent_time);
     assert!(o.open_time >= parent_time && o.attempt > 0);
@@ -134,26 +123,18 @@ fn verify_open_context(
     assert_eq!(o.reveal_window, 2);
     assert_eq!(o.pacing, 1);
     assert_eq!(o.max_candidate_bytes, 1 << 20);
-    assert_eq!(
-        o.height_context,
-        tagged(
-            b"METIS_HEIGHT_CONTEXT",
-            &[
-                &o.parent.as_ssz_bytes(),
-                &o.protocol_profile,
-                &o.execution_profile
-            ]
-        )
-    );
-    assert_eq!(r.header.network_id, o.instance);
+    assert_eq!(r.header.network_instance_id, o.network_instance_id);
 }
 fn verify_decision_window(r: &ReplayRecord) -> Result<u64, &'static str> {
-    let start = r.body.decision_window_start;
-    let original = r.selection.signed_time;
+    let start = r.body.auction().unwrap().decision_window_start;
+    let original = r.body.auction().unwrap().selection.signed_time;
     let original_deadline = original
-        .checked_add(r.open.reveal_window)
+        .checked_add(r.body.auction().unwrap().reveal_window)
         .ok_or("original deadline overflow")?;
-    assert_eq!(r.selection.reveal_deadline, original_deadline);
+    assert_eq!(
+        r.body.auction().unwrap().selection.reveal_deadline,
+        original_deadline
+    );
     if start != original
         && start
             <= original_deadline
@@ -163,7 +144,7 @@ fn verify_decision_window(r: &ReplayRecord) -> Result<u64, &'static str> {
         return Err("invalid recovery window");
     }
     let deadline = start
-        .checked_add(r.open.reveal_window)
+        .checked_add(r.body.auction().unwrap().reveal_window)
         .ok_or("decision deadline overflow")?;
     if r.header.time < start {
         return Err("result before authorized window");
@@ -196,21 +177,21 @@ fn verify_winner<'a>(
     r: &ReplayRecord,
     eligible_key: impl Fn(&Bid) -> Result<&'a [u8], &'static str>,
 ) -> Result<Root, &'static str> {
-    let o = &r.open;
-    let b = &r.winner.bid;
+    let o = &r.body.auction().unwrap().open(&r.body.context);
+    let b = &r.body.auction().unwrap().bid;
 
     let build = tagged(b"METIS_BUILD_CONTEXT", &[&o.as_ssz_bytes()]);
     let auction = tagged(
         b"METIS_AUCTION_ID",
         &[
-            &o.instance,
+            &o.network_instance_id,
             &o.height.to_le_bytes(),
             &o.parent.block_id,
             &o.attempt.to_le_bytes(),
             &build,
         ],
     );
-    let descriptor = r.winner.descriptor;
+    let descriptor = r.body.auction().unwrap().descriptor;
     assert_eq!(b.auction_id, auction);
     assert_eq!((descriptor.object_type, descriptor.codec_version), (1, 1));
     if !(1..=o.max_candidate_bytes).contains(&descriptor.original_length) {
@@ -223,20 +204,26 @@ fn verify_winner<'a>(
     if !signing::verifies(
         b"METIS_BID_SIGN",
         b.tree_hash_root().0,
-        &r.winner.signature,
+        &r.signatures[0],
         eligible_key(b)?,
     ) {
         return Err("wrong Bid signer");
     }
     let winner = tagged(b"METIS_BID_ID", &[&b.tree_hash_root().0]);
-    assert_eq!(r.selection.auction_id, auction);
-    assert!((o.bid_deadline..=o.selection_deadline).contains(&r.selection.signed_time));
-    assert_eq!(
-        r.selection.reveal_deadline,
-        r.selection.signed_time + o.reveal_window
+    assert_eq!(r.body.auction().unwrap().selection.auction_id, auction);
+    assert!(
+        (o.bid_deadline..=o.selection_deadline)
+            .contains(&r.body.auction().unwrap().selection.signed_time)
     );
-    assert!(r.header.time >= r.selection.signed_time && r.header.time > o.parent.time);
-    assert_eq!(r.selection.winning_bid, winner);
+    assert_eq!(
+        r.body.auction().unwrap().selection.reveal_deadline,
+        r.body.auction().unwrap().selection.signed_time + o.reveal_window
+    );
+    assert!(
+        r.header.time >= r.body.auction().unwrap().selection.signed_time
+            && r.header.time > o.parent.time
+    );
+    assert_eq!(r.body.auction().unwrap().selection.winning_bid, winner);
     Ok(auction)
 }
 
@@ -326,7 +313,7 @@ fn replay_history(steps: &[(&str, u8, u8, u64, u64)], source: bool, case: Networ
     let mut pool = m["RewardPoolGwei"].as_u64().unwrap();
     let econ = &m["Economics"];
     let reward = econ["FixedRewardGwei"].as_u64().unwrap();
-    let slash = econ["SlashGwei"].as_u64().unwrap();
+    let slash_bps = econ["SlashBPS"].as_u64().unwrap();
     let network = bytes(&m["Instance"]);
     let validator = bytes(&m["Validator"]["Key"]);
     let mut tree = NativeTree::new(network.clone(), &rows);
@@ -334,11 +321,8 @@ fn replay_history(steps: &[(&str, u8, u8, u64, u64)], source: bool, case: Networ
         tree.root().as_slice(),
         bytes(&genesis["ConsensusStateRoot"])
     );
-    let profile: Value =
-        serde_json::from_str(include_str!("../../../genesis/profile.json")).unwrap();
-    let domain = BlockIDDomain(Hash(bytes(&profile["BlockIDDomain"]).try_into().unwrap()));
     let anchor = rows.iter().find(|row| row["Namespace"] == 9).unwrap();
-    let version = bytes(&profile["AuthenticationVersion"]).try_into().unwrap();
+    let version = ProtocolVersion::V1.rules().unwrap().auth_version.0;
     let mut published = initial.value_root(&authority, version).unwrap();
     assert_eq!(published.as_slice(), bytes(&anchor["ValueRoot"]));
     let successor = source.then(|| {
@@ -381,15 +365,16 @@ fn replay_history(steps: &[(&str, u8, u8, u64, u64)], source: bool, case: Networ
         let raw = read(entry);
         let r = ReplayRecord::from_ssz_bytes(&raw).unwrap();
         assert_eq!(r.as_ssz_bytes(), raw);
-        let o = &r.open;
+        let o = &r.body.auction().unwrap().open(&r.body.context);
         let hdr = &r.header;
-        let b = &r.winner.bid;
+        let b = &r.body.auction().unwrap().bid;
         let body = &r.body;
         assert_eq!(
             (
                 hdr.kind,
-                body.predicate,
-                body.decision_window_start != r.selection.signed_time,
+                body.predicate(),
+                body.auction().unwrap().decision_window_start
+                    != r.body.auction().unwrap().selection.signed_time,
                 b.sequencer_index
             ),
             (kind, predicate, recovered != 0, winner_index),
@@ -456,18 +441,17 @@ fn replay_history(steps: &[(&str, u8, u8, u64, u64)], source: bool, case: Networ
         let plan = planned
             .map(|a| a.value_root(&authority, version).unwrap())
             .unwrap_or(published);
-        verify_open_context(&r, &profile, plan, parent_time, execution_time);
+        verify_open_context(&r, plan, parent_time, execution_time);
         assert_eq!(o.parent.h, h - 1);
         assert_eq!(o.parent.block_id, parent);
         assert_eq!(hdr.parent_id, parent);
         assert_eq!(o.parent.consensus_root, tree.root());
         assert_eq!(o.height, h);
         assert_eq!(hdr.height, h);
-        assert_eq!(o.instance.as_slice(), network);
+        assert_eq!(o.network_instance_id.as_slice(), network);
         assert_eq!(o.parent.e, e);
         assert_eq!(o.parent.execution_hash, execution_hash);
         assert_eq!(o.parent.execution_root, execution_root);
-        assert_eq!(body.open_root, o.tree_hash_root().0);
         let bidder_key = |bid: &Bid, open_time| -> Result<&[u8], &'static str> {
             let member = &members[usize::try_from(bid.sequencer_index).unwrap()];
             assert!(bid.amount <= m["MaxBidGwei"].as_u64().unwrap());
@@ -490,8 +474,7 @@ fn replay_history(steps: &[(&str, u8, u8, u64, u64)], source: bool, case: Networ
                 execution_root,
             },
             network.as_slice().try_into().unwrap(),
-            bytes(&profile["ProtocolProfileID"]).try_into().unwrap(),
-            bytes(&profile["ExecutionProfileID"]).try_into().unwrap(),
+            execution_time,
             native.validator(),
             |bid| native.bidder(bid, o.open_time),
         )
@@ -518,28 +501,27 @@ fn replay_history(steps: &[(&str, u8, u8, u64, u64)], source: bool, case: Networ
             );
         }
         verify_winner(&r, |bid| bidder_key(bid, o.open_time)).unwrap();
-        assert_eq!(r.body.open_root, o.tree_hash_root().0);
-        let selection = r.selection.id();
-        assert_eq!(body.selection_root, selection);
         let deadline = verify_decision_window(&r).unwrap();
         let member = &mut members[b.sequencer_index as usize];
         let key = b.sequencer_index.to_le_bytes();
         if hdr.kind != 2 {
             assert_eq!(
-                r.winner.descriptor,
+                r.body.auction().unwrap().descriptor,
                 ObjectDescriptor::new(1, 1, &r.original_input)
             )
         }
-        assert_eq!(b.payload, body.payload);
+        member.bid_balance -= b.amount;
+        if hdr.kind != 1 {
+            pending += b.amount;
+        }
         match hdr.kind {
             1 => {
                 if !live && member.jailed_until != 0 {
                     assert_eq!(o.open_time, member.jailed_until, "first bid at jail expiry");
                 }
-                assert_eq!(body.predicate, 0);
+                assert_eq!(body.predicate(), 0);
                 let input = Input::from_ssz_bytes(&r.original_input).unwrap();
-                assert_eq!(input.bid_gwei, b.amount);
-                member.bid_balance -= b.amount;
+
                 if reward > 0 && pool >= reward {
                     pool -= reward;
                 }
@@ -576,7 +558,7 @@ fn replay_history(steps: &[(&str, u8, u8, u64, u64)], source: bool, case: Networ
                         Vec::new()
                     };
                     if live && !transactions.is_empty() {
-                        let vault_address = bytes(&profile["SystemAddresses"]["L2OperationsVault"]);
+                        let vault_address = addresses::L2_OPERATIONS_VAULT.as_slice();
                         let rows = rlp_list(&bal);
                         let row = rows
                             .into_iter()
@@ -584,21 +566,23 @@ fn replay_history(steps: &[(&str, u8, u8, u64, u64)], source: bool, case: Networ
                             .find(|r| rlp_bytes(r[0]) == vault_address)
                             .unwrap();
                         let balances = rlp_list(row[3]);
+                        let envelope_units = o.protocol_version.rules().unwrap().da_envelope_units;
                         for (index, raw) in transactions.iter().enumerate() {
+                            let units = metis_protocol::fees::meter(raw, envelope_units).unwrap();
                             if keccak256(raw).0.as_slice() == expected_transfer {
                                 assert!(h > 2 && !saw_transfer);
                                 assert_eq!(
-                                    r.winner.bid.sequencer_index, 1,
+                                    r.body.auction().unwrap().bid.sequencer_index,
+                                    1,
                                     "local submitting sequencer won"
                                 );
-                                assert_eq!(metis_protocol::fees::meter(raw).unwrap(), 128);
+                                assert_eq!(units, 128);
                                 saw_transfer = true;
                             }
-                            let fee = U256::from(metis_protocol::fees::meter(raw).unwrap())
-                                * U256::from(da_price);
+                            let fee = U256::from(units) * U256::from(da_price);
                             vault = vault.checked_add(fee).unwrap();
                             if case == NetworkCase::Funds {
-                                vault_authority.apply(&profile, raw, &receipts[index], &mut vault);
+                                vault_authority.apply(raw, &receipts[index], &mut vault);
                             }
                             let change = rlp_list(balances[index]);
                             assert_eq!(decode_exact::<u64>(change[0]).unwrap(), index as u64 + 1);
@@ -646,9 +630,9 @@ fn replay_history(steps: &[(&str, u8, u8, u64, u64)], source: bool, case: Networ
                 execution_root = rlp_bytes(rlp_list(&raw)[3]).try_into().unwrap();
             }
             2 => {
-                assert_eq!(body.predicate, 0);
+                assert_eq!(body.predicate(), 0);
                 assert!(r.original_input.is_empty());
-                assert!(r.selection.reveal_deadline < deadline);
+                assert!(r.body.auction().unwrap().selection.reveal_deadline < deadline);
                 if case == NetworkCase::Auction && h > 2 {
                     assert!(hdr.time > deadline);
                 } else {
@@ -663,7 +647,7 @@ fn replay_history(steps: &[(&str, u8, u8, u64, u64)], source: bool, case: Networ
                 }
             }
             3 => {
-                match body.predicate {
+                match body.predicate() {
                     1 => {
                         assert_eq!(r.original_input.len() as u64, o.max_candidate_bytes);
                         assert_eq!(
@@ -674,7 +658,6 @@ fn replay_history(steps: &[(&str, u8, u8, u64, u64)], source: bool, case: Networ
                     2 => {
                         let input = Input::from_ssz_bytes(&r.original_input).unwrap();
                         assert_eq!(input.as_ssz_bytes().as_slice(), &r.original_input[..]);
-                        assert_eq!(input.bid_gwei, b.amount);
                         assert_eq!(input.transactions.len(), 4);
                         let raw_header = read(&format!("{h}.candidate-header.rlp"));
                         let candidate = rlp_list(&raw_header);
@@ -701,6 +684,7 @@ fn replay_history(steps: &[(&str, u8, u8, u64, u64)], source: bool, case: Networ
                     }
                     _ => panic!("unregistered predicate"),
                 }
+                let slash = (member.bond * slash_bps).div_ceil(10_000);
                 member.bond -= slash;
                 pending += slash;
                 member.restricted = true;
@@ -749,15 +733,15 @@ fn replay_history(steps: &[(&str, u8, u8, u64, u64)], source: bool, case: Networ
         );
         assert_eq!(hdr.consensus_root, tree.root());
         assert_eq!(hdr.execution_hash, execution_hash);
-        assert_eq!(body.execution_hash, execution_hash);
+        assert_eq!(hdr.execution_hash, execution_hash);
         assert_eq!(body.tree_hash_root().0, hdr.body_root);
         signature(
             b"METIS_BLOCK_SIGN",
             hdr.tree_hash_root().0,
-            &r.signature,
+            &r.signatures[1],
             &validator,
         );
-        parent = derive_block_id(HeaderRoot(Hash(hdr.tree_hash_root().0)), domain)
+        parent = derive_block_id(HeaderRoot(Hash(hdr.tree_hash_root().0)))
             .0
             .0;
         parent_time = hdr.time;
@@ -838,19 +822,19 @@ fn finalized_snapshot_interval() {
 #[test]
 fn recovery_absence_boundaries() {
     let mut record = ReplayRecord::from_ssz_bytes(&vector("2.ssz")).unwrap();
-    let start = record.body.decision_window_start;
-    let end = start + record.open.reveal_window;
+    let start = record.body.auction().unwrap().decision_window_start;
+    let end = start + record.body.auction().unwrap().reveal_window;
     assert_eq!(verify_decision_window(&record), Ok(end));
-    let original = record.selection.signed_time;
-    let minimum = record.selection.reveal_deadline + 1;
+    let original = record.body.auction().unwrap().selection.signed_time;
+    let minimum = record.body.auction().unwrap().selection.reveal_deadline + 1;
     for illegal in [original - 1, original + 1, minimum] {
-        record.body.decision_window_start = illegal;
+        record.body.auction_mut().unwrap().decision_window_start = illegal;
         assert_eq!(
             verify_decision_window(&record),
             Err("invalid recovery window")
         );
     }
-    record.body.decision_window_start = start;
+    record.body.auction_mut().unwrap().decision_window_start = start;
     for (time, reason) in [
         (start - 1, "result before authorized window"),
         (end - 1, "missing timely delivery judgment"),
@@ -974,10 +958,19 @@ fn check_distributed_history(case: NetworkCase) {
             } else {
                 (
                     1,
-                    u64::from(r.body.decision_window_start != r.selection.signed_time),
+                    u64::from(
+                        r.body.auction().unwrap().decision_window_start
+                            != r.body.auction().unwrap().selection.signed_time,
+                    ),
                 )
             };
-            (file.as_str(), kind, 0, round, r.winner.bid.sequencer_index)
+            (
+                file.as_str(),
+                kind,
+                0,
+                round,
+                r.body.auction().unwrap().bid.sequencer_index,
+            )
         })
         .collect();
     let h = replay_history(&steps, true, case);
@@ -1007,10 +1000,10 @@ fn active_auction_history() {
         let h = reference["Height"].as_u64().unwrap();
         let r = ReplayRecord::from_ssz_bytes(&source_vector(&format!("{h}.ssz"))).unwrap();
         assert_eq!(
-            r.selection.auction_id.as_slice(),
+            r.body.auction().unwrap().selection.auction_id.as_slice(),
             bytes(&reference["Auction"])
         );
-        let selection = r.selection.id();
+        let selection = r.body.auction().unwrap().selection.id();
         assert_eq!(selection.as_slice(), bytes(&reference["Selection"]));
         let round = reference["Round"].as_u64().unwrap();
         assert!(round > 0);

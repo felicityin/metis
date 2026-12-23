@@ -121,8 +121,8 @@ func serveCostProof(t *testing.T, sender, local *service, end uint64) int {
 	t.Helper()
 	ctx := t.Context()
 	id := common.Hash{1}
-	domain := protocol.BlockIDDomain(sender.image.ConsensusProfile().BlockDomain)
-	j, err := da.InstalledSignatureJournal(ctx, 1, end, id, domain, sender.image.ProfilesAt, sender.node.Records())
+	schedule := sender.image.Schedule
+	j, err := da.InstalledSignatureJournal(ctx, 1, end, 1, schedule, sender.node.Records())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -132,9 +132,9 @@ func serveCostProof(t *testing.T, sender, local *service, end uint64) int {
 		t.Fatal(err)
 	}
 
-	local.proofConfig = proofverify.SignatureConfig{SourceProfileID: j.SourceProfileID, SignatureProfileID: id, ProgramID: id, VerifyingKeyID: id, FormatID: id, MaxProofBytes: 1}
+	local.proofConfig = proofverify.SignatureRoutes{{NetworkInstanceID: j.NetworkInstanceID, ProtocolVersion: j.ProtocolVersion, SignatureProofVersion: 1, ProgramID: id, VerifyingKeyID: id, FormatID: id, MaxProofBytes: 1}}
 	local.proofVerifier = historyFixtureVerifier{j}
-	if err := sender.node.InstallSignatureRange(ctx, id, local.proofVerifier, &a, nil); err != nil {
+	if err := sender.node.InstallSignatureRange(ctx, local.proofVerifier, &a, nil); err != nil {
 		t.Fatal(err)
 	}
 	return len(wire)
@@ -143,8 +143,8 @@ func serveCostProof(t *testing.T, sender, local *service, end uint64) int {
 func serveCostManifest(t *testing.T, sender *service, raw [][]byte, start, end int) protocol.SettlementView {
 	t.Helper()
 	id := common.Hash{1}
-	domain := protocol.BlockIDDomain(sender.image.ConsensusProfile().BlockDomain)
-	m, _, err := da.BuildBatch(raw[start-1:end], domain)
+	schedule := sender.image.Schedule
+	m, _, err := da.BuildBatch(raw[start-1:end], schedule)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -175,7 +175,7 @@ func serveCostManifest(t *testing.T, sender *service, raw [][]byte, start, end i
 		}
 		f := protocol.FinalizedRange{Head: head, ID: common.Hash{byte(h)}, RegisteredID: id, Outbox: &box}
 		if h == end {
-			f.BatchID = batch
+			f.BatchCommitment = batch
 		}
 		view.FinalizedRecords = append(view.FinalizedRecords, f)
 		view.Finalized, view.FinalizedID = &head, f.ID

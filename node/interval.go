@@ -16,21 +16,21 @@ import (
 
 func (n *Node) ReplayOriginTransition(ctx context.Context, b storage.ReplayBundle) (*execution.OriginInterval, error) {
 	return replayInterval(ctx, n, b, func(i normalInterval) (*execution.OriginInterval, error) {
-		return execution.OriginTransition(ctx, n, i.db, i.parent, i.header, i.frozen, i.profile)
+		return execution.OriginTransition(ctx, n, i.db, i.parent, i.header, i.frozen)
 	})
 }
 
 func (n *Node) ReplayQueueTransition(ctx context.Context, b storage.ReplayBundle) (*execution.QueueInterval, error) {
 	return replayInterval(ctx, n, b, func(i normalInterval) (*execution.QueueInterval, error) {
 		i.frozen.KeyReveals = i.input.KeyReveals
-		if _, err := n.round().BeginNormal(&i.frozen, i.header, *i.header.SlotNumber, i.winner, i.input.BidGwei); err != nil {
+		if _, err := n.round().BeginNormal(&i.frozen, i.header, *i.header.SlotNumber, i.bid); err != nil {
 			return nil, err
 		}
 		txs, err := i.transactions(len(i.input.Transactions))
 		if err != nil {
 			return nil, err
 		}
-		queue, err := execution.QueueTransition(ctx, n, i.db, i.parent, i.header, i.frozen, i.profile, txs)
+		queue, err := execution.QueueTransition(ctx, n, i.db, i.parent, i.header, i.frozen, txs)
 		if err == nil && queue.PostRoot != i.executionRoot {
 			return nil, errors.New("queue transition differs from signed execution root")
 		}
@@ -40,12 +40,11 @@ func (n *Node) ReplayQueueTransition(ctx context.Context, b storage.ReplayBundle
 
 type normalInterval struct {
 	executionRoot  common.Hash
-	winner         uint64
+	bid            *protocol.Bid
 	db             *state.StateDB
 	parent, header *types.Header
 	frozen         execution.NormalContext
-	profile        common.Hash
-	input          *protocol.Input
+	input          *protocol.CandidateInput
 }
 
 func (i normalInterval) transactions(count int) (types.Transactions, error) {
@@ -70,7 +69,7 @@ func replayInterval[T any](ctx context.Context, n *Node, b storage.ReplayBundle,
 	if r.Header.Height != n.head.H+1 || protocol.CommitResult(r.Header.Kind) != protocol.Normal {
 		return nil, errors.New("expected next NORMAL")
 	}
-	if err := n.prepareReplaySource(b.Source, r.Open.PublicationPlan); err != nil {
+	if err := n.prepareReplaySource(b.Source, r.BuildContext().PublicationPlan); err != nil {
 		return nil, err
 	}
 	defer func() { n.replaySource = nil }()
@@ -78,13 +77,17 @@ func replayInterval[T any](ctx context.Context, n *Node, b storage.ReplayBundle,
 	if err != nil {
 		return nil, err
 	}
-	var input protocol.Input
+	var input protocol.CandidateInput
 	if err = protocol.UnmarshalSSZ(&input, r.OriginalInput); err != nil {
 		return nil, err
 	}
 	frozen := n.frozenExecution()
 	frozen.KeyRevealWitnesses = r.KeyRevealWitnesses
-	parent, h, err := n.round().CandidateHeaders(r.Open, r.Winner.Bid.SequencerIndex)
+	var bid *protocol.Bid
+	if r.Validator == nil {
+		bid = &r.Winner.Bid
+	}
+	parent, h, err := n.round().ProductionHeaders(r.BuildContext(), bid)
 	if err != nil {
 		return nil, err
 	}
@@ -96,8 +99,8 @@ func replayInterval[T any](ctx context.Context, n *Node, b storage.ReplayBundle,
 	if err != nil {
 		return nil, err
 	}
-	_, profile := n.image.ProfilesAt(r.Header.Height)
-	interval, err := export(normalInterval{db: db, parent: parent, header: h, frozen: frozen, profile: profile, executionRoot: expected.ExecutionRoot, winner: r.Winner.Bid.SequencerIndex, input: &input})
+
+	interval, err := export(normalInterval{db: db, parent: parent, header: h, frozen: frozen, executionRoot: expected.ExecutionRoot, bid: bid, input: &input})
 	if err != nil {
 		return nil, err
 	}

@@ -49,6 +49,9 @@ type L1Source struct {
 	Time        hexutil.Uint64 `json:"time"`
 	BaseFee     *hexutil.Big   `json:"baseFee"`
 	BlobFee     *hexutil.Big   `json:"blobFee"`
+	// AuthenticationVersion is the version the source was published under.
+	// It enters AnchorRoot.
+	AuthenticationVersion common.Hash `json:"authenticationVersion"`
 	// Input is the SSZ anchor preimage whose hash tree root is AnchorRoot.
 	Input hexutil.Bytes `json:"input"`
 }
@@ -89,8 +92,8 @@ func (a *nativeAPI) GetReplayInput(ctx context.Context, height hexutil.Uint64) (
 		History: in.History, PendingHistory: in.PendingHistory,
 		Published: L1Source{
 			AnchorRoot: p.AnchorRoot, Finalized: p.BeaconRoot, ForkVersion: p.ForkVersion[:], Slot: hexutil.Uint64(p.BeaconSlot),
-			Execution: p.ExecutionHash, Number: hexutil.Uint64(p.ExecutionNumber), State: p.StateRoot, Time: hexutil.Uint64(p.ExecutionTime),
-			BaseFee: (*hexutil.Big)(p.BaseFee), BlobFee: (*hexutil.Big)(p.BlobBaseFee), Input: in.AnchorInput,
+			Execution: p.ExecutionHash, Number: hexutil.Uint64(p.ExecutionNumber), State: p.StateRoot, Time: hexutil.Uint64(p.L1ExecutionTime),
+			BaseFee: (*hexutil.Big)(p.BaseFee), BlobFee: (*hexutil.Big)(p.BlobBaseFee), AuthenticationVersion: p.AuthenticationVersion, Input: in.AnchorInput,
 		},
 	}
 	if in.Record != nil {

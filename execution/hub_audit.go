@@ -22,16 +22,13 @@ type InstalledRequest struct {
 	Fee     *KeyRevealFeeRecord
 }
 
-// OpenRequestQueue verifies the installed release before interpreting packed
-// slots. A CL-only height inherits the last executed release.
-func OpenRequestQueue(db *state.StateDB, frozen NormalContext, height, consumed uint64) (uint64, error) {
-	stage := db.GetState(frozen.Hub, hubReleaseSlot)
+// OpenRequestQueue authenticates the Hub and Escrow before interpreting their storage.
+func OpenRequestQueue(db *state.StateDB, frozen NormalContext, height, executionTime, consumed uint64) (uint64, error) {
+	runtimeErr := frozen.verifyRequestContracts(db, executionTime)
 	if err := db.Error(); err != nil {
 		return 0, err
 	}
-	release := stage[31]
-	if stage != (common.Hash{31: release}) || release > FinalHubRelease || db.GetState(frozen.Hub, hubLayoutSlot) != HubLayoutAt(release) ||
-		db.GetCodeHash(frozen.Hub) != frozen.Forks.Releases[release].Hash || db.GetCodeHash(frozen.Escrow) != frozen.EscrowCodeHash {
+	if runtimeErr != nil {
 		return 0, &MissingHistory{Kind: "Hub or Escrow layout", Unit: "H", Height: height}
 	}
 	exported, allocated, err := ReadHubCursors(db, frozen.Hub)
@@ -46,14 +43,13 @@ func OpenRequestQueue(db *state.StateDB, frozen NormalContext, height, consumed 
 
 // ReadInstalledRequest is called for a sequence in [1,allocated].
 func ReadInstalledRequest(db *state.StateDB, frozen NormalContext, s *native.BidState, height, sequence uint64) (*InstalledRequest, error) {
-	const hubInstanceSlot = 2
-	instance := db.GetState(frozen.Hub, common.Hash{31: hubInstanceSlot})
+	instance := db.GetState(frozen.Hub, common.Hash{31: HubInstanceSlot})
 	if err := db.Error(); err != nil {
 		return nil, err
 	}
 	var result InstalledRequest
 	if sequence > s.ConsumedSequence {
-		r, err := ReadQueuedRequest(db, frozen.Hub, sequence, frozen.Forks.Heights[FinalHubRelease-1])
+		r, err := ReadQueuedRequest(db, frozen.Hub, sequence, frozen.Schedule)
 		if err != nil {
 			return nil, err
 		}
@@ -67,7 +63,7 @@ func ReadInstalledRequest(db *state.StateDB, frozen NormalContext, s *native.Bid
 		if err := s.Tree.Err(); err != nil {
 			return nil, err
 		}
-		if !ok || record.Sequence != sequence || !protocol.ValidRequestKind(record.Kind) {
+		if !ok || record.Sequence != sequence || !protocol.ValidRequestKind(record.Kind) || !record.ValidRejection() {
 			return nil, errors.New("missing or invalid consumed request")
 		}
 		// Genesis-imported principal records carry their own authenticated IDs.
@@ -156,8 +152,8 @@ func (item InstalledRequest) matchesFee(fee KeyRevealFeeRecord) bool {
 
 // AuditHub checks the complete installed snapshot. Normal execution only opens
 // the affected queue entries and identities.
-func AuditHub(db *state.StateDB, frozen NormalContext, s *native.BidState, height uint64) error {
-	allocated, err := OpenRequestQueue(db, frozen, height, s.ConsumedSequence)
+func AuditHub(db *state.StateDB, frozen NormalContext, s *native.BidState, height, executionTime uint64) error {
+	allocated, err := OpenRequestQueue(db, frozen, height, executionTime, s.ConsumedSequence)
 	if err != nil {
 		return err
 	}
@@ -172,7 +168,7 @@ func AuditHub(db *state.StateDB, frozen NormalContext, s *native.BidState, heigh
 		if r := item.Queued; r != nil {
 			switch r.Kind {
 			case protocol.TopUp, protocol.TopUpBid, protocol.WithdrawPrincipal, protocol.WithdrawBidBalance, protocol.Exit, protocol.SetSequencerKey, protocol.ConfigurePayout, protocol.NominateOwner, protocol.AcceptOwner:
-				if r.Entity > s.LastSequencerIndex || pending[r.Entity] != 0 {
+				if !s.HasMemberIndex(r.Entity) || pending[r.Entity] != 0 {
 					return errors.New("duplicate or unknown queued member")
 				}
 				pending[r.Entity] = seq
@@ -199,6 +195,9 @@ func AuditHub(db *state.StateDB, frozen NormalContext, s *native.BidState, heigh
 }
 
 func auditAdmissionSlots(db *state.StateDB, hub common.Address, s *native.BidState, pending map[uint64]uint64) error {
+	if !s.HasSequencerIndex {
+		return nil
+	}
 	for i := uint64(0); ; i++ {
 		member, ok, err := s.MemberAt(i)
 		if err != nil {

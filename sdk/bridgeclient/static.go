@@ -3,6 +3,7 @@ package bridgeclient
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -18,6 +19,7 @@ import (
 )
 
 type Proof struct {
+	StartNonce      uint64 `json:",string"`
 	Identity        bridge.RootIdentity
 	Evidence        common.Hash
 	Envelopes       []hexutil.Bytes
@@ -25,7 +27,7 @@ type Proof struct {
 }
 
 // BuildRange checks the RootRef, domain, extent, canonical envelopes and membership.
-// The caller chooses the authorized source profile, exact RootRef and resource budget.
+// The caller chooses the authorized source domain, exact RootRef and resource budget.
 func BuildRange(ctx context.Context, client *http.Client, origin *url.URL, domain bridge.SourceDomain, ref common.Hash, nonce, width uint64, maxEnvelopeBytes int64) (Proof, error) {
 	if maxEnvelopeBytes <= 0 {
 		return Proof{}, errEnvelopeBudget
@@ -37,6 +39,7 @@ func BuildRange(ctx context.Context, client *http.Client, origin *url.URL, domai
 	return openEnvelopes(ctx, client, origin, domain, p, nonce, width, &maxEnvelopeBytes)
 }
 
+var errRootCoverage = errors.New("range or source differs from RootIdentity")
 var errCatalogRoot = errors.New("entry belongs to another root")
 var errEnvelopeBudget = errors.New("envelope budget exhausted")
 
@@ -51,7 +54,9 @@ func readRoot(ctx context.Context, client *http.Client, origin *url.URL, domain 
 		return p, err
 	}
 	tag := crypto.Keccak256([]byte("METIS_ROOT_REF_V1"))
-	if len(raw) != 96 || crypto.Keccak256Hash(tag, crypto.Keccak256(raw)) != ref || common.Hash(raw[32:64]) != imt.TileProfileID {
+	var format common.Hash
+	binary.BigEndian.PutUint32(format[28:], uint32(imt.TileFormatV1))
+	if len(raw) != 96 || crypto.Keccak256Hash(tag, crypto.Keccak256(raw)) != ref || common.Hash(raw[32:64]) != format {
 		return p, errors.New("invalid static RootRef")
 	}
 	rootID := common.Hash(raw[:32])
@@ -75,10 +80,10 @@ func readRoot(ctx context.Context, client *http.Client, origin *url.URL, domain 
 	if err != nil {
 		return p, err
 	}
-	if id != rootID || r.SourceDomain != source || r.OutboxInstanceId != domain.OutboxInstanceId || r.CommitmentVersion != 1 || domain.CommitmentVersion != r.CommitmentVersion || nonce < r.EpochStartNonce || nonce >= r.RootGlobalCount || width > r.RootGlobalCount-nonce {
-		return p, errors.New("range or source differs from RootIdentity")
+	if id != rootID || r.SourceDomain != source || r.OutboxInstanceId != domain.OutboxInstanceId || domain.BridgeVersion != r.BridgeVersion || nonce < r.EpochStartNonce || nonce >= r.RootGlobalCount || width > r.RootGlobalCount-nonce {
+		return p, errRootCoverage
 	}
-	p.Identity = r
+	p.StartNonce, p.Identity = nonce, r
 	return p, nil
 }
 
@@ -88,14 +93,20 @@ func openEnvelopes(ctx context.Context, client *http.Client, origin *url.URL, do
 	tree := imt.TreeID(r)
 	var leaves []common.Hash
 	for i := range width {
-		key := fmt.Sprintf("v1/trees/%s/epochs/%d/messages/%d", tree, r.Epoch, start+i)
-		if *remaining <= 0 {
-			return p, errEnvelopeBudget
-		}
-		raw, err := readObject(ctx, client, origin, key, *remaining)
-		*remaining -= int64(len(raw))
-		if err != nil {
-			return p, err
+		var raw hexutil.Bytes
+		if i < uint64(len(p.Envelopes)) {
+			raw = p.Envelopes[i]
+		} else {
+			if *remaining <= 0 {
+				return p, errEnvelopeBudget
+			}
+			key := fmt.Sprintf("v1/trees/%s/epochs/%d/messages/%d", tree, r.Epoch, start+i)
+			var err error
+			raw, err = readObject(ctx, client, origin, key, *remaining)
+			*remaining -= int64(len(raw))
+			if err != nil {
+				return p, err
+			}
 		}
 		env, c, err := bridge.DecodeAppended(domain, raw)
 		if err != nil {
@@ -104,13 +115,15 @@ func openEnvelopes(ctx context.Context, client *http.Client, origin *url.URL, do
 		if env.SourceNonce != nonce+i {
 			return p, errors.New("unexpected Envelope nonce")
 		}
-		p.Envelopes = append(p.Envelopes, raw)
+		if i == uint64(len(p.Envelopes)) {
+			p.Envelopes = append(p.Envelopes, raw)
+		}
 		p.MessageIDs = append(p.MessageIDs, c.MessageID)
 		leaves = append(leaves, c.Leaf)
 	}
-	aux, err := imt.StaticProof(ctx, client, origin, imt.TileSpace{Profile: imt.TileProfileID, Tree: tree, Epoch: r.Epoch}, r.Root, common.Hash{}, r.EpochCount, start, leaves)
+	aux, err := imt.StaticProof(ctx, client, origin, imt.TileSpace{TileFormatVersion: imt.TileFormatV1, Tree: tree, Epoch: r.Epoch}, r.Root, common.Hash{}, r.EpochCount, start, leaves)
 	if err != nil {
-		return Proof{}, err
+		return p, err
 	}
 	p.Aux = aux
 	return p, nil

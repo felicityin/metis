@@ -4,22 +4,14 @@ import { readFileSync } from "node:fs";
 import {
   createPublicClient,
   custom,
-  encodeAbiParameters,
-  encodeEventTopics,
   fromRlp,
   toFunctionSelector,
-  parseAbiItem,
-  parseAbiParameters,
   toHex,
   zeroAddress,
   zeroHash,
   type Hex,
 } from "viem";
-import {
-  estimateWalletTransaction,
-  waitingForDelivery,
-  parseWalletMessage,
-} from "@metisl2/sdk/wallet";
+import { estimateWalletTransaction, deliveryState, parseWalletMessage } from "@metisl2/sdk/wallet";
 
 import { description } from "../src/shared.ts";
 
@@ -36,55 +28,39 @@ const generic = parseWalletMessage(
 const net = { dispatcher: zeroAddress, fromBlock: 0, chainId: 1 };
 test("paused delivery still permits the retired asset entitlement below its exclusive nonce cutoff", async () => {
   assert.equal(asset.kind, "asset");
-  const boundaryType =
-    "(bytes32 sourceDomain,bytes32 outboxInstanceId,bytes32 assetId,uint32 mappingVersion,bytes32 mappingCommitment,uint8 direction,uint64 closeSourceNonce)";
-  const event = parseAbiItem(
-    "event AssetReceivingRetired(bytes32 indexed id," + boundaryType + " boundary)",
-  );
+  const blockHash = toHex(42, { size: 32 });
   let cutoff = asset.sourceNonce + 1n;
-  const client = createPublicClient({
+  let status = 0;
+  const target = createPublicClient({
     transport: custom({
-      request: async ({ method }) => {
-        switch (method) {
-          case "eth_call":
-            return toHex(1, { size: 32 });
-          case "eth_blockNumber":
-            return "0x9";
-          case "eth_getLogs":
-            return [
-              {
-                address: zeroAddress,
-                blockNumber: "0x9",
-                blockHash: zeroHash,
-                transactionHash: zeroHash,
-                logIndex: "0x0",
-                transactionIndex: "0x0",
-                removed: false,
-                topics: encodeEventTopics({ abi: [event], args: { id: zeroHash } }),
-                data: encodeAbiParameters(parseAbiParameters(boundaryType), [
-                  {
-                    sourceDomain: asset.sourceDomain,
-                    outboxInstanceId: zeroHash,
-                    assetId: asset.asset.assetId,
-                    mappingVersion: asset.asset.mappingVersion,
-                    mappingCommitment: zeroHash,
-                    direction: asset.asset.direction,
-                    closeSourceNonce: cutoff,
-                  },
-                ]),
-              },
-            ];
-          default:
-            throw Error(method);
-        }
+      request: async ({ method, params }) => {
+        if (method === "eth_getBlockByNumber") return { hash: blockHash, transactions: [] };
+        assert.equal(method, "eth_call");
+        assert.deepEqual(params[1], { blockHash, requireCanonical: true });
+        const selector = params[0].data.slice(0, 10);
+        if (selector === toFunctionSelector("messageStatus(bytes32)"))
+          return toHex(status, { size: 32 });
+        if (selector === toFunctionSelector("retirementCutoff(bytes32,uint32)"))
+          return toHex(cutoff, { size: 32 });
+        assert.equal(selector, toFunctionSelector("deliveryPaused()"));
+        return toHex(1, { size: 32 });
       },
     }),
   });
-  const route = { target: client, to: net };
-  assert.equal(await waitingForDelivery(route, generic), "paused");
-  assert.equal(await waitingForDelivery(route, asset), undefined);
+  const route = { target, to: net };
+  assert.equal((await deliveryState(route, generic)).waiting, "paused");
+  assert.equal((await deliveryState(route, asset)).retirement, true);
+  status = 3;
+  assert.equal((await deliveryState(route, generic)).waiting, "disabled");
+  assert.deepEqual(await deliveryState(route, asset), { blockHash, status, retirement: true });
   cutoff = asset.sourceNonce;
-  assert.equal(await waitingForDelivery(route, asset), "paused");
+  assert.equal((await deliveryState(route, asset)).waiting, "disabled");
+  status = 0;
+  assert.equal((await deliveryState(route, asset)).waiting, "paused");
+  status = 2;
+  assert.deepEqual(await deliveryState(route, asset), { blockHash, status });
+  status = 4;
+  await assert.rejects(deliveryState(route, generic), /Unsupported bridge message status/);
 });
 test("a missing delegated target waits without offering a paid execution", async () => {
   assert.equal(generic.kind, "generic");
@@ -92,6 +68,8 @@ test("a missing delegated target waits without offering a paid execution", async
   const client = createPublicClient({
     transport: custom({
       request: async ({ method, params }) => {
+        if (method === "eth_getBlockByNumber") return { hash: zeroHash, transactions: [] };
+        assert.deepEqual(params[1], { blockHash: zeroHash, requireCanonical: true });
         if (method === "eth_call") return zeroHash;
         assert.equal(method, "eth_getCode");
         return params[0].toLowerCase() === generic.generic.target.toLowerCase()
@@ -101,16 +79,26 @@ test("a missing delegated target waits without offering a paid execution", async
     }),
   });
   const route = { target: client, to: net };
-  assert.equal(await waitingForDelivery(route, generic), "target");
+  assert.equal((await deliveryState(route, generic)).waiting, "target");
   delegateCode = "0x00";
-  assert.equal(await waitingForDelivery(route, generic), undefined);
+  assert.equal((await deliveryState(route, generic)).waiting, undefined);
 });
 test("Metis fee request includes all twelve dynamic transaction fields and separates DA from execution", async () => {
+  const estimate = {
+    parentBlockId: "0x" + "12".repeat(32),
+    height: "0x64",
+    executionTime: "0x3e8",
+    estimatedOpenTime: "0x3e7",
+    productionSource: "validator",
+    coinbase: "0x" + "21".repeat(20),
+    protocolVersion: "0x1",
+    gas: "0x5300",
+    executionFeeBudget: "0xa600",
+    daFee: "0x100",
+  };
   const client = createPublicClient({
     transport: custom({
       request: async ({ method, params }) => {
-        if (method === "eth_call") return "0x";
-        if (method === "eth_estimateGas") return "0x5208";
         if (method === "eth_getTransactionCount") return "0x2";
         if (method === "eth_getBlockByNumber") return { baseFeePerGas: "0x1", transactions: [] };
         if (method === "eth_maxPriorityFeePerGas") return "0x1";
@@ -121,19 +109,52 @@ test("Metis fee request includes all twelve dynamic transaction fields and separ
         const fields = fromRlp(("0x" + raw.slice(4)) as Hex);
         assert.ok(Array.isArray(fields));
         assert.equal(fields.length, 12);
+        assert.equal(fields[4], "0x", "leave gas uncapped until the producer is known");
         assert.deepEqual(fields.slice(9), ["0x", "0x", "0x"]);
-        return { gas: "0x5300", executionFeeBudget: "0xa600", daFee: "0x100" };
+        return estimate;
       },
     }),
   });
-  const quote = await estimateWalletTransaction(client, net.chainId, true, zeroAddress, {
-    to: zeroAddress,
-    data: "0x",
-    value: 0n,
-  });
+  const prepare = () =>
+    estimateWalletTransaction(client, net.chainId, true, zeroAddress, {
+      to: zeroAddress,
+      data: "0x",
+      value: 0n,
+    });
+  const quote = await prepare();
   assert.equal(quote.gas, 0x5300n);
   assert.equal(quote.execution, 0xa600n);
   assert.equal(quote.da, 256n);
+  assert.deepEqual(quote.metis, {
+    parentBlockId: estimate.parentBlockId,
+    height: 100n,
+    executionTime: 1000n,
+    estimatedOpenTime: 999n,
+    productionSource: "validator",
+    coinbase: estimate.coinbase,
+    protocolVersion: 1n,
+  });
+  // At the same parent the jailed member can become eligible before signing.
+  estimate.estimatedOpenTime = "0x3e8";
+  estimate.productionSource = "auction";
+  estimate.coinbase = "0x" + "31".repeat(20);
+  estimate.gas = "0x5500";
+  estimate.executionFeeBudget = "0xaa00";
+  const auction = await prepare();
+  assert.deepEqual(auction.metis, {
+    ...quote.metis,
+    estimatedOpenTime: 1000n,
+    productionSource: "auction",
+    coinbase: estimate.coinbase,
+  });
+  assert.equal(auction.gas, 0x5500n);
+  assert.equal(auction.execution, 0xaa00n);
+  assert.equal(auction.da, quote.da);
+  estimate.executionFeeBudget = "0x1";
+  await assert.rejects(prepare, /execution fee budget/);
+  estimate.executionFeeBudget = "0xaa00";
+  estimate.protocolVersion = "0x2";
+  await assert.rejects(prepare, /unsupported Metis fee estimate/);
 });
 
 test("wallet distinguishes target failure and skipped delivery", async () => {

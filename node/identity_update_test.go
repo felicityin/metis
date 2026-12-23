@@ -27,9 +27,9 @@ func TestIdentityUpdateLimit(t *testing.T) {
 	for i := uint64(2); i < 18; i++ {
 		owner := manifest.Sequencers[i].Owner
 		payer := byte(100 + i)
-		exits = append(exits, f.tx(3, owner, 20_000_000, ""), f.tx(payer, hub, 0, "request", protocol.Exit, i, common.Address{}, uint64(0)))
-		principal = append(principal, f.tx(payer, hub, 0, "request", protocol.WithdrawPrincipal, i, owner, uint64(200)))
-		bids = append(bids, f.tx(payer, hub, 0, "request", protocol.WithdrawBidBalance, i, owner, uint64(200)))
+		exits = append(exits, f.tx(3, owner, 20_000_000, ""), f.tx(payer, hub, 0, "exitSequencer", i))
+		principal = append(principal, f.tx(payer, hub, 0, "withdrawBond", i, owner, uint64(200)))
+		bids = append(bids, f.tx(payer, hub, 0, "withdrawBidBalance", i, owner, uint64(200)))
 	}
 	f.normal(exits...)
 	if len(f.replica.native.Registered) != 48 {
@@ -104,7 +104,7 @@ func TestIdentityUpdateLimit(t *testing.T) {
 	if syncs != 1 {
 		t.Fatal("expected one synchronization", syncs)
 	}
-	if err := execution.AuditHub(f.el(), f.replica.frozen, ledger, 5); err != nil {
+	if err := execution.AuditHub(f.el(), f.replica.frozen, ledger, 5, f.replica.CurrentHeader().Time); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -113,13 +113,13 @@ func TestRemovalWithQueuedTail(t *testing.T) {
 	t.Parallel()
 	f := newRequestNodes(t, testgenesis.Approved(t))
 	normal := func(txs ...[]byte) {
-		f.block(consensus.Offer{Index: 1, Signer: f.other, Input: protocol.Input{BidGwei: 1, Transactions: txs}})
+		f.block(consensus.Offer{Index: 1, Signer: f.other, Input: protocol.Quote{BidGwei: 1, Transactions: txs}})
 	}
 	hub := f.n.frozen.Hub
 	owner := common.Address(f.n.native.Members[0].Owner)
-	normal(f.tx(3, hub, 0, "request", protocol.WithdrawPrincipal, uint64(0), owner, uint64(21000)))
+	normal(f.tx(3, hub, 0, "withdrawBond", uint64(0), owner, uint64(21000)))
 	f.clock += 5
-	normal(f.tx(3, hub, 0, "request", protocol.WithdrawBidBalance, uint64(0), owner, uint64(20000)))
+	normal(f.tx(3, hub, 0, "withdrawBidBalance", uint64(0), owner, uint64(20000)))
 	f.clock += 5
 	normal()
 	normal()
@@ -127,10 +127,10 @@ func TestRemovalWithQueuedTail(t *testing.T) {
 	if member.ActiveGwei != 0 || member.PendingGwei != 0 || member.BidBalanceGwei != 0 {
 		t.Fatal("member still funded")
 	}
-	admin := common.BytesToAddress(f.el().GetState(hub, common.Hash{}).Bytes())
+	admin := common.BytesToAddress(f.el().GetState(hub, common.Hash{31: execution.HubOwnerSlot}).Bytes())
 	txs := [][]byte{f.tx(3, admin, 80_000_000, "")}
 	for range protocol.MaxRequestPrefix - 1 {
-		txs = append(txs, f.tx(4, hub, 0, "setParameters", uint64(2), [5]uint64{1000, 200, 100, 10000, 2000}))
+		txs = append(txs, f.tx(4, hub, 0, "proposeAuctionParameters", hubAuctionParameters{1000, 200, 100, 10000, 2000}))
 	}
 	txs = append(txs, f.tx(4, hub, 0, "forceRemoveSequencer", uint64(0)), f.tx(3, hub, 3, "topUp", uint64(0)))
 	normal(txs...)
@@ -139,7 +139,7 @@ func TestRemovalWithQueuedTail(t *testing.T) {
 	if err != nil || !ok || !member.Exited || f.replica.native.ConsumedSequence != 18 {
 		t.Fatal("exit did not settle in prefix", member, err)
 	}
-	if err := execution.AuditHub(db, f.replica.frozen, f.replica.native, 5); err != nil {
+	if err := execution.AuditHub(db, f.replica.frozen, f.replica.native, 5, f.replica.CurrentHeader().Time); err != nil {
 		t.Fatal(err)
 	}
 	if identity, last, err := execution.ReadHubIdentity(db, hub, 0); err != nil || identity.Owner != (common.Address{}) || last != 0 {
@@ -153,7 +153,7 @@ func TestRemovalWithQueuedTail(t *testing.T) {
 	if f.el().GetBalance(owner).Uint64() != before+3*params.GWei || requestAt(t, f.replica.native, 19).Status != state.Rejected {
 		t.Fatal("retired payer did not receive direct refund")
 	}
-	if err := execution.AuditHub(f.el(), f.replica.frozen, f.replica.native, 6); err != nil {
+	if err := execution.AuditHub(f.el(), f.replica.frozen, f.replica.native, 6, f.replica.CurrentHeader().Time); err != nil {
 		t.Fatal(err)
 	}
 	normal(f.tx(3, f.n.frozen.Escrow, 0, "claimRefund", uint64(19)))

@@ -36,7 +36,8 @@ import (
 	"github.com/metisl2/metis/storage"
 )
 
-func TestUnsignedReplayWorkspace(t *testing.T) {
+func signedRecoveryHistory(t *testing.T) (*genesis.Image, *node.Node, [][]byte, string) {
+	t.Helper()
 	f, err := os.Open("../../spec/testvectors/requests/TestMaximumRecoveryRecords.json.gz")
 	if err != nil {
 		t.Fatal(err)
@@ -68,7 +69,7 @@ func TestUnsignedReplayWorkspace(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = signed.Close() }()
+	t.Cleanup(func() { _ = signed.Close() })
 	records := make([][]byte, len(history.Steps))
 	for i, step := range history.Steps {
 		records[i] = step.Record
@@ -76,12 +77,16 @@ func TestUnsignedReplayWorkspace(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	domain := protocol.BlockIDDomain(image.ConsensusProfile().BlockDomain)
-	manifest, blobs, err := da.BuildBatch(records, domain)
+	return image, signed, records, network
+}
+func TestUnsignedReplayWorkspace(t *testing.T) {
+	image, signed, records, network := signedRecoveryHistory(t)
+	schedule := image.Schedule
+	manifest, blobs, err := da.BuildBatch(records, schedule)
 	if err != nil {
 		t.Fatal(err)
 	}
-	inputs, err := da.RecoverBatch(manifest, blobs, domain, image.ProfilesAt)
+	inputs, err := da.RecoverBatch(manifest, blobs, schedule)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -95,9 +100,10 @@ func TestUnsignedReplayWorkspace(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	commitment, _ := da.BatchCommitment([]common.Hash{id})
 	batch := l1sync.SettlementPublication{
 		AcceptedID: common.Hash{1},
-		Accepted:   checkpoint.VerifiedAccepted{BatchID: id, Head: post, Outbox: outbox},
+		Accepted:   checkpoint.VerifiedAccepted{BatchCommitment: commitment, Head: post, Outbox: outbox},
 		Batches:    []l1sync.BatchPublication{{BatchID: id, Manifest: manifest}},
 	}
 	if err := Finalized(t.Context(), io.Discard, image, dst, "", "", false, []l1sync.SettlementPublication{batch}, BlobSources{}); err == nil {
@@ -223,44 +229,7 @@ func TestUnsignedReplayWorkspace(t *testing.T) {
 // last Batch. The replay must bind the Batches before it and must not record
 // any of their ends as a verified endpoint.
 func TestReplaySettlementOfSeveralBatches(t *testing.T) {
-	image, err := genesis.BuildApproved("../../spec/genesis", "../../contracts/out")
-	if err != nil {
-		t.Fatal(err)
-	}
-	f, err := os.Open("../../spec/testvectors/requests/TestMaximumRecoveryRecords.json.gz")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = f.Close() }()
-	z, err := gzip.NewReader(f)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = z.Close() }()
-	var history struct {
-		Steps []struct{ Record hexutil.Bytes }
-	}
-	if err := json.NewDecoder(z).Decode(&history); err != nil {
-		t.Fatal(err)
-	}
-	source := t.TempDir()
-	if err := image.Install(source); err != nil {
-		t.Fatal(err)
-	}
-	signed, err := node.OpenNode(source, image)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = signed.Close() }()
-	records := make([][]byte, len(history.Steps))
-
-	for i, step := range history.Steps {
-		records[i] = step.Record
-		if err := signed.Import(t.Context(), step.Record); err != nil {
-			t.Fatal(err)
-		}
-	}
-
+	image, signed, records, _ := signedRecoveryHistory(t)
 	if len(records) != 6 {
 		t.Fatalf("test history has %d records", len(records))
 	}
@@ -269,12 +238,11 @@ func TestReplaySettlementOfSeveralBatches(t *testing.T) {
 	if authority.SlotSeconds == 0 {
 		t.Fatal("test network has no slot time")
 	}
-	domain := protocol.BlockIDDomain(image.ConsensusProfile().BlockDomain)
+	schedule := image.Schedule
 	var batches []l1sync.BatchPublication
 	served := make(map[string][]hexutil.Bytes)
-
 	for i, bounds := range [][2]int{{0, 1}, {1, 2}, {2, 4}, {4, 6}} {
-		manifest, blobs, err := da.BuildBatch(records[bounds[0]:bounds[1]], domain)
+		manifest, blobs, err := da.BuildBatch(records[bounds[0]:bounds[1]], schedule)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -286,31 +254,25 @@ func TestReplaySettlementOfSeveralBatches(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-
 		// Each Batch has its own Beacon slot, so a Batch can only be
 		// recovered from its own publication.
 		slot := uint64(i + 1)
 		locations := make([][]l1sync.BeaconBlobLocation, len(blobs))
 		path := fmt.Sprintf("/eth/v1/beacon/blobs/%d", slot)
-
 		for j := range blobs {
 			locations[j] = []l1sync.BeaconBlobLocation{{Timestamp: authority.BeaconGenesis.Time + slot*authority.SlotSeconds, Index: j}}
 			served[path] = append(served[path], blobs[j][:])
 		}
-
 		batches = append(batches, l1sync.BatchPublication{BatchID: id, Manifest: manifest, BlobVersionedHashes: hashes, BeaconBlobs: locations})
 	}
-
 	var withheld atomic.Value
 	withheld.Store("")
 	beacon := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		blobs, ok := served[r.URL.Path]
-
 		if !ok || withheld.Load() == r.URL.Path {
 			http.NotFound(w, r)
 			return
 		}
-
 		_ = json.NewEncoder(w).Encode(map[string][]hexutil.Bytes{"data": blobs})
 	}))
 	defer beacon.Close()
@@ -330,11 +292,13 @@ func TestReplaySettlementOfSeveralBatches(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return checkpoint.VerifiedAccepted{BatchID: batch, Head: head, Outbox: outbox}
+		return checkpoint.VerifiedAccepted{BatchCommitment: batch, Head: head, Outbox: outbox}
 	}
-	first := l1sync.SettlementPublication{AcceptedID: common.Hash{1}, Accepted: accepted(1, batches[0].BatchID), Batches: batches[:1]}
+	one, _ := da.BatchCommitment([]common.Hash{batches[0].BatchID})
+	many, _ := da.BatchCommitment([]common.Hash{batches[1].BatchID, batches[2].BatchID, batches[3].BatchID})
+	first := l1sync.SettlementPublication{AcceptedID: common.Hash{1}, Accepted: accepted(1, one), Batches: batches[:1]}
 	// The Batch commitment of several Batches is a fold that names no Batch.
-	second := l1sync.SettlementPublication{AcceptedID: common.Hash{2}, Accepted: accepted(6, common.Hash{0xf0}), Batches: batches[1:]}
+	second := l1sync.SettlementPublication{AcceptedID: common.Hash{2}, Accepted: accepted(6, many), Batches: batches[1:]}
 	settlements := []l1sync.SettlementPublication{first, second}
 
 	stage, err := newReplayWorkspace(t.Context(), t.TempDir(), image, false, "")
@@ -344,7 +308,6 @@ func TestReplaySettlementOfSeveralBatches(t *testing.T) {
 	defer func() { _ = stage.close() }()
 	n := stage.node
 	cursor := filepath.Join(stage.dir, "genesis", replayCheckpointFile)
-
 	// The cursor must stay at the first settlement until the second one is
 	// completely replayed and matches its Accepted endpoint.
 	wantCursorAtFirst := func() {
@@ -371,7 +334,6 @@ func TestReplaySettlementOfSeveralBatches(t *testing.T) {
 	}
 	withheld.Store("")
 	wantCursorAtFirst()
-
 	// A cursor at the end of a Batch inside the settlement is not an Accepted
 	// endpoint, whatever AcceptedID it claims.
 	interior := filepath.Join(t.TempDir(), replayCheckpointFile)
@@ -388,14 +350,13 @@ func TestReplaySettlementOfSeveralBatches(t *testing.T) {
 		change(&changed)
 		return changed
 	}
-
 	for _, test := range []struct {
 		name       string
 		settlement l1sync.SettlementPublication
 		batch      common.Hash
 		reason     string
 	}{
-		{"no Batch", with(func(s *l1sync.SettlementPublication) { s.Batches = nil }), second.Accepted.BatchID, "settlement names no Batch"},
+		{"no Batch", with(func(s *l1sync.SettlementPublication) { s.Batches = nil }), common.Hash{}, "settlement names no Batch"},
 		{"reordered", with(func(s *l1sync.SettlementPublication) { s.Batches[1], s.Batches[2] = s.Batches[2], s.Batches[1] }),
 			batches[3].BatchID, "settlement Batches are not contiguous"},
 		{"missing interior Batch", with(func(s *l1sync.SettlementPublication) { s.Batches = []l1sync.BatchPublication{batches[1], batches[3]} }),
@@ -408,6 +369,7 @@ func TestReplaySettlementOfSeveralBatches(t *testing.T) {
 		}), batches[2].BatchID, ""},
 		{"missing last Batch", with(func(s *l1sync.SettlementPublication) { s.Batches = s.Batches[:2] }),
 			batches[2].BatchID, "last Batch does not end at the Accepted height"},
+		{"commitment differs from Accepted", with(func(s *l1sync.SettlementPublication) { s.Accepted.BatchCommitment[0] ^= 1 }), batches[3].BatchID, "Batch commitment"},
 		{"endpoint differs from Accepted", with(func(s *l1sync.SettlementPublication) { s.Accepted.ExecutionRoot[0] ^= 1 }),
 			batches[3].BatchID, "replayed endpoint differs from Accepted"},
 		{"Outbox differs from Accepted", with(func(s *l1sync.SettlementPublication) { s.Accepted.Outbox.Count++ }),

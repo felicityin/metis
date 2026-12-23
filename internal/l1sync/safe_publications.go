@@ -54,11 +54,11 @@ func WithSafePublications(ctx context.Context, image *genesis.Image, routeFile, 
 	}
 	// The independent reference also serves the historical receipt and state
 	// openings, as in finalized publication collection.
-	proxy, implementation, err := r.proofs(ctx, right, at.Hash, checkpoint.AcceptedProofSlots(through))
+	proxy, err := r.proof(ctx, right, at.Hash, checkpoint.AcceptedProofSlots(through))
 	if err != nil {
 		return common.Hash{}, err
 	}
-	target, acceptedID, err := checkpoint.VerifyAcceptedAt(header.Root, r.AcceptedRoute, through, proxy, implementation)
+	target, acceptedID, err := checkpoint.VerifyAcceptedAt(header.Root, r.AcceptedRoute, through, proxy)
 	if err != nil {
 		return common.Hash{}, err
 	}
@@ -77,11 +77,11 @@ func WithSafePublications(ctx context.Context, image *genesis.Image, routeFile, 
 			if err != nil {
 				return err
 			}
-			proxy, implementation, err := r.proofs(ctx, right, h.Hash(), checkpoint.AcceptedProofSlots(0))
+			proxy, err := r.proof(ctx, right, h.Hash(), checkpoint.AcceptedProofSlots(0))
 			if err != nil {
 				return err
 			}
-			return verifyPublicationBlock(r, h, opened, proxy, implementation, logs, carriers)
+			return verifyPublicationBlock(r, h, opened, proxy, logs, carriers)
 		},
 	)
 	if err != nil {

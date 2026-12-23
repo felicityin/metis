@@ -45,7 +45,7 @@ func VerifyRecoveryPair(pair []RecoveryArchive, target protocol.FinalizedRange, 
 	if err := CheckRecoveryDomains(pair); err != nil {
 		return c, err
 	}
-	if target.ID == (common.Hash{}) || target.BatchID == (common.Hash{}) || target.Outbox == nil {
+	if target.ID == (common.Hash{}) || target.BatchCommitment == (common.Hash{}) || target.Outbox == nil {
 		return c, errors.New("missing finalized archive target")
 	}
 	var first os.FileInfo
@@ -66,8 +66,8 @@ func VerifyRecoveryPair(pair []RecoveryArchive, target protocol.FinalizedRange, 
 			return RecoveryCoverage{}, fmt.Errorf("archive %s: %w", a.FailureDomain, err)
 		}
 		id, err := s.ID()
-		if err != nil || id != target.BatchID || s.Last().EndHeight != target.Head.H || s.Last().LastBlockID != target.Head.BlockID {
-			return RecoveryCoverage{}, errors.Join(err, errors.New("archive recovered a different finalized batch"))
+		if err != nil || id != target.BatchCommitment || s.Last().EndHeight != target.Head.H || s.Last().LastBlockID != target.Head.BlockID {
+			return RecoveryCoverage{}, errors.Join(err, fmt.Errorf("archive %s recovered a different finalized settlement range", a.FailureDomain))
 		}
 		if c.manifests != nil && !c.manifests.Equal(s) {
 			return RecoveryCoverage{}, errors.New("archives recovered different Batches")

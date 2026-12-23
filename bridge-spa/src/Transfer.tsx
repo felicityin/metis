@@ -10,7 +10,12 @@ import {
   type Address,
   type Hash,
 } from "viem";
-import { prepareAssetSend, prepareGenericSend, type Direction } from "@metisl2/sdk/wallet";
+import {
+  prepareAssetSend,
+  prepareGenericSend,
+  readSendingPaused,
+  type Direction,
+} from "@metisl2/sdk/wallet";
 import { deploymentKey, type Pair } from "./config";
 import { inspectAsset, targetCaller, verifyRoute, type Route } from "./network";
 import { Review, Row, type Step } from "./Review";
@@ -244,7 +249,7 @@ export function Transfer({
         ),
       };
     }
-    if (!r.from.instances.some((i) => i.domain === domain)) throw Error("Unapproved source domain");
+    if (r.from.instance.domain !== domain) throw Error("Unapproved source domain");
     if (!r.inbound) {
       step.summary = (
         <>
@@ -258,6 +263,11 @@ export function Transfer({
         </>
       );
     }
+    step.beforeSend = async () => {
+      const { hash } = await r.source.getBlock();
+      if (await readSendingPaused(r.source, r.from.outbox, hash))
+        throw Error("Bridge sending is paused");
+    };
     return step;
   }
   return (

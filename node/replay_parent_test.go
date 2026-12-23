@@ -32,7 +32,7 @@ func TestReplayParentBeforeStoredOpening(t *testing.T) {
 	if err := n.ReplayDirectory(t.Context(), dir, last, nil); err != nil {
 		t.Fatal(err)
 	}
-	network := protocol.NetworkInstanceID(image.ConsensusProfile().Instance)
+	network := protocol.NetworkInstanceID(image.NetworkInstanceID())
 	opens := func(head protocol.Head, f state.Frontier) bool {
 		_, err := state.OpenFrontier(network, state.ConsensusStateRoot(head.ConsensusRoot), f)
 		return err == nil && len(f.Leaves) == 1

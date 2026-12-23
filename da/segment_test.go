@@ -3,36 +3,34 @@ package da
 import (
 	"bytes"
 	"compress/gzip"
-	"crypto/sha256"
+	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/crypto"
-	"github.com/ethereum/go-ethereum/crypto/kzg4844"
 	"github.com/klauspost/compress/zstd"
 
-	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/protocol"
 )
 
 // Isolate the codec budget from STF authentication. The input payloads
 // are compressible so the carrier remains well below its encoded ceiling.
 func TestProvenReplayExpandedBudget(t *testing.T) {
-	const heights = 16
 	sig := make([]byte, 3309)
-	template := protocol.Record{Winner: protocol.SignedBid{Signature: sig}, Signature: sig}
-	selection, err := template.Selection.SelectionID()
-	if err != nil {
-		t.Fatal(err)
-	}
-	template.Body.SelectionRoot = selection
+	template := protocol.Record{SignerKeys: make([]protocol.SigningKey, 2), Winner: protocol.SignedBid{Signature: sig}, Signature: sig}
+	// Zero-filled candidates are invalid SSZ and carry no key reveal duties.
+	template.Header.Kind = uint8(protocol.InvalidPayload)
+	template.Decision.Predicate = protocol.InvalidCandidateSSZPredicate
+	template.Open.MaxCandidateBytes = protocol.MaxCandidateBytes
 	inputs, err := template.ReplayInputs()
 	if err != nil {
 		t.Fatal(err)
@@ -41,32 +39,41 @@ func TestProvenReplayExpandedBudget(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	padding := MaxBatchBytes - emptyCarrierOverhead - heights*(segmentRecordExtentBytes+base)
-	for _, extra := range []int{0, 1} {
-		t.Run(fmt.Sprint(MaxBatchBytes+extra), func(t *testing.T) {
+	for _, tc := range []struct{ heights, extra int }{{16, 0}, {16, 1}, {1025, 0}} {
+		heights, extra := tc.heights, tc.extra
+		padding := MaxBatchBytes - emptyCarrierOverhead - heights*(segmentRecordExtentBytes+base)
+		t.Run(fmt.Sprintf("%d-heights-%d-bytes", heights, MaxBatchBytes+extra), func(t *testing.T) {
 			var batch batchStream
 			for i := range heights {
 				record := template
+				record.Open.ProtocolVersion = 1
+				record.Open.Parent.Time = batch.previousTime
+				record.Header.Time = batch.previousTime + 1
+				record.Open.OpenTime, record.Open.ExecutionTime, record.Header.ExecutionTime = record.Header.Time, record.Header.Time, record.Header.Time
 				record.Header.Height, record.Open.Height = uint64(i+1), uint64(i+1)
 				record.Header.ParentID, record.Open.Parent.BlockID = batch.previous, batch.previous
-				record.Body.OpenRoot, err = protocol.HashTreeRoot(&record.Open)
-				if err != nil {
-					t.Fatal(err)
-				}
-				record.Header.BodyRoot, err = protocol.HashTreeRoot(&record.Body)
-				if err != nil {
-					t.Fatal(err)
-				}
+
 				size := padding / heights
 				if i == heights-1 {
 					size += padding%heights + extra
 				}
 				record.OriginalInput = make([]byte, size)
+				record.Winner.Descriptor = protocol.DescribeObject(protocol.CandidateObject, protocol.NativeSSZ, record.OriginalInput)
+				id, err := record.Open.AuctionID()
+				if err != nil {
+					t.Fatal(err)
+				}
+				record.Winner.Bid.AuctionID = id
+				record.Winner.Bid.Payload = protocol.PayloadCommitment(protocol.Hash(id), record.Winner.Descriptor, nil)
+				record.Header.BodyRoot, err = record.BodyRoot()
+				if err != nil {
+					t.Fatal(err)
+				}
 				raw, err := protocol.MarshalSSZ(&record)
 				if err != nil {
 					t.Fatal(err)
 				}
-				value, err := batch.admit(record.Header.Height, raw, protocol.BlockIDDomain{}, nil)
+				value, err := batch.admit(record.Header.Height, raw, v1Schedule, false)
 				admitted := value != nil
 				if err != nil || admitted != (i < heights-1 || extra == 0) {
 					t.Fatalf("collector admission at height %d: %t, %v", i+1, admitted, err)
@@ -101,20 +108,75 @@ func TestProvenReplayExpandedBudget(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			got, err := DecodeProvenReplay(frame)
+			if heights == 16 {
+				name := []string{"expanded-limit.bin", "expanded-overflow.bin"}[extra]
+				checkSegmentVector(t, name, frame)
+			}
+			m, err := replayManifest(batch.records, v1Schedule)
+			if err != nil {
+				t.Fatal(err)
+			}
+			m.EncodedLength = uint64(len(frame))
+			matched, err := m.MatchPublication(t.Context(), v1Schedule, func(h uint64) (protocol.ReplayRecord, error) {
+				record, err := protocol.DecodeRecord(batch.records[h-1])
+				if err != nil {
+					return protocol.ReplayRecord{}, err
+				}
+				return record.ReplayInputs()
+			})
+			if err != nil || matched != (extra == 0) {
+				t.Fatal("DA expanded budget", matched, err)
+			}
+			got, err := DecodeProvenReplay(frame, v1Schedule)
 			if extra == 0 {
-				if err != nil || len(got) != heights || got[heights-1].Header.Height != heights {
+				if err != nil || len(got) != heights || got[heights-1].Header.Height != uint64(heights) {
 					t.Fatalf("exact expanded budget: %v", err)
 				}
 			} else if err == nil || err.Error() != "batch expanded byte budget exceeded" {
 				t.Fatalf("one byte over expanded budget: %v", err)
+			} else {
+				checkOverflowSplit(t, batch.records)
+			}
+			if heights > 1024 {
+				// A complete settlement can exceed the standalone signature
+				// download limit even when all records fit in one Batch.
+				m, blobs, hashes, err := packManifest(m, batch.stream, batch.keys)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := (SettledManifests{m}).Claims(v1Schedule); err != nil {
+					t.Fatal("rejected long settlement", err)
+				}
+				if records, err := RecoverIndexedBatch(m, blobs, hashes, v1Schedule); err != nil || len(records) != heights {
+					t.Fatal("incomplete long Batch recovery", len(records), err)
+				}
 			}
 		})
 	}
 }
 
+// The first Record that exceeds the expanded budget must start the next Batch.
+func checkOverflowSplit(t *testing.T, records [][]byte) {
+	t.Helper()
+	a, err := OpenArchive(t.TempDir(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = a.Close() }()
+	load := func(_ context.Context, h uint64) ([]byte, error) { return records[h-1], nil }
+	policy := CollectionPolicy{Through: 16, MaxWait: time.Minute, Compress: true}
+	var parent protocol.Head
+	for _, span := range [][2]uint64{{1, 15}, {16, 16}} {
+		p, err := a.Collect(t.Context(), parent, SettlementTarget{}, v1Schedule, policy, load)
+		if err != nil || p.Manifest.StartHeight != span[0] || p.Manifest.EndHeight != span[1] || p.Manifest.ParentBlockID != parent.BlockID {
+			t.Fatalf("expected H%d–H%d, got H%d–H%d: %v", span[0], span[1], p.Manifest.StartHeight, p.Manifest.EndHeight, err)
+		}
+		parent = protocol.Head{H: span[1], Time: span[1], BlockID: p.Manifest.LastBlockID}
+	}
+}
+
 // Rebuild the guest input and public values independently from the signed NORMAL vector.
-func TestSegmentOpening(t *testing.T) {
+func TestSegmentBlob(t *testing.T) {
 	record, err := os.ReadFile("../spec/testvectors/normal.ssz")
 	if err != nil {
 		t.Fatal(err)
@@ -145,11 +207,7 @@ func TestSegmentOpening(t *testing.T) {
 	segment = binary.LittleEndian.AppendUint64(segment, uint64(len(raw)))
 	segment = binary.LittleEndian.AppendUint64(segment, uint64(len(frame)))
 	segment = append(segment, frame...)
-	profile, err := jsonfile.Read[struct{ BlockIDDomain common.Hash }]("../genesis/profile.json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	plain, _, err := BuildBatch([][]byte{record}, protocol.BlockIDDomain(profile.BlockIDDomain))
+	plain, _, err := BuildBatch([][]byte{record}, v1Schedule)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -161,17 +219,11 @@ func TestSegmentOpening(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p := Position{Network: protocol.NetworkInstanceID(common.HexToHash("0x01")), Settlement: common.HexToHash("0x02"), Batch: common.HexToHash("0x03")}
-	commitment, proof, y, err := p.Opening(&blobs[0])
+	hashes, err := BlobHashes(blobs)
 	if err != nil {
 		t.Fatal(err)
 	}
-	h := kzg4844.CalcBlobHashV1(sha256.New(), &commitment)
-	z := p.Challenge(&blobs[0], h)
-	if err := kzg4844.VerifyProof(commitment, z, y, proof); err != nil {
-		t.Fatal(err)
-	}
-	public := bytes.Join([][]byte{p.Network[:], p.Settlement[:], p.Batch[:], binary.BigEndian.AppendUint32(nil, p.Index), h[:], binary.BigEndian.AppendUint32(nil, uint32(len(segment))), z[:], y[:], crypto.Keccak256(raw)}, nil)
+	h := hashes[0]
 	compressed := plain
 	compressed.EncodedLength = uint64(len(segment))
 	compressed.BlobHashesRoot = BlobHashRoot([]common.Hash{h})
@@ -183,36 +235,38 @@ func TestSegmentOpening(t *testing.T) {
 	if err != nil || plainID == id {
 		t.Fatal("codec must change carrier identity", err)
 	}
-	position := Position{Network: protocol.NetworkInstanceID(compressed.NetworkInstanceID), Settlement: p.Settlement, Batch: id}
-	point := position.Challenge(&blobs[0], h)
-	opening, claim, err := kzg4844.ComputeProof(&blobs[0], point)
-	if err != nil {
+	settlement := common.HexToHash("0x02")
+	if _, err := RecoverIndexedBatch(compressed, blobs, hashes, v1Schedule); err != nil {
 		t.Fatal(err)
 	}
-	if err = kzg4844.VerifyProof(commitment, point, claim, opening); err != nil {
-		t.Fatal(err)
-	}
+	public := bytes.Join([][]byte{compressed.NetworkInstanceID[:], settlement[:], id[:],
+		binary.BigEndian.AppendUint32(nil, 0), h[:], binary.BigEndian.AppendUint32(nil, uint32(len(segment))),
+		crypto.Keccak256(raw)}, nil)
 	fixture, err := json.MarshalIndent(struct {
-		Manifest                                     BatchManifest
-		BlobVersionedHashes                          []common.Hash
-		Batch, Settlement, BlockDomain, Point, Claim common.Hash
-	}{compressed, []common.Hash{h}, id, p.Settlement, profile.BlockIDDomain, common.Hash(point), common.Hash(claim)}, "", "  ")
+		Manifest            BatchManifest
+		BlobVersionedHashes []common.Hash
+		Batch, Settlement   common.Hash
+	}{compressed, hashes, id, settlement}, "", "  ")
 	if err != nil {
 		t.Fatal(err)
 	}
-	dir := os.Getenv("METIS_BLOB_INPUT")
 	files := map[string][]byte{"public.bin": public, "blob.bin": blobs[0][:], "manifest.json": append(fixture, '\n')}
 	for name, value := range files {
-		if dir != "" {
-			if err := os.WriteFile(filepath.Join(dir, name), value, 0600); err != nil {
-				t.Fatal(err)
-			}
-			continue
+		checkSegmentVector(t, name, value)
+	}
+}
+
+func checkSegmentVector(t *testing.T, name string, value []byte) {
+	t.Helper()
+	if dir := os.Getenv("METIS_BLOB_INPUT"); dir != "" {
+		if err := os.WriteFile(filepath.Join(dir, name), value, 0600); err != nil {
+			t.Fatal(err)
 		}
-		want, err := os.ReadFile("../spec/testvectors/da/segment/" + name)
-		if err != nil || !bytes.Equal(want, value) {
-			t.Fatalf("changed segment %s: %v", name, err)
-		}
+		return
+	}
+	want, err := os.ReadFile("../spec/testvectors/da/segment/" + name)
+	if err != nil || !bytes.Equal(want, value) {
+		t.Fatalf("changed segment %s: %v", name, err)
 	}
 }
 
@@ -236,14 +290,9 @@ func TestMaximumRecoveryCarriers(t *testing.T) {
 		t.Fatal(err)
 	}
 	raw := vector.Steps[len(vector.Steps)-1].Record
-	if len(raw) != 1060149 {
+	if len(raw) != 1059946 {
 		t.Fatalf("maximum record: %d", len(raw))
 	}
-	profile, err := jsonfile.Read[struct{ BlockIDDomain common.Hash }]("../genesis/profile.json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	domain := protocol.BlockIDDomain(profile.BlockIDDomain)
 	for _, step := range vector.Steps {
 		record, err := protocol.DecodeRecord(step.Record)
 		if err != nil {
@@ -253,7 +302,7 @@ func TestMaximumRecoveryCarriers(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		statements, err := replay.AuthStatements(domain)
+		statements, err := replay.AuthStatements()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -269,7 +318,7 @@ func TestMaximumRecoveryCarriers(t *testing.T) {
 			}
 		}
 	}
-	base, err := replayManifest([][]byte{raw}, domain, nil)
+	base, err := replayManifest([][]byte{raw}, v1Schedule)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -302,25 +351,11 @@ func TestMaximumRecoveryCarriers(t *testing.T) {
 		if err != nil || len(blobs) != c.blobs {
 			t.Fatal("blob count", len(blobs), err)
 		}
-		id, err := m.ID()
-		if err != nil {
-			t.Fatal(err)
-		}
-		for i := range blobs {
-			p := Position{Network: protocol.NetworkInstanceID(m.NetworkInstanceID), Settlement: common.HexToHash("0x02"), Batch: id, Index: uint32(i)}
-			commitment, proof, y, err := p.Opening(&blobs[i])
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err = kzg4844.VerifyProof(commitment, p.Challenge(&blobs[i], hashes[i]), y, proof); err != nil {
-				t.Fatal(err)
-			}
-		}
-		rows, err := RecoverBatch(m, blobs, domain)
+		rows, err := RecoverIndexedBatch(m, blobs, hashes, v1Schedule)
 		if err != nil || len(rows) != 1 || !reflect.DeepEqual(rows[0], replay) {
 			t.Fatal("recovered maximum record", err)
 		}
-		t.Logf("codec=%d record=%d segment=%d published=%d openings=%d", c.codec, len(raw), len(sealed), m.EncodedLength, len(blobs))
+		t.Logf("codec=%d record=%d segment=%d published=%d blobs=%d", c.codec, len(raw), len(sealed), m.EncodedLength, len(blobs))
 	}
 }
 
@@ -347,4 +382,28 @@ func TestUncompressedRecordBudget(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Logf("uncompressed batch with maximum dictionary %d", total)
+}
+
+func TestDAPublicationRange(t *testing.T) {
+	_, schedule := upgradeFixture(t)
+	m := BatchManifest{StartHeight: 1, EndHeight: 2, StartExecutionTime: 999, EndExecutionTime: 1000, DACodecVersion: 1}
+	load := func(h uint64) (protocol.ReplayRecord, error) {
+		t.Fatalf("unexpected history read at %d", h)
+		return protocol.ReplayRecord{}, nil
+	}
+	if ok, err := m.MatchPublication(t.Context(), schedule, load); ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	m.EndExecutionTime = 999
+	// The smallest V1 replay input is a 522-byte Validator record.
+	m.EndHeight = 63_294 // floor((33,292,288 - 8) / (522 + 4)) + 1
+	if ok, err := m.MatchPublication(t.Context(), schedule, load); ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	m.EndHeight--
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if ok, err := m.MatchPublication(ctx, schedule, load); ok || !errors.Is(err, context.Canceled) {
+		t.Fatal(ok, err)
+	}
 }

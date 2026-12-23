@@ -64,7 +64,8 @@ peer_route() {
   done
 }
 peer_route add
-bash tools/da/prepare-range.sh "$work" fulu 2
+# During the partition the publisher and its CL/EL view must use the same branch.
+METIS_DA_ROUTE="$work/minority.json" bash tools/da/prepare-range.sh "$work" fulu 2
 node tools/da/accept-local.mjs "$work" fulu
 cp "$work/fulu.accepted.json" "$work/orphan.accepted.json"
 orphan=$(jq -r .blockHash "$work/orphan.accepted.json")
@@ -133,9 +134,9 @@ cmp "$work/fulu.inputs.json" "$work/reorg-inputs.json"
 # Resume submission on the winning EL, which already includes both replacement nonces.
 export METIS_L1_SOURCES="$PWD/$work/winning-sources.json"
 jq '.bn0=.bn1 | .el0=.el1' "$work/sources.json" > "$METIS_L1_SOURCES"
-for ((i=0;i<$(jq '.BlobVersionedHashes|length' "$work/fulu.batch.json");i++)); do
-  "$METIS_DA_BIN" publisher publish "$id" --archive-config "$METIS_DA_ARCHIVE_CONFIG" --index "$i" --prepared http://127.0.0.1:0 --key-file "$work/publisher.key" --el "$el1" --route "$route" --network "$work/source" --journal "$work/journal"
-done
+source tools/da/publisher.sh
+publish_group publisher "$id" all http://127.0.0.1:0 "$route" "$el1" > "$work/reorg-publication.json"
+jq -e '.state=="included" and .count==.covered' "$work/reorg-publication.json" >/dev/null
 node tools/da/accept-local.mjs "$work" fulu
 jq -e --slurpfile old "$work/orphan.accepted.json" '.acceptedID==$old[0].acceptedID and .blockHash!=$old[0].blockHash' "$work/fulu.accepted.json" >/dev/null
 slot=$(jq -er '.slot|tonumber' "$work/fulu.accepted.json")
@@ -157,7 +158,7 @@ METIS_ACCEPTED_ARCHIVE="$PWD/$work" go test -count=1 ./l1source/checkpoint -run 
 # A missing witness only withholds that candidate. Previously authenticated
 # finality survives even when the evidence service is unavailable.
 mkdir -p "$work/incomplete"
-jq '{acceptedID,checkpoint}' "$work/accepted-finality/"*.result.json > "$work/incomplete/pending.result.json"
+cp "$work/accepted-finality/"*.evidence.json "$work/incomplete/"
 for index in "$work/missing-index" "$work/observer"; do
   node tools/da/derive.mjs "$route" "$work/source" "$index" "$work/history" --records "$work/history" --evidence "$work/incomplete" > "$work/missing.da.json"
   jq -e '.VerifiedReplay.H==2 and .Accepted.H==2' "$index/settlement-heads.json" >/dev/null

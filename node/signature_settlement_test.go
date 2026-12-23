@@ -8,6 +8,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
 
+	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/internal/testgenesis"
 	"github.com/metisl2/metis/internal/testkeys"
@@ -16,14 +17,19 @@ import (
 	"github.com/metisl2/metis/storage"
 )
 
-// One Accepted record covers two Batches. Its BatchID commits to both IDs, and
+// One Accepted record covers two Batches. Its BatchCommitment commits to both IDs, and
 // it authenticates only the endpoint of the second: the manifests are installed,
 // recovered and released together, and neither is accepted alone.
 func TestFinalizedSettlementOfSeveralBatches(t *testing.T) {
 	src := archivedSourceDirectory(t)
 	img := testgenesis.ApprovedFrom(t, src)
-	n := installed(t, t.TempDir(), img)
-	defer func() { _ = n.Close() }()
+	path := t.TempDir()
+	n := installed(t, path, img)
+	defer func() {
+		if n != nil {
+			_ = n.Close()
+		}
+	}()
 	if err := n.ReplayDirectory(t.Context(), src, 3, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -34,7 +40,7 @@ func TestFinalizedSettlementOfSeveralBatches(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		m, _, err := da.BuildBatch([][]byte{raw}, protocol.BlockIDDomain(n.profile.BlockDomain))
+		m, _, err := da.BuildBatch([][]byte{raw}, n.image.Schedule)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -49,7 +55,7 @@ func TestFinalizedSettlementOfSeveralBatches(t *testing.T) {
 	firstID, _ := first.ID()
 	secondID, _ := second.ID()
 	if want, _ := da.BatchCommitment([]common.Hash{firstID, secondID}); id != want || id == firstID || id == secondID {
-		t.Fatal("settlement BatchID is not the commitment to both Batches")
+		t.Fatal("settlement BatchCommitment is not the commitment to both Batches")
 	}
 	head, err := records.InstalledHeadAt(2)
 	if err != nil {
@@ -59,8 +65,8 @@ func TestFinalizedSettlementOfSeveralBatches(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := protocol.FinalizedRange{Head: head, ID: common.Hash{1}, BatchID: id, RegisteredID: common.Hash{2}, Outbox: &box}
-	view := protocol.SettlementView{Network: n.profile.Instance, Genesis: img.Commitments.GenesisBlockID, Instance: common.Hash{3}, Finalized: &head, FinalizedID: f.ID, FinalizedRecords: []protocol.FinalizedRange{f}}
+	f := protocol.FinalizedRange{Head: head, ID: common.Hash{1}, BatchCommitment: id, RegisteredID: common.Hash{2}, HistoryVersion: 1, Outbox: &box}
+	view := protocol.SettlementView{Network: n.image.NetworkInstanceID(), Genesis: img.Commitments.GenesisBlockID, Instance: common.Hash{3}, Finalized: &head, FinalizedID: f.ID, FinalizedRecords: []protocol.FinalizedRange{f}}
 	if err := n.PublishSettlement(view); err != nil {
 		t.Fatal(err)
 	}
@@ -69,7 +75,6 @@ func TestFinalizedSettlementOfSeveralBatches(t *testing.T) {
 	recovered := func(s ...da.BatchManifest) func(da.RecoveryArchive) (da.SettledManifests, error) {
 		return func(da.RecoveryArchive) (da.SettledManifests, error) { return s, nil }
 	}
-
 	for name, s := range map[string]da.SettledManifests{"none": nil, "first only": {first}, "second only": {second}, "reversed": {second, first}} {
 		if _, err := da.VerifyRecoveryPair(pair, f, recovered(s...)); err == nil {
 			t.Fatal("archive coverage issued for", name)
@@ -82,9 +87,7 @@ func TestFinalizedSettlementOfSeveralBatches(t *testing.T) {
 			t.Fatal("finalized history attached for", name)
 		}
 	}
-
 	calls := 0
-
 	if _, err := da.VerifyRecoveryPair(pair, f, func(da.RecoveryArchive) (da.SettledManifests, error) {
 		calls++
 		if calls == 2 {
@@ -106,7 +109,7 @@ func TestFinalizedSettlementOfSeveralBatches(t *testing.T) {
 		t.Fatal(err)
 	}
 	wrong := f
-	wrong.BatchID = forgedID
+	wrong.BatchCommitment = forgedID
 	wrongView := view
 	wrongView.FinalizedRecords = []protocol.FinalizedRange{wrong}
 	if err := n.PublishSettlement(wrongView); err != nil {
@@ -136,14 +139,12 @@ func TestFinalizedSettlementOfSeveralBatches(t *testing.T) {
 	if err := n.InstallFinalizedRange(ctx, settled, nil); err != nil {
 		t.Fatal("repeated installation", err)
 	}
-
 	for h := uint64(1); h <= 2; h++ {
 		ref, err := n.evidenceRange(finalizedCoverageKey(h))
 		if err != nil || ref != (protocol.HistoryEvidenceRange{Start: 1, End: 2, ID: id}) {
 			t.Fatal("finalized coverage of height", h, ref, err)
 		}
 	}
-
 	raw, err := n.History().FinalizedManifest(id)
 	if err != nil {
 		t.Fatal(err)
@@ -151,7 +152,6 @@ func TestFinalizedSettlementOfSeveralBatches(t *testing.T) {
 	if served, err := da.DecodeSettledManifests(raw); err != nil || !served.Equal(settled) {
 		t.Fatal("stored manifests differ", err)
 	}
-
 	for _, single := range []common.Hash{firstID, secondID} {
 		if _, err := n.History().FinalizedManifest(single); err == nil {
 			t.Fatal("a Batch of the settlement is served alone")
@@ -175,13 +175,11 @@ func TestFinalizedSettlementOfSeveralBatches(t *testing.T) {
 			return EvidenceHeight{}, err
 		}
 		input := EvidenceHeight{Record: r, Witness: w, Source: source, Keys: map[protocol.Hash]protocol.SigningKey{}}
-
 		if protocol.CommitResult(r.Header.Kind) == protocol.Normal {
 			reveals, err := r.KeyRevealAuthStatements()
 			if err != nil {
 				return EvidenceHeight{}, err
 			}
-
 			for _, o := range reveals {
 				pub, err := n.PublicKey(protocol.KeyRecord{Algorithm: o.Algorithm, KeyID: o.Context.KeyID})
 				if err != nil {
@@ -190,7 +188,6 @@ func TestFinalizedSettlementOfSeveralBatches(t *testing.T) {
 				input.Keys[o.Context.KeyID] = protocol.SigningKey{Algorithm: o.Algorithm, PublicKey: pub}
 			}
 		}
-
 		return input, nil
 	}
 	if err := dst.PublishSettlement(view); err != nil {
@@ -202,6 +199,15 @@ func TestFinalizedSettlementOfSeveralBatches(t *testing.T) {
 	if err := dst.InstallFinalizedRange(ctx, da.SettledManifests{first, forged}, load); err == nil || dst.Head().H != 0 {
 		t.Fatal("uncommitted manifest installed from loaded heights", err)
 	}
+	if err := dst.PublishSettlement(wrongView); err != nil {
+		t.Fatal(err)
+	}
+	if err := dst.InstallFinalizedRange(ctx, da.SettledManifests{first, forged}, load); err == nil || dst.Head().H != 0 || dst.Halted() {
+		t.Fatal("a failed second Batch published or halted the staged prefix", err)
+	}
+	if err := dst.PublishSettlement(view); err != nil {
+		t.Fatal(err)
+	}
 	if err := dst.InstallFinalizedRange(ctx, settled, load); err != nil {
 		t.Fatal(err)
 	}
@@ -211,6 +217,81 @@ func TestFinalizedSettlementOfSeveralBatches(t *testing.T) {
 	if ref, err := dst.evidenceRange(finalizedCoverageKey(1)); err != nil || ref != (protocol.HistoryEvidenceRange{Start: 1, End: 2, ID: id}) {
 		t.Fatal("finalized coverage after loading", ref, err)
 	}
+	t.Run("restart at interior Batch boundary", func(t *testing.T) {
+		dir := t.TempDir()
+		receiver := installed(t, dir, img)
+		defer func() {
+			if receiver != nil {
+				_ = receiver.Close()
+			}
+		}()
+		if err := receiver.PublishSettlement(view); err != nil {
+			t.Fatal(err)
+		}
+		receiver.afterSync = func(stage string) {
+			if stage == "signature-height" {
+				panic(stage)
+			}
+		}
+		func() {
+			defer func() {
+				if r := recover(); r != "signature-height" {
+					t.Fatalf("expected an interruption after the first Batch, got %v", r)
+				}
+			}()
+			if err := receiver.InstallFinalizedRange(ctx, settled, load); err != nil {
+				t.Fatal(err)
+			}
+		}()
+		if receiver.Head().H != 0 || receiver.History().Head().H != 0 {
+			t.Fatal("published an interior Batch endpoint")
+		}
+		if err := receiver.Close(); err != nil {
+			t.Fatal(err)
+		}
+		receiver, err = OpenNode(dir, img)
+		if err != nil || receiver.Head() != head {
+			t.Fatal("restart failed to finish the entire settlement", err)
+		}
+		for h := uint64(1); h <= head.H; h++ {
+			_, ref, err := receiver.History().EvidenceCoverage(h)
+			if err != nil || ref != (protocol.HistoryEvidenceRange{Start: 1, End: head.H, ID: id}) {
+				t.Fatal("missing complete coverage after recovery", h, ref, err)
+			}
+		}
+	})
+	t.Run("conflicting finalized Outbox", func(t *testing.T) {
+		path := t.TempDir()
+		conflict := installed(t, path, img)
+		defer func() {
+			if conflict != nil {
+				_ = conflict.Close()
+			}
+		}()
+		other, disputed, evidence := box, f, view
+		other.Count++
+		disputed.Outbox = &other
+		evidence.FinalizedRecords = []protocol.FinalizedRange{disputed}
+		if err := conflict.PublishSettlement(evidence); err != nil {
+			t.Fatal(err)
+		}
+		if err := conflict.InstallFinalizedRange(ctx, settled, load); !errors.Is(err, consensus.ErrSafetyHalt) || conflict.Head().H != 0 {
+			t.Fatal("staged endpoint conflicts with authenticated Outbox", err)
+		}
+		if err := conflict.Close(); err != nil {
+			t.Fatal(err)
+		}
+		conflict, err = OpenNode(path, img)
+		if err != nil || !conflict.Halted() || conflict.Head().H != 0 {
+			t.Fatal("lost halt or advanced before conflict resolution", err)
+		}
+		for h := uint64(1); h <= head.H; h++ {
+			step, err := conflict.evidenceStep(h)
+			if err != nil || len(step.Record) == 0 || h == head.H && step.Outbox != box {
+				t.Fatal("lost replay evidence for disputed range", h, err)
+			}
+		}
+	})
 
 	// Both Batches are released in one step, and the signer retires through the second.
 	if err := n.PruneSignatureBatch(ctx, coverage, 2); err == nil {
@@ -219,13 +300,28 @@ func TestFinalizedSettlementOfSeveralBatches(t *testing.T) {
 	if err := n.PruneSignatureBatch(ctx, coverage, 1); err != nil {
 		t.Fatal(err)
 	}
-
+	// Reopen without the retired signatures. Both heights must resolve the
+	// same certificate and the full Manifest list must remain available.
+	if err := n.Close(); err != nil {
+		t.Fatal(err)
+	}
+	n, err = OpenNode(path, img)
+	if err != nil {
+		t.Fatal("restart after signature retirement", err)
+	}
+	records = n.Records()
+	raw, err = n.History().FinalizedManifest(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := da.DecodeSettledManifests(raw); err != nil || !got.Equal(settled) {
+		t.Fatal("lost the settled Manifest list at restart", err)
+	}
 	for h := uint64(1); h <= 2; h++ {
 		if _, err := records.InstalledRecord(h); !errors.Is(err, storage.ErrSignedRecordUnavailable) {
 			t.Fatal("native signatures retained at height", h, err)
 		}
 	}
-
 	if _, err := records.InstalledRecord(3); err != nil {
 		t.Fatal("window lost", err)
 	}
@@ -234,11 +330,11 @@ func TestFinalizedSettlementOfSeveralBatches(t *testing.T) {
 		t.Fatal(p, err)
 	}
 	receipt, err := n.History().SignatureArchiveReceipt(id)
-	if err != nil || receipt == nil || receipt.BatchID != id || receipt.AcceptedID != f.ID || receipt.StartHeight != 1 || receipt.EndHeight != 2 || receipt.FailureDomains != [2]string{"east", "west"} {
+	if err != nil || receipt == nil || receipt.BatchCommitment != id || receipt.AcceptedID != f.ID || receipt.StartHeight != 1 || receipt.EndHeight != 2 || receipt.FailureDomains != [2]string{"east", "west"} {
 		t.Fatal("receipt", receipt, err)
 	}
 	checkpoint, route, err := n.SignatureReleaseCheckpoint()
-	if err != nil || checkpoint.ID != f.ID || checkpoint.BatchID != id || checkpoint.Head != head || route != view.Instance {
+	if err != nil || checkpoint.ID != f.ID || checkpoint.BatchCommitment != id || checkpoint.Head != head || route != view.Instance {
 		t.Fatal("release checkpoint", checkpoint, err)
 	}
 	key, err := crypto.GenerateKey()
@@ -250,6 +346,14 @@ func TestFinalizedSettlementOfSeveralBatches(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = signer.Close() }()
+	// A persisted archive receipt cannot replace the authenticated L1 view
+	// when an offline signer first retires at this endpoint after restart.
+	if err := n.ReconcileSigningBatch(signer, coverage, 1, true); err == nil || signer.RetiredThrough() != 0 {
+		t.Fatal("retired before refreshing finalized history", err)
+	}
+	if err := n.PublishSettlement(view); err != nil {
+		t.Fatal(err)
+	}
 	if err := n.ReconcileSigningBatch(signer, coverage, 1, true); err != nil {
 		t.Fatal(err)
 	}

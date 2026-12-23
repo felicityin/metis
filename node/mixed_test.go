@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"math/big"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -107,7 +108,7 @@ func TestMixedHistory(t *testing.T) {
 		if i == 1 {
 			s = s2
 		}
-		input := protocol.Input{BidGwei: amount}
+		input := protocol.Quote{BidGwei: amount}
 		if feeHistory && (n.head.H == 0 || n.head.H == 3) {
 			input.Transactions = [][]byte{originReader(t, n, s2, n.head.E)}
 		}
@@ -118,7 +119,7 @@ func TestMixedHistory(t *testing.T) {
 		parent := n.Head()
 		priorCustody := n.native.Custody
 		priorBond := n.native.Members[winner].ActiveGwei
-		data, err := n.ProduceAuction(t.Context(), &clock, val, offers)
+		data, err := n.ProduceBlock(t.Context(), &clock, val, offers, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -171,8 +172,11 @@ func TestMixedHistory(t *testing.T) {
 		}
 		switch kind {
 		case protocol.NoReveal:
-			if n.native.Custody != priorCustody || n.native.Members[winner].ActiveGwei != priorBond {
-				t.Fatal("absence judgment changed funds")
+			want := priorCustody
+			want.BidBalanceGwei -= 100
+			want.PendingPenaltyGwei += 100
+			if n.native.Custody != want || n.native.Members[winner].ActiveGwei != priorBond {
+				t.Fatal("absence must charge only the winning bid")
 			}
 			checkRecoveredAbsence(t, replica, r)
 			advanced := *r
@@ -183,10 +187,11 @@ func TestMixedHistory(t *testing.T) {
 			}
 		case protocol.InvalidPayload:
 			wantCustody := priorCustody
-			wantCustody.BondGwei -= n.native.SlashGwei
-			wantCustody.PendingPenaltyGwei += n.native.SlashGwei
+			wantCustody.BondGwei -= 105
+			wantCustody.BidBalanceGwei -= 15
+			wantCustody.PendingPenaltyGwei += 120
 			member := n.native.Members[winner]
-			if n.native.Custody != wantCustody || member.ActiveGwei != priorBond-n.native.SlashGwei || !member.SlashRestricted {
+			if n.native.Custody != wantCustody || member.ActiveGwei != priorBond-105 || !member.SlashRestricted {
 				t.Fatal("incorrect slash accounting or restriction")
 			}
 			wrongKind := *r
@@ -200,7 +205,7 @@ func TestMixedHistory(t *testing.T) {
 			if _, _, _, err := replica.round().Evaluate(t.Context(), &bad); err == nil || err.Error() != "unattributable reveal bytes" {
 				t.Fatalf("uncommitted reveal: %v", err)
 			}
-			if r.Body.Predicate == consensus.InvalidExecutionHash {
+			if r.Decision.Predicate == consensus.InvalidExecutionHash {
 				candidateHash := checkExecutionMismatch(t, replica, r, raw, w)
 				for _, prefix := range []string{"metis/requests/", "metis/da-price/"} {
 					if found, err := n.cl.Has(append([]byte(prefix), candidateHash[:]...)); err != nil || found {
@@ -261,7 +266,7 @@ func TestMixedHistory(t *testing.T) {
 		}
 		return r
 	}
-	if _, err := n.ProduceAuction(t.Context(), &clock, val, nil); !errors.Is(err, rolesigner.ErrAttemptClosed) || n.head.H != 0 {
+	if _, err := n.ProduceBlock(t.Context(), &clock, val, nil, nil); !errors.Is(err, rolesigner.ErrAttemptClosed) || n.head.H != 0 {
 		t.Fatal("empty attempt", err)
 	}
 	// Keep the first operator as the payer for the H3 slash boundary independently of the parent tie hash.
@@ -283,7 +288,7 @@ func TestMixedHistory(t *testing.T) {
 		return consensus.Delivery{}, outage
 	}
 	prior := n.Head()
-	if _, err := n.ProduceAuction(t.Context(), &clock, val, []consensus.Offer{interrupted}); !errors.Is(err, outage) || n.Head() != prior {
+	if _, err := n.ProduceBlock(t.Context(), &clock, val, []consensus.Offer{interrupted}, nil); !errors.Is(err, outage) || n.Head() != prior {
 		t.Fatalf("delivery outage: %v, head %+v", err, n.Head())
 	}
 	clock += 10
@@ -296,7 +301,7 @@ func TestMixedHistory(t *testing.T) {
 	}
 	r = produce(protocol.NoReveal, 1, silent)
 	old := protocol.AuctionRecord{Record: *r, SelectionSignature: auctionTestSignature(t, val, protocol.SelectionSigning, &r.Selection)}
-	old.Body.DecisionWindowStart = old.Selection.SignedTime
+	old.Decision.DecisionWindowStart = old.Selection.SignedTime
 	if err := n.auction().AcceptWindow(s2, &old); !errors.Is(err, consensus.ErrSupersededDelivery) {
 		t.Fatalf("superseded recovery round: %v", err)
 	}
@@ -313,6 +318,10 @@ func TestMixedHistory(t *testing.T) {
 			const quote = 15
 			if malformed {
 				raw = bytes.Repeat([]byte{0xff}, protocol.MinCandidateBytes)
+				if os.Getenv("METIS_INDEXED_HISTORY") != "" {
+					// Preserve the malformed offset but force multiple groups after compression.
+					_, _ = rand.NewChaCha8([32]byte{42}).Read(raw[32:])
+				}
 			} else {
 				// At 64 gas per calldata byte the block gas ceiling binds before
 				// the SSZ ceiling. Fill four ordinary transactions up to that floor.
@@ -326,7 +335,7 @@ func TestMixedHistory(t *testing.T) {
 				const txCount = 4
 				budget := n.CurrentHeader().GasLimit / txCount
 				data := make([]byte, (budget-base)/(params.TxTokenPerNonZeroByte*params.TxCostFloorPerToken7976))
-				input := protocol.Input{BidGwei: quote}
+				input := protocol.Quote{BidGwei: quote}
 				var readerNonces uint64
 				if feeHistory {
 					readerNonces = n.head.E
@@ -342,7 +351,7 @@ func TestMixedHistory(t *testing.T) {
 					}
 					input.Transactions = append(input.Transactions, txBytes)
 				}
-				raw, err = protocol.MarshalSSZ(&input)
+				raw, err = protocol.MarshalSSZ(&input.CandidateInput)
 				if err != nil {
 					return protocol.SignedBid{}, err
 				}
@@ -353,17 +362,21 @@ func TestMixedHistory(t *testing.T) {
 				return protocol.SignedBid{}, err
 			}
 			b := protocol.Bid{SequencerKeyID: n.native.Members[index].Key.KeyID, AuctionID: id, SequencerIndex: index, Amount: quote, Payload: protocol.PayloadCommitment(protocol.Hash(id), d, nil), ExecutionHash: common.Hash{}}
-			sig, err := s.SignBid(t.Context(), &o, &b, raw, &clock)
+			plan, err := n.PublicPlan(o.PublicationPlan)
+			if err != nil {
+				return protocol.SignedBid{}, err
+			}
+			sig, err := s.SignBid(t.Context(), &o, plan, &b, raw, &clock)
 			return protocol.SignedBid{Bid: b, Signature: sig, Descriptor: d}, err
 		}, Deliver: func(context.Context, protocol.SignedSelection, protocol.DeliveryRecovery) (consensus.Delivery, error) {
 			return consensus.Delivery{OriginalInput: raw}, nil
 		}}
 	}
 	r = produce(protocol.InvalidPayload, 0, invalid(0, true))
-	if err := protocol.UnmarshalSSZ(new(protocol.Input), r.OriginalInput); !errors.Is(err, sszutils.ErrOffset) || uint64(len(r.OriginalInput)) != r.Open.MaxCandidateBytes {
+	if err := protocol.UnmarshalSSZ(new(protocol.CandidateInput), r.OriginalInput); !errors.Is(err, sszutils.ErrOffset) || uint64(len(r.OriginalInput)) != r.Open.MaxCandidateBytes {
 		t.Fatalf("maximum-size malformed candidate: length %d, error %v", len(r.OriginalInput), err)
 	}
-	if r.Body.Predicate != consensus.InvalidCandidateSSZ || n.native.Custody.PendingPenaltyGwei != 100 || !n.native.Members[0].SlashRestricted {
+	if r.Decision.Predicate != consensus.InvalidCandidateSSZ || n.native.Custody.PendingPenaltyGwei != 220 || !n.native.Members[0].SlashRestricted {
 		t.Fatal("incorrect SSZ penalty")
 	}
 	clock = testClock(n.native.Members[1].JailUntil - consensus.BidWindowSeconds)
@@ -371,19 +384,20 @@ func TestMixedHistory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := n.PreExecuteNormal(t.Context(), &jailedOpen, 1, &protocol.Input{BidGwei: 5}); err == nil || err.Error() != "sequencer jailed at open" {
+	if _, err := n.PreExecuteNormal(t.Context(), &jailedOpen, 1, &protocol.Quote{BidGwei: 5}); err == nil || err.Error() != "sequencer jailed at open" {
 		t.Fatalf("before jail expiry: %v", err)
 	}
 	lastJailed, err := n.open(n.native.Members[1].JailUntil-1, protocol.FirstAttempt)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = n.PreExecuteNormal(t.Context(), &lastJailed, 1, &protocol.Input{BidGwei: 5}); err == nil || err.Error() != "sequencer jailed at open" {
+	if _, err = n.PreExecuteNormal(t.Context(), &lastJailed, 1, &protocol.Quote{BidGwei: 5}); err == nil || err.Error() != "sequencer jailed at open" {
 		t.Fatalf("last jailed second: %v", err)
 	}
-	if _, err := n.ProduceAuction(t.Context(), &clock, val, []consensus.Offer{offer(1, 5)}); !errors.Is(err, rolesigner.ErrAttemptClosed) {
-		t.Fatal("jailed bid", err)
+	if members, err := n.native.Eligible(clock.Now()); err != nil || len(members) != 0 {
+		t.Fatal("jailed sequencer eligible", err)
 	}
+	clock = testClock(n.native.Members[1].JailUntil)
 	treasury := func() uint64 {
 		db, err := elstate.New(n.head.ExecutionRoot, n.db)
 		if err != nil {
@@ -401,11 +415,11 @@ func TestMixedHistory(t *testing.T) {
 	for _, receipt := range rawdb.ReadReceipts(n.el, n.head.ExecutionHash, n.head.E, n.CurrentHeader().Time, n.config) {
 		gasCharged += receipt.GasUsed
 	}
-	if n.native.Custody.PendingPenaltyGwei != 0 || treasury()-before != 100*params.GWei+gasCharged*n.CurrentHeader().BaseFee.Uint64() || *n.CurrentHeader().ParentBeaconRoot != parent.BlockID {
+	if n.native.Custody.PendingPenaltyGwei != 0 || treasury()-before != 220*params.GWei+gasCharged*n.CurrentHeader().BaseFee.Uint64() || *n.CurrentHeader().ParentBeaconRoot != parent.BlockID {
 		t.Fatalf("pending penalty %d, treasury delta %d, charged gas %d, base fee %s", n.native.Custody.PendingPenaltyGwei, treasury()-before, gasCharged, n.CurrentHeader().BaseFee)
 	}
 	r = produce(protocol.InvalidPayload, 1, invalid(1, false))
-	if r.Body.Predicate != consensus.InvalidExecutionHash || n.native.Custody.PendingPenaltyGwei != 100 {
+	if r.Decision.Predicate != consensus.InvalidExecutionHash || n.native.Custody.PendingPenaltyGwei != 120 {
 		t.Fatal("incorrect execution hash penalty")
 	}
 	if err := n.Close(); err != nil {
@@ -422,7 +436,7 @@ func TestMixedHistory(t *testing.T) {
 
 func checkRecoveredAbsence(t *testing.T, replica *Node, r *protocol.Record) {
 	t.Helper()
-	start := r.Body.DecisionWindowStart
+	start := r.Decision.DecisionWindowStart
 	end, err := protocol.DecisionDeadline(r.Open, r.Selection, start)
 	if err != nil || start <= r.Selection.RevealDeadline+protocol.NoticeLeadSeconds || r.Header.Time != end {
 		t.Fatal("absence judgment did not close the replacement window at its deadline", err)
@@ -455,7 +469,7 @@ func checkRecoveredAbsence(t *testing.T, replica *Node, r *protocol.Record) {
 	}
 	for _, start := range []uint64{r.Selection.SignedTime - 1, r.Selection.SignedTime + 1, r.Selection.RevealDeadline + protocol.NoticeLeadSeconds} {
 		forged := *r
-		forged.Body.DecisionWindowStart = start
+		forged.Decision.DecisionWindowStart = start
 		if _, _, _, err := replica.round().Evaluate(t.Context(), &forged); err == nil || err.Error() != "invalid recovery window" {
 			t.Fatalf("illegal window %d: %v", start, err)
 		}
@@ -465,11 +479,11 @@ func checkRecoveredAbsence(t *testing.T, replica *Node, r *protocol.Record) {
 
 func checkExecutionMismatch(t *testing.T, replica *Node, r *protocol.Record, raw, w []byte) common.Hash {
 	t.Helper()
-	var input protocol.Input
+	var input protocol.CandidateInput
 	if err := protocol.UnmarshalSSZ(&input, r.OriginalInput); err != nil {
 		t.Fatal(err)
 	}
-	candidate, err := replica.PreExecuteNormal(t.Context(), &r.Open, r.Winner.Bid.SequencerIndex, &input, r.KeyRevealWitnesses...)
+	candidate, err := replica.PreExecuteNormal(t.Context(), &r.Open, r.Winner.Bid.SequencerIndex, &protocol.Quote{BidGwei: r.Winner.Bid.Amount, CandidateInput: input}, r.KeyRevealWitnesses...)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"math/big"
 	"reflect"
 	"strconv"
@@ -20,10 +21,12 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/crypto"
+	gethnode "github.com/ethereum/go-ethereum/node"
 	"github.com/ethereum/go-ethereum/rlp"
 	"github.com/ethereum/go-ethereum/rpc"
 	"github.com/ethereum/go-ethereum/trie"
 
+	"github.com/metisl2/metis/chainview"
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/execution"
 	"github.com/metisl2/metis/internal/testgenesis"
@@ -41,11 +44,12 @@ func TestPooledFees(t *testing.T) {
 	defer func() { _ = n.Close() }()
 	s := sequencerSigner(t, t.TempDir(), 2)
 	defer func() { _ = s.Close() }()
-	var viewReads atomic.Uint64
-	p, err := txpool.New(func() txpool.View {
+	var viewReads, releases atomic.Uint64
+	read := func() *chainview.View {
 		viewReads.Add(1)
 		return n.InstalledView()
-	}, new(uint64(0)))
+	}
+	p, err := txpool.New(read, new(uint64(0)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -80,35 +84,46 @@ func TestPooledFees(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	server, err := metisrpc.NewServer(n.InstalledView, p, &clock)
-	if err != nil {
+	openState := func() (metisrpc.InstalledView, func()) {
+		return read(), func() { releases.Add(1) }
+	}
+	server := rpc.NewServer()
+	if err := gethnode.RegisterApis(metisrpc.APIs(read, openState, p, &clock, nil), nil, server); err != nil {
 		t.Fatal(err)
 	}
 	defer server.Stop()
 	client := rpc.DialInProc(server)
 	defer client.Close()
-	var estimate metisrpc.FeeEstimate
-	beforeEstimate := viewReads.Load()
-	err = client.CallContext(t.Context(), &estimate, "metis_estimateTransactionFees", from, hexutil.Bytes(input.Transactions[0]))
-	if err != nil || estimate.DAGasUsed != 128 || estimate.HeightContext != o.HeightContext || estimate.Parent != o.Parent.BlockID || uint64(estimate.Height) != o.Height || estimate.Profile != o.ProtocolProfile {
+	quote := func(raw []byte) (metisrpc.FeeEstimate, error) {
+		t.Helper()
+		beforeReads, beforeReleases := viewReads.Load(), releases.Load()
+		var estimate metisrpc.FeeEstimate
+		err := client.CallContext(t.Context(), &estimate, "metis_estimateTransactionFees", from, hexutil.Bytes(raw))
+		reads, released := viewReads.Load()-beforeReads, releases.Load()-beforeReleases
+		if reads != 1 || released != 1 {
+			t.Fatalf("fee estimate used %d views and released %d pinned views, want one of each", reads, released)
+		}
+		return estimate, err
+	}
+	estimate, err := quote(input.Transactions[0])
+	if err != nil || estimate.DAGasUsed != 128 || uint64(estimate.ExecutionTime) != o.ExecutionTime || estimate.Parent != o.Parent.BlockID || uint64(estimate.Height) != o.Height || uint64(estimate.ProtocolVersion) != uint64(o.ProtocolVersion) {
 		t.Fatalf("estimate %+v: %v", estimate, err)
 	}
-	if reads := viewReads.Load() - beforeEstimate; reads != 1 {
-		t.Fatalf("fee estimation acquired %d views for source, projection and execution", reads)
-	}
-	// This initcode succeeds only when COINBASE is the local bid beneficiary.
-	beneficiary := common.Address(n.native.Members[0].Beneficiary)
-	code := append([]byte{0x41, 0x73}, beneficiary.Bytes()...)
-	code = append(code, 0x14, 0x60, 0x1d, 0x57, 0x5f, 0x5f, 0xfd, 0x5b, 0x00)
-	create := types.NewTx(&types.DynamicFeeTx{ChainID: n.config.ChainID, Gas: 500000,
-		GasTipCap: first.GasTipCap(), GasFeeCap: first.GasFeeCap(), Data: code})
-	initcode, err := create.MarshalBinary()
-	if err != nil {
-		t.Fatal(err)
-	}
-	var creationEstimate metisrpc.FeeEstimate
-	if err := client.CallContext(t.Context(), &creationEstimate, "metis_estimateTransactionFees", from, hexutil.Bytes(initcode)); err != nil {
-		t.Fatal(err)
+	// A COINBASE mismatch reverts. Both outcomes must release the state view.
+	for _, index := range []uint64{0, 1} {
+		beneficiary := common.Address(n.native.Members[index].Beneficiary)
+		code := append([]byte{0x41, 0x73}, beneficiary.Bytes()...)
+		code = append(code, 0x14, 0x60, 0x1d, 0x57, 0x5f, 0x5f, 0xfd, 0x5b, 0x00)
+		create := types.NewTx(&types.DynamicFeeTx{ChainID: n.config.ChainID, Gas: 500000,
+			GasTipCap: first.GasTipCap(), GasFeeCap: first.GasFeeCap(), Data: code})
+		initcode, err := create.MarshalBinary()
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = quote(initcode)
+		if index == 0 && err != nil || index == 1 && (err == nil || err.Error() != vm.ErrExecutionReverted.Error()) {
+			t.Fatalf("estimate with beneficiary %d: %v", index, err)
+		}
 	}
 	for _, raw := range input.Transactions {
 		var hash common.Hash
@@ -129,7 +144,7 @@ func TestPooledFees(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	size, err := protocol.SizeSSZ(&protocol.Input{Transactions: pending})
+	size, err := protocol.SizeSSZ(&protocol.CandidateInput{Transactions: pending})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -202,10 +217,26 @@ func TestPooledFees(t *testing.T) {
 	}
 }
 
+// Only the fixed envelope charge changes. V1 and V2 share the fork,
+// parent balances, DA price and transaction encoding.
+func meterSchedule(t *testing.T, start, activation uint64) protocol.Schedule {
+	t.Helper()
+	v2 := protocol.V1Rules()
+	v2.DAEnvelopeUnits++
+	plan, err := protocol.NewSchedule(1, start, []protocol.ProtocolUpgrade{{Timestamp: activation, Version: 2}},
+		protocol.RuleTransition{From: 1, To: 2, Rules: v2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return plan
+}
+
 func TestPoolRepricesAtCommonHead(t *testing.T) {
 	t.Parallel()
-
-	f := newRequestHistory(t, testgenesis.Approved(t))
+	img := testgenesis.Approved(t)
+	const activation = math.MaxUint64 - 100
+	img.Schedule = meterSchedule(t, img.Execution.Timestamp, activation)
+	f := newRequestHistory(t, img)
 	key, err := crypto.ToECDSA(common.LeftPadBytes([]byte{5}, 32))
 	if err != nil {
 		t.Fatal(err)
@@ -304,6 +335,26 @@ func TestPoolRepricesAtCommonHead(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(2, 0)
+	// V1 fits exactly. A V2 retry keeps only nonce zero. Selecting it
+	// must neither discard the suffix nor affect a subsequent V1 estimate.
+	for _, tc := range []struct {
+		stamp, units uint64
+		count        int
+	}{{activation - 1, 128, 2}, {activation, 129, 1}, {activation - 1, 128, 2}} {
+		open, estimate, err := p.Estimate(t.Context(), n.InstalledView(), from, first, tc.stamp)
+		if err != nil || open.ExecutionTime != tc.stamp || estimate.DAGasUsed != tc.units || estimate.DAGasPrice != price || estimate.DAFee.Uint64() != tc.units*price {
+			t.Fatalf("incorrect DA estimate at %d: %+v %v", tc.stamp, estimate, err)
+		}
+		header, err := execution.NormalHeader(n.config, n.CurrentHeader(), protocol.ConsensusHeight(n.head.H), n.head.BlockID, tc.stamp, common.Address(n.native.Members[0].Beneficiary), n.native.Execution)
+		if err != nil {
+			t.Fatal(err)
+		}
+		selected, err := p.Select(n.head, header, protocol.MaxCandidateBytes)
+		if err != nil || len(selected) != tc.count || !bytes.Equal(selected[0], first) {
+			t.Fatalf("same parent T=%d: %d transactions: %v", tc.stamp, len(selected), err)
+		}
+	}
+	check(2, 0)
 	// Increase both caps and reduce value by the execution reservation delta.
 	higher := new(big.Int).Mul(feeCap, big.NewInt(2))
 	replacementValue := new(big.Int).Sub(value, new(big.Int).Mul(feeCap, big.NewInt(gas)))
@@ -351,7 +402,7 @@ func TestPoolRepricesAtCommonHead(t *testing.T) {
 			}
 		}
 		defer func() { n.afterSync = nil }()
-		raw := f.tx(4, n.frozen.Hub, 0, "setParameters", uint64(1), [5]uint64{1, 1, 1, next, next})
+		raw := f.tx(4, n.frozen.Hub, 0, "proposeDAPricing", hubDAPricing{1, 1, 1, next, next})
 		f.normal(raw)
 		rc, err := metisrpc.ReadReceipt(n.ExecutionChain(), crypto.Keccak256Hash(raw))
 		if err != nil || rc == nil || uint64(rc.DAGasPrice) != prev || n.daPrice() != next {
@@ -361,7 +412,7 @@ func TestPoolRepricesAtCommonHead(t *testing.T) {
 		if err := client.CallContext(t.Context(), &quote, "metis_getDAFeeConfig", hexutil.Uint64(n.head.H)); err != nil {
 			t.Fatal(err)
 		}
-		if quote.Charged == nil || quote.Charged.PriceWei != prev || quote.Charged.Source.Head.H+1 != n.head.H || quote.Source.Head != n.head || quote.PriceWei != next || quote.Parameters.Minimum != next {
+		if quote.Charged == nil || quote.Charged.PriceWei == nil || *quote.Charged.PriceWei != prev || quote.Charged.Source.Head.H+1 != n.head.H || quote.Source.Head != n.head || quote.PriceWei == nil || *quote.PriceWei != next || quote.Parameters.Minimum != next {
 			t.Fatal("RPC mixed charged and successor configuration", quote)
 		}
 
@@ -377,7 +428,7 @@ func TestPoolRepricesAtCommonHead(t *testing.T) {
 		t.Fatal("pool did not observe CL-only installation")
 	}
 	var inherited protocol.DAFeeConfig
-	if err := client.CallContext(t.Context(), &inherited, "metis_getDAFeeConfig"); err != nil || inherited.Charged != nil || inherited.PriceWei != price || inherited.Source.Head != n.head {
+	if err := client.CallContext(t.Context(), &inherited, "metis_getDAFeeConfig"); err != nil || inherited.Charged != nil || inherited.PriceWei == nil || *inherited.PriceWei != price || inherited.Source.Head != n.head {
 		t.Fatal("consensus-only height reported an execution charge", inherited, err)
 	}
 
@@ -455,7 +506,7 @@ func checkPoolBidRetry(t *testing.T, n *Node, clock consensus.Clock, validator, 
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = n.auction().SignBid(t.Context(), clock, sequencer, &record, 0, protocol.Input{BidGwei: prices.Fixed.FundedGwei, Transactions: txs})
+	err = n.auction().SignBid(t.Context(), clock, sequencer, &record, 0, protocol.Quote{BidGwei: prices.Fixed.FundedGwei, Transactions: txs})
 	raised := record.Winner
 	if err != nil || raised.Bid.Amount != prices.Fixed.FundedGwei {
 		t.Fatalf("raised bid: %v", err)
@@ -560,7 +611,9 @@ func TestCommonHeadRPCVisibility(t *testing.T) {
 	n.head.E = block.NumberU64()
 	n.head.ExecutionHash = block.Hash()
 	n.head.ExecutionRoot = staged.Root
-	n.publishInstalledView()
+	if err := n.publishInstalledView(); err != nil {
+		t.Fatal(err)
+	}
 	if err := client.CallContext(t.Context(), &logs, "eth_getLogs", logFilter); err == nil || !strings.Contains(err.Error(), "receipts unavailable") {
 		t.Fatalf("missing installed receipts: %v", err)
 	}
@@ -646,7 +699,7 @@ func TestPoolBidCandidateLimits(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newRequestNodes(t, testgenesis.Approved(t))
-			input := protocol.Input{BidGwei: 1}
+			input := protocol.Quote{BidGwei: 1}
 			if uint64(tc.count)*tc.gas > f.n.CurrentHeader().GasLimit {
 				// At 64 gas per calldata byte the development gas limit binds
 				// before 1 MiB. Give both test nodes the same larger Genesis limit.
@@ -661,18 +714,20 @@ func TestPoolBidCandidateLimits(t *testing.T) {
 					rawdb.WriteHeader(n.el, genesis)
 					n.head.ExecutionHash = genesis.Hash()
 					rawdb.WriteCanonicalHash(n.el, n.head.ExecutionHash, n.head.E)
-					n.publishInstalledView()
+					if err := n.publishInstalledView(); err != nil {
+						t.Fatal(err)
+					}
 				}
 			}
 			if tc.targetBytes != 0 {
 				next := sequencerSigner(t, t.TempDir(), 9)
 				defer func() { _ = next.Close() }()
-				f.normal(f.tx(3, f.n.frozen.Hub, 0, "setSequencerKey", uint64(0), f.keyID(next.PublicKey())))
+				f.normal(f.tx(3, f.n.frozen.Hub, 0, "setSequencerKey", uint64(0), f.revealPayment(3, f.keyID(next.PublicKey()))))
 				reveal := f.reveal(1, fixtureFor(next).key)
 				if added, err := f.admitKeyReveal(reveal); err != nil || !added {
 					t.Fatalf("queue reveal: %v", err)
 				}
-				input.KeyReveals, _ = revealInputs(t, f.n.profile.Instance, []revealFixture{reveal})
+				input.KeyReveals, _ = revealInputs(t, f.n.image.NetworkInstanceID(), []revealFixture{reveal})
 			}
 			pool, err := txpool.New(f.n.InstalledView, new(uint64(0)))
 			if err != nil {
@@ -683,7 +738,7 @@ func TestPoolBidCandidateLimits(t *testing.T) {
 				t.Fatal("gas would limit selection")
 			}
 			to := common.HexToAddress("0xb001")
-			size, err := protocol.SizeSSZ(&input)
+			size, err := protocol.SizeSSZ(&input.CandidateInput)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -721,7 +776,7 @@ func TestPoolBidCandidateLimits(t *testing.T) {
 				t.Fatal(err)
 			}
 			input.Transactions = input.Transactions[:tc.want]
-			expected, err := protocol.MarshalSSZ(&input)
+			expected, err := protocol.MarshalSSZ(&input.CandidateInput)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -761,7 +816,7 @@ func TestAmsterdamTransactionGasLimit(t *testing.T) {
 			t.Fatal(err)
 		}
 		_, admission := pool.Submit(raw)
-		input := protocol.Input{BidGwei: 2, Transactions: [][]byte{raw}}
+		input := protocol.Quote{BidGwei: 2, Transactions: [][]byte{raw}}
 		_, executionErr := f.n.PreExecuteNormal(t.Context(), &o, 0, &input)
 		if gas == 1<<32 {
 			if !errors.Is(admission, core.ErrGasLimitReached) || !errors.Is(executionErr, core.ErrGasLimitTooHigh) {
@@ -797,7 +852,7 @@ func TestExecutionGasProjection(t *testing.T) {
 	addr := crypto.CreateAddress(fixtureAddress(f.other), 0)
 	f.normal(f.resourceTx(0, 1_000_000, nil, init), f.resourceTx(1, 60_000, &addr, probe(60_000_000, latest)))
 	f.nonce[3] = 2
-	f.normal(f.tx(3, crypto.PubkeyToAddress(admin.PublicKey), 40_000_000, ""), f.tx(4, f.n.frozen.Hub, 0, "setParameters", uint64(5), [5]uint64{90_000_000}))
+	f.normal(f.tx(3, crypto.PubkeyToAddress(admin.PublicKey), 40_000_000, ""), f.tx(4, f.n.frozen.Hub, 0, "proposeExecutionLimits", hubExecutionLimits{TargetGasLimit: 90_000_000}))
 	client := f.rpcClient()
 	args := func(gas int64) map[string]string {
 		return map[string]string{"to": addr.Hex(), "data": hexutil.Encode(probe(gas, latest))}
@@ -834,13 +889,13 @@ func TestExecutionGasProjection(t *testing.T) {
 		valid bool
 	}{{60_058_592, member, true}, {60_058_592, latest, false}, {60_000_000, member, false}} {
 		raw := f.resourceTx(3, 60_000, &addr, probe(tc.gas, tc.payee))
-		_, _, err := pool.Estimate(t.Context(), fixtureAddress(f.other), raw, f.clock.Now())
+		_, _, err := pool.Estimate(t.Context(), f.n.InstalledView(), fixtureAddress(f.other), raw, f.clock.Now())
 		if (err == nil) != tc.valid || !tc.valid && !errors.Is(err, vm.ErrExecutionReverted) {
 			t.Fatal("wrong sequencer simulation environment", tc, err)
 		}
 	}
 	raw := f.resourceTx(3, 60_050_000, &addr, nil)
-	if _, _, err := pool.Estimate(t.Context(), fixtureAddress(f.other), raw, f.clock.Now()); !errors.Is(err, core.ErrGasLimitReached) {
+	if _, _, err := pool.Estimate(t.Context(), f.n.InstalledView(), fixtureAddress(f.other), raw, f.clock.Now()); !errors.Is(err, core.ErrGasLimitReached) {
 		t.Fatal("estimated a signed envelope above admission", err)
 	}
 	if _, err = pool.Submit(raw); err == nil {
@@ -893,7 +948,7 @@ func TestAdaptiveBidRecovery(t *testing.T) {
 		if err != nil || !reflect.DeepEqual(bid, recovered) {
 			t.Fatal("repriced signed input", err)
 		}
-		f.block(consensus.Offer{Signer: seq, Index: 0, Input: protocol.Input{BidGwei: bid.Bid.Amount}})
+		f.block(consensus.Offer{Signer: seq, Index: 0, Input: protocol.Quote{BidGwei: bid.Bid.Amount}})
 		if f.replica.Head().ExecutionHash != bid.Bid.ExecutionHash {
 			t.Fatal("replay differs from priced candidate")
 		}

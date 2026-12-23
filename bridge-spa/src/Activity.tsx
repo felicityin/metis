@@ -1,15 +1,18 @@
+import { bridgeStatus, isTerminal } from "@metisl2/sdk/bridge";
+import type { RefundAnchor } from "@metisl2/sdk/refund";
 import { useEffect, useState } from "react";
 import { ArrowLeft, ArrowUpRight, FileInput, RefreshCw } from "lucide-react";
 import {
   formatUnits,
   isHash,
   TransactionReceiptNotFoundError,
+  TransactionNotFoundError,
   type Address,
   type Hash,
 } from "viem";
 import {
-  bridgeOutcome,
-  waitingForDelivery,
+  readMessageStatus,
+  deliveryState,
   parseBridgeReceipt,
   type BridgeTx,
   type WalletMessage,
@@ -18,7 +21,6 @@ import type { Pair } from "./config";
 import { deploymentKey } from "./config";
 import {
   inspectAsset,
-  outcome,
   paid,
   refund,
   verifyRoute,
@@ -102,9 +104,14 @@ export function Activity({
   );
 }
 
-type Action = { tx: BridgeTx; action: "authenticate" | "execute" | "refund" };
+type Action = {
+  tx: BridgeTx;
+  refundAnchor?: RefundAnchor;
+  action: "execute" | "retire" | "refund";
+};
 type State = {
   status:
+    | "disabled"
     | "paused"
     | "target"
     | "unavailable"
@@ -118,8 +125,10 @@ type State = {
     | "succeeded"
     | "failed"
     | "paid";
+  retirement?: boolean;
   action?: Action;
   info?: string;
+  effect?: { chain: string; finalized: boolean; block?: Hash };
 };
 export function MessageDetail({
   pair,
@@ -164,34 +173,66 @@ export function MessageDetail({
     item.hash,
     selected,
   ].join("/");
-  const [attempt, setAttempt] = useState<{ hash: Hash; reverted: boolean }>();
-  const message = messages.find((m) => m.messageID === selected);
-  async function resolve(m: WalletMessage, reviewedRefund?: BridgeTx): Promise<State> {
-    const result = await outcome(r, m.messageID);
-    if (result === bridgeOutcome.succeeded) return { status: "succeeded" };
-    if (result === bridgeOutcome.genericFailedFinal) return { status: "failed" };
-    if (result === bridgeOutcome.failedFinal) {
-      if (await paid(r, m.messageID)) return { status: "paid" };
-      // Review simulates these same bytes against current source state before requesting a signature.
-      if (reviewedRefund)
-        return { status: "ready", action: { action: "refund", tx: reviewedRefund } };
-      const proof = await refund(pair, r, m.messageID);
-      if (proof.status === "paid") return { status: "paid" };
-      if (proof.status === "eligible")
-        return { status: "ready", action: { action: "refund", tx: proof.transaction } };
-      return { status: "refund-proof" };
+  type Attempt = {
+    hash: Hash;
+    sender: Address;
+    action: Action["action"];
+    blockHash?: Hash;
+    blockNumber?: string;
+    status: "pending" | "reverted" | "included" | "replaced" | "missing" | "unknown";
+  };
+  const [attempts, setAttempts] = useState<Attempt[]>([]);
+  async function effect(
+    m: WalletMessage,
+    status: "paid" | "succeeded" | "failed",
+    result?: number,
+  ): Promise<State> {
+    const payment = status === "paid";
+    const chain = payment ? r.from.name : r.to.name;
+    try {
+      const block = await (payment ? r.source : r.target).getBlock({ blockTag: "finalized" });
+      const finalized = payment
+        ? await paid(r, m.messageID, block.hash)
+        : (await readMessageStatus(r, m.messageID, block.hash)) === result;
+      return { status, effect: { chain, finalized, block: finalized ? block.hash : undefined } };
+    } catch {
+      return { status, effect: { chain, finalized: false } };
     }
-    const waiting = await waitingForDelivery(r, m);
+  }
+  const message = messages.find((m) => m.messageID === selected);
+  async function resolve(m: WalletMessage, reviewedRefund?: RefundAnchor): Promise<State> {
+    const { status: result, waiting, retirement } = await deliveryState(r, m);
+    if (result === bridgeStatus.succeeded) return effect(m, "succeeded", result);
+    if (result === bridgeStatus.failed) {
+      if (m.kind === "generic") return effect(m, "failed", result);
+      if (await paid(r, m.messageID)) return effect(m, "paid");
+      // Keep the reviewed height while its exact record remains canonical.
+      const proof = reviewedRefund
+        ? await refund(pair, r, m.messageID, reviewedRefund).catch(() =>
+            refund(pair, r, m.messageID),
+          )
+        : await refund(pair, r, m.messageID);
+      if (proof.status === "paid") return effect(m, "paid");
+      const failure = await effect(m, "failed", result);
+      if (proof.status === "eligible")
+        return {
+          ...failure,
+          status: "ready",
+          action: { action: "refund", tx: proof.transaction, refundAnchor: proof.anchor },
+        };
+      return { ...failure, status: "refund-proof" };
+    }
     if (waiting) return { status: waiting };
-    if (r.inbound) return { status: "executor" };
+    if (r.inbound) return { status: "executor", retirement };
     try {
       const plan = await withdrawal(pair, r, m);
       return {
         status: "ready",
-        action: { action: plan.authenticate ? "authenticate" : "execute", tx: plan.tx },
+        retirement,
+        action: { action: retirement ? "retire" : "execute", tx: plan.tx },
       };
     } catch (e) {
-      return { status: "proof", info: description(e, t) };
+      return { status: "proof", retirement, info: description(e, t) };
     }
   }
   useEffect(() => {
@@ -201,9 +242,19 @@ export function MessageDetail({
       try {
         await verifyNetwork(r.source, r.from);
         const receipt = await r.source.getTransactionReceipt({ hash: item.hash });
+        if (
+          (await r.source.getBlock({ blockNumber: receipt.blockNumber })).hash !== receipt.blockHash
+        ) {
+          if (current) {
+            setMessages([]);
+            setState({ status: "waiting" });
+            setReview(false);
+          }
+          return;
+        }
         const parsed =
           receipt.status === "success" ? parseBridgeReceipt(receipt, r.from.outbox) : [];
-        if (parsed.some((m) => !r.from.instances.some((i) => i.domain === m.sourceDomain)))
+        if (parsed.some((m) => r.from.instance.domain !== m.sourceDomain))
           throw Error("Message source domain is outside this deployment");
         if (!current) return;
         setMessages(parsed);
@@ -211,6 +262,7 @@ export function MessageDetail({
         if (m?.messageID !== selected) {
           setAmount("");
           setSelected(m?.messageID);
+          setReview(false);
           setState({ status: "waiting" });
           return;
         }
@@ -223,6 +275,7 @@ export function MessageDetail({
         }
         if (!current) return;
         setState(value);
+        if (!value.action) setReview(false);
         setError("");
         if (m?.kind === "asset") {
           const asset = pair.assets.find(
@@ -242,6 +295,7 @@ export function MessageDetail({
         }
       } catch (e) {
         if (!current) return;
+        setReview(false);
         if (e instanceof TransactionReceiptNotFoundError) {
           setMessages([]);
           setState({ status: "waiting" });
@@ -261,34 +315,59 @@ export function MessageDetail({
     };
   }, [r, item.hash, selected, version, t]);
   useEffect(() => {
-    const raw = localStorage.getItem(pendingKey);
-    if (!raw) {
-      setAttempt(undefined);
-      return;
-    }
-    const { hash, action } = JSON.parse(raw) as { hash: Hash; action: Action["action"] };
-    setAttempt({ hash, reverted: false });
     let current = true;
-    (action === "refund" ? r.source : r.target)
-      .waitForTransactionReceipt({ hash })
-      .then((receipt) => {
-        if (!current) return;
-        if (receipt.status !== "success") {
-          setAttempt({ hash, reverted: true });
-          return;
+    let timer: ReturnType<typeof setTimeout>;
+    async function checkAttempt(saved: Attempt): Promise<Attempt> {
+      const client = saved.action === "refund" ? r.source : r.target;
+      const next = { ...saved };
+      try {
+        await verifyNetwork(client, saved.action === "refund" ? r.from : r.to);
+        const receipt = await client.getTransactionReceipt({ hash: saved.hash });
+        const canonical = await client.getBlock({ blockNumber: receipt.blockNumber });
+        if (canonical.hash === receipt.blockHash) {
+          next.blockNumber = String(receipt.blockNumber);
+          next.blockHash = receipt.blockHash;
+          next.status = receipt.status === "success" ? "included" : "reverted";
+        } else next.status = "replaced";
+      } catch (e) {
+        next.status = "unknown";
+        if (e instanceof TransactionReceiptNotFoundError) {
+          try {
+            const tx = await client.getTransaction({ hash: saved.hash });
+            next.status = tx.blockHash ? "unknown" : "pending";
+          } catch (err) {
+            if (err instanceof TransactionNotFoundError)
+              next.status = saved.blockHash ? "replaced" : "missing";
+          }
         }
-        if (localStorage.getItem(pendingKey) === raw) localStorage.removeItem(pendingKey);
+      }
+      return next;
+    }
+    async function track() {
+      const raw = localStorage.getItem(pendingKey);
+      if (!raw) {
+        setAttempts([]);
+        return;
+      }
+      const saved = JSON.parse(raw) as Attempt[];
+      const updated = await Promise.all(saved.map(checkAttempt));
+      if (!current || localStorage.getItem(pendingKey) !== raw) return;
+      setAttempts(updated);
+      const value = JSON.stringify(updated);
+      if (value !== raw) {
+        localStorage.setItem(pendingKey, value);
         setVersion((v) => v + 1);
-      })
-      .catch((e) => {
-        if (current) setError(description(e, t));
-      });
+      } else timer = setTimeout(track, 8000);
+    }
+    track();
     return () => {
       current = false;
+      clearTimeout(timer);
     };
-  }, [pendingKey, r, t, version]);
+  }, [pendingKey, r, version]);
   const labels = {
     unavailable: t("Status temporarily unavailable", "暂时无法查询状态"),
+    disabled: t("This message is disabled", "该消息已禁用"),
     paused: t("Destination delivery is paused", "目标链已暂停投递"),
     target: t("Waiting for executable target code", "等待目标合约代码就绪"),
     waiting: t("Awaiting source receipt", "等待源链回执"),
@@ -296,18 +375,47 @@ export function MessageDetail({
     reverted: t("Source transaction reverted", "源交易已回滚"),
     executor: t("Waiting for the Metis executor", "等待 Metis 执行器投递"),
     proof: t("Waiting for a usable withdrawal proof", "等待可用的提现证明"),
-    "refund-proof": t("Waiting for a finalized refund proof", "等待最终确定的退款证明"),
+    "refund-proof": t("Waiting for a refund proof", "等待退款证明"),
     ready: t("Ready for wallet confirmation", "可在钱包确认"),
     succeeded: t("Delivered successfully", "目标链已成功执行"),
     failed: t("Target call failed permanently", "目标调用最终失败"),
     paid: t("Principal refunded", "本金已退回"),
   };
   const actionLabel = (a: Action["action"]) =>
-    a === "authenticate"
-      ? t("Authenticate finality", "认证最终性")
-      : a === "execute"
-        ? t("Execute on Ethereum", "在 Ethereum 执行")
+    a === "execute"
+      ? t("Execute on Ethereum", "在 Ethereum 执行")
+      : a === "retire"
+        ? t("Create refund entitlement", "生成退款凭证")
         : t("Refund principal", "退回本金");
+  const retirementNotice = t(
+    "This route has retired. Execution creates a refund entitlement. Claim the principal on the source chain once the proof is available.",
+    "该通道已永久退役。本次执行只生成退款凭证，证明可用后请在源链领取本金。",
+  );
+  const attemptRows = (attempt: Attempt) => (
+    <>
+      <Row
+        label={
+          attempt.status === "reverted"
+            ? t("Reverted transaction", "已回滚交易")
+            : attempt.status === "replaced"
+              ? t("Transaction no longer canonical", "交易已不在当前链上")
+              : attempt.status === "missing"
+                ? t("Transaction not found", "未查询到交易")
+                : attempt.status === "included"
+                  ? t("Included transaction", "已打包交易")
+                  : t("Submitted transaction", "已提交交易")
+        }
+      >
+        {attempt.hash}
+      </Row>
+      <Row label={t("Sender", "发送账户")}>{attempt.sender}</Row>
+      {attempt.blockHash && (
+        <Row label={t("Last inclusion block", "最近一次打包区块")}>
+          {attempt.blockNumber} · {attempt.blockHash}
+        </Row>
+      )}
+    </>
+  );
   const isRefund = state.action?.action === "refund";
   return (
     <section className="card detail">
@@ -323,6 +431,18 @@ export function MessageDetail({
           <RefreshCw size={16} />
         </button>
       </div>
+      {state.retirement && <p>{retirementNotice}</p>}
+      {(state.status === "refund-proof" || isRefund) && (
+        <p>{t("Asset delivery failed permanently", "资产投递已最终失败")}</p>
+      )}
+      {state.effect && (
+        <Row label={state.effect.chain}>
+          {state.effect.finalized
+            ? t("Finalized", "已最终确定")
+            : t("Finality unconfirmed", "尚未确认最终性")}
+          {state.effect.block && <code>{state.effect.block}</code>}
+        </Row>
+      )}
       <Row label={t("Route", "路线")}>
         {r.from.name} → {r.to.name}
       </Row>
@@ -382,19 +502,29 @@ export function MessageDetail({
           {error}
         </p>
       )}
-      {attempt?.reverted && (
-        <Row label={t("Reverted transaction", "已回滚交易")}>{attempt.hash}</Row>
+      {attempts.map((attempt, i) =>
+        i === 0 || attempt.status === "pending" || attempt.status === "unknown" ? (
+          <div key={attempt.hash}>{attemptRows(attempt)}</div>
+        ) : (
+          <details key={attempt.hash}>
+            <summary>
+              {t("Previous transaction", "此前交易")} · {actionLabel(attempt.action)}
+            </summary>
+            {attemptRows(attempt)}
+          </details>
+        ),
       )}
-      {attempt && !attempt.reverted ? (
-        <Row label={t("Submitted transaction", "已提交交易")}>{attempt.hash}</Row>
-      ) : (
-        state.action && (
+      {state.action &&
+        !attempts.some(
+          (attempt) =>
+            (attempt.action === "refund") === isRefund &&
+            ["pending", "unknown"].includes(attempt.status),
+        ) && (
           <Button className="primary" onClick={() => (account ? setReview(true) : connect())}>
             {account ? actionLabel(state.action.action) : t("Connect wallet", "连接钱包")}
             <ArrowUpRight />
           </Button>
-        )
-      )}
+        )}
       {review && state.action && message && wallet && account && (
         <Review
           t={t}
@@ -410,21 +540,45 @@ export function MessageDetail({
             const m = parseBridgeReceipt(receipt, r.from.outbox).find(
               (m) => m.messageID === selected,
             );
-            if (!m || receipt.status !== "success") throw Error("Source message unavailable");
-            const latest = await resolve(
-              m,
-              reviewed?.action === "refund" ? reviewed.transaction : undefined,
-            );
+            if (
+              !m ||
+              receipt.status !== "success" ||
+              (await r.source.getBlock({ blockNumber: receipt.blockNumber })).hash !==
+                receipt.blockHash
+            )
+              throw Error("Source message unavailable");
+            const latest = await resolve(m, reviewed?.refundAnchor);
             if (!latest.action || latest.action.action !== state.action?.action)
               throw Error(
                 t("State changed. Refresh message details.", "状态已变更，请刷新消息详情。"),
               );
+            const action = latest.action.action;
             return {
               transaction: latest.action.tx,
+              beforeSend: async () => {
+                // Proof discovery and estimation can span several destination blocks.
+                if (action === "refund") {
+                  if (!(await paid(r, m.messageID))) return;
+                } else {
+                  const now = await deliveryState(r, m);
+                  if (
+                    !isTerminal(now.status) &&
+                    !now.waiting &&
+                    !!now.retirement === (action === "retire")
+                  )
+                    return;
+                }
+                setVersion((v) => v + 1);
+                throw Error(
+                  t("State changed. Refresh message details.", "状态已变更，请刷新消息详情。"),
+                );
+              },
+              refundAnchor: latest.action.refundAnchor,
               action: latest.action.action,
               summary: (
                 <>
                   <Row label={t("Action", "操作")}>{actionLabel(latest.action.action)}</Row>
+                  {action === "retire" && <p>{retirementNotice}</p>}
                   {latest.action.action === "execute" && m.kind === "generic" && (
                     <p>
                       {t(
@@ -438,7 +592,11 @@ export function MessageDetail({
             };
           }}
           submitted={(hash, action) => {
-            localStorage.setItem(pendingKey, JSON.stringify({ hash, action }));
+            const submitted = { hash, action, sender: account, status: "pending" } as Attempt;
+            const previous = JSON.parse(localStorage.getItem(pendingKey) ?? "[]") as Attempt[];
+            const next = [submitted, ...previous.filter((item) => item.hash !== hash)];
+            localStorage.setItem(pendingKey, JSON.stringify(next));
+            setAttempts(next);
             setVersion((v) => v + 1);
             setReview(false);
           }}

@@ -10,7 +10,7 @@ resume=false
 for flag in "$@"; do [[ $flag != --next ]] || resume=true; done
 go build -o "$METIS_DA_BIN" ./cmd/metis-da
 common=(--archive "$work/archive" --network "$work/source" --datadir "$work/producer")
-route="$work/route.json"
+route=${METIS_DA_ROUTE:-$work/route.json}
 server=
 cleanup(){ if [[ -n "$server" ]]; then kill "$server"; wait "$server" || true; fi; }
 trap cleanup EXIT
@@ -25,27 +25,26 @@ id=$(jq -ers 'if length == 1 then .[0].ID else error("range preparation requires
 server=$!
 until [[ -s "$work/$name.listen" ]]; do kill -0 "$server"; sleep 0.1; done
 count=$(jq '.BlobVersionedHashes|length' "$work/$name.batch.json")
-pub=("$METIS_DA_BIN" publisher publish "$id" --prepared "http://$(cat "$work/$name.listen")" --key-file "$work/publisher.key" --el "$(jq -er .el0 "$work/sources.json")" --route "$route" --network "$work/source" --journal "$work/journal")
+source tools/da/publisher.sh
+api="http://$(cat "$work/$name.listen")"
+# The broadcaster's port can change when the persistent EL pair restarts.
+el=$(jq -er .el0 "$work/sources.json")
 if [[ ${METIS_CHECK_ARCHIVE_GATE:-0} == 1 && $name == fulu ]]; then
-  el=$(jq -er .el0 "$work/sources.json")
-  publisher=$(cd tools && node --input-type=module - "../$work/publisher.key" <<'JS'
-import { readFileSync } from "node:fs";
-import { privateKeyToAccount } from "viem/accounts";
-process.stdout.write(privateKeyToAccount("0x" + readFileSync(process.argv[2], "utf8").trim()).address);
-JS
-  )
+  publisher=$(jq -er .Domain.Sender "$work/publisher.account.json")
   nonce=$(cast nonce "$publisher" --block pending --rpc-url "$el")
-  jq '. + [.[0] | .Bucket="missing-da-replica"]' "$METIS_DA_ARCHIVE_CONFIG" > "$work/failed-archive.json"
-  if "${pub[@]}" --archive-config "$work/failed-archive.json" > "$work/failed-archive.log" 2>&1; then
-    echo "Published with an incomplete required DA replica" >&2
+  jq '.Bucket="missing-da-archive"' "$METIS_DA_ARCHIVE_CONFIG" > "$work/failed-archive.json"
+  if METIS_DA_ARCHIVE_CONFIG="$work/failed-archive.json" publish_group publisher "$id" 0 "$api" "$route" "$el" > "$work/failed-archive.log" 2>&1; then
+    echo "Published with an unavailable DA archive" >&2
     exit 1
   fi
-  rg 'archive missing-da-replica.*Blob 0' "$work/failed-archive.log" >/dev/null
+  rg -Fq 'archive missing-da-archive' "$work/failed-archive.log"
+  rg -Fq 'Blob 0' "$work/failed-archive.log"
   test "$(cast nonce "$publisher" --block pending --rpc-url "$el")" == "$nonce"
 fi
-for ((i=0;i<count;i++)); do
-  "${pub[@]}" --index "$i" --archive-config "$METIS_DA_ARCHIVE_CONFIG"
-done
+publish_group publisher "$id" all "$api" "$route" "$el" | tee "$work/$name.publication.json"
+node tools/da/check-carriers.mjs "$work" "$route" "$el" "$work/$name.batch.json" "$work/$name.publication.json"
+bitmap=$(cast call --rpc-url "$el" "$(jq -er .address "$route")" 'publishedBitmap(bytes32)(uint256)' "$id")
+node -e 'require("node:assert/strict").equal(BigInt(process.argv[1]), (1n << BigInt(process.argv[2])) - 1n)' "${bitmap%% *}" "$count"
 cleanup; server=
 
 

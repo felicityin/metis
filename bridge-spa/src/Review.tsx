@@ -1,3 +1,4 @@
+import type { RefundAnchor } from "@metisl2/sdk/refund";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { formatEther, isAddressEqual, type Address, type EIP1193Provider, type Hash } from "viem";
 import { ArrowUpRight, LoaderCircle } from "lucide-react";
@@ -11,7 +12,9 @@ import { description, type Translate } from "./shared";
 
 export type Step = {
   transaction: BridgeTx;
+  beforeSend?: () => Promise<void>;
   approvalFor?: BridgeTx;
+  refundAnchor?: RefundAnchor;
   action: string;
   summary: ReactNode;
 };
@@ -104,7 +107,17 @@ export function Review({
         );
         return;
       }
-      const hash = await sendChecked(provider, net, account, next.transaction, next.fees);
+      const hash = await sendChecked(
+        provider,
+        net,
+        account,
+        next.transaction,
+        next.fees,
+        async () => {
+          await next.beforeSend?.();
+          if (!active.current) throw Error("Review closed");
+        },
+      );
       submitted(hash, next.action);
     } catch (e) {
       setError(description(e, t));

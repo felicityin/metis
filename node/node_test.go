@@ -76,15 +76,15 @@ func (s archivedSource) Confirm(_ context.Context, a l1source.Anchor) error {
 }
 func validatorSigner(t *testing.T, path string, b byte) *rolesigner.Signer {
 	t.Helper()
-	return signerWithSource(t, path, b, true)
+	return signerWithSource(t, path, b, true, testkeys.Schedule)
 }
 
 func sequencerSigner(t *testing.T, path string, b byte) *rolesigner.Signer {
 	t.Helper()
-	return signerWithSource(t, path, b, false)
+	return signerWithSource(t, path, b, false, testkeys.Schedule)
 }
 
-func signerWithSource(t *testing.T, path string, b byte, validator bool) *rolesigner.Signer {
+func signerWithSource(t *testing.T, path string, b byte, validator bool, schedule protocol.Schedule) *rolesigner.Signer {
 	t.Helper()
 	key, err := crypto.ToECDSA(common.LeftPadBytes([]byte{b}, 32))
 	if err != nil {
@@ -111,7 +111,8 @@ func signerWithSource(t *testing.T, path string, b byte, validator bool) *rolesi
 		}
 	}
 	fixture := &signerFixture{key, source}
-	s, err := testkeys.Open(path, key, fixture)
+	fixtureKey := testkeys.Key{Private: key}
+	s, err := rolesigner.Open(path, fixtureKey.Backend(), fixtureKey.PublicKey(), fixture, schedule)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -143,10 +144,10 @@ func TestRotatedValidatorReference(t *testing.T) {
 	}
 }
 
-func workload(t *testing.T, n *Node) protocol.Input {
+func workload(t *testing.T, n *Node) protocol.Quote {
 	t.Helper()
 	recipient := common.HexToAddress("0x10001")
-	input := protocol.Input{BidGwei: n.native.MaxBid}
+	input := protocol.Quote{BidGwei: n.native.MaxBid}
 	if n.head.H != 0 {
 		return input
 	}
@@ -265,18 +266,19 @@ func TestIndependentHistory(t *testing.T) {
 			if _, err = replica.VerifyWitness(t.Context(), raw, invalid); !errors.As(err, &absent) || absent.NodeHash != parent.ExecutionRoot {
 				t.Fatalf("missing EL witness: %v", err)
 			}
-			hub := replica.frozen.Forks.Releases[replica.frozen.Forks.Stage(parent.H)]
+			hubHash := replica.frozen.Schedule.RulesAt(replica.CurrentHeader().Time).HubCodeHash
 			for _, tc := range []struct {
 				name, want string
 				remove     func(*consensus.Witness)
 			}{
 				{"EL parent header", "witness must contain at least one header", func(w *consensus.Witness) { w.EL.Headers = nil }},
 				{"native proof bitmap", "missing frontier bitmap", func(w *consensus.Witness) { w.Proof.Bitmap = nil }},
-				{"Hub code", fmt.Sprintf("code is not found %x", hub.Hash[:]), func(w *consensus.Witness) {
-					if _, ok := w.EL.Codes[string(hub.Code)]; !ok {
+				{"Hub code", fmt.Sprintf("code is not found %x", hubHash[:]), func(w *consensus.Witness) {
+					code := string(replica.image.FreshExecutionAccount(replica.frozen.Hub).Code)
+					if _, ok := w.EL.Codes[code]; !ok {
 						t.Fatal("missing Hub code in positive control")
 					}
-					delete(w.EL.Codes, string(hub.Code))
+					delete(w.EL.Codes, code)
 				}},
 			} {
 				if err := rlp.DecodeBytes(witnessBytes, &missing); err != nil {
@@ -296,7 +298,7 @@ func TestIndependentHistory(t *testing.T) {
 				mutate func(*protocol.Record)
 			}{
 				{"unattributable reveal bytes", func(r *protocol.Record) { r.OriginalInput[0] ^= 1 }},
-				{"auction Open differs from frozen parent or development profile", func(r *protocol.Record) { r.Open.Parent.BlockID[0] ^= 1 }},
+				{"auction Open differs from frozen parent or active rules", func(r *protocol.Record) { r.Open.Parent.BlockID[0] ^= 1 }},
 				{protocol.ResultSigning.String() + ": invalid signature values", func(r *protocol.Record) { r.Signature = bytes.Clone(r.Signature); r.Signature[64] ^= 1 }},
 				{"selection differs from winner or deadline", func(r *protocol.Record) { r.Selection.WinningBid[0] ^= 1 }},
 				{protocol.ResultSigning.String() + ": invalid signature values", func(r *protocol.Record) { r.Signature, r.Winner.Signature = r.Winner.Signature, r.Signature }},
@@ -443,7 +445,7 @@ func inspectInstall(t *testing.T, img *genesis.Image, dir, stage string, height 
 	if err != nil {
 		t.Fatal(err)
 	}
-	id := protocol.DeriveBlockID(protocol.HeaderRoot(headerRoot), protocol.BlockIDDomain(img.ConsensusProfile().BlockDomain))
+	id := protocol.DeriveBlockID(protocol.HeaderRoot(headerRoot))
 	e, root := r.Open.Parent.E, r.Open.Parent.ExecutionRoot
 	if h.Kind == uint8(protocol.Normal) {
 		e++
@@ -802,7 +804,7 @@ func TestInterruptedCommit(t *testing.T) {
 					input := workload(t, n)
 					if stage == "selected" {
 						resumed += testClock(consensus.BidWindowSeconds)
-						input = protocol.Input{}
+						input = protocol.Quote{}
 					}
 					if stage == "bid" || stage == "bid-intake" {
 						input.Transactions = nil
@@ -887,12 +889,6 @@ func TestInterruptedCommit(t *testing.T) {
 
 func TestSigningDeadline(t *testing.T) {
 	image := testgenesis.Approved(t)
-	n := installed(t, t.TempDir(), image)
-	defer func() {
-		if err := n.Close(); err != nil {
-			t.Error(err)
-		}
-	}()
 	for _, tc := range []struct {
 		name                string
 		purpose             protocol.SigningPurpose
@@ -904,6 +900,14 @@ func TestSigningDeadline(t *testing.T) {
 		{"repeated selection expiry", protocol.SelectionSigning, consensus.BidWindowSeconds + consensus.SelectionWindowSeconds, 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			// Each case ends with a signed, uninstalled Result. Keep the
+			// observed Selection with the signer journals that produced it.
+			n := installed(t, t.TempDir(), image)
+			defer func() {
+				if err := n.Close(); err != nil {
+					t.Error(err)
+				}
+			}()
 			validator := validatorSigner(t, t.TempDir(), 1)
 			defer func() {
 				if err := validator.Close(); err != nil {
@@ -990,7 +994,7 @@ func TestBlockHashWitness(t *testing.T) {
 	}
 	history := requestHistory{t: t, n: n}
 	defer history.vector()
-	input := protocol.Input{BidGwei: n.native.MaxBid}
+	input := protocol.Quote{BidGwei: n.native.MaxBid}
 	for h := uint64(1); h <= 4; h++ {
 		if h >= 3 {
 			// Store BLOCKHASH(0) in slot zero and ISZERO(BLOCKHASH(NUMBER)) in slot one.

@@ -90,7 +90,7 @@ func stageSourceFixture(t *testing.T, n, replica *Node, h *l1source.History) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	input := &protocol.Input{BidGwei: 1}
+	input := &protocol.Quote{BidGwei: 1}
 	inherit, err := n.PreExecuteNormal(t.Context(), &o, 0, input)
 	if err != nil {
 		t.Fatal(err)
@@ -231,7 +231,7 @@ func TestFinalizedReplayRetainsSource(t *testing.T) {
 		t.Fatal(err)
 	}
 	changed := input
-	changed.Body.SelectionRoot[0] ^= 1
+	changed.Selection.AuctionID[0] ^= 1
 	if err := n.ApplyAcceptedReplay(t.Context(), &changed); err == nil || n.Head().H != 0 {
 		t.Fatalf("installed replay with mismatched Selection commitment: %v", err)
 	}
@@ -264,7 +264,7 @@ func TestReplayDirectoryRequiresNextHeight(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, published := n.PublishedL1Anchor()
-	if exists, err := n.cl.Has(storage.SourceWitnessKey(n.profile.AnchorRoot, published)); err != nil || exists {
+	if exists, err := n.cl.Has(storage.SourceWitnessKey(n.image.GenesisAnchorRoot(), published)); err != nil || exists {
 		t.Fatalf("Replay kept a second durable staged witness: %v", err)
 	}
 	if bundle, err := n.ExportBundle(1); err != nil || len(bundle.Source) == 0 {
@@ -553,7 +553,7 @@ func TestSourceInstallRecovery(t *testing.T) {
 			expected = img.Anchor()
 		}
 		cfg, err := n.InstalledView().DAFeeConfig(h)
-		if err != nil || cfg == nil || cfg.Source.Head.H != h || cfg.Source.ExecutionHash != expected.Execution || cfg.Source.BaseFee.Cmp(expected.BaseFee) != 0 || cfg.Source.BlobBaseFee.Cmp(expected.BlobFee) != 0 || cfg.PriceWei != cfg.Parameters.Price(expected.BaseFee, expected.BlobFee) {
+		if err != nil || cfg == nil || cfg.Source.Head.H != h || cfg.Source.ExecutionHash != expected.Execution || cfg.Source.BaseFee.Cmp(expected.BaseFee) != 0 || cfg.Source.BlobBaseFee.Cmp(expected.BlobFee) != 0 || cfg.PriceWei == nil || *cfg.PriceWei != cfg.Parameters.Price(expected.BaseFee, expected.BlobFee) {
 			t.Fatalf("fee config at H%d: %+v, %v", h, cfg, err)
 		}
 	}
@@ -713,12 +713,12 @@ func checkPublicationFees(t *testing.T, n *Node, signer *rolesigner.Signer, pare
 	if _, _, _, err := pool.PendingAccount(from); err != nil {
 		t.Fatal(err)
 	}
-	open, estimate, err := pool.Estimate(t.Context(), from, raw, now)
+	open, estimate, err := pool.Estimate(t.Context(), view, from, raw, now)
 	if err != nil {
 		t.Fatal(err)
 	}
 	want, err := n.open(now, protocol.FirstAttempt)
-	if err != nil || open != want || estimate.DAGasPrice != n.daPrice() {
+	if err != nil || open != want.Context() || estimate.DAGasPrice != n.daPrice() {
 		t.Fatalf("estimate after UPDATE: open %+v, price %d, want %+v, %d (%v)", open, estimate.DAGasPrice, want, n.daPrice(), err)
 	}
 	// A warm estimate uses the already opened source and projection.
@@ -730,7 +730,7 @@ func checkPublicationFees(t *testing.T, n *Node, signer *rolesigner.Signer, pare
 	if err = n.cl.Delete(key); err != nil {
 		t.Fatal(err)
 	}
-	again, quote, estimateErr := pool.Estimate(t.Context(), from, raw, now)
+	again, quote, estimateErr := pool.Estimate(t.Context(), n.InstalledView(), from, raw, now)
 	if err = n.cl.Put(key, record); err != nil {
 		t.Fatal(err)
 	}
@@ -869,7 +869,9 @@ func TestTraceProjectionAtSnapshotParent(t *testing.T) {
 	// Use the H3 checkpoint as the installed snapshot base. The H4 fixture is
 	// the first execution block after it and needs the pending L1 projection.
 	n.useBase(&installedBase{Head: n.head, Source: n.source, Native: *n.native, OriginStorageRoot: n.frozen.OriginStorageRoot})
-	n.publishInstalledView()
+	if err := n.publishInstalledView(); err != nil {
+		t.Fatal(err)
+	}
 	if err := n.ReplayDirectory(ctx, history, 4, nil); err != nil {
 		t.Fatal(err)
 	}

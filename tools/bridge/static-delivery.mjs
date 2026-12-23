@@ -12,13 +12,16 @@ import {
   createWalletClient,
   defineChain,
   http,
+  decodeAbiParameters,
   decodeFunctionData,
   parseEther,
+  parseEventLogs,
+  keccak256,
 } from "viem";
 import { generatePrivateKey, privateKeyToAccount, mnemonicToAccount } from "viem/accounts";
-import { bridgeTreeID, staticExecution } from "@metisl2/sdk/static-execution";
+import { bridgeTreeID, rootProofCodec, staticExecution } from "@metisl2/sdk/static-execution";
 import { parseProtocolJSON, stringifyProtocolJSON } from "../da/protocol-json.mjs";
-const [work, origin, mirror, range] = process.argv.slice(2);
+const [work, origin, range] = process.argv.slice(2);
 const file = (p) => join(work, p),
   load = (p) => parseProtocolJSON(readFileSync(file(p))),
   save = (p, v) => writeFileSync(file(p), stringifyProtocolJSON(v));
@@ -26,41 +29,27 @@ const suite = load("bridge.json"),
   route = load("route.json"),
   genesis = load("source/manifest.json");
 const sources = load("sources.json"),
-  { acceptedID } = load(range + ".accepted.json"),
-  { id: checkpoint } = load(
-    "window/settlement-" + (range !== "enabled" ? "gloas" : "fulu") + ".json",
-  );
+  { acceptedID } = load(range + ".accepted.json");
 const m = genesis.GenericBridge,
-  instance = suite.outboxInstances.m2e[0];
-const treeFor = (outbox) =>
-  bridgeTreeID({
-    sourceDomain: outbox.domain,
-    outboxInstanceId: outbox.id,
-    commitmentVersion: 1,
-    epochCapacity: BigInt(
-      outbox.id === m.L2OutboxInstance ? m.EpochCapacity : m.L2Transition.SuccessorCapacity,
-    ),
-  });
-const tree = treeFor(instance);
+  instance = suite.outboxInstances.m2e;
+const tree = bridgeTreeID({
+  sourceDomain: instance.domain,
+  outboxInstanceId: instance.id,
+  bridgeVersion: instance.bridgeVersion,
+  epochCapacity: BigInt(m.EpochCapacity),
+});
 const config = {
   rpc: sources.el1,
   chainId: m.L1ChainID,
   genesisHash: route.genesisHash,
   dispatcher: suite.l1Dispatcher,
-  finality: route.finality,
+  receiver: m.Receiver,
+  settlementDeployment: m.Settlement,
   registry: route.registry,
   settlement: route.address,
   network: route.network,
   instance: route.instance,
-  settlementProfile: route.settlementProfile,
 };
-if (m.L2Transition?.ActivationBlock) {
-  config.transition = {
-    primary: instance.domain,
-    successor: suite.outboxInstances.m2e[1].domain,
-    activationBlock: String(m.L2Transition.ActivationBlock),
-  };
-}
 save("static-wallet.json", config);
 const chain = defineChain({
   id: config.chainId,
@@ -75,7 +64,7 @@ const wallet = createWalletClient({
   account: privateKeyToAccount(generatePrivateKey()),
 });
 const l1 = createPublicClient({ chain, transport: http(config.rpc) });
-const plan = async (base, wantedTree = tree, nonce = 0, width = 1) =>
+const plan = async (base, nonce = 0, width = 1) =>
   JSON.parse(
     (
       await exec(
@@ -84,8 +73,8 @@ const plan = async (base, wantedTree = tree, nonce = 0, width = 1) =>
           "tools/bridge/static-wallet.mjs",
           file("static-wallet.json"),
           base,
-          wantedTree,
-          "0",
+          tree,
+          String(BigInt(nonce) / BigInt(m.EpochCapacity)),
           String(nonce),
           String(width),
         ],
@@ -93,18 +82,35 @@ const plan = async (base, wantedTree = tree, nonce = 0, width = 1) =>
       )
     ).stdout,
   );
-async function compareGo(base, outbox, ref, tx, nonce = 0, width = 1) {
+const { abi } = JSON.parse(
+  readFileSync("contracts/out/L1BridgeDispatcher.sol/L1BridgeDispatcher.json"),
+);
+function firstProof(receipt, expectedRoot) {
+  const events = parseEventLogs({
+    abi,
+    eventName: "FirstRootProof",
+    logs: receipt.logs.filter(
+      (log) => log.address.toLowerCase() === suite.l1Dispatcher.toLowerCase(),
+    ),
+    strict: true,
+  });
+  assert.equal(events.length, 1);
+  const { identity, digest, proof } = events[0].args;
+  assert.equal(identity, expectedRoot);
+  assert.equal(keccak256(proof), digest);
+  return events[0].args;
+}
+async function compareGo(base, ref, tx, nonce = 0, width = 1) {
   const source = {
     sourceChainId: genesis.ChainID,
     sourceNetworkInstanceId: genesis.Instance,
     targetChainId: m.L1ChainID,
     targetNetworkInstanceId: route.genesisHash,
-    outboxInstanceId: outbox.id,
-    messageVersion: 1,
-    commitmentVersion: 1,
+    outboxInstanceId: instance.id,
+    bridgeVersion: instance.bridgeVersion,
     direction: 1,
   };
-  const path = "static-source-" + outbox.id + ".json";
+  const path = "static-source-" + instance.id + ".json";
   save(path, source);
   const go = JSON.parse(
     (
@@ -117,6 +123,10 @@ async function compareGo(base, outbox, ref, tx, nonce = 0, width = 1) {
           "open",
           "--origin",
           base,
+          "--route",
+          file("route.json"),
+          "--network",
+          file("source"),
           "--source-domain",
           file(path),
           "--ref",
@@ -130,14 +140,13 @@ async function compareGo(base, outbox, ref, tx, nonce = 0, width = 1) {
       )
     ).stdout,
   );
-  const { abi } = JSON.parse(
-    readFileSync("contracts/out/L1BridgeDispatcher.sol/L1BridgeDispatcher.json"),
-  );
   const {
     args: [identity, , raw, aux],
   } = decodeFunctionData({ abi, data: tx.data });
-  assert.equal(identity.sourceDomain, outbox.domain);
+  assert.equal(identity.sourceDomain, instance.domain);
   const canonicals = width === 1 ? [raw] : raw;
+  assert.equal(go.Transaction.To.toLowerCase(), tx.to.toLowerCase());
+  assert.equal(go.Transaction.Data, tx.data);
   assert.deepEqual(go.Envelopes, canonicals);
   assert.deepEqual(go.Aux, aux);
   assert.deepEqual(go.MessageIDs, canonicals.map(bridgeMessageID));
@@ -163,14 +172,15 @@ async function fundWallet() {
   return funding;
 }
 if (range === "asset-return") {
-  for (const outbox of suite.outboxInstances.m2e) {
-    const byMirror = await plan(mirror, treeFor(outbox));
-    assert.equal(byMirror.rootRef, load("static-" + outbox.id + ".json").rootRef);
-    assert.equal(byMirror.transactions.length, 1);
-    const [tx] = byMirror.transactions;
+  for (const epoch of process.env.METIS_BRIDGE_ASSET === "asset" ? [0, 1] : [0]) {
+    const nonce = epoch * m.EpochCapacity;
+    const delivery = await plan(origin, nonce);
+    assert.equal(delivery.rootRef, load("static-" + epoch + ".json").rootRef);
+    assert.equal(delivery.transactions.length, 1);
+    const [tx] = delivery.transactions;
     assert.equal(tx.to.toLowerCase(), suite.l1Dispatcher.toLowerCase());
-    await compareGo(mirror, outbox, byMirror.rootRef, tx);
-    save("static-execute-" + outbox.id + ".json", tx);
+    await compareGo(origin, delivery.rootRef, tx, nonce);
+    save("static-execute-" + epoch + ".json", tx);
   }
   process.exit(0);
 }
@@ -181,16 +191,16 @@ if (range === "static-history") {
   assert.equal(latest.count, "2");
   assert.equal(preferred.count, "1");
   assert.notEqual(latest.rootIdentity, preferred.rootIdentity);
-  const fallback = await withObjectFault(mirror, missing(latest), (base) => plan(base));
+  const fallback = await withObjectFault(origin, missing(latest), (base) => plan(base));
   assert.equal(fallback.rootRef, preferred.rootRef);
   const [tx] = fallback.transactions;
-  const messageID = await compareGo(mirror, instance, fallback.rootRef, tx);
+  const messageID = await compareGo(origin, fallback.rootRef, tx);
   for (const [object, reason] of [
     [`v1/rootrefs/${latest.rootRef}.bin`, /RootRef identity mismatch/],
-    [`v1/accepted/${acceptedID}/record.bin`, /AcceptedRecord digest mismatch/],
+    [`v1/accepted/${acceptedID}/record.bin`, /AcceptedRecord identity mismatch/],
   ]) {
     await withObjectFault(
-      mirror,
+      origin,
       object,
       (base) =>
         assert.rejects(
@@ -207,22 +217,16 @@ if (range === "static-history") {
       true,
     );
   }
-  const second = await plan(origin, tree, 1);
+  const second = await plan(origin, 1);
   assert.equal(second.rootRef, latest.rootRef);
-  const secondMessage = await compareGo(
-    origin,
-    instance,
-    second.rootRef,
-    second.transactions.at(-1),
-    1,
-  );
+  const secondMessage = await compareGo(origin, second.rootRef, second.transactions.at(-1), 1);
   assert.notEqual(secondMessage, messageID);
   const funding = await fundWallet();
   const replay = await send(tx);
-  const batch = await plan(mirror, tree, 0, 2);
+  const batch = await plan(origin, 0, 2);
   assert.equal(batch.rootRef, latest.rootRef);
   const rangeTx = batch.transactions.at(-1);
-  await compareGo(mirror, instance, batch.rootRef, rangeTx, 0, 2);
+  await compareGo(origin, batch.rootRef, rangeTx, 0, 2);
   save(
     "static-wallet-ranges.json",
     [preferred, latest].map((m, nonce) => ({
@@ -235,15 +239,12 @@ if (range === "static-history") {
   const { stdout } = await exec(process.execPath, [
     "tools/bridge/static-wallet.mjs",
     file("static-wallet.json"),
-    mirror,
+    origin,
     "--ranges",
     file("static-wallet-ranges.json"),
   ]);
   const multi = JSON.parse(stdout);
   assert.deepEqual(multi.rootRefs, [preferred.rootRef, latest.rootRef]);
-  const { abi } = JSON.parse(
-    readFileSync("contracts/out/L1BridgeDispatcher.sol/L1BridgeDispatcher.json"),
-  );
   const calls = [tx, second.transactions.at(-1)].map((t) =>
     decodeFunctionData({ abi, data: t.data }),
   );
@@ -261,12 +262,17 @@ if (range === "static-history") {
   }
   for (const dependency of multi.transactions.slice(0, -1)) await send(dependency);
   const delivered = await send(multi.transactions.at(-1));
+  assert.equal(roots[ranges[0].rootIndex].authenticationEvidence, "0x");
+  const { proof } = firstProof(delivered, latest.rootIdentity);
+  assert.equal(proof, roots[ranges[1].rootIndex].authenticationEvidence);
   const rangeReplay = await send(rangeTx);
+  assert.equal(replay.logs.length, 0);
+  assert.equal(rangeReplay.logs.length, 0);
   assert.equal(
     await l1.readContract({
       address: suite.l1Dispatcher,
       abi,
-      functionName: "outcomes",
+      functionName: "messageStatus",
       args: [secondMessage],
     }),
     1,
@@ -275,7 +281,7 @@ if (range === "static-history") {
     await l1.readContract({
       address: suite.l1Dispatcher,
       abi,
-      functionName: "outcomes",
+      functionName: "messageStatus",
       args: [messageID],
     }),
     1,
@@ -288,6 +294,11 @@ if (range === "static-history") {
     multiRootExecution: delivered.transactionHash,
     multiRootRefs: multi.rootRefs,
     rangeReplay: rangeReplay.transactionHash,
+    gasUsed: {
+      cachedReplay: replay.gasUsed,
+      multiRootExecution: delivered.gasUsed,
+      rangeReplay: rangeReplay.gasUsed,
+    },
     unavailable: latest.rootRef,
     selected: fallback.rootRef,
     messageID,
@@ -298,33 +309,41 @@ if (range === "static-history") {
 const alt = load("static-alternate.json");
 assert.equal(preferred.rootIdentity, alt.rootIdentity);
 assert.notEqual(preferred.evidence, alt.evidence);
-const first = await withObjectFault(mirror, missing(preferred), (base) => plan(base));
+const [already] = await l1.readContract({
+  address: suite.l1Dispatcher,
+  abi,
+  functionName: "authenticatedRoots",
+  args: [alt.rootIdentity],
+});
+assert.equal(already, false, "the pre-upgrade root must first authenticate after the upgrade");
+const first = await withObjectFault(origin, missing(preferred), (base) => plan(base));
 assert.equal(first.rootRef, alt.rootRef);
 const funding = await fundWallet();
 assert.deepEqual(
   first.transactions.map((t) => t.to.toLowerCase()),
-  [route.finality, suite.l1Dispatcher].map((x) => x.toLowerCase()),
+  [suite.l1Dispatcher].map((x) => x.toLowerCase()),
 );
-const [auth, deliver] = first.transactions;
-const messageID = await compareGo(mirror, instance, first.rootRef, deliver);
-const authentication = await send(auth);
-const result = load("accepted-finality/" + acceptedID + "." + checkpoint + ".result.json");
-save("accepted-finality/" + acceptedID + ".authentication.json", {
-  acceptedID,
-  checkpoint,
-  publicValues: result.publicValues,
-  proof: result.proof,
-  transactionHash: authentication.transactionHash,
-  blockHash: authentication.blockHash,
+const [deliver] = first.transactions;
+const messageID = await compareGo(origin, first.rootRef, deliver);
+const execution = await send(deliver);
+
+const { identity, digest, proof } = firstProof(execution, alt.rootIdentity);
+const [opening] = decodeAbiParameters(rootProofCodec, proof);
+assert.equal(opening.acceptedID, load("alternate.accepted.json").acceptedID);
+const stored = await l1.readContract({
+  address: suite.l1Dispatcher,
+  abi,
+  functionName: "authenticatedRoots",
+  args: [identity],
 });
-const afterFinality = await plan(mirror);
-assert.deepEqual(afterFinality.transactions, [deliver]);
-const execution = await send(afterFinality.transactions[0]);
+assert.deepEqual(stored, [true, digest]);
+assert.equal(proof, "0x" + readFileSync(file("static-stage/" + missing(alt))).toString("hex"));
 const cached = await plan(origin);
 assert.equal(cached.rootRef, preferred.rootRef);
 assert.equal(cached.transactions.length, 1);
 assert.notEqual(cached.transactions[0].data, deliver.data);
 const replay = await send(cached.transactions[0]);
+assert.equal(replay.logs.length, 0);
 save("static-wallet-result.json", {
   rootRef: first.rootRef,
   unavailable: preferred.rootRef,
@@ -332,9 +351,10 @@ save("static-wallet-result.json", {
   funding,
   messageID,
   tree,
-  acceptedID,
-  checkpoint,
-  authentication: authentication.transactionHash,
+  acceptedID: opening.acceptedID,
+  checkpoint: load("static-alternate-registration.json").id,
+  firstEvidenceRef: digest,
   execution: execution.transactionHash,
   cached: replay.transactionHash,
+  gasUsed: { execution: execution.gasUsed, cached: replay.gasUsed },
 });

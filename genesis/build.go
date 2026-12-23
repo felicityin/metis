@@ -30,14 +30,16 @@ import (
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/protocol"
 	"github.com/metisl2/metis/protocol/bridge"
+	"github.com/metisl2/metis/spec"
 	"github.com/metisl2/metis/state"
 	"github.com/metisl2/metis/storage"
 )
 
 type Image struct {
+	execution.Release
+	registered  bool
 	fresh       *freshState
 	migration   *migrationImage
-	forks       execution.HubForks
 	Commitments Commitments
 	Records     []Record
 	// Execution carries chain rules and header inputs. Packaged states live in the verified trie.
@@ -103,7 +105,7 @@ func ReadManifest(manifest string) (Manifest, error) {
 	decoder.DisallowUnknownFields()
 	if err = decoder.Decode(&m); err != nil {
 		if invalid, ok := errors.AsType[*json.UnmarshalTypeError](err); ok && invalid.Field == "Economics" {
-			return Manifest{}, fmt.Errorf("invalid Economics.SlashGwei container: %w", err)
+			return Manifest{}, fmt.Errorf("invalid Economics.SlashBPS container: %w", err)
 		}
 		return Manifest{}, err
 	}
@@ -111,7 +113,7 @@ func ReadManifest(manifest string) (Manifest, error) {
 		return Manifest{}, errors.New("trailing manifest data")
 	}
 	var required struct {
-		Economics       *struct{ SlashGwei *uint64 }
+		Economics       *struct{ SlashBPS *uint64 }
 		MaxBondBoostBPS *uint64
 		Sequencers      []struct{ BidBalanceGwei *uint64 }
 		Migration       *struct{ Principals []struct{ Entity *uint64 } }
@@ -119,8 +121,11 @@ func ReadManifest(manifest string) (Manifest, error) {
 	if err = json.Unmarshal(input, &required); err != nil {
 		return Manifest{}, err
 	}
-	if required.Economics == nil || required.Economics.SlashGwei == nil {
-		return Manifest{}, errors.New("missing Economics.SlashGwei")
+	if required.Economics == nil || required.Economics.SlashBPS == nil {
+		return Manifest{}, errors.New("missing Economics.SlashBPS")
+	}
+	if required.Sequencers == nil {
+		return Manifest{}, errors.New("explicit Sequencers array required")
 	}
 	if required.MaxBondBoostBPS == nil {
 		return Manifest{}, errors.New("missing auction boost")
@@ -137,6 +142,9 @@ func ReadManifest(manifest string) (Manifest, error) {
 			}
 		}
 	}
+	if m.ProtocolVersion != protocol.ProtocolV1 {
+		return Manifest{}, fmt.Errorf("unsupported initial protocol version %d", m.ProtocolVersion)
+	}
 	return m, nil
 }
 
@@ -149,9 +157,7 @@ func buildImage(manifest, authority, evidence, artifacts string, installed bool,
 	if err != nil {
 		return nil, err
 	}
-	if m.ExecutionProfileID != development.ExecutionProfileID {
-		return nil, fmt.Errorf("unsupported execution profile %s", m.ExecutionProfileID)
-	}
+
 	auth, anchor, err := authenticateOrigin(authority, evidence)
 	if err != nil {
 		return nil, err
@@ -160,7 +166,7 @@ func buildImage(manifest, authority, evidence, artifacts string, installed bool,
 		if auth.Chain.ChainID.Cmp(new(big.Int).SetUint64(m.GenericBridge.L1ChainID)) != 0 {
 			return nil, errors.New("bridge L1 chain ID differs from authenticated Ethereum authority")
 		}
-		if err = m.GenericBridge.validate(m); err != nil {
+		if err = m.GenericBridge.validate(); err != nil {
 			return nil, err
 		}
 	}
@@ -181,12 +187,16 @@ func buildImage(manifest, authority, evidence, artifacts string, installed bool,
 		}
 		c.MigrationManifestHash = crypto.Keccak256Hash(data)
 	}
-	configRoot, err := protocol.HashTreeRoot(&development.ExecutionConfig)
+	configRoot, err := protocol.HashTreeRoot(&initialExecutionConfig)
 	if err != nil {
 		return nil, err
 	}
 	c.GenesisBlockID, err = headerID(m, c, configRoot)
 	img.Commitments = c
+	if err != nil {
+		return nil, err
+	}
+	img.Schedule, img.registered, err = networkSchedule(spec.Networks, m.Instance, c.GenesisBlockID, m.ProtocolVersion, block.Time())
 	if err != nil {
 		return nil, err
 	}
@@ -203,16 +213,14 @@ func (i *Image) loadExecution(directory, artifacts, packageDir string, installed
 	var err error
 	if m.Migration == nil && packageDir != "" {
 		i.Execution = executionTemplate(m, i.origin)
-		i.fresh, err = openFresh(filepath.Join(packageDir, executionDump), i.Execution)
+		i.fresh, err = i.openFresh(filepath.Join(packageDir, executionDump))
 		if err != nil {
 			return nil, err
 		}
-		i.forks, err = i.fresh.hubForks(m)
 		i.originStorageRoot = i.fresh.roots[systemAddresses.L1Origin]
-		return i.fresh.block, err
+		return i.fresh.block, nil
 	}
-	i.forks, err = loadForks(artifacts, m.HubUpgrades)
-	if err != nil {
+	if err = verifyHubArtifact(artifacts); err != nil {
 		return nil, err
 	}
 	i.Execution, err = executionGenesis(m, i.origin, artifacts)
@@ -337,19 +345,23 @@ func (i *Image) BidState() (state.BidState, error) {
 		return state.BidState{}, errors.New("native genesis root mismatch")
 	}
 	config := state.NativeConfig{
-		Execution:        development.ExecutionParameters,
+		Execution:        initialExecutionParameters,
 		DA:               m.DA,
 		Delay:            m.Economics.WithdrawalDelaySeconds,
 		KeyRevealTimeout: m.Economics.KeyRevealTimeout,
 		ValidatorKey:     m.Validator.signingKey().Record(protocol.NetworkInstanceID(m.Instance)),
 		MinBond:          m.MinBondGwei,
-		MaxBid:           m.MaxBidGwei, MaxBondGwei: m.MaxBondGwei, MaxBondBoostBPS: m.MaxBondBoostBPS, Registered: m.registration(), LastSequencerIndex: uint64(len(m.Sequencers)) - 1,
+		MaxBid:           m.MaxBidGwei, MaxBondGwei: m.MaxBondGwei, MaxBondBoostBPS: m.MaxBondBoostBPS, Registered: m.registration(),
 		Validator:   state.Address(m.Validator.Beneficiary),
 		FixedReward: m.Economics.FixedRewardGwei,
-		SlashGwei:   m.Economics.SlashGwei,
+		SlashBPS:    m.Economics.SlashBPS,
 		JailSeconds: m.Economics.JailSeconds,
 	}
-	s := state.BidState{Tree: *tree, Members: make(map[uint64]state.Member), NativeConfig: config}
+	if len(m.Sequencers) > 0 {
+		config.HasSequencerIndex = true
+		config.LastSequencerIndex = uint64(len(m.Sequencers)) - 1
+	}
+	s := state.BidState{Schedule: i.Schedule, Tree: *tree, Members: make(map[uint64]state.Member), NativeConfig: config}
 	s.Custody.RewardPoolGwei = m.RewardPoolGwei
 	pending := make(map[uint64]uint64)
 	if m.Migration != nil {
@@ -392,17 +404,12 @@ func (i *Image) restoreNativeTree(tree *state.Tree) error {
 func (i *Image) FrozenExecution() execution.NormalContext {
 	a := systemAddresses
 	fees := execution.Fees{Treasury: a.L2Treasury, OperationsVault: a.L2OperationsVault, Price: uint256.NewInt(i.manifest.DA.Price(i.anchor.BaseFee, i.anchor.BlobFee))}
-	frozen := execution.NormalContext{ExecutionGenesis: i.Execution.Number, Forks: i.forks, Fees: fees, Hub: a.L2RequestHub, Escrow: a.L2DepositEscrow, EscrowCodeHash: development.DepositEscrowCodeHash, Origin: a.L1Origin, OriginStorageRoot: i.originStorageRoot}
+	frozen := execution.NormalContext{Release: i.Release, ExecutionGenesis: i.Execution.Number, Fees: fees, Hub: a.L2RequestHub, Escrow: a.L2DepositEscrow, Origin: a.L1Origin, OriginStorageRoot: i.originStorageRoot}
 	if b := i.manifest.GenericBridge; b != nil {
 		frozen.Outbox = a.L2Outbox
 		// Build has validated both IDs and executed the matching constructor.
 		d := b.domain(i.manifest, i.origin, bridge.MetisToEthereum)
 		frozen.OutboxDomain, _ = d.Hash()
-		if b.L2Transition.ActivationBlock != 0 {
-			d.OutboxInstanceId = b.L2Transition.SuccessorInstance
-			frozen.SuccessorOutboxDomain, _ = d.Hash()
-			frozen.OutboxActivationE = b.L2Transition.ActivationBlock
-		}
 	}
 	return frozen
 }
@@ -643,17 +650,13 @@ func (i *Image) installedCustody(cl *pebble.Database) (custody, error) {
 	}
 	bid, pending := new(big.Int), new(big.Int)
 	total := new(big.Int)
-	eligible := false
 	for _, m := range members {
 		total.Add(total, new(big.Int).SetUint64(m.stake.ActiveGwei))
 		bid.Add(bid, new(big.Int).SetUint64(m.stake.BidBalanceGwei))
 		pending.Add(pending, new(big.Int).SetUint64(m.stake.PendingGwei))
-		if m.identity.Permission && m.stake.ActiveGwei >= params.MinBondGwei && m.discipline == (discipline{}) {
-			eligible = true
-		}
 	}
-	if !bid.IsUint64() || !pending.IsUint64() || bid.Uint64() != ledger.BidBalanceGwei || pending.Uint64() != ledger.UnpaidPrincipalGwei || !eligible || params.MaxBidGwei == 0 || total.Cmp(new(big.Int).SetUint64(ledger.BondGwei)) != 0 {
-		return ledger, errors.New("installed sequencer ineligible or custody inconsistent")
+	if !bid.IsUint64() || !pending.IsUint64() || bid.Uint64() != ledger.BidBalanceGwei || pending.Uint64() != ledger.UnpaidPrincipalGwei || params.MaxBidGwei == 0 || total.Cmp(new(big.Int).SetUint64(ledger.BondGwei)) != 0 {
+		return ledger, errors.New("installed custody or auction parameters inconsistent")
 	}
 	return ledger, nil
 }
@@ -743,10 +746,6 @@ var (
 	originLatestSequenceMethod   = abimethod.New("latestSequence()")
 	ownerMethod                  = abimethod.New("owner()")
 	instanceMethod               = abimethod.New("instance()")
-	appliedReleaseMethod         = abimethod.New("appliedRelease()")
-	releaseMethod                = abimethod.New("release()")
-	layoutIDMethod               = abimethod.New("layoutID()")
-	requestSchemaMethod          = abimethod.New("requestSchema()")
 	allocatedMethod              = abimethod.New("allocated()")
 	exportedMethod               = abimethod.New("exported()")
 	keyRevealDAFeeMethod         = abimethod.New("keyRevealDAFee()")
@@ -763,6 +762,8 @@ var (
 	metisTokenMethod             = abimethod.New("metisToken()")
 	sourceMethod                 = abimethod.New("source()")
 	dispatcherMethod             = abimethod.New("dispatcher()")
+	sendingPausedMethod          = abimethod.New("sendingPaused()")
+	deliveryPausedMethod         = abimethod.New("deliveryPaused()")
 	sendEnabledMethod            = abimethod.New("sendEnabled()")
 	executionCheckpointMethod    = abimethod.New("executionCheckpoint()")
 	receivePreparedMethod        = abimethod.New("receivePrepared(bytes32)")
@@ -789,31 +790,24 @@ func (i *Image) checkContracts(cfg *runtime.Config) error {
 	if m.Migration != nil {
 		consumed = uint64(len(m.Migration.Principals))
 	}
-	stage := i.forks.Stage(0)
-	schema := protocol.RequestSchema
-	if stage != execution.FinalHubRelease {
-		schema = protocol.InitialRequestSchema
+	if cfg.State.GetCodeHash(systemAddresses.L2RequestHub) != v1.HubCodeHash {
+		return errors.New("unapproved Hub runtime")
 	}
-	hubLayout := execution.HubLayoutAt(stage)
 	feeWord := common.LeftPadBytes(m.KeyRevealDAFeeWei.ToInt().Bytes(), 32)
-	if cfg.State.GetCodeHash(systemAddresses.L2OperationsVault) != development.OperationsVaultCodeHash {
+	if cfg.State.GetCodeHash(systemAddresses.L2OperationsVault) != operationsVaultCodeHash {
 		return errors.New("unapproved operations vault runtime")
 	}
-	if cfg.State.GetCodeHash(systemAddresses.L2DepositEscrow) != development.DepositEscrowCodeHash {
+	if cfg.State.GetCodeHash(systemAddresses.L2DepositEscrow) != v1.DepositEscrowCodeHash {
 		return errors.New("unapproved deposit escrow runtime")
 	}
 	checks := []genesisGetter{
-		{systemAddresses.L1Origin, originCapacityMethod, nil, number(development.OriginCapacity)},
+		{systemAddresses.L1Origin, originCapacityMethod, nil, number(originCapacity)},
 		{systemAddresses.L1Origin, latestOriginMethod, nil, originBytes},
 		{systemAddresses.L1Origin, getOriginMethod, id, originBytes},
 		{systemAddresses.L1Origin, originRecordCountMethod, nil, number(1)},
 		{systemAddresses.L1Origin, originLatestSequenceMethod, nil, number(0)},
 		{systemAddresses.L2RequestHub, ownerMethod, nil, word(m.HubOwner)},
 		{systemAddresses.L2RequestHub, instanceMethod, nil, m.Instance[:]},
-		{systemAddresses.L2RequestHub, appliedReleaseMethod, nil, number(uint64(stage))},
-		{systemAddresses.L2RequestHub, releaseMethod, nil, number(uint64(stage))},
-		{systemAddresses.L2RequestHub, layoutIDMethod, nil, hubLayout[:]},
-		{systemAddresses.L2RequestHub, requestSchemaMethod, nil, schema[:]},
 		{systemAddresses.L2RequestHub, allocatedMethod, nil, number(consumed)},
 		{systemAddresses.L2RequestHub, exportedMethod, nil, number(consumed)},
 		{systemAddresses.L2RequestHub, keyRevealDAFeeMethod, nil, feeWord},
@@ -836,6 +830,11 @@ func (i *Image) checkContracts(cfg *runtime.Config) error {
 
 	if b := m.GenericBridge; b != nil {
 		a := systemAddresses
+		if i.fresh == nil {
+			if err := i.checkBridgeBindings(cfg.State.GetCode(a.L2BridgeDispatcher), cfg.State.GetState); err != nil {
+				return err
+			}
+		}
 		domain, err := b.domain(m, o, bridge.EthereumToMetis).Hash()
 		if err != nil {
 			return err
@@ -859,6 +858,10 @@ func (i *Image) checkContracts(cfg *runtime.Config) error {
 			{a.L2AssetAdapterRegistry, sourceMethod, nil, word(a.L2Outbox)},
 			{a.L2AssetAdapterRegistry, dispatcherMethod, nil, word(a.L2BridgeDispatcher)},
 			{a.L2Outbox, sendEnabledMethod, nil, number(0)},
+			{a.L2Outbox, pendingOwnerMethod, nil, number(0)},
+			{a.L2Outbox, sendingPausedMethod, nil, number(0)},
+			{a.L2BridgeDispatcher, pendingOwnerMethod, nil, number(0)},
+			{a.L2BridgeDispatcher, deliveryPausedMethod, nil, number(0)},
 			{a.L2Outbox, executionCheckpointMethod, nil, make([]byte, 96)},
 			{a.L2BridgeDispatcher, receivePreparedMethod, domain[:], number(0)},
 			{a.L2CallerFactory, dispatcherMethod, nil, word(a.L2BridgeDispatcher)},
@@ -885,20 +888,17 @@ func (i *Image) checkContracts(cfg *runtime.Config) error {
 	return cfg.State.Error()
 }
 
-// ConsensusProfile carries the instance-wide signing domain and authenticated initial anchor.
-type ConsensusProfile struct {
-	Instance, BlockDomain, AnchorRoot common.Hash
-}
+// NetworkInstanceID separates native histories independently of the EVM chain ID.
+func (i *Image) NetworkInstanceID() common.Hash { return i.manifest.Instance }
 
-func (i *Image) ConsensusProfile() ConsensusProfile {
-	var anchorRoot common.Hash
+// GenesisAnchorRoot is the commitment of the original authenticated source.
+func (i *Image) GenesisAnchorRoot() common.Hash {
 	for _, r := range i.Records {
 		if r.Namespace == sourceAnchor {
-			anchorRoot = r.ValueRoot
-			break
+			return r.ValueRoot
 		}
 	}
-	return ConsensusProfile{i.manifest.Instance, development.BlockIDDomain, anchorRoot}
+	return common.Hash{}
 }
 
 // Anchor is the authenticated source whose header and finality are checked before signing.
@@ -924,7 +924,7 @@ func (i *Image) AnchorBytes(a l1source.Anchor) ([]byte, error) {
 
 // ReadAnchorInput opens the canonical source preimage from genesis or the local source archive.
 func (i *Image) ReadAnchorInput(cl ethdb.KeyValueReader, root common.Hash) ([]byte, error) {
-	if root == i.ConsensusProfile().AnchorRoot {
+	if root == i.GenesisAnchorRoot() {
 		return i.AnchorBytes(i.Anchor())
 	}
 	return cl.Get(storage.SourceInputKey(root))

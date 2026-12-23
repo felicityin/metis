@@ -4,7 +4,9 @@ import (
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/prometheus/client_golang/prometheus"
 
+	"github.com/metisl2/metis/internal/l1sync"
 	"github.com/metisl2/metis/internal/telemetry"
+	"github.com/metisl2/metis/protocol"
 )
 
 type nodeCollector struct {
@@ -23,7 +25,7 @@ var (
 	descRegistered                         = prometheus.NewDesc("metis_registered_sequencers", "Sequencers registered at the installed common head.", nil, nil)
 	descRecoverable                        = prometheus.NewDesc("metis_recoverable_sequencers", "Registered sequencers qualified except for temporary jail.", nil, nil)
 	descEligible                           = prometheus.NewDesc("metis_eligible_sequencers", "Sequencers eligible at the latest verified Open on this parent.", nil, nil)
-	descEarliestJailExpiry                 = prometheus.NewDesc("metis_earliest_jail_expiry", "Earliest outstanding jail expiry of recoverable sequencers at Open, in Unix seconds.", nil, nil)
+	descEarliestJailExpiry                 = prometheus.NewDesc("metis_earliest_jail_expiry", "Earliest outstanding jail expiry of recoverable sequencers at the installed head or observed Open, in Unix seconds.", nil, nil)
 	descConsensusHeight                    = prometheus.NewDesc("metis_consensus_height", "Installed consensus height H.", nil, nil)
 	descSlotNumber                         = prometheus.NewDesc("metis_slot_number", "Installed protocol slot S.", nil, nil)
 	descExecutionHeight                    = prometheus.NewDesc("metis_execution_height", "Installed execution height E.", nil, nil)
@@ -49,7 +51,7 @@ var (
 	descBackgroundRejectionsTotal          = prometheus.NewDesc("metis_background_rejections_total", "Background budget admission rejections.", nil, nil)
 	descHistoryAvailableFromHeight         = prometheus.NewDesc("metis_history_available_from_height", "Available history lower bound in H for CL state and E otherwise.", []string{"dataset"}, nil)
 	descLogIndexAvailableToHeight          = prometheus.NewDesc("metis_log_index_available_to_height", "Highest indexed execution block.", nil, nil)
-	descSignaturePruned                    = prometheus.NewDesc("metis_signature_pruned_through_height", "Last completely reclaimed finalized Batch endpoint.", nil, nil)
+	descSignaturePruned                    = prometheus.NewDesc("metis_signature_pruned_through_height", "End height of the last finalized settlement range whose signatures were fully pruned.", nil, nil)
 	descSignatureReleased                  = prometheus.NewDesc("metis_signature_released_bytes_total", "Logical sidecar and PoP value bytes reclaimed.", nil, nil)
 	descSignerRetired                      = prometheus.NewDesc("metis_signer_retired_through_height", "Highest consensus height fenced by the signer retirement journal.", nil, nil)
 	descSignerDiskDelta                    = prometheus.NewDesc("metis_signer_compaction_disk_delta_bytes", "Net change in signer database file bytes over the last retirement compaction.", nil, nil)
@@ -62,7 +64,49 @@ var (
 	descTxpoolTransactions                 = prometheus.NewDesc("metis_txpool_transactions", "Transactions in the local pool.", []string{"state"}, nil)
 )
 
+var (
+	descDAHeight      = prometheus.NewDesc("metis_da_finalized_height", "Continuous finalized DA coverage in installed consensus heights.", nil, nil)
+	descDAExecution   = prometheus.NewDesc("metis_da_finalized_execution_height", "Installed execution height at the DA endpoint.", nil, nil)
+	descDAScan        = prometheus.NewDesc("metis_da_finalized_scan_height", "Last durable forward log window in L1 blocks.", nil, nil)
+	descDATarget      = prometheus.NewDesc("metis_da_finalized_target_height", "Authenticated finalized L1 execution target.", nil, nil)
+	descDALastSuccess = prometheus.NewDesc("metis_da_finalized_last_success_timestamp_seconds", "Last successful DA check in Unix seconds.", nil, nil)
+	descDAPending     = prometheus.NewDesc("metis_da_finalized_pending_batches", "Distinct pending publication candidates.", nil, nil)
+	descDAErrors      = prometheus.NewDesc("metis_da_finalized_errors_total", "Failed DA synchronization operations.", []string{"reason"}, nil)
+)
+
+func collectDA(ch chan<- prometheus.Metric, head *protocol.Head, status l1sync.DAStatus) {
+	gauge := func(desc *prometheus.Desc, value float64) {
+		ch <- prometheus.MustNewConstMetric(desc, prometheus.GaugeValue, value)
+	}
+	if head != nil {
+		gauge(descDAHeight, float64(head.H))
+		gauge(descDAExecution, float64(head.E))
+	}
+	if status.Scan != 0 {
+		gauge(descDAScan, float64(status.Scan))
+	}
+	if status.Target != 0 {
+		gauge(descDATarget, float64(status.Target))
+	}
+	if status.LastSuccess != 0 {
+		gauge(descDALastSuccess, float64(status.LastSuccess))
+	}
+	if status.Ready {
+		gauge(descDAPending, float64(status.Pending))
+	}
+	for _, reason := range l1sync.DAErrorReasons() {
+		ch <- prometheus.MustNewConstMetric(descDAErrors, prometheus.CounterValue, float64(status.Errors[reason]), string(reason))
+	}
+}
+
 func (c nodeCollector) Describe(ch chan<- *prometheus.Desc) {
+	ch <- descDAHeight
+	ch <- descDAExecution
+	ch <- descDAScan
+	ch <- descDATarget
+	ch <- descDALastSuccess
+	ch <- descDAPending
+	ch <- descDAErrors
 	ch <- descRegistered
 	ch <- descRecoverable
 	ch <- descEligible
@@ -121,6 +165,9 @@ func (s *service) setProgress(progress syncProgress) {
 func (c nodeCollector) Collect(ch chan<- prometheus.Metric) {
 	s := c.s
 	view := s.node.History()
+	if s.settlement != nil {
+		collectDA(ch, view.PublishedDAHead(), s.settlement.DAStatus())
+	}
 	head, source, halted := view.Head(), view.SourceStatus(), view.Halted()
 	s.statusMu.RLock()
 	delta, signerDelta := s.lastSignatureDiskDelta, s.lastSignerDiskDelta
@@ -133,11 +180,11 @@ func (c nodeCollector) Collect(ch chan<- prometheus.Metric) {
 	if a := c.telemetry.Availability(head); a != nil {
 		ch <- prometheus.MustNewConstMetric(descRegistered, prometheus.GaugeValue, float64(a.Registered))
 		ch <- prometheus.MustNewConstMetric(descRecoverable, prometheus.GaugeValue, float64(a.Recoverable))
-		if a.Attempt > 0 {
+		if a.Attempt > 0 || a.Recoverable == 0 {
 			ch <- prometheus.MustNewConstMetric(descEligible, prometheus.GaugeValue, float64(a.Eligible))
-			if a.EarliestJailExpiry != 0 {
-				ch <- prometheus.MustNewConstMetric(descEarliestJailExpiry, prometheus.GaugeValue, float64(a.EarliestJailExpiry))
-			}
+		}
+		if a.EarliestJailExpiry != 0 {
+			ch <- prometheus.MustNewConstMetric(descEarliestJailExpiry, prometheus.GaugeValue, float64(a.EarliestJailExpiry))
 		}
 	}
 	ch <- prometheus.MustNewConstMetric(descConsensusHeight, prometheus.GaugeValue, float64(head.H))
@@ -146,8 +193,8 @@ func (c nodeCollector) Collect(ch chan<- prometheus.Metric) {
 	ch <- prometheus.MustNewConstMetric(descCommonHeadTimestampSeconds, prometheus.GaugeValue, float64(head.Time))
 	ch <- prometheus.MustNewConstMetric(descL1PublishedSlot, prometheus.GaugeValue, float64(source.BeaconSlot))
 	ch <- prometheus.MustNewConstMetric(descL1PublishedExecutionHeight, prometheus.GaugeValue, float64(source.ExecutionNumber))
-	ch <- prometheus.MustNewConstMetric(descL1PublishedTimestampSeconds, prometheus.GaugeValue, float64(source.ExecutionTime))
-	ch <- prometheus.MustNewConstMetric(descL1LagAtCommonHeadSeconds, prometheus.GaugeValue, float64(head.Time-min(head.Time, source.ExecutionTime)))
+	ch <- prometheus.MustNewConstMetric(descL1PublishedTimestampSeconds, prometheus.GaugeValue, float64(source.L1ExecutionTime))
+	ch <- prometheus.MustNewConstMetric(descL1LagAtCommonHeadSeconds, prometheus.GaugeValue, float64(head.Time-min(head.Time, source.L1ExecutionTime)))
 	ch <- prometheus.MustNewConstMetric(descL1AppliedMatchesPublished, prometheus.GaugeValue, boolValue(source.Published == source.Applied))
 	ch <- prometheus.MustNewConstMetric(descSafetyHalted, prometheus.GaugeValue, boolValue(halted))
 	if state != "" {

@@ -6,27 +6,22 @@ import {Script} from "forge-std/Script.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeCast} from "@openzeppelin/contracts/utils/math/SafeCast.sol";
 import {BridgeCodec as B} from "../contracts/shared/bridge/BridgeCodec.sol";
-import {InstanceTransition} from "../contracts/shared/bridge/OutboxInstances.sol";
 import {L2_OUTBOX, L2_BRIDGE_DISPATCHER} from "../contracts/l2/system/SystemAddresses.sol";
 import {AssetMappingRegistry} from "../contracts/shared/bridge/AssetMappingRegistry.sol";
 import {L1BridgeHub} from "../contracts/l1/L1BridgeHub.sol";
 import {L1BridgeEscrow} from "../contracts/l1/L1BridgeEscrow.sol";
 import {L1BridgeDispatcher} from "../contracts/l1/L1BridgeDispatcher.sol";
-import {L1AcceptedFinalityVerifier} from "../contracts/l1/L1AcceptedFinalityVerifier.sol";
+import {IProofVerifier} from "../contracts/l1/IProofVerifier.sol";
 import {L1Settlement} from "../contracts/l1/L1Settlement.sol";
-import {ProofConfig, childProgramsCommitment, ZIREN_JOURNAL_SCHEMA} from "../contracts/l1/SettlementRange.sol";
-import {IZKMVerifierWithHash} from "@zkm-contracts/IZKMVerifier.sol";
 import {
     SettlementProgram,
     settlementInstanceID,
     settlementProgramCommitment
-} from "../contracts/l1/SettlementProfile.sol";
+} from "../contracts/l1/SettlementConfig.sol";
 
 /// @notice Simulate or broadcast one fresh deployment stage using the pinned build artifacts.
 contract DeployL1 is Script {
     using SafeCast for uint256;
-    uint32 private constant MESSAGE_VERSION = 1;
-    uint32 private constant COMMITMENT_VERSION = 1;
 
     string private cfg;
     address private signer;
@@ -105,82 +100,41 @@ contract DeployL1 is Script {
         return record(name, deployCode(path, abi.encode(implementation, adminOwner, init)), false);
     }
 
-    /// @dev Proof configuration the settlement is initialized with: the verifier, programs and rollup configuration
-    ///      of its range proof. The development verifier accepts pinned pairs whatever the program keys, so a
-    ///      development deployment only needs nonzero values.
-    function proofConfig(address range) private view returns (ProofConfig memory) {
-        if (development) {
-            return ProofConfig(
-                range,
-                keccak256("Metis.Dev.AggregationVkey"),
-                keccak256("Metis.Dev.RangeVkeyCommitment"),
-                keccak256("Metis.Dev.DaVkeyCommitment"),
-                keccak256("Metis.Dev.SignatureVkeyCommitment"),
-                keccak256("Metis.Dev.RollupConfigHash")
-            );
-        }
-
-        return ProofConfig(
-            range,
-            configHash(".proofConfig.aggregationVkey"),
-            configHash(".proofConfig.rangeVkeyCommitment"),
-            configHash(".proofConfig.daVkeyCommitment"),
-            configHash(".proofConfig.signatureVkeyCommitment"),
-            configHash(".proofConfig.rollupConfigHash")
-        );
-    }
-
     function settlement() external stage {
-        address history = deploy(
-            "HistoryRegistry",
+        address historyImpl = deploy(
+            "HistoryRegistryImplementation",
             "HistoryRegistry",
             abi.encode(
                 configHash(".genesisHash"),
                 configHash(".historyInstance"),
-                configHash(".historyProfile"),
                 configUint64(".gloasEpoch"),
-                configUint64(".slotsPerEpoch")
+                configUint64(".slotsPerEpoch"),
+                configUint(".historyVersion").toUint32()
             )
         );
+        address history = proxy("HistoryRegistry", historyImpl, abi.encodeWithSignature("historyVersion()"));
         address range = development
             ? deploy("RangeVerifier", "DevelopmentProofFixtures", "")
             : externalContract("RangeVerifier", ".rangeVerifier");
-        bytes32 profile = configHash(".settlementProfile");
-        // The production profile commits to the genesis proof configuration and the verifier's key hash.
-        ProofConfig memory genesisConfig = proofConfig(range);
         bytes32 program;
         if (!development) {
             program = settlementProgramCommitment(
                 SettlementProgram(
-                    genesisConfig.aggregationVkey,
-                    childProgramsCommitment(genesisConfig),
-                    IZKMVerifierWithHash(range).VERIFIER_HASH(),
-                    ZIREN_JOURNAL_SCHEMA
+                    configHash(".settlementProgram.aggregationProgramID"),
+                    configHash(".settlementProgram.childProgramsCommitment"),
+                    configHash(".settlementProgram.verificationKeyCommitment"),
+                    configHash(".settlementProgram.backendJournalSchema")
                 )
             );
         }
         address impl = deploy(
-            "SettlementImplementation",
-            "L1Settlement",
-            abi.encode(
-                history,
-                configHash(".outboxDomain"),
-                configHash(".successorOutboxDomain"),
-                configUint64(".outboxActivationE"),
-                program
-            )
+            "SettlementImplementation", "L1Settlement", abi.encode(history, configHash(".outboxDomain"), development)
         );
-        // Development deploys a fresh range verifier. Production reuses the approved Ziren verifier.
-        address expectedProxy = predicted(development ? 3 : 2);
+        // Development deploys a fresh range verifier. Production reuses the approved adapter.
+        address expectedProxy = predicted(development ? 4 : 3);
         bytes32 instance = settlementInstanceID(block.chainid, configHash(".genesisHash"), expectedProxy);
         bytes32[] memory anchor = vm.parseJsonBytes32Array(cfg, ".anchor");
-        uint256[] memory starts = vm.parseJsonUintArray(cfg, ".profileStarts");
-        bytes32[] memory ids = vm.parseJsonBytes32Array(cfg, ".profiles");
-        require(anchor.length == 4 && starts.length == ids.length, "anchor or profile schedule");
-        L1Settlement.SourceProfileRange[] memory schedule = new L1Settlement.SourceProfileRange[](ids.length);
-        for (uint256 i; i < ids.length; ++i) {
-            schedule[i] = L1Settlement.SourceProfileRange(starts[i].toUint64(), ids[i]);
-        }
+        require(anchor.length == 4, "anchor");
         address target = proxy(
             "Settlement",
             impl,
@@ -190,18 +144,14 @@ contract DeployL1 is Script {
                     owner,
                     configHash(".network"),
                     instance,
-                    profile,
-                    schedule,
-                    L1Settlement.GenesisAnchor(anchor[0], anchor[1], anchor[2], anchor[3]),
-                    genesisConfig
+                    configUint(".initialProtocolVersion").toUint32(),
+                    L1Settlement.ProofApproval(IProofVerifier(range), configHash(".proofConfigHash")),
+                    program,
+                    L1Settlement.GenesisAnchor(anchor[0], anchor[1], anchor[2], anchor[3])
                 )
             )
         );
         require(target == expectedProxy, "settlement proxy address");
-        address verifier = development
-            ? deploy("FinalityVerifier", "DevelopmentProofFixtures", "")
-            : externalContract("FinalityVerifier", ".finalityVerifier");
-        deploy("AcceptedFinality", "L1AcceptedFinalityVerifier", abi.encode(target, verifier));
         address[] memory publishers = vm.parseJsonAddressArray(cfg, ".publishers");
         address[] memory provers = vm.parseJsonAddressArray(cfg, ".provers");
         for (uint256 i; i < publishers.length; ++i) {
@@ -223,29 +173,19 @@ contract DeployL1 is Script {
         require(ok, "development gas funding");
     }
 
-    function transition(string memory key) private view returns (InstanceTransition memory) {
-        if (!vm.keyExistsJson(cfg, key)) return InstanceTransition(0, 0, 0);
-        return InstanceTransition(
-            configHash(string.concat(key, ".SuccessorInstance")),
-            configUint64(string.concat(key, ".SuccessorCapacity")),
-            configUint64(string.concat(key, ".ActivationBlock"))
-        );
-    }
-
     function predicted(uint256 offset) private view returns (address) {
         return vm.computeCreateAddress(signer, nonce + offset);
     }
 
     function bridge() external stage {
-        address finality = configAddress(".finality");
+        L1Settlement target = L1Settlement(configAddress(".settlement"));
         B.SourceDomain memory e2m = B.SourceDomain(
             block.chainid,
             configHash(".genesisHash"),
             configUint(".l2ChainId"),
             configHash(".network"),
             configHash(".l1OutboxInstance"),
-            MESSAGE_VERSION,
-            COMMITMENT_VERSION,
+            configUint(".l1BridgeVersion").toUint32(),
             B.Direction.EthereumToMetis
         );
         B.SourceDomain memory m2e = B.SourceDomain(
@@ -254,8 +194,7 @@ contract DeployL1 is Script {
             block.chainid,
             e2m.sourceNetworkInstanceId,
             configHash(".l2OutboxInstance"),
-            MESSAGE_VERSION,
-            COMMITMENT_VERSION,
+            configUint(".l2BridgeVersion").toUint32(),
             B.Direction.MetisToEthereum
         );
         require(B.domain(m2e) == configHash(".outboxDomain"), "settlement outbox domain");
@@ -274,13 +213,12 @@ contract DeployL1 is Script {
                 L1BridgeHub.Config(
                     AssetMappingRegistry(registry),
                     L1BridgeEscrow(payable(escrow)),
-                    L1AcceptedFinalityVerifier(finality),
+                    target,
                     L2_BRIDGE_DISPATCHER,
                     configUint64(".genesisHeight"),
                     configUint64(".maxTargetGas"),
                     configUint64(".maxDataBytes")
-                ),
-                transition(".l1Transition")
+                )
             )
         );
         require(
@@ -306,24 +244,14 @@ contract DeployL1 is Script {
         impl = deploy(
             "DispatcherImplementation",
             "L1BridgeDispatcher",
-            abi.encode(
-                m2e,
-                capacity,
-                factory,
-                finality,
-                configUint64(".genesisHeight"),
-                registry,
-                hub,
-                L2_OUTBOX,
-                transition(".l2Transition")
-            )
+            abi.encode(m2e, capacity, factory, target, configUint64(".genesisHeight"), registry, hub, L2_OUTBOX)
         );
         require(
             receiver
                 == proxy(
                     "Dispatcher",
                     impl,
-                    abi.encodeCall(L1BridgeDispatcher.initialize, (owner, m2e, configHash(".outboxCodeHash")))
+                    abi.encodeCall(L1BridgeDispatcher.initialize, (owner, configHash(".outboxCodeHash")))
                 ),
             "dispatcher prediction"
         );

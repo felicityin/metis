@@ -66,7 +66,7 @@ func TestArchivedBatchGasRollback(t *testing.T) {
 			break
 		}
 	}
-	var input protocol.Input
+	var input protocol.CandidateInput
 	if err := protocol.UnmarshalSSZ(&input, rec.OriginalInput); err != nil || len(input.Transactions) != 2 {
 		t.Fatal("invalid signed transaction list", err)
 	}
@@ -113,7 +113,7 @@ func TestArchivedBatchGasRollback(t *testing.T) {
 	execute := func(raws [][]byte) (*execution.Candidate, error) {
 		branch := input
 		branch.Transactions = raws
-		run, err := node.PreExecuteNormal(t.Context(), &rec.Open, rec.Winner.Bid.SequencerIndex, &branch)
+		run, err := node.PreExecuteNormal(t.Context(), &rec.Open, rec.Winner.Bid.SequencerIndex, &protocol.Quote{BidGwei: rec.Winner.Bid.Amount, CandidateInput: branch})
 		if err != nil {
 			return nil, err
 		}
@@ -212,7 +212,7 @@ func TestArchivedBatchGasRollback(t *testing.T) {
 			}
 		}
 	}
-	tag := crypto.Keccak256Hash([]byte("METIS_MESSAGE_OUTCOME_SLOT_V1"))
+
 	earned := new(big.Int)
 	messageIDs := make(map[common.Hash]bool)
 	for _, part := range batch.Ranges {
@@ -221,9 +221,9 @@ func TestArchivedBatchGasRollback(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			slot := crypto.Keccak256Hash(tag[:], id.MessageID[:])
+			slot := crypto.Keccak256Hash(id.MessageID[:], make([]byte, 32))
 			actual := good.State.GetState(config.Dispatcher, slot).Big().Uint64()
-			if actual != uint64(scheduler.Succeeded) && actual != uint64(scheduler.GenericFailedFinal) || before.GetState(config.Dispatcher, slot) != (common.Hash{}) || bad.State.GetState(config.Dispatcher, slot) != (common.Hash{}) {
+			if actual != uint64(bridge.StatusSucceeded) && actual != uint64(bridge.StatusFailed) || before.GetState(config.Dispatcher, slot) != (common.Hash{}) || bad.State.GetState(config.Dispatcher, slot) != (common.Hash{}) {
 				t.Fatal("message did not roll back", id.MessageID, actual)
 			}
 			if bad.State.GetStorageRoot(call.Target) != before.GetStorageRoot(call.Target) {

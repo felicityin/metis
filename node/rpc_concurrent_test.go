@@ -207,7 +207,7 @@ func TestConcurrentCommonHeadRPC(t *testing.T) {
 	clock := testClock(n.Head().Time)
 	produce := func(txs ...[]byte) ([]byte, protocol.Head) {
 		t.Helper()
-		raw, err := n.Produce(ctx, &clock, validator, sequencer, protocol.Input{BidGwei: 10, Transactions: txs})
+		raw, err := n.Produce(ctx, &clock, validator, sequencer, protocol.Quote{BidGwei: 10, Transactions: txs})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -521,11 +521,12 @@ func TestConcurrentCommonHeadRPC(t *testing.T) {
 
 	// A certified conflict in already installed history is detected while a
 	// CL-only import is paused. The halt serializes after that installation.
-	raw, err = n.ProduceAuction(ctx, &clock, validator, []consensus.Offer{{Index: 0, Signer: sequencer, Input: protocol.Input{BidGwei: 10},
+	raw, err = n.ProduceBlock(ctx, &clock, validator, []consensus.Offer{{Index: 0, Signer: sequencer, Input: protocol.Quote{BidGwei: 10},
 		Deliver: func(ctx context.Context, selection protocol.SignedSelection, _ protocol.DeliveryRecovery) (consensus.Delivery, error) {
 			return consensus.Delivery{WindowClosed: true}, clock.WaitUntil(ctx, selection.Selection.RevealDeadline)
 		},
-	}})
+	}}, nil)
+
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -536,7 +537,7 @@ func TestConcurrentCommonHeadRPC(t *testing.T) {
 	wrong := first
 	wrong.ExecutionRoot[0] ^= 1
 	settlement := protocol.SettlementView{
-		Network: n.profile.Instance, Genesis: genesis.BlockID, Instance: common.Hash{1},
+		Network: n.image.NetworkInstanceID(), Genesis: genesis.BlockID, Instance: common.Hash{1},
 		CanonicalView: common.Hash{2}, SafeView: common.Hash{3}, Safe: &first, SafeID: common.Hash{5},
 		Finalized: &first, FinalizedID: common.Hash{4},
 	}

@@ -18,11 +18,12 @@ import (
 	"github.com/metisl2/metis/protocol"
 )
 
-// AcceptedRoute pins the approved proxy, implementation and compiler storage layout.
+// AcceptedRoute fixes the governed proxy and business identities. Its upgrade
+// authority preserves the Accepted storage layout and meaning across upgrades.
 type AcceptedRoute struct {
-	protocol.OutboxSchedule
-	Address, Implementation                                                     common.Address
-	ProxyCodeHash, ImplementationCodeHash, Network, Instance, SettlementProfile common.Hash
+	OutboxDomain                     common.Hash
+	Address                          common.Address
+	ProxyCodeHash, Network, Instance common.Hash
 }
 type AccountOpening struct {
 	AccountProof []hexutil.Bytes
@@ -32,13 +33,10 @@ type AccountOpening struct {
 	}
 }
 
-// ImplementationSlot is the EIP-1967 proxy implementation storage key.
-var ImplementationSlot = common.HexToHash("0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc")
-
 type AcceptedEvidence struct {
-	History               Opening
-	Proxy, Implementation AccountOpening
-	Height                uint64
+	History Opening
+	Proxy   AccountOpening
+	Height  uint64
 }
 
 func trieValue(root common.Hash, key []byte, nodes []hexutil.Bytes) ([]byte, error) {
@@ -113,8 +111,8 @@ func word(n uint64) (w common.Hash) { binary.BigEndian.PutUint64(w[24:], n); ret
 
 type VerifiedAccepted struct {
 	protocol.Head
-	BatchID common.Hash
-	Outbox  protocol.OutboxCheckpoint
+	BatchCommitment, ProofConfigHash common.Hash
+	Outbox                           protocol.OutboxCheckpoint
 }
 
 func (a Anchor) VerifyAccepted(route AcceptedRoute, id common.Hash, p AcceptedEvidence) (VerifiedAccepted, error) {
@@ -123,41 +121,56 @@ func (a Anchor) VerifyAccepted(route AcceptedRoute, id common.Hash, p AcceptedEv
 	if err != nil {
 		return result, err
 	}
-	result, got, err := VerifyAcceptedAt(header.Root, route, p.Height, p.Proxy, p.Implementation)
+	result, got, err := VerifyAcceptedAt(header.Root, route, p.Height, p.Proxy)
 	if err == nil && got != id {
 		err = errors.New("accepted identity mismatch")
 	}
 	return result, err
 }
 
-var latestAcceptedSlot = word(4)
+var (
+	latestAcceptedSlot = word(4)
+	networkSlot        = word(5)
+	instanceSlot       = word(6)
+	publicationSlot    = word(10)
+)
 
+// AcceptedProofSlots opens the network and instance, then the latest height
+// or all twelve words of accepted[height]. Each record carries its own proof
+// configuration in word 1, independent of the current proofConfigs mapping.
 func AcceptedProofSlots(height uint64) []common.Hash {
-	slots := []common.Hash{ImplementationSlot, word(5), word(6), word(7)}
+	slots := []common.Hash{networkSlot, instanceSlot}
 	if height == 0 {
 		return append(slots, latestAcceptedSlot)
 	}
+	record := acceptedRecordSlots(height)
+	return append(slots, record[:]...)
+}
+
+func acceptedRecordSlots(height uint64) (slots [12]common.Hash) {
 	endpoint, table := word(height), word(12)
 	base := crypto.Keccak256Hash(endpoint[:], table[:]).Big()
-	for i := range 12 {
-		slots = append(slots, common.BigToHash(new(big.Int).Add(base, big.NewInt(int64(i)))))
+	for i := range slots {
+		slots[i] = common.BigToHash(new(big.Int).Add(base, big.NewInt(int64(i))))
 	}
 	return slots
 }
 
-func openSettlement(root common.Hash, route AcceptedRoute, proxy, implementation AccountOpening) (map[common.Hash]common.Hash, error) {
+// AcceptedHeightSlot identifies the first PostAnchor word, zero for an empty entry.
+func AcceptedHeightSlot(height uint64) common.Hash {
+	return acceptedRecordSlots(height)[2]
+}
+
+func openSettlement(root common.Hash, route AcceptedRoute, proxy AccountOpening) (map[common.Hash]common.Hash, error) {
 	storage, err := verifyAccount(root, route.Address, route.ProxyCodeHash, proxy)
 	if err != nil {
-		return nil, err
-	}
-	if _, err = verifyAccount(root, route.Implementation, route.ImplementationCodeHash, implementation); err != nil {
 		return nil, err
 	}
 	words, err := proxy.verifyStorage(storage)
 	if err != nil {
 		return nil, err
 	}
-	for slot, want := range map[common.Hash]common.Hash{ImplementationSlot: common.BytesToHash(route.Implementation[:]), word(5): route.Network, word(6): route.Instance, word(7): route.SettlementProfile} {
+	for slot, want := range map[common.Hash]common.Hash{networkSlot: route.Network, instanceSlot: route.Instance} {
 		if got, ok := words[slot]; !ok || got != want {
 			return nil, fmt.Errorf("settlement storage mismatch at %s", slot)
 		}
@@ -165,8 +178,8 @@ func openSettlement(root common.Hash, route AcceptedRoute, proxy, implementation
 	return words, nil
 }
 
-func VerifyLatestAcceptedAt(root common.Hash, route AcceptedRoute, proxy, implementation AccountOpening) (uint64, error) {
-	words, err := openSettlement(root, route, proxy, implementation)
+func VerifyLatestAcceptedAt(root common.Hash, route AcceptedRoute, proxy AccountOpening) (uint64, error) {
+	words, err := openSettlement(root, route, proxy)
 	if err != nil {
 		return 0, err
 	}
@@ -177,18 +190,18 @@ func VerifyLatestAcceptedAt(root common.Hash, route AcceptedRoute, proxy, implem
 	return value.Big().Uint64(), nil
 }
 
-func VerifyAcceptedAt(root common.Hash, route AcceptedRoute, height uint64, proxy, implementation AccountOpening) (VerifiedAccepted, common.Hash, error) {
+func VerifyAcceptedAt(root common.Hash, route AcceptedRoute, height uint64, proxy AccountOpening) (VerifiedAccepted, common.Hash, error) {
 	var result VerifiedAccepted
 	var id common.Hash
 	if height == 0 {
 		return result, id, errors.New("missing Accepted height")
 	}
-	words, err := openSettlement(root, route, proxy, implementation)
+	words, err := openSettlement(root, route, proxy)
 	if err != nil {
 		return result, id, err
 	}
 	var record [12]common.Hash
-	for i, slot := range AcceptedProofSlots(height)[4:] {
+	for i, slot := range acceptedRecordSlots(height) {
 		v, ok := words[slot]
 		if !ok {
 			return result, id, fmt.Errorf("missing accepted storage word %d", i)
@@ -204,11 +217,11 @@ func VerifyAcceptedAt(root common.Hash, route AcceptedRoute, height uint64, prox
 // opening and by readAcceptedRecord at an already authenticated execution view.
 func VerifyAcceptedRecord(route AcceptedRoute, h uint64, id common.Hash, record [12]common.Hash) (VerifiedAccepted, error) {
 	var result VerifiedAccepted
-	if h == 0 || record[0] == (common.Hash{}) || record[2] != word(h) || record[1] != route.SettlementProfile || !record[5].Big().IsUint64() {
+	if h == 0 || record[0] == (common.Hash{}) || record[2] != word(h) || record[1] == (common.Hash{}) || !record[5].Big().IsUint64() {
 		return result, errors.New("invalid accepted record")
 	}
 	e := record[5].Big().Uint64()
-	outbox, err := acceptedOutbox(route.OutboxDomainAt(e), record)
+	outbox, err := acceptedOutbox(route.OutboxDomain, record)
 	if err != nil {
 		return result, err
 	}
@@ -216,14 +229,15 @@ func VerifyAcceptedRecord(route AcceptedRoute, h uint64, id common.Hash, record 
 	if acceptedRecordID(route, record) != id {
 		return result, errors.New("accepted identity mismatch")
 	}
-	result.BatchID = record[0]
+	result.BatchCommitment, result.ProofConfigHash = record[0], record[1]
 	result.Head = protocol.Head{H: h, E: e, BlockID: record[3], ConsensusRoot: record[4], ExecutionHash: record[6], ExecutionRoot: record[7]}
 	return result, nil
 }
 
-// RecordABI returns the canonical AcceptedRecord tuple (without its ID).
-func (v VerifiedAccepted) RecordABI(profile common.Hash) []byte {
-	words := v.recordWords(profile)
+// RecordABI returns the original 384-byte (BatchCommitment, ProofConfigHash, PostAnchor)
+// tuple without its ID. The hash comes from this record, including on replay.
+func (v VerifiedAccepted) RecordABI() []byte {
+	words := v.recordWords()
 	raw := make([]byte, 0, len(words)*common.HashLength)
 	for _, w := range words {
 		raw = append(raw, w[:]...)
@@ -231,8 +245,8 @@ func (v VerifiedAccepted) RecordABI(profile common.Hash) []byte {
 	return raw
 }
 
-func (v VerifiedAccepted) recordWords(profile common.Hash) [12]common.Hash {
-	words := [12]common.Hash{v.BatchID, profile, word(v.H), v.BlockID, v.ConsensusRoot,
+func (v VerifiedAccepted) recordWords() [12]common.Hash {
+	words := [12]common.Hash{v.BatchCommitment, v.ProofConfigHash, word(v.H), v.BlockID, v.ConsensusRoot,
 		word(v.E), v.ExecutionHash, v.ExecutionRoot, {}, v.Outbox.Identity, v.Outbox.Root, word(v.Outbox.Count)}
 	if v.Outbox.Present {
 		words[8] = word(1)
@@ -242,7 +256,7 @@ func (v VerifiedAccepted) recordWords(profile common.Hash) [12]common.Hash {
 
 // CheckID authenticates the ABI event's decoded record against its AcceptedID.
 func (v VerifiedAccepted) CheckID(route AcceptedRoute, id common.Hash) error {
-	_, err := VerifyAcceptedRecord(route, v.H, id, v.recordWords(route.SettlementProfile))
+	_, err := VerifyAcceptedRecord(route, v.H, id, v.recordWords())
 	return err
 }
 
@@ -298,4 +312,36 @@ func acceptedOutbox(domain common.Hash, record [12]common.Hash) (protocol.Outbox
 		return result, errors.New("invalid Outbox presence")
 	}
 	return result, nil
+}
+
+func publicationKey(id common.Hash) common.Hash {
+	return crypto.Keccak256Hash(id[:], publicationSlot[:])
+}
+
+// PublicationProofSlots selects only the proxy identities and publishedBitmap.
+func PublicationProofSlots(ids []common.Hash) []common.Hash {
+	slots := []common.Hash{networkSlot, instanceSlot}
+	for _, id := range ids {
+		slots = append(slots, publicationKey(id))
+	}
+	return slots
+}
+
+// VerifyPublicationsAt authenticates one group against a single finalized root.
+// A proved absence is zero. An omitted opening invalidates the group.
+func VerifyPublicationsAt(root common.Hash, route AcceptedRoute, ids []common.Hash, proxy AccountOpening) (map[common.Hash]common.Hash, error) {
+	words, err := openSettlement(root, route, proxy)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[common.Hash]common.Hash, len(ids))
+	for _, id := range ids {
+		key := publicationKey(id)
+		value, ok := words[key]
+		if !ok {
+			return nil, fmt.Errorf("missing publication proof for %s", id)
+		}
+		out[id] = value
+	}
+	return out, nil
 }

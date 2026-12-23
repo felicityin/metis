@@ -10,7 +10,7 @@
 
 The CL tree owns whole Gwei of active Bond, bidding principal, unpaid principal, the reward pool and pending Treasury penalties. All EL accounts, including DepositEscrow and the bridge reserve, hold actual native wei. Locked deposits are EL funds until acceptance and debit. OperationsVault owns ordinary DA, KeyReveal DA and M→E fees. L1 ETH reserves, L2ETH and FeeLedger rights have separate accounting.
 
-For each NORMAL, let D be principal and pool funding accepted and actually debited from Escrow, P the entire parent penalty, W the paid parent FIFO prefix, R the fixed payout and B the winning SignedBid amount. Q denotes newly reserved principal. D, P, W, R, B, Q and the CL balances are in Gwei. EL and total supply changes are in wei. Convert to wide integers before summing or multiplying.
+For each NORMAL, let D be principal and pool funding accepted and actually debited from Escrow, P the entire parent penalty, W the paid parent FIFO prefix, R the fixed payout and B the winning SignedBid amount. For a Validator build use B = R = 0, even when the pool is funded. Coinbase receives transaction priority fees and settled KeyReveal Tips. Q denotes newly reserved principal. D, P, W, R, B, Q and the CL balances are in Gwei. EL and total supply changes are in wei. Convert to wide integers before summing or multiplying.
 
 ```text
 Bond'            = Bond + D_bond - Q_bond
@@ -35,13 +35,15 @@ The complete registration list is sorted, unique and limited to 64 entries. Elig
 
 ### 4.3 Winning price and fixed reward
 
-Every candidate uses the parent Validator beneficiary, parent winner beneficiary as Coinbase, and parent fixed amount. If the parent pool cannot pay that amount in full, R is zero. Otherwise debit R from the pool. Debit B from the winner’s bidding balance before consuming their withdrawal requests. Credit Coinbase with R and the Validator beneficiary with B at EndBlock. Convert Gwei to wei before applying the credits. Skip zero credits and accumulate both if the addresses coincide. These writes execute no recipient code, consume no user gas, generate no receipt, log or EIP-4895 withdrawal, and enter the post-transaction BAL and execution root.
+For a Validator NORMAL use the parent Validator beneficiary as Coinbase. Set B and R to zero even with a funded pool. For an auction NORMAL use the parent winner beneficiary as Coinbase. Debit the signed winning price B from the winner’s BidBalance before consuming withdrawal requests. Reserve the parent fixed reward R only if the parent RewardPool covers it in full. Otherwise R is zero. A zero winning price still permits a funded reward.
 
-User transactions cannot spend EndBlock income earlier in the block. A new payout address, Validator, parameter change or pool contribution affects subsequent heights only. Re-execute a raised price even with identical transaction bytes. Only an installed NORMAL pays. Rejected, abandoned and CL-only candidates leave those accounts and the bid budget unchanged.
+At EndBlock debit the reserved R from the pool, credit Coinbase with R and credit the parent Validator beneficiary with B. Convert Gwei to wei, skip zero credits and accumulate both if the addresses coincide. The credits execute no recipient code, consume no user gas, generate no receipt, log or EIP-4895 withdrawal, and enter the post-transaction BAL and execution root. User transactions cannot spend EndBlock income earlier in the block.
+
+A new payout address, Validator, parameter change or pool contribution affects subsequent heights only. Re-execute a raised price even with identical transaction bytes. Abandoned drafts and unselected candidates leave balances unchanged. Only an installed NORMAL pays the direct credits. Each installed CL-only result charges the winner under §4.4.
 
 ### 4.4 Penalties
 
-INVALID_PAYLOAD transfers the parent SlashGwei from Bond to PendingPenalty and sets the restriction. NO_REVEAL applies the parent jail duration to consensus time. Neither result advances E, matures principal or pays rewards. The next NORMAL releases all pending penalties to Treasury before user transactions. Recovery reuses the authenticated parent and signed decision.
+Both CL-only outcomes move the actual winning price from BidBalance to PendingPenalty. INVALID_PAYLOAD also transfers `ceil(parent.ActiveBondGwei × parent.SlashBPS / 10000)` from Bond to PendingPenalty and sets the restriction. NO_REVEAL applies the parent jail duration to consensus time. Neither result advances E, matures principal or pays rewards. The next NORMAL releases all pending penalties to Treasury before user transactions. Recovery reuses the authenticated parent and signed decision.
 
 ### 4.5 Funding
 

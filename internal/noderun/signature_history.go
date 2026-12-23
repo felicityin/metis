@@ -2,6 +2,7 @@ package noderun
 
 import (
 	"context"
+	"encoding/gob"
 	"errors"
 	"io"
 	"os"
@@ -9,10 +10,10 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 
+	"github.com/libp2p/go-libp2p/core/peer"
+
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/da"
-
-	"github.com/libp2p/go-libp2p/core/peer"
 
 	metisnode "github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/p2p"
@@ -26,7 +27,7 @@ const maxSignatureStageBytes = 512 << 20
 
 func (s *service) syncSignatureRange(ctx context.Context, from peer.ID) error {
 	parent := s.commonHead()
-	a, err := s.host.FetchSignatureEvidence(ctx, from, parent.H+1, s.proofConfig.MaxProofBytes, maxSignatureSyncHeights, true)
+	a, err := s.host.FetchSignatureEvidence(ctx, from, parent.H+1, s.proofConfig.MaxProofBytes(), maxSignatureSyncHeights, true)
 	if err != nil {
 		return err
 	}
@@ -34,9 +35,8 @@ func (s *service) syncSignatureRange(ctx context.Context, from peer.ID) error {
 	if err != nil {
 		return err
 	}
-	c := s.proofConfig
-	if j.SourceProfileID != c.SourceProfileID || j.SignatureProfileID != c.SignatureProfileID || a.ProgramID != c.ProgramID || a.VerifyingKeyID != c.VerifyingKeyID || a.FormatID != c.FormatID {
-		return errors.New("unsupported signature proof profile")
+	if err := s.proofConfig.Approve(j, a); err != nil {
+		return err
 	}
 	installErr := s.syncEvidenceSuffix(ctx, from, parent, j.StartHeight, j.EndHeight, a, nil)
 	if installErr == nil || errors.Is(installErr, consensus.ErrSafetyHalt) || j.StartHeight > parent.H {
@@ -47,16 +47,16 @@ func (s *service) syncSignatureRange(ctx context.Context, from peer.ID) error {
 
 // maxFinalizedManifestBytes bounds the manifests of one settlement read from an
 // evidence file, as the reply that carries them to a peer is bounded.
-const maxFinalizedManifestBytes = 64 << 10
+const maxFinalizedManifestBytes = da.MaxSettlementBatches * da.ManifestABIBytes
 
 // finalizedManifest returns the ABI manifests of the settlement whose Accepted
-// record carries BatchID id.
+// record carries BatchCommitment id.
 func (s *service) finalizedManifest(id common.Hash) ([]byte, error) {
 	raw, err := s.node.History().FinalizedManifest(id)
 	if err == nil || s.retention.FinalityEvidence == "" {
 		return raw, err
 	}
-	f, err := os.Open(filepath.Join(s.retention.FinalityEvidence, id.Hex()+".manifest.abi")) // #nosec G703 -- filename is the hex-encoded BatchID.
+	f, err := os.Open(filepath.Join(s.retention.FinalityEvidence, id.Hex()+".manifest.abi")) // #nosec G703 -- filename is the hex-encoded BatchCommitment.
 	if err != nil {
 		return nil, err
 	}
@@ -74,23 +74,20 @@ func (s *service) finalizedManifest(id common.Hash) ([]byte, error) {
 func (s *service) syncFinalizedRange(ctx context.Context, from peer.ID) error {
 	parent := s.commonHead()
 	for _, f := range s.node.History().FinalizedCandidates(parent.H) {
-		if f.Head.H-parent.H > maxSignatureSyncHeights {
-			continue
-		}
 		var m da.SettledManifests
-		raw, err := s.finalizedManifest(f.BatchID)
+		raw, err := s.finalizedManifest(f.BatchCommitment)
 		if err == nil {
 			m, err = da.DecodeSettledManifests(raw)
 		}
 		if err != nil {
-			m, err = s.host.FetchFinalizedManifest(ctx, from, f.BatchID)
+			m, err = s.host.FetchFinalizedManifest(ctx, from, f.BatchCommitment)
 		}
 		if err != nil {
 			continue
 		}
 		id, err := m.ID()
 		start, end := m.First().StartHeight, m.Last().EndHeight
-		if err != nil || id != f.BatchID || start > parent.H+1 || end != f.Head.H || end-start >= maxSignatureSyncHeights {
+		if err != nil || id != f.BatchCommitment || start > parent.H+1 || end != f.Head.H {
 			continue
 		}
 		return s.syncEvidenceSuffix(ctx, from, parent, start, end, nil, m)
@@ -111,14 +108,49 @@ func (s *service) syncEvidenceSuffix(ctx context.Context, from peer.ID, parent p
 	if err := os.Remove(file.Name()); err != nil { // #nosec G703 -- unlink the private temporary file just created by this download.
 		return err
 	}
-	peers := s.host.EvidenceSources(from)
-	type stagedHeight struct {
-		input  metisnode.EvidenceHeight
-		offset int64
-		length int
+	if err := s.stageEvidenceSuffix(ctx, from, parent, start, end, m, file); err != nil {
+		return err
 	}
-	inputs := make(map[uint64]stagedHeight)
-	used, offset := 0, int64(0)
+	decoder := gob.NewDecoder(file) // #nosec G709 -- private unlinked file encoded locally from typed records below.
+	load := func(h uint64) (metisnode.EvidenceHeight, error) {
+		var row stagedHeight
+		var input metisnode.EvidenceHeight
+		if err := decoder.Decode(&row); err != nil {
+			return input, err
+		}
+		if err := protocol.UnmarshalSSZ(&input.Record, row.Record); err != nil {
+			return input, err
+		}
+		if input.Record.Header.Height != h {
+			return input, errors.New("staged replay height mismatch")
+		}
+		input.Source, input.Witness, input.Keys = row.Source, row.Witness, row.Keys
+		return input, nil
+	}
+	return s.installDownloadedHistory(ctx, from, parent, end, a, m, load)
+}
+
+type stagedHeight struct {
+	Record, Source, Witness []byte
+	Keys                    map[protocol.Hash]protocol.SigningKey
+}
+
+func (row *stagedHeight) size() int {
+	n := len(row.Record) + len(row.Source) + len(row.Witness)
+	for _, key := range row.Keys {
+		n += len(key.PublicKey)
+	}
+	return n
+}
+
+func (s *service) stageEvidenceSuffix(ctx context.Context, from peer.ID, parent protocol.Head, start, end uint64, m da.SettledManifests, file *os.File) error {
+	peers := s.host.EvidenceSources(from)
+	// Keep one height in memory. A single authenticated settlement can
+	// contain 64 expanded Batches and many more than 1024 heights. The old
+	// admission budget still applies to standalone signature proof downloads.
+	encoder := gob.NewEncoder(file)
+	var used, expanded int
+	var batch int
 	base := s.node.History().Records().HistoryBaseHeight()
 	first := parent.H + 1
 	if start <= base {
@@ -139,31 +171,33 @@ func (s *service) syncEvidenceSuffix(ctx context.Context, from peer.ID, parent p
 		if err != nil {
 			return err
 		}
-		used += len(raw) + len(input.Source) + len(input.Witness)
-		for _, k := range input.Keys {
-			used += len(k.PublicKey)
+		row := stagedHeight{raw, input.Source, input.Witness, input.Keys}
+		if m == nil {
+			used += row.size()
+			if used > maxSignatureStageBytes {
+				return errors.New("history range exceeds staging budget")
+			}
+		} else {
+			for h > m[batch].EndHeight {
+				batch++
+				expanded = 0
+			}
+			expanded += len(raw)
+			if expanded > da.MaxBatchBytes {
+				return errors.New("finalized replay inputs exceed expanded Batch budget")
+			}
 		}
-		if used > maxSignatureStageBytes {
-			return errors.New("history range exceeds staging budget")
-		}
-		size, err := file.Write(input.Witness)
-		if err != nil {
+		if err := encoder.Encode(row); err != nil {
 			return err
 		}
-		input.Witness = nil
-		inputs[h] = stagedHeight{input, offset, size}
-		offset += int64(size)
 		if h == end {
 			break
 		}
 	}
-	load := func(h uint64) (metisnode.EvidenceHeight, error) {
-		v := inputs[h]
-		v.input.Witness = make([]byte, v.length)
-		_, err := file.ReadAt(v.input.Witness, v.offset)
-		return v.input, err
+	if _, err := file.Seek(0, io.SeekStart); err != nil {
+		return err
 	}
-	return s.installDownloadedHistory(ctx, from, parent, end, a, m, load)
+	return nil
 }
 
 // Serialize final admission and publication after all network reads have completed.
@@ -178,15 +212,12 @@ func (s *service) installDownloadedHistory(ctx context.Context, from peer.ID, pa
 	if s.node.Head() != parent || s.stopping {
 		return errors.New("signature sync parent or signing role changed")
 	}
-	obs, err := s.active.Observed(parent.H + 1)
-	if err != nil || obs != nil {
-		return errors.Join(err, errors.New("pending observed auction"))
-	}
+	var err error
 	install := func() error {
 		if m != nil {
 			return s.node.InstallFinalizedRange(ctx, m, load)
 		}
-		return s.node.InstallSignatureRange(ctx, s.proofConfig.SignatureProfileID, s.proofVerifier, a, load)
+		return s.node.InstallSignatureRange(ctx, s.proofVerifier, a, load)
 	}
 	if s.signer != nil {
 		if err := s.node.CheckSigningHistory(s.signer); err != nil {
@@ -213,7 +244,7 @@ func (s *service) fetchEvidenceHeight(ctx context.Context, peers p2p.EvidenceSou
 		if err != nil || page.Record.Height != h {
 			continue
 		}
-		r, err := s.host.FetchReplayRecord(ctx, id, page.Record, protocol.BlockIDDomain(s.image.ConsensusProfile().BlockDomain))
+		r, err := s.host.FetchReplayRecord(ctx, id, page.Record)
 		if err == nil {
 			input.Record = *r
 			break
@@ -293,7 +324,6 @@ func (s *service) checkPeerSignatureConflict(ctx context.Context, from peer.ID, 
 	}
 	records := make([]protocol.ReplayRecord, 0, j.EndHeight-j.StartHeight+1)
 	var used int
-	domain := protocol.BlockIDDomain(s.image.ConsensusProfile().BlockDomain)
 	for h := j.StartHeight; ; h++ {
 		page, err := s.host.HistoryAvailability(ctx, from, p2p.AvailabilityRequest{Height: h})
 		if err != nil {
@@ -302,7 +332,7 @@ func (s *service) checkPeerSignatureConflict(ctx context.Context, from peer.ID, 
 		if page.Record.Height != h {
 			return p2p.ErrMissingHistory
 		}
-		r, err := s.host.FetchReplayRecord(ctx, from, page.Record, domain)
+		r, err := s.host.FetchReplayRecord(ctx, from, page.Record)
 		if err != nil {
 			return err
 		}
@@ -321,5 +351,5 @@ func (s *service) checkPeerSignatureConflict(ctx context.Context, from peer.ID, 
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.headerResult(s.node.CheckSignatureConflict(ctx, s.proofConfig.SignatureProfileID, s.proofVerifier, a, records))
+	return s.headerResult(s.node.CheckSignatureConflict(ctx, s.proofVerifier, a, records))
 }

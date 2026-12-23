@@ -15,7 +15,6 @@ import (
 
 	"github.com/metisl2/metis/genesis"
 
-	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/execution"
 	"github.com/metisl2/metis/protocol"
 	"github.com/metisl2/metis/state"
@@ -97,7 +96,7 @@ func (n *View) ReplayInput(ctx context.Context, height uint64) (*ReplayInput, er
 		}
 	}
 
-	if protocol.CommitResult(r.Header.Kind) == protocol.InvalidPayload && r.Body.Predicate == consensus.InvalidExecutionHash {
+	if protocol.CommitResult(r.Header.Kind) == protocol.InvalidPayload && (r.Decision.Predicate == protocol.InvalidExecutionHashPredicate || r.Decision.Predicate == protocol.InvalidExecutionBlockSizePredicate) {
 		if in.CandidateHeader, err = storage.ReadCandidateHeader(n.cl, height); err != nil {
 			return nil, err
 		}
@@ -186,7 +185,7 @@ func (n *View) ReplayParent(ctx context.Context, height uint64) (*ReplayParent, 
 // consensus root. A stored state opens it only if this node stored it so;
 // otherwise the ledger replay rebuilds the tree.
 func (n *View) sourceFrontier(ctx context.Context, head protocol.Head, native state.BidState) (state.Frontier, error) {
-	network := protocol.NetworkInstanceID(n.image.ConsensusProfile().Instance)
+	network := protocol.NetworkInstanceID(n.image.NetworkInstanceID())
 	opens := func(f state.Frontier) bool {
 		_, err := state.OpenFrontier(network, state.ConsensusStateRoot(head.ConsensusRoot), f)
 		return err == nil && len(f.Leaves) == 1

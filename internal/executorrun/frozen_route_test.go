@@ -1,18 +1,15 @@
 package executorrun
 
 import (
-	"encoding/binary"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
-
-	"github.com/ethereum/go-ethereum/common"
 
 	"github.com/metisl2/metis/executor/indexer"
 	"github.com/metisl2/metis/executor/publication"
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/jsonfile"
+	"github.com/metisl2/metis/protocol/bridge"
 )
 
 func TestFrozenRouteAtFinalizedDeployment(t *testing.T) {
@@ -40,23 +37,27 @@ func TestFrozenRouteAtFinalizedDeployment(t *testing.T) {
 		}
 		return data
 	}
-	f := publication.FrozenEvidence{Manifest: m, Root: read("v1/roots/" + m.RootIdentity.Hex() + "/root.bin"), Evidence: read("v1/root-evidence/" + m.RootIdentity.Hex() + "/" + m.Evidence.Hex() + ".bin")}
-	f.Accepted = common.Hash(f.Evidence[32:64])
-	f.Record = read("v1/accepted/" + f.Accepted.Hex() + "/record.bin")
-	f.Finality = read("v1/finality/" + f.Accepted.Hex() + "/" + m.Evidence.Hex() + ".bin")
-	d := readyEvidence{AcceptedID: f.Accepted, Checkpoint: common.Hash(f.Finality[:32]), Height: binary.BigEndian.Uint64(f.Evidence[24:32])}
-	post, err := verifyDemandPostAnchor(work, image, d)
+	var f publication.FrozenEvidence
+	f.Root, err = bridge.DecodeRootIdentity(read("v1/roots/" + m.RootIdentity.Hex() + "/root.bin"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.Proof, err = bridge.DecodeRootProof(read("v1/root-evidence/" + m.RootIdentity.Hex() + "/" + m.Evidence.Hex() + ".bin"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.Record = read("v1/accepted/" + f.Proof.AcceptedID.Hex() + "/record.bin")
+	post, err := nativeRecord(work, image, f.Proof.AcceptedID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	f.Snapshot = indexer.Snapshot{Head: post.Head, Checkpoint: post.Outbox}
 	check := frozenRoute(work, image)
-	if fact, err := check(t.Context(), f); fact != nil || err != nil {
-		t.Fatal(fact, err)
+	if err := check(t.Context(), f); err != nil {
+		t.Fatal(err)
 	}
-	proofOffset := binary.BigEndian.Uint64(f.Finality[88:96])
-	f.Finality[proofOffset+32] ^= 1
-	if fact, err := check(t.Context(), f); fact != nil || err == nil || !strings.Contains(err.Error(), "exact frozen proof not usable") {
-		t.Fatal("unavailable proof must remain retryable", fact, err)
+	f.Record[0] ^= 1
+	if err := check(t.Context(), f); err == nil {
+		t.Fatal("archived record mismatch was accepted")
 	}
 }

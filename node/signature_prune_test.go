@@ -35,7 +35,7 @@ func TestFinalizedSignaturePrune(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m, _, err := da.BuildBatch([][]byte{raw}, protocol.BlockIDDomain(n.profile.BlockDomain))
+	m, _, err := da.BuildBatch([][]byte{raw}, n.image.Schedule)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -54,7 +54,7 @@ func TestFinalizedSignaturePrune(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := protocol.FinalizedRange{Head: head, ID: common.Hash{1}, BatchID: id, RegisteredID: common.Hash{2}, Outbox: &box}
+	f := protocol.FinalizedRange{Head: head, ID: common.Hash{1}, BatchCommitment: id, RegisteredID: common.Hash{2}, Outbox: &box}
 	coverage, err := da.VerifyRecoveryPair([]da.RecoveryArchive{{FailureDomain: "east", Root: t.TempDir()}, {FailureDomain: "west", Root: t.TempDir()}}, f, func(da.RecoveryArchive) (da.SettledManifests, error) { return da.SettledManifests{m}, nil })
 	if err != nil {
 		t.Fatal(err)
@@ -65,7 +65,7 @@ func TestFinalizedSignaturePrune(t *testing.T) {
 	if err := n.PruneSignatureBatch(t.Context(), coverage, 2); err == nil {
 		t.Fatal("unfinalized prune succeeded")
 	}
-	if err := n.PublishSettlement(protocol.SettlementView{Network: n.profile.Instance, Genesis: img.Commitments.GenesisBlockID, Instance: common.Hash{3}, Finalized: &head, FinalizedID: f.ID, FinalizedRecords: []protocol.FinalizedRange{f}}); err != nil {
+	if err := n.PublishSettlement(protocol.SettlementView{Network: n.image.NetworkInstanceID(), Genesis: img.Commitments.GenesisBlockID, Instance: common.Hash{3}, Finalized: &head, FinalizedID: f.ID, FinalizedRecords: []protocol.FinalizedRange{f}}); err != nil {
 		t.Fatal(err)
 	}
 	if err := n.InstallFinalizedRange(t.Context(), da.SettledManifests{m}, nil); err != nil {
@@ -192,7 +192,7 @@ func TestSignaturePruneCrash(t *testing.T) {
 			}
 			raws = append(raws, raw)
 		}
-		m, _, err := da.BuildBatch(raws, protocol.BlockIDDomain(n.profile.BlockDomain))
+		m, _, err := da.BuildBatch(raws, n.image.Schedule)
 		if err != nil {
 			return da.RecoveryCoverage{}, err
 		}
@@ -209,8 +209,8 @@ func TestSignaturePruneCrash(t *testing.T) {
 		if err != nil {
 			return da.RecoveryCoverage{}, err
 		}
-		f := protocol.FinalizedRange{Head: head, ID: common.Hash{1}, BatchID: id, RegisteredID: common.Hash{2}, Outbox: &box}
-		if err := n.PublishSettlement(protocol.SettlementView{Network: n.profile.Instance, Genesis: img.Commitments.GenesisBlockID, Instance: common.Hash{3}, Finalized: &head, FinalizedID: f.ID, FinalizedRecords: []protocol.FinalizedRange{f}}); err != nil {
+		f := protocol.FinalizedRange{Head: head, ID: common.Hash{1}, BatchCommitment: id, RegisteredID: common.Hash{2}, Outbox: &box}
+		if err := n.PublishSettlement(protocol.SettlementView{Network: n.image.NetworkInstanceID(), Genesis: img.Commitments.GenesisBlockID, Instance: common.Hash{3}, Finalized: &head, FinalizedID: f.ID, FinalizedRecords: []protocol.FinalizedRange{f}}); err != nil {
 			return da.RecoveryCoverage{}, err
 		}
 		if err := n.InstallFinalizedRange(t.Context(), da.SettledManifests{m}, nil); err != nil {
@@ -302,7 +302,7 @@ func checkPrunedKeyRevealPenalty(t *testing.T, n *Node, steps []requestStep, ref
 	for i := range steps {
 		records[i] = steps[i].Record
 	}
-	m, _, err := da.BuildBatch(records, protocol.BlockIDDomain(n.profile.BlockDomain))
+	m, _, err := da.BuildBatch(records, n.image.Schedule)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -316,8 +316,8 @@ func checkPrunedKeyRevealPenalty(t *testing.T, n *Node, steps []requestStep, ref
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := protocol.FinalizedRange{ID: common.Hash{6}, BatchID: id, RegisteredID: common.Hash{4}, Head: head, Outbox: &outbox}
-	if err := n.PublishSettlement(protocol.SettlementView{Network: n.profile.Instance, Genesis: n.image.Commitments.GenesisBlockID, Instance: common.Hash{3}, Finalized: &head, FinalizedID: f.ID, FinalizedRecords: []protocol.FinalizedRange{f}}); err != nil {
+	f := protocol.FinalizedRange{ID: common.Hash{6}, BatchCommitment: id, RegisteredID: common.Hash{4}, Head: head, Outbox: &outbox}
+	if err := n.PublishSettlement(protocol.SettlementView{Network: n.image.NetworkInstanceID(), Genesis: n.image.Commitments.GenesisBlockID, Instance: common.Hash{3}, Finalized: &head, FinalizedID: f.ID, FinalizedRecords: []protocol.FinalizedRange{f}}); err != nil {
 		t.Fatal(err)
 	}
 	if err := n.InstallFinalizedRange(t.Context(), da.SettledManifests{m}, nil); err != nil {
@@ -343,12 +343,12 @@ func checkPrunedKeyRevealPenalty(t *testing.T, n *Node, steps []requestStep, ref
 		t.Fatal("negative PoP sidecar survived", err)
 	}
 	ctx := t.Context()
-	profile := common.Hash{5}
-	j, err := da.InstalledSignatureJournal(ctx, 1, head.H, profile, protocol.BlockIDDomain(n.profile.BlockDomain), n.image.ProfilesAt, n.Records())
+	routeID := common.Hash{5}
+	j, err := da.InstalledSignatureJournal(ctx, 1, head.H, 1, n.image.Schedule, n.Records())
 	if err != nil {
 		t.Fatal(err)
 	}
-	proof := protocol.ProofArtifact{Kind: protocol.SignatureRangeProof, ProgramID: profile, VerifyingKeyID: profile, FormatID: profile, PublicValues: j.Bytes(), Proof: []byte{1}}
+	proof := protocol.ProofArtifact{Kind: protocol.SignatureRangeProof, ProgramID: routeID, VerifyingKeyID: routeID, FormatID: routeID, PublicValues: j.Bytes(), Proof: []byte{1}}
 	for _, method := range []string{"signature", "finalized"} {
 		t.Run(method+" post-GC recovery", func(t *testing.T) {
 			dst := installed(t, t.TempDir(), n.image)
@@ -379,7 +379,7 @@ func checkPrunedKeyRevealPenalty(t *testing.T, n *Node, steps []requestStep, ref
 				return input, nil
 			}
 			if method == "finalized" {
-				if err := dst.PublishSettlement(protocol.SettlementView{Network: n.profile.Instance, Genesis: n.image.Commitments.GenesisBlockID, Instance: common.Hash{3}, Finalized: &head, FinalizedID: f.ID, FinalizedRecords: []protocol.FinalizedRange{f}}); err != nil {
+				if err := dst.PublishSettlement(protocol.SettlementView{Network: n.image.NetworkInstanceID(), Genesis: n.image.Commitments.GenesisBlockID, Instance: common.Hash{3}, Finalized: &head, FinalizedID: f.ID, FinalizedRecords: []protocol.FinalizedRange{f}}); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -387,7 +387,7 @@ func checkPrunedKeyRevealPenalty(t *testing.T, n *Node, steps []requestStep, ref
 				if method == "finalized" {
 					return dst.InstallFinalizedRange(ctx, da.SettledManifests{m}, load)
 				}
-				return dst.InstallSignatureRange(ctx, profile, testRangeVerifier{j}, &proof, load)
+				return dst.InstallSignatureRange(ctx, testRangeVerifier{j}, &proof, load)
 			}
 			for _, bad := range [][]byte{nil, []byte("wrong public key")} {
 				opening = bad

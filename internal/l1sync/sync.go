@@ -29,13 +29,19 @@ func request(ctx context.Context, fn func(context.Context) error) error {
 	return fn(ctx)
 }
 
+type settlementNode interface {
+	History() *node.History
+	PublishSettlement(protocol.SettlementView) error
+	HaltSettlement([]byte) error
+}
+
 type Sync struct {
 	route                route
 	evidence             string
 	authority            l1source.Authority
 	primary, independent l1source.Reference
 	source               *l1source.Archive
-	node                 *node.Node
+	node                 settlementNode
 	openHistory          func() (*node.History, func())
 	db                   *pebble.Database
 
@@ -45,7 +51,8 @@ type Sync struct {
 
 	safe      l1Point
 	safeLocal protocol.Head
-	canonical l1Point // owned by PollSettlement
+	canonical l1Point   // owned by PollSettlement
+	da        daTracker // owned by PollDA after startup
 }
 
 func Open(dir, routeFile, evidence string, image *genesis.Image, n *node.Node, source *l1source.Archive, pin *sync.RWMutex, primary, independent l1source.Reference) (*Sync, error) {
@@ -77,6 +84,13 @@ func Open(dir, routeFile, evidence string, image *genesis.Image, n *node.Node, s
 	if err := s.restore(); err != nil {
 		return nil, errors.Join(err, db.Close())
 	}
+	s.da.schedule = image.Schedule
+	if err := s.publish(func(v *protocol.SettlementView) { v.DATracking = true }); err != nil {
+		return nil, errors.Join(err, db.Close())
+	}
+	if err := s.restoreDA(); err != nil {
+		s.da.failure(context.Background(), daIndexError, err)
+	}
 	return s, nil
 }
 
@@ -84,16 +98,25 @@ func (s *Sync) Close() error { return s.db.Close() }
 
 func (s *Sync) restore() error {
 	const approval = "route"
-	identity, err := json.Marshal(s.route.routeIdentity)
-	if err != nil {
-		return err
+	// Finalized rows are published before the first L1 poll. Even with the
+	// same Genesis and Registry route, a changed H1 fork schedule would
+	// reinterpret earlier registrations. Pin the approved H1 rules here.
+	// Independently approved later versions do not change those rules.
+	type indexIdentity struct {
+		routeIdentity
+		GloasEpoch, SlotsPerEpoch uint64
 	}
+	want := indexIdentity{s.route.routeIdentity, s.authority.GloasEpoch, s.authority.Preset.SlotsPerEpoch()}
 	key := []byte(approval)
 	has, err := s.db.Has(key)
 	if err != nil {
 		return err
 	}
 	if !has {
+		identity, err := json.Marshal(want)
+		if err != nil {
+			return err
+		}
 		if err := s.db.Put(key, identity); err != nil {
 			return err
 		}
@@ -103,8 +126,8 @@ func (s *Sync) restore() error {
 	if err != nil {
 		return err
 	}
-	var approved routeIdentity
-	if err := json.Unmarshal(got, &approved); err != nil || approved != s.route.routeIdentity {
+	var approved indexIdentity
+	if err := json.Unmarshal(got, &approved); err != nil || approved != want {
 		return errors.New("settlement index belongs to a different approved route")
 	}
 	conflictKey := []byte(finalityConflictKey)
@@ -122,9 +145,17 @@ func (s *Sync) restore() error {
 	iter := s.db.NewIterator([]byte(finalizedKeyPrefix), nil)
 	defer iter.Release()
 	for iter.Next() {
-		record, err := s.restoreFinalizedRecord(iter.Value())
-		if err != nil {
+		var record finalizedRecord
+		if err := json.Unmarshal(iter.Value(), &record); err != nil {
 			return err
+		}
+		if _, ok := s.route.rules.Versions[record.Range.HistoryVersion]; !ok {
+			return errors.New("unsupported history version in settlement index")
+		}
+		// A singleton also stores a list commitment. No individual BatchID
+		// can serve as the authenticated settlement identity here.
+		if record.Range.BatchCommitment == (common.Hash{}) {
+			return errors.New("missing Batch commitment in settlement index")
 		}
 		s.finalized[record.Range.Head.H] = record
 	}
@@ -132,36 +163,6 @@ func (s *Sync) restore() error {
 		return err
 	}
 	return s.publishFinalized()
-}
-
-// Reopen the authenticated Accepted evidence for stored rows predating the BatchID field.
-func (s *Sync) restoreFinalizedRecord(raw []byte) (finalizedRecord, error) {
-	var record finalizedRecord
-	if err := json.Unmarshal(raw, &record); err != nil || record.Range.BatchID != (common.Hash{}) {
-		return record, err
-	}
-	ref := record.Range
-	data, err := s.db.Get(finalityProofKey(ref.ID, ref.RegisteredID))
-	if err != nil {
-		return record, err
-	}
-	var proof finalityProof
-	if err := json.Unmarshal(data, &proof); err != nil {
-		return record, err
-	}
-	anchor, err := proof.Metadata.Anchor(ref.RegisteredID, s.authority.GloasEpoch, s.authority.Preset)
-	if err != nil {
-		return record, err
-	}
-	accepted, err := anchor.VerifyAccepted(s.route.AcceptedRoute, ref.ID, proof.Accepted)
-	if err != nil {
-		return record, err
-	}
-	if accepted.Head != ref.Head || ref.Outbox == nil || accepted.Outbox != *ref.Outbox {
-		return record, errors.New("retained finalized opening differs from indexed anchor")
-	}
-	record.Range.BatchID = accepted.BatchID
-	return record, nil
 }
 
 func (s *Sync) publish(update func(*protocol.SettlementView)) error {

@@ -55,14 +55,27 @@ Counters accumulate within one process lifetime. Histograms record one completed
 
 ### Production, delivery and recovery
 
+On restart, the node restores pending penalties, Hub cursors and pending key gauges from the verified CL and EL state. A CL-only height inherits the last execution queue. Previously published heights leave process counters and the last advance time untouched. When recovery finishes an interrupted range, publication counts every new height once, including any prefix already on disk.
+
 | Metric | Type | Meaning |
 | --- | --- | --- |
 | `metis_registered_sequencers` | Gauge | Installed registered list length. At 64 no further activation can fit until an exit frees a slot. |
-| `metis_recoverable_sequencers` | Gauge | Installed members with permission and sufficient active Bond, excluding exit and SlashRestricted. Includes temporary Jail. One warns of the last qualified member. Zero requires network recovery coordination while preserving the head and signing duties. |
-| `metis_eligible_sequencers` | Gauge | Eligible count at the latest verified signed Open on this parent. Absent before Open and after a head change. A positive value without a valid bid calls for checking connectivity and pricing before retry. |
-| `metis_earliest_jail_expiry` | Gauge | Unix second of the earliest outstanding Jail among recoverable members at that Open. Absent when no such deadline exists. If all are jailed, wait for a new signed Open at or after the deadline. |
+| `metis_recoverable_sequencers` | Gauge | Installed members with permission and sufficient active Bond, excluding exit and SlashRestricted. Includes temporary Jail. One warns of the last qualified member. Zero allows Validator production once prior duties and external prerequisites are resolved. |
+| `metis_eligible_sequencers` | Gauge | Eligible count at the latest verified signed Open on this parent. Zero is known without an Open if no member is recoverable. Otherwise absent until an Open is verified. A positive value without a valid bid calls for checking connectivity and pricing before retry. |
+| `metis_earliest_jail_expiry` | Gauge | Unix second of the earliest outstanding Jail among recoverable members at the installed head or latest verified Open. Absent when no such deadline exists. Check for a return to auction at expiry. |
+| `metis_production_blocks_total{source}` | Counter | Installed heights by source, including auction penalties. Signed imports and newly published proof or finalized suffixes count once. Staging and overlapping replays do not count. |
+| `metis_last_build_eligible_sequencers` | Gauge | Eligibility from the parent roster at the last installed build’s OpenTime, including zero on a Validator build. Absent at Genesis or when restart has only a snapshot with no replay of the last build. |
+| `metis_validator_production_seconds` | Gauge | Elapsed signed time in the consecutive Validator run observed by this process. Resets on auction. |
+| `metis_validator_tips_wei_total{kind}` | Counter | Validator Priority Fees and settled KeyReveal Tips. |
+| `metis_penalty_charged_gwei_total{kind,balance}` | Counter | Winning price charged on CL-only results and additional INVALID_PAYLOAD Bond slash. |
+| `metis_pending_penalty_gwei`, `metis_treasury_penalty_paid_gwei_total` | Gauge, counter | Pending CL liability and payment at the following NORMAL. |
+| `metis_hub_queued_requests`, `metis_hub_exported_sequence` | Gauges | Queue occupancy and export progress in the installed execution state. Check for ordinary saturation at 120 and governance saturation at 128. |
+| `metis_pending_keys`, `metis_earliest_key_expiry_height` | Gauges | Occupied slots out of 64 and first pending deadline. The deadline is absent for an empty set. |
+| `metis_key_requests_rejected_total{reason}` | Counter | Rejections at admission and activation. Query `metis_getRequest` for individual Bond and Tip refunds. |
+| `metis_key_reveal_refunds_total{stage}` | Counter | Fee resolutions creating claims (`refundable`) and successful Escrow claim events (`claimed`) since process start. Use `metis_getRequest` at the installed head to check outstanding entitlements and separate Bond claims, including those created before a restart. |
 | `metis_auction_attempts_total` | Counter | A fresh Validator Open intent was durably reserved. Retransmission of an existing intent contributes zero. |
 | `metis_auction_route_preparations_total{cache,gateways}` | Counter | Targets per Open preparation. `warm` means at least one previously verified candidate is still eligible. Divide the rate with `gateways="2"` by the total rate for dual-Gateway candidate availability. Compare actual fallback outcomes separately. |
+| `metis_production_stage_duration_seconds{stage,result}` | Histogram | `context` covers L1 confirmation and live readiness before choosing a source. `validator` covers drafting, execution, pacing and signing when nobody is eligible. A failed draft logs `validator build failed`. A closed auction without selection logs `production failed` with `result=closed_without_selection`. |
 | `metis_auction_stage_duration_seconds{stage,result}` | Histogram | Local `prepare` (Validator route discovery and circuit preparation before the final parent check), `open`, `bid`, `bid_persist`, `bid_verify`, `freeze`, `selection`, `reveal`, `verify` and `result_sign` operations. Each synchronous group of direct receipts records its persistence duration. Verification and freezing cover the entire set. Role determines which stages run. Signing stages can include retrieval of existing durable signatures. |
 | `metis_auction_delivery_events_total{event}` | Counter | Validator observes `first_byte` of a nonempty Reveal payload, `body_complete`, a successful journal write (`durable`), and `ack_sent`. Sequencer observes `ack_received`. Retransmission contributes new wire observations. |
 | `metis_auction_deadline_misses_total{window}` | Counter | Late Bid signing or intake (`bid`) and late authenticated candidate delivery (`reveal`). A transport timeout alone does not establish a window miss. |
@@ -116,6 +129,22 @@ Compare `bid_gwei` with the parent `bid_balance_gwei`, local `bid_reserve_gwei` 
 | `go_goroutines`, `go_memstats_heap_alloc_bytes`, `go_gc_duration_seconds` | Gauges / summary | Go runtime goroutines, allocated heap and GC pause observations. |
 
 Operation results use `ok`, `error`, `timeout`, `canceled`, and `rejected` where admission is observable. Latency histogram upper bounds in seconds are 0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30 and 60, plus 120, 300 and 600 for maintenance. Use the observation count alongside a percentile. Metrics do not carry per-peer, per-height or per-request labels.
+
+### Finalized DA publication
+
+These samples are absent when Settlement tracking is disabled. Collection reads published state without L1 calls.
+
+| Metric | Meaning |
+| --- | --- |
+| `metis_da_finalized_height` | Installed consensus H of the confirmed prefix |
+| `metis_da_finalized_execution_height` | Execution E of the same endpoint, including zero |
+| `metis_da_finalized_scan_height` | Last durable forward window end in L1 execution blocks |
+| `metis_da_finalized_target_height` | Authenticated finalized L1 execution target |
+| `metis_da_finalized_last_success_timestamp_seconds` | Unix time of a successful external check in this process, including empty windows |
+| `metis_da_finalized_pending_batches` | Distinct BatchIDs waiting for a Manifest, coverage, local history or a gap |
+| `metis_da_finalized_errors_total{reason}` | Process counter for failed `scan`, `proof`, `history` or `index` operations |
+
+The first six are gauges. H and E appear together after a positive prefix. When Local reaches a previously authenticated Finalized endpoint, the installed view updates both gauges without waiting for another DA poll. Scan and pending count describe the durable index. If publishing its endpoint to the node fails, these gauges can advance while H and E retain their previous values. Target follows each new authenticated L1 observation even during a local retry. It can move ahead of the committed scan. Successful check time appears after the first completed external check. Idle polls do not refresh the timestamp. Compare target minus scan for L1 lag and `metis_consensus_height` minus DA height for L2 lag. If scanned through the target, check proof errors, missing history and matched suffixes waiting on a gap. The worker retries failed windows, alternates the preferred reference between repair rounds and retries failed proofs individually. Backoff starts at six seconds after completion and doubles to five minutes. A repeat with a registration below the scan floor can briefly increase the pending count. Persistent lag behind Local triggers repair even with no new blocks. Check both ELs for log retention and state proofs. Inspect the node logs for BatchID and L1 hash. Backlog changes report missing registrations, queued history checks and matched Batches waiting after a gap. A steady DA height alone does not diagnose a stopped Publisher.
 
 ## Diagnosing a stalled node
 

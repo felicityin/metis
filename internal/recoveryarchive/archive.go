@@ -59,13 +59,11 @@ func Verify(ctx context.Context, image *genesis.Image, route, root string, targe
 		return empty, err
 	}
 	defer func() { err = errors.Join(err, workspace.Close()) }()
-
 	for _, s := range settlements {
 		if err := RestoreSettlement(ctx, image, root, workspace, s); err != nil {
 			return empty, err
 		}
 	}
-
 	last := settlements[len(settlements)-1]
 	head := workspace.Head()
 	want := target.Head
@@ -73,8 +71,7 @@ func Verify(ctx context.Context, image *genesis.Image, route, root string, targe
 		// The L1 StateAnchor omits the consensus timestamp.
 		want.Time = head.Time
 	}
-
-	if last.AcceptedID != target.ID || head != want || last.Accepted.BatchID != target.BatchID || target.Outbox == nil || last.Accepted.Outbox != *target.Outbox {
+	if last.AcceptedID != target.ID || head != want || last.Accepted.BatchCommitment != target.BatchCommitment || target.Outbox == nil || last.Accepted.Outbox != *target.Outbox {
 		return empty, errors.New("archive recovered a different Accepted endpoint")
 	}
 	missing, err := workspace.History().MissingReplayPublicKeys()
@@ -97,7 +94,6 @@ func RestoreSettlement(ctx context.Context, image *genesis.Image, root string, w
 			return err
 		}
 	}
-
 	head := workspace.Head()
 	want := s.Accepted.Head
 	want.Time = head.Time
@@ -130,7 +126,7 @@ func restoreBatch(ctx context.Context, image *genesis.Image, root string, worksp
 		}
 		copy(blobs[i][:], raw)
 	}
-	records, keys, err := da.RecoverBatchWithKeys(m, blobs, b.BlobVersionedHashes, protocol.BlockIDDomain(image.ConsensusProfile().BlockDomain), image.ProfilesAt)
+	records, keys, err := da.RecoverBatchWithKeys(m, blobs, b.BlobVersionedHashes, image.Schedule)
 	if err != nil {
 		return err
 	}
@@ -143,7 +139,7 @@ func restoreBatch(ctx context.Context, image *genesis.Image, root string, worksp
 		r := &records[i]
 		history, err := jsonfile.Read[l1source.History](filepath.Join(root, "history", fmt.Sprintf("%d.history.json", r.Header.Height)))
 		if err == nil {
-			if err := workspace.StageHistory(&history); err != nil {
+			if err := workspace.StageReplayHistory(&history, r); err != nil {
 				return err
 			}
 		} else if !errors.Is(err, os.ErrNotExist) {

@@ -21,7 +21,11 @@ func (n *Node) ApplyAcceptedReplay(ctx context.Context, replay *protocol.ReplayR
 	if n.halted {
 		return consensus.ErrSafetyHalt
 	}
-	if n.observed != nil || replay.Header.Height != n.head.H+1 {
+	auction, err := storage.ReadObservedAuction(n.cl, n.image.Schedule)
+	if err != nil {
+		return err
+	}
+	if n.observed != nil || auction != nil || replay.Header.Height != n.head.H+1 {
 		return errors.New("accepted replay requires the next height in an offline workspace")
 	}
 	pending, err := storage.PendingRecord(n.cl)
@@ -38,68 +42,78 @@ func (n *Node) ApplyAcceptedReplay(ctx context.Context, replay *protocol.ReplayR
 	if err := n.installExecution(next); err != nil {
 		return err
 	}
-	return n.publish(next, replay.Open.PublicationPlan, replay, nil)
+	return n.publish(next, replay.BuildContext().PublicationPlan, replay, nil)
 }
 
 func (n *Node) verifyAcceptedReplay(ctx context.Context, r *protocol.ReplayRecord) (transition, error) {
-	result, err := n.verificationRound().ReplayAccepted(ctx, r, protocol.BlockIDDomain(n.profile.BlockDomain))
+	result, err := n.verificationRound().ReplayAccepted(ctx, r)
 	if err != nil {
 		return transition{}, err
 	}
-	return n.verifiedTransition(r.Open.PublicationPlan, result)
+	return n.verifiedTransition(r.BuildContext().PublicationPlan, result)
 }
 
 // verifyStoredTransition opens a jointly committed height from its original
 // signed record or from its accepted replay identity.
-func (n *Node) verifyStoredTransition(ctx context.Context, height uint64) (transition, error) {
+func (n *Node) verifyStoredTransition(ctx context.Context, height uint64) (transition, *protocol.ReplayRecord, error) {
 	for kind, key := range [][]byte{storage.AuthenticatedReplayKey(height), storage.SignatureReplayKey(height), storage.FinalizedReplayKey(height)} {
 		has, err := n.cl.Has(key)
 		if err != nil {
-			return transition{}, err
+			return transition{}, nil, err
 		}
 		if !has {
 			continue
 		}
 		ref, err := n.cl.Get(key)
 		if err != nil {
-			return transition{}, err
+			return transition{}, nil, err
 		}
 		if kind != 0 {
 			if len(ref) != 2*common.HashLength {
-				return transition{}, errors.New("invalid range evidence reference")
+				return transition{}, nil, errors.New("invalid range evidence reference")
 			}
 			if err := n.checkRetainedRange(height, common.Hash(ref[:common.HashLength]), kind == 2); err != nil {
-				return transition{}, err
+				return transition{}, nil, err
 			}
 			ref = ref[common.HashLength:]
 		}
 		data, err := n.cl.Get(storage.ReplayKey(height))
 		if err != nil {
-			return transition{}, err
+			return transition{}, nil, err
 		}
 		hash, err := protocol.ReplayRecordHash(height, data)
 		if err != nil || !bytes.Equal(ref, hash[:]) {
-			return transition{}, errors.New("authenticated replay record differs from installed identity")
+			return transition{}, nil, errors.New("authenticated replay record differs from installed identity")
 		}
 		var input protocol.ReplayRecord
 		if err := protocol.UnmarshalSSZ(&input, data); err != nil {
-			return transition{}, err
+			return transition{}, nil, err
 		}
-		return n.verifyAcceptedReplay(ctx, &input)
+		next, err := n.verifyAcceptedReplay(ctx, &input)
+		return next, &input, err
 	}
 	data, err := storage.ReadSignedRecord(n.cl, height)
 	if err != nil {
-		return transition{}, err
+		return transition{}, nil, err
 	}
 	r, err := protocol.DecodeRecord(data)
 	if err != nil {
-		return transition{}, err
+		return transition{}, nil, err
 	}
-	result, err := n.verificationRound().Verify(ctx, r, protocol.BlockIDDomain(n.profile.BlockDomain))
+	// Recover the original obligation before selecting the Result signing policy.
+	if err := n.image.Schedule.CheckProduction(r.BuildContext(), r.Open.Attempt); err != nil {
+		return transition{}, nil, err
+	}
+	result, err := n.verificationRound().Verify(ctx, r)
 	if err != nil {
-		return transition{}, err
+		return transition{}, nil, err
 	}
-	return n.verifiedTransition(r.Open.PublicationPlan, result)
+	next, err := n.verifiedTransition(r.BuildContext().PublicationPlan, result)
+	if err != nil {
+		return transition{}, nil, err
+	}
+	input, err := r.ReplayInputs()
+	return next, &input, err
 }
 
 type retainedRange struct {

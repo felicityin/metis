@@ -11,6 +11,7 @@ import (
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/internal/cli"
 	"github.com/metisl2/metis/internal/dabuilder"
+	"github.com/metisl2/metis/internal/dapublisher"
 	"github.com/metisl2/metis/internal/dastore"
 	"github.com/metisl2/metis/internal/prepared"
 )
@@ -19,13 +20,13 @@ func main() { cli.Execute(daCommand()) }
 
 func daCommand() *cobra.Command {
 	return cli.Group("metis-da", "Manage data availability and settlement",
-		cli.Group("builder", "Build Prepared Batches", builderRunCommand(), builderBuildCommand()),
-		cli.Group("publisher", "Publish Blobs and inspect the sender journal", publishCommand(), publicationStatusCommand()),
+		runCommand(), cli.Group("builder", "Build Prepared Batches", builderRunCommand(), builderBuildCommand()),
+		publisherCommand(), cli.Transactions(false, dapublisher.Transaction),
 		cli.Group("archive", "Serve or fetch verified data", serveCommand(), fetchBlobCommand()),
 		cli.Group("inputs", "Manage Range Proof inputs and retention duties", rangeCommand(), inputPinCommand("pin", true), inputPinCommand("unpin", false), releaseInputsCommand()),
 		cli.Group("settlement", "Collect and verify settlement evidence",
 			cli.Group("publications", "Manage authenticated publication evidence", publicationsCommand(true), publicationsCommand(false)),
-			checkpointCommand()))
+			checkpointCommand(), registrationCommand()))
 }
 
 func builderBuildCommand() *cobra.Command {
