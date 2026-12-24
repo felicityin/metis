@@ -107,7 +107,6 @@ contract DeployL1 is Script {
             abi.encode(
                 configHash(".genesisHash"),
                 configHash(".historyInstance"),
-                configUint64(".gloasEpoch"),
                 configUint64(".slotsPerEpoch"),
                 configUint(".historyVersion").toUint32()
             )
@@ -215,9 +214,7 @@ contract DeployL1 is Script {
                     L1BridgeEscrow(payable(escrow)),
                     target,
                     L2_BRIDGE_DISPATCHER,
-                    configUint64(".genesisHeight"),
-                    configUint64(".maxTargetGas"),
-                    configUint64(".maxDataBytes")
+                    configUint64(".genesisHeight")
                 )
             )
         );
@@ -231,9 +228,12 @@ contract DeployL1 is Script {
                         (
                             owner,
                             capacity,
+                            configUint64(".maxTargetGas"),
+                            configUint64(".maxDataBytes"),
                             configUint(".baseFee"),
                             configUint(".perByteFee"),
                             configUint(".perGasFee"),
+                            configUint64(".assetServiceGasUnits"),
                             configHash(".receiverCodeHash")
                         )
                     )

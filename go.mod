@@ -86,7 +86,6 @@ require (
 	github.com/dchest/siphash v1.2.3 // indirect
 	github.com/deckarep/golang-set/v2 v2.6.0 // indirect
 	github.com/decred/dcrd/dcrec/secp256k1/v4 v4.4.1 // indirect
-	github.com/donovanhide/eventsource v0.0.0-20210830082556-c59027999da0 // indirect
 	github.com/dunglas/httpsfv v1.1.2 // indirect
 	github.com/emicklei/dot v1.6.4 // indirect
 	github.com/ethereum/c-kzg-4844/v2 v2.1.8 // indirect
@@ -222,4 +221,4 @@ require (
 
 ignore ./build
 
-replace github.com/ethereum/go-ethereum => github.com/metisl2/go-ethereum v0.0.0-20261223051249-739d20773e50
+replace github.com/ethereum/go-ethereum => github.com/metisl2/go-ethereum v0.0.0-20261224015133-5083d04c1221

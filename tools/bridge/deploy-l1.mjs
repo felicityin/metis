@@ -63,7 +63,7 @@ const config = genesisConfig(
   {
     genesisDirectory: join(work, "source"),
     settlementDirectory: settlementDir,
-    hardfork: "osaka",
+
     deployer: account.address,
     owner: account.address,
     upgradeOwner: upgradeOwner.address,
@@ -71,6 +71,7 @@ const config = genesisConfig(
     baseFee: 1,
     perByteFee: 1,
     perGasFee: 1,
+    assetServiceGasUnits: 50000,
     issuanceWei: issuance,
     funding: {
       upgradeOwnerWei: parseGwei("10000000"),

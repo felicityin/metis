@@ -1,8 +1,8 @@
 //! Native verification of registered history witnesses. The caller
 //! authenticates the approved Registry proxy and checkpointVersions[id].
 use super::{
-    DENEB_BLOCK_HASH, GLOAS_PARENT_HASH, MAINNET, Preset, beacon, branch, bytes, fixed, list, num,
-    word,
+    GLOAS_PARENT_HASH, HOODI_GENESIS, HOODI_GLOAS_SLOT, MAINNET, MINIMAL, Preset, beacon, branch,
+    bytes, fixed, list, num, word,
 };
 use crate::{HistoryVersion, proof_artifact::HistoryStatement};
 use alloy_primitives::{B256, Keccak256, b256, keccak256};
@@ -12,8 +12,6 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-const FULU_BLOCK_ROOTS: u64 = 69;
-const FULU_SUMMARIES: u64 = 91;
 const GLOAS_BLOCK_ROOTS: u64 = 352;
 const GLOAS_SUMMARIES: u64 = 2950;
 const SUMMARY_LIST_DEPTH: u32 = 24;
@@ -34,17 +32,22 @@ struct HistoryRules {
     genesis_hash: B256,
     version: HistoryVersion,
     preset: &'static Preset,
-    gloas_epoch: u64,
 }
 
 // Frozen inputs for the development H1 program only. No production network
 // is approved here. A new program may add rules without rebuilding this one.
-const DEVELOPMENT_PROGRAM: &[HistoryRules] = &[HistoryRules {
-    genesis_hash: b256!("077e7dfe3222ef119de9a439ec4eacc4841cdf53a0bf4b945cb3f639decdbf48"),
-    version: HistoryVersion::V1,
-    preset: &MAINNET,
-    gloas_epoch: u64::MAX,
-}];
+const DEVELOPMENT_PROGRAM: &[HistoryRules] = &[
+    HistoryRules {
+        genesis_hash: b256!("371a1b088ca19a07133eeb71aadb520d35b3857ab2097707c54aaae5f99531e6"),
+        version: HistoryVersion::V1,
+        preset: &MINIMAL,
+    },
+    HistoryRules {
+        genesis_hash: HOODI_GENESIS,
+        version: HistoryVersion::V1,
+        preset: &MAINNET,
+    },
+];
 
 /// Network is the Ethereum execution genesis hash, instance is the Registry.
 #[derive(Clone, Deserialize)]
@@ -231,6 +234,12 @@ impl<'a> RegisteredCheckpoint<'a> {
             anyhow::bail!("unapproved Ethereum genesis or History version")
         };
         ensure!(matches.next().is_none(), "ambiguous History rules");
+        if c.network == HOODI_GENESIS {
+            ensure!(
+                c.slot > HOODI_GLOAS_SLOT && c.epoch >= HOODI_GLOAS_SLOT / MAINNET.slots_per_epoch,
+                "pre-upgrade Hoodi registration"
+            );
+        }
         Ok(HistoryVerifier {
             registration: *self,
             rules,
@@ -284,9 +293,8 @@ impl HistoryVerifier<'_> {
             .statement(required.commitment(network, self.registration.checkpoint.network)?))
     }
 
-    /// Verify a single exact fact. The checkpoint slot selects the state
-    /// layout. The requested slot independently selects the body layout.
-    /// From Gloas onwards the execution hash belongs to the completed parent.
+    /// Open the requested Beacon block in the registered Gloas state.
+    /// Its bid authenticates the completed execution parent.
     fn verify_opening(&self, required: HistoryFact, opening: &Value) -> Result<()> {
         let c = self.registration.checkpoint;
         let block = &opening["Block"];
@@ -300,7 +308,24 @@ impl HistoryVerifier<'_> {
         branch(root, state, self.block_index(slot, state)?, c.state_root.0)?;
         // Match the exact RLP of the independently authenticated header.
         // Hash equality also binds the state root and all historical fees.
-        let hash = keccak256(bytes(&opening["ExecutionRLP"])?);
+        let rlp = bytes(&opening["ExecutionRLP"])?;
+        let hash = keccak256(&rlp);
+        if c.network == HOODI_GENESIS {
+            // Decode the slot without narrowing the independent uint256 base fee.
+            let fields: Vec<alloy_primitives::Bytes> = alloy_rlp::decode_exact(&rlp)?;
+            ensure!(
+                fields.len() == 23
+                    && fields[21].len() == 32
+                    && fields[22].len() <= 8
+                    && fields[22].first() != Some(&0),
+                "Amsterdam header required"
+            );
+            let parent = alloy_primitives::U64::from_be_slice(&fields[22]).to::<u64>();
+            ensure!(
+                (HOODI_GLOAS_SLOT..slot).contains(&parent),
+                "pre-upgrade Hoodi execution parent"
+            );
+        }
         ensure!(
             hash == required.execution_hash,
             "unexpected historical execution"
@@ -329,21 +354,16 @@ impl HistoryVerifier<'_> {
     }
 
     fn verify_execution(&self, required: HistoryFact, block: &Value, proof: &Value) -> Result<()> {
-        let index = if self.gloas(required.slot) {
-            GLOAS_PARENT_HASH
-        } else {
-            DENEB_BLOCK_HASH
-        };
+        ensure!(
+            self.rules.genesis_hash != HOODI_GENESIS || required.slot > HOODI_GLOAS_SLOT,
+            "pre-upgrade Hoodi historical fact"
+        );
         branch(
             required.execution_hash.0,
             list(proof)?,
-            index as u64,
+            GLOAS_PARENT_HASH as u64,
             fixed(&block["body_root"])?,
         )
-    }
-
-    fn gloas(&self, slot: u64) -> bool {
-        slot / self.rules.preset.slots_per_epoch >= self.rules.gloas_epoch
     }
 
     fn block_index(&self, slot: u64, state: &[Value]) -> Result<u64> {
@@ -354,13 +374,8 @@ impl HistoryVerifier<'_> {
             count <= 1 << SUMMARY_LIST_DEPTH,
             "unsupported history extent"
         );
-        let (roots, summaries) = if self.gloas(checkpoint) {
-            (GLOAS_BLOCK_ROOTS, GLOAS_SUMMARIES)
-        } else {
-            (FULU_BLOCK_ROOTS, FULU_SUMMARIES)
-        };
         let field = if checkpoint - slot <= window {
-            roots
+            GLOAS_BLOCK_ROOTS
         } else {
             // Post-Capella genesis. Verify the length sibling above the
             // block vector, Summary container and 24-level SSZ list tree.
@@ -369,7 +384,7 @@ impl HistoryVerifier<'_> {
                 state.len() > length && fixed::<32>(&state[length])? == word(count),
                 "wrong historical summary extent"
             );
-            (((summaries * 2) << SUMMARY_LIST_DEPTH) + slot / window) * 2
+            (((GLOAS_SUMMARIES * 2) << SUMMARY_LIST_DEPTH) + slot / window) * 2
         };
         Ok(field * window + slot % window)
     }

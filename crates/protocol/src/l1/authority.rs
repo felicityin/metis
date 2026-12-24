@@ -51,9 +51,11 @@ pub enum BeaconPreset {
     Minimal,
 }
 
-/// The fields of `authority.json` this crate reads.
+/// The fields of `authority.json` this crate reads. It has no activation
+/// schedule: a file that carries one, or any other unknown field, is refused
+/// as the node refuses it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Authority {
     #[serde(default)]
     pub preset: BeaconPreset,
@@ -62,11 +64,6 @@ pub struct Authority {
     pub genesis: Hex<32>,
     pub beacon_genesis: BeaconGenesis,
     pub slot_seconds: u64,
-    #[serde(with = "decimal")]
-    pub fulu_epoch: u64,
-    /// `u64::MAX` if Gloas is not scheduled.
-    #[serde(with = "decimal")]
-    pub gloas_epoch: u64,
     pub light_client: LightClient,
 }
 
@@ -137,11 +134,10 @@ pub struct BeaconGenesis {
     pub genesis_validators_root: Hex<32>,
 }
 
-/// The light client's trusted checkpoint and the fork versions it signs under.
+/// The light client's trusted checkpoint and the fork version it signs under.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "PascalCase")]
+#[serde(rename_all = "PascalCase", deny_unknown_fields)]
 pub struct LightClient {
     pub checkpoint: Hex<32>,
     pub fork_version: Hex<4>,
-    pub gloas_version: Option<Hex<4>>,
 }
