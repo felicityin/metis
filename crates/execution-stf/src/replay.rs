@@ -1066,6 +1066,7 @@ pub fn latest_origin(
 pub struct ParentEvidence<'a> {
     /// SSZ `normal::Header` of the parent height.
     pub header: &'a [u8],
+
     /// RLP of the execution header the parent header names by hash: the
     /// parent's own block for a NORMAL, else the last block before it.
     pub execution_header: &'a [u8],
@@ -1073,11 +1074,13 @@ pub struct ParentEvidence<'a> {
     pub outbox: Option<metis_protocol::bridge::Checkpoint>,
     /// L1 source the parent CL state publishes.
     pub published: metis_protocol::l1::Anchor,
+
     /// Authentication version the source was published under. It enters the
     /// source's value root, so the parent CL state authenticates it.
     pub published_auth_version: [u8; 32],
     /// CL frontier opening the `L1_ANCHOR` leaf against the parent consensus root.
     pub source_frontier: &'a [u8],
+
     /// Execution trie nodes, against the parent execution root, of the
     /// L1Origin account, its slot 0 and the five slots of its latest record.
     pub origin_nodes: Vec<Bytes>,

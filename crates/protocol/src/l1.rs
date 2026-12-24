@@ -479,6 +479,7 @@ pub enum Finality {
     /// The light client of the authority: sync-committee signatures from its
     /// trusted checkpoint, and hash paths between successive sources.
     LightClient,
+
     /// The caller. Evidence is checked only for the association of its
     /// finalized header with an execution header and that header's fields
     /// ([`external`]). The caller must show, outside this crate, that the

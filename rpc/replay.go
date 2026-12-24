@@ -49,6 +49,7 @@ type L1Source struct {
 	Time        hexutil.Uint64 `json:"time"`
 	BaseFee     *hexutil.Big   `json:"baseFee"`
 	BlobFee     *hexutil.Big   `json:"blobFee"`
+
 	// AuthenticationVersion is the version the source was published under.
 	// It enters AnchorRoot.
 	AuthenticationVersion common.Hash `json:"authenticationVersion"`
@@ -60,6 +61,7 @@ type L1Source struct {
 // fetched separately with metis_getReplayWitness in WitnessParts parts.
 type ReplayInput struct {
 	Head protocol.Head `json:"head"`
+
 	// Record is the exact signed record, or null for a height the node
 	// recovered without signatures. Replay is the record without signatures.
 	Record           *hexutil.Bytes  `json:"record"`
@@ -119,6 +121,7 @@ func (a *nativeAPI) GetReplayInput(ctx context.Context, height hexutil.Uint64) (
 type ReplayParent struct {
 	// Header is the SSZ result header of the height.
 	Header hexutil.Bytes `json:"header"`
+
 	// ExecutionHeader is the RLP of the execution header that the result
 	// header names by hash; it gives the head's execution height and root.
 	ExecutionHeader hexutil.Bytes `json:"executionHeader"`

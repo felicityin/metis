@@ -366,6 +366,7 @@ pub fn append_replay_height(prior: B256, height: u64, inputs: &[u8]) -> Result<B
         inputs.len() <= crate::normal::MAX_RECORD_BYTES,
         "replay inputs exceed record size limit"
     );
+
     // One call over the whole record: a Guest runs `keccak256` on its
     // precompile, and the incremental hasher in software. The domain, the
     // height and the length come first: 32 + 8 + 4 bytes.

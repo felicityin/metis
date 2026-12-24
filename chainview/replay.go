@@ -37,25 +37,30 @@ type ReplayWitness struct {
 // consumes, plus the L1 source state a resumed replay needs after that height.
 type ReplayInput struct {
 	Head protocol.Head
+
 	// Record is the exact signed record, or nil for a height the node holds
 	// only as the authenticated replay record it recovered without signatures.
 	Record []byte
+
 	// Replay is the SSZ protocol.ReplayRecord of the height: the record
 	// without its signatures, which an unsigned replay consumes.
 	Replay  []byte
 	Witness ReplayWitness
 	// Header is the execution header RLP of a NORMAL, else nil.
 	Header []byte
+
 	// CandidateHeader is the execution header RLP of the candidate this
 	// height rejected for its execution hash or its block size, else nil.
 	// Heights installed before the node kept it have none.
 	CandidateHeader []byte
 	// History is the l1source.History JSON archived with this record, if any.
 	History []byte
+
 	// Published is the source publication installed at this height and
 	// AnchorInput its SSZ preimage.
 	Published   *protocol.SourcePublication
 	AnchorInput []byte
+
 	// PendingHistory authenticates the successor planned by this record but
 	// not yet published by a NORMAL, else nil.
 	PendingHistory []byte
@@ -126,13 +131,16 @@ func (n *View) ReplayInput(ctx context.Context, height uint64) (*ReplayInput, er
 type ReplayParent struct {
 	// Header is the SSZ result header of the height.
 	Header []byte
+
 	// ExecutionHeader is the RLP of the execution header the height's head
 	// names: its own block for a NORMAL, else the last block before it. The
 	// result header commits to its hash but not to its number or state root.
 	ExecutionHeader []byte
+
 	// SourceFrontier is the RLP state.Frontier of the published L1 source
 	// leaf against the height's consensus root.
 	SourceFrontier []byte
+
 	// OriginNodes are the trie nodes of L1Origin's account, and of its header
 	// slot and latest record, against the height's execution root.
 	OriginNodes [][]byte
