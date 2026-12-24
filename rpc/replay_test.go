@@ -84,7 +84,9 @@ func checkReplayParent(t *testing.T, client *rpc.Client, instance common.Hash, h
 	if err := gethrlp.DecodeBytes(resume.ExecutionHeader, &execution); err != nil {
 		t.Fatal(err)
 	}
-	if crypto.Keccak256Hash(resume.ExecutionHeader) != result.ExecutionHash || execution.Number.Uint64() != head.E || execution.Root != head.ExecutionRoot || result.ConsensusRoot != head.ConsensusRoot {
+	if crypto.Keccak256Hash(resume.ExecutionHeader) != result.ExecutionHash ||
+		execution.Number.Uint64() != head.E || execution.Root != head.ExecutionRoot ||
+		result.ConsensusRoot != head.ConsensusRoot {
 		t.Fatalf("height %d execution header does not give the head", head.H)
 	}
 	var frontier state.Frontier
@@ -154,7 +156,10 @@ func TestReplayInputRPC(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = pool.Close() })
 	var config metisrpc.ReplayConfig
-	for name, dst := range map[string]*hexutil.Bytes{"manifest.json": &config.Manifest, "authority.json": &config.Authority, "evidence.json": &config.Evidence, "commitments.json": &config.Commitments} {
+	for name, dst := range map[string]*hexutil.Bytes{
+		"manifest.json": &config.Manifest, "authority.json": &config.Authority,
+		"evidence.json": &config.Evidence, "commitments.json": &config.Commitments,
+	} {
 		*dst = readArchiveFile(t, archive, name)
 	}
 	server, err := metisrpc.NewServer(n.InstalledView, pool, nil, metisrpc.WithReplayConfig(config))
@@ -170,7 +175,10 @@ func TestReplayInputRPC(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	for name, got := range map[string][]byte{"manifest.json": gotConfig.Manifest, "authority.json": gotConfig.Authority, "evidence.json": gotConfig.Evidence, "commitments.json": gotConfig.Commitments} {
+	for name, got := range map[string][]byte{
+		"manifest.json": gotConfig.Manifest, "authority.json": gotConfig.Authority,
+		"evidence.json": gotConfig.Evidence, "commitments.json": gotConfig.Commitments,
+	} {
 		if want := readArchiveFile(t, archive, name); len(want) == 0 || !bytes.Equal(got, want) {
 			t.Fatalf("%s differs from network directory", name)
 		}
@@ -231,7 +239,8 @@ func TestReplayInputRPC(t *testing.T) {
 
 		// The publication matches the node's replayed source and opens its SSZ input.
 		p, status := in.Published, n.SourceStatus()
-		if p.AnchorRoot != status.Published || uint64(p.Slot) != status.BeaconSlot || uint64(p.Number) != status.ExecutionNumber || uint64(p.Time) != status.L1ExecutionTime {
+		if p.AnchorRoot != status.Published || uint64(p.Slot) != status.BeaconSlot ||
+			uint64(p.Number) != status.ExecutionNumber || uint64(p.Time) != status.L1ExecutionTime {
 			t.Fatalf("height %d publication differs from replay", h)
 		}
 		if root, err := genesis.AnchorInputRoot(p.Input); err != nil || root != p.AnchorRoot {
@@ -241,7 +250,10 @@ func TestReplayInputRPC(t *testing.T) {
 			t.Fatalf("height %d NORMAL did not publish its plan", h)
 		}
 		var anchor protocol.SourcePublication
-		if err := client.CallContext(t.Context(), &anchor, "metis_getPublishedAnchor", hexutil.Uint64(h), p.Execution); err != nil || anchor.AnchorRoot != p.AnchorRoot || anchor.BeaconRoot != p.Finalized || anchor.StateRoot != p.State || anchor.BaseFee.Cmp(p.BaseFee.ToInt()) != 0 || anchor.BlobBaseFee.Cmp(p.BlobFee.ToInt()) != 0 || !bytes.Equal(anchor.ForkVersion[:], p.ForkVersion) {
+		err = client.CallContext(t.Context(), &anchor, "metis_getPublishedAnchor", hexutil.Uint64(h), p.Execution)
+		if err != nil || anchor.AnchorRoot != p.AnchorRoot || anchor.BeaconRoot != p.Finalized || anchor.StateRoot != p.State ||
+			anchor.BaseFee.Cmp(p.BaseFee.ToInt()) != 0 || anchor.BlobBaseFee.Cmp(p.BlobFee.ToInt()) != 0 ||
+			!bytes.Equal(anchor.ForkVersion[:], p.ForkVersion) {
 			t.Fatalf("height %d publication differs from metis_getPublishedAnchor: %v", h, err)
 		}
 
@@ -282,7 +294,9 @@ func TestReplayInputRPC(t *testing.T) {
 		if err := client.CallContext(t.Context(), &in, "metis_getReplayInput", hexutil.Uint64(h)); err != nil {
 			t.Fatal(err)
 		}
-		if in.Head != want.Head || !bytes.Equal(*in.Record, *want.Record) || !bytes.Equal(in.Replay, want.Replay) || in.WitnessHash != want.WitnessHash || in.Published.AnchorRoot != want.Published.AnchorRoot || !bytes.Equal(in.PendingHistory, want.PendingHistory) {
+		if in.Head != want.Head || !bytes.Equal(*in.Record, *want.Record) || !bytes.Equal(in.Replay, want.Replay) ||
+			in.WitnessHash != want.WitnessHash || in.Published.AnchorRoot != want.Published.AnchorRoot ||
+			!bytes.Equal(in.PendingHistory, want.PendingHistory) {
 			t.Fatalf("height %d replay input changed after later heights", h)
 		}
 		r, err := protocol.DecodeRecord(*in.Record)

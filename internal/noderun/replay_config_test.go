@@ -33,7 +33,10 @@ func TestReadReplayConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	for name, got := range map[string][]byte{"manifest.json": c.Manifest, "authority.json": c.Authority, "evidence.json": c.Evidence, "commitments.json": c.Commitments} {
+	for name, got := range map[string][]byte{
+		"manifest.json": c.Manifest, "authority.json": c.Authority,
+		"evidence.json": c.Evidence, "commitments.json": c.Commitments,
+	} {
 		if !bytes.Equal(got, files[name]) {
 			t.Fatalf("%s not kept verbatim", name)
 		}
