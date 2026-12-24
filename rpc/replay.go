@@ -135,7 +135,9 @@ type ReplayParent struct {
 // authenticates in the state of h: the published L1 source, and the latest
 // L1Origin record. The Witness of h+1 opens them only if h+1 touches them.
 func (a *nativeAPI) GetReplayParent(ctx context.Context, height hexutil.Uint64) (*ReplayParent, error) {
-	view, closeView, err := a.openState(ctx)
+	// It opens the state of a past height, so it waits its turn as the
+	// other readers of past state do.
+	view, closeView, err := a.openReplay(ctx)
 	if err != nil {
 		return nil, err
 	}
