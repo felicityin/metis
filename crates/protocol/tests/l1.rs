@@ -2,20 +2,35 @@ use alloy_primitives::hex;
 use metis_protocol::l1::{FinalityConflict, advancing_anchor, authenticate};
 use serde_json::Value;
 #[test]
-fn fulu_genesis() {
+fn gloas_genesis() {
     let auth: Value =
         serde_json::from_str(include_str!("../../../spec/genesis/authority.json")).unwrap();
     let mut e: Value =
         serde_json::from_str(include_str!("../../../spec/genesis/evidence.json")).unwrap();
     assert_eq!(
         e["header"]["mixHash"],
-        "0x66f7972da2e498ab188dc89ce137dcb44e450e6f1d2f54ca6851605ce95be8c9"
+        "0x371a1b088ca19a07133eeb71aadb520d35b3857ab2097707c54aaae5f99531e6"
     );
     let anchor = authenticate(&auth, &e).unwrap();
     assert_eq!(
         hex::encode(anchor.execution),
         e["header"]["hash"].as_str().unwrap()[2..]
     );
+    for key in ["gloasEpoch", "GloasEpoch"] {
+        let mut scheduled = auth.clone();
+        scheduled[key] = "1".into();
+        assert!(authenticate(&scheduled, &e).is_err());
+    }
+    let mut delayed = auth.clone();
+    delayed["chain"]["amsterdamTime"] = 1.into();
+    assert!(authenticate(&delayed, &e).is_err());
+    let mut legacy = e.clone();
+    legacy["bootstrap"]["version"] = "fulu".into();
+    assert!(authenticate(&auth, &legacy).is_err());
+    legacy = e.clone();
+    legacy["header"]["blockAccessListHash"] = Value::Null;
+    legacy["header"]["slotNumber"] = Value::Null;
+    assert!(authenticate(&auth, &legacy).is_err());
     e["header"]["baseFeePerGas"] = "0x11".into();
     assert!(authenticate(&auth, &e).is_err());
 }
@@ -25,13 +40,20 @@ fn committee_transition() {
     let mut auth: Value =
         serde_json::from_str(include_str!("../../../spec/genesis/authority.json")).unwrap();
     auth["lightClient"]["Checkpoint"] =
-        "0x04da30658a7a2c5eb07c67fa903c91b693ac8b7debafe2519c91949ac3db7e77".into();
+        "0x7ae5f5b237cfb77c0f61ac98b0c24b5fc762a2f7735e8a20897e7a991dccf2e3".into();
     let archive = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../spec/testvectors/committee-transition.json");
     let e: Value = serde_json::from_slice(&std::fs::read(archive).unwrap()).unwrap();
     assert!(authenticate(&auth, &e).is_ok());
+    let mut empty = e.clone();
+    empty["updates"][0] = e["emptyCheckpointUpdate"].clone();
+    authenticate(&auth, &empty).unwrap();
+    empty["updates"][0]["data"]["finalized_header"]["execution_branch"][0] =
+        e["header"]["hash"].clone();
+    assert!(authenticate(&auth, &empty).is_err());
     for (path, replacement) in [
         ("/updates", serde_json::json!([])),
+        ("/updates/0", e["zeroCheckpointUpdate"].clone()),
         (
             "/updates/0/data/sync_aggregate",
             e["nextCommitteeTransition"].clone(),
@@ -45,7 +67,7 @@ fn committee_transition() {
             serde_json::json!(format!("0x{}", "00".repeat(32))),
         ),
         (
-            "/light/data/finalized_header/execution/state_root",
+            "/light/data/finalized_header/execution_block_hash",
             serde_json::json!(format!("0x{}", "ff".repeat(32))),
         ),
     ] {
@@ -94,9 +116,6 @@ fn gloas_inherit_and_skipped_signature_slots() {
     assert_eq!(advancing_anchor(a, &parent, &repeat).unwrap(), None);
     e["light"]["data"]["sync_aggregate"] = v["wrongDomain"].clone();
     assert!(authenticate(a, &e).is_err());
-    e["light"] = v["upgraded"].clone();
-    let upgraded = authenticate(a, &e).unwrap();
-    assert_eq!(upgraded, parent);
     e["light"] = v["child"].clone();
     let observed = authenticate(a, &e).unwrap();
     let mut sibling = e.clone();
@@ -148,48 +167,86 @@ fn gloas_inherit_and_skipped_signature_slots() {
 
 #[test]
 fn prysm_period_one_finality() {
-    for (archive, mismatch) in [
-        ("prysm-period-one.json", "minimal"),
-        ("minimal/period-one.json", "mainnet"),
+    let sample: Value = serde_json::from_str(include_str!(
+        "../../../spec/testvectors/checkpoint-history/minimal/period-one.json"
+    ))
+    .unwrap();
+    assert_eq!(sample["authority"]["preset"], "minimal");
+    let anchor = authenticate(&sample["authority"], &sample["evidence"]).unwrap();
+    let reference = &sample["reference"];
+    assert_eq!(anchor.slot, reference["beaconSlot"].as_u64().unwrap());
+    assert_eq!(
+        anchor.number,
+        reference["executionNumber"].as_u64().unwrap()
+    );
+    assert_eq!(
+        format!("0x{}", hex::encode(anchor.finalized)),
+        reference["beaconRoot"]
+    );
+    assert_eq!(
+        format!("0x{}", hex::encode(anchor.execution)),
+        reference["executionHash"]
+    );
+
+    // Keep the original 32-signer signature: 22 reaches BLS verification, 21 cannot.
+    for (mask, reason) in [
+        ("0xffff1f00", "insufficient participation"),
+        ("0xffff3f00", "wrong committee signature"),
+        ("0xffffff", "committee bitvector length"),
     ] {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../spec/testvectors/checkpoint-history")
-            .join(archive);
-        let sample: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-        let anchor = authenticate(&sample["authority"], &sample["evidence"]).unwrap();
-        let reference = &sample["reference"];
-        assert_eq!(anchor.slot, reference["beaconSlot"].as_u64().unwrap());
+        let mut malformed = sample["evidence"].clone();
+        malformed["light"]["data"]["sync_aggregate"]["sync_committee_bits"] = mask.into();
         assert_eq!(
-            anchor.number,
-            reference["executionNumber"].as_u64().unwrap()
+            authenticate(&sample["authority"], &malformed)
+                .unwrap_err()
+                .to_string(),
+            reason
         );
-        assert_eq!(
-            format!("0x{}", hex::encode(anchor.finalized)),
-            reference["beaconRoot"]
-        );
-        assert_eq!(
-            format!("0x{}", hex::encode(anchor.execution)),
-            reference["executionHash"]
-        );
-        if sample["authority"]["preset"] == "minimal" {
-            // Keep the original 32-signer signature: 22 reaches BLS verification, 21 cannot.
-            for (mask, reason) in [
-                ("0xffff1f00", "insufficient participation"),
-                ("0xffff3f00", "wrong committee signature"),
-                ("0xffffff", "committee bitvector length"),
-            ] {
-                let mut malformed = sample["evidence"].clone();
-                malformed["light"]["data"]["sync_aggregate"]["sync_committee_bits"] = mask.into();
-                assert_eq!(
-                    authenticate(&sample["authority"], &malformed)
-                        .unwrap_err()
-                        .to_string(),
-                    reason
-                );
-            }
-        }
-        let mut wrong = sample["authority"].clone();
-        wrong["preset"] = mismatch.into();
-        assert!(authenticate(&wrong, &sample["evidence"]).is_err());
     }
+    let mut wrong = sample["authority"].clone();
+    wrong["preset"] = "mainnet".into();
+    assert!(authenticate(&wrong, &sample["evidence"]).is_err());
+}
+
+#[test]
+fn hoodi_checkpoint_boundary() {
+    let mut e: Value = serde_json::from_str(include_str!(
+        "../../../spec/testvectors/hoodi-boundary.json"
+    ))
+    .unwrap();
+    e["executionGenesis"] =
+        serde_json::from_str(include_str!("../../../spec/testvectors/hoodi-genesis.json")).unwrap();
+    let auth = &e["authority"];
+    let result = authenticate(auth, &e).unwrap();
+    assert_eq!(result.time, 1_797_361_944);
+    assert_eq!(result.fork_version, [0x80, 0, 9, 0x10]);
+    for (path, replacement) in [
+        ("/authority/genesis", e["header"]["hash"].clone()),
+        ("/authority/chain/chainId", 1.into()),
+        ("/authority/chain/amsterdamTime", 0.into()),
+        (
+            "/authority/beaconGenesis/genesis_validators_root",
+            e["header"]["hash"].clone(),
+        ),
+        ("/authority/preset", "minimal".into()),
+        ("/authority/slotSeconds", 3.into()),
+        (
+            "/authority/lightClient/Checkpoint",
+            e["header"]["hash"].clone(),
+        ),
+        ("/authority/lightClient/ForkVersion", "0x070b81ed".into()),
+        ("/executionGenesis/timestamp", "0x1".into()),
+        ("/bootstrap/data/header/beacon/slot", "4595711".into()),
+    ] {
+        let mut bad = e.clone();
+        *bad.pointer_mut(path).unwrap() = replacement;
+        assert!(authenticate(&bad["authority"], &bad).is_err(), "{path}");
+    }
+    let mut early = e.clone();
+    early["header"] = e["before"]["header"].clone();
+    early["light"] = e["before"]["light"].clone();
+    assert_eq!(
+        authenticate(auth, &early).unwrap_err().to_string(),
+        "execution timestamp"
+    );
 }

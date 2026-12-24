@@ -6,6 +6,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/params"
 
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/protocol"
@@ -24,22 +25,17 @@ type Registration struct {
 
 // Rules is scoped to one independently approved Ethereum execution genesis.
 // Only a locally approved version selects Beacon layouts. Neither a checkpoint
-// preimage nor a proof witness supplies the preset or fork schedule.
+// preimage nor a proof witness supplies the preset or SSZ layout.
 type Rules struct {
 	Genesis  common.Hash
-	Versions map[protocol.HistoryVersion]BeaconRules
-}
-
-type BeaconRules struct {
-	Preset     l1source.Preset
-	GloasEpoch uint64
+	Versions map[protocol.HistoryVersion]l1source.Preset
 }
 
 // ApprovedRules installs the production rules for the trusted network.
 // Registry upgrades cannot add local support for another HistoryVersion.
 func ApprovedRules(auth l1source.Authority) Rules {
-	return Rules{Genesis: auth.Genesis, Versions: map[protocol.HistoryVersion]BeaconRules{
-		HistoryV1: {Preset: auth.Preset, GloasEpoch: auth.GloasEpoch},
+	return Rules{Genesis: auth.Genesis, Versions: map[protocol.HistoryVersion]l1source.Preset{
+		HistoryV1: auth.Preset,
 	}}
 }
 
@@ -68,8 +64,8 @@ func (r Registration) Anchor(registeredID common.Hash, version protocol.HistoryV
 	if version == 0 || version != r.HistoryVersion || rules.Genesis == (common.Hash{}) || r.Network != rules.Genesis {
 		return Anchor{}, errors.New("registration differs from approved Ethereum network or authenticated history version")
 	}
-	layout, ok := rules.Versions[version]
-	if !ok || !layout.Preset.Valid() {
+	preset, ok := rules.Versions[version]
+	if !ok || !preset.Valid() {
 		return Anchor{}, errors.New("unsupported Ethereum history rules")
 	}
 	id, err := r.ID()
@@ -79,7 +75,14 @@ func (r Registration) Anchor(registeredID common.Hash, version protocol.HistoryV
 	if id != registeredID {
 		return Anchor{}, errors.New("checkpoint preimage differs from registered id")
 	}
-	return Anchor{Preset: layout.Preset, Slot: r.Slot, StateRoot: r.StateRoot, GloasEpoch: layout.GloasEpoch}, nil
+	anchor := Anchor{Preset: preset, Slot: r.Slot, StateRoot: r.StateRoot}
+	if r.Network == params.HoodiGenesisHash {
+		if preset != l1source.Mainnet || r.Slot <= l1source.HoodiGloasSlot || r.Epoch < l1source.HoodiGloasEpoch {
+			return Anchor{}, errors.New("invalid Hoodi Gloas registration")
+		}
+		anchor.firstExecutionSlot = l1source.HoodiGloasSlot
+	}
+	return anchor, nil
 }
 
 // RegistryRoute is the approved proxy and instance. Its initial implementation

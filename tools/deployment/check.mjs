@@ -61,7 +61,7 @@ const config = {
   chainId,
   genesisHash,
   network,
-  hardfork: "osaka",
+
   nonce: 0,
   development: true,
   deployer,
@@ -70,7 +70,6 @@ const config = {
   historyInstance: id("history"),
   historyVersion: 1,
   slotsPerEpoch: 8,
-  gloasEpoch: 100,
   outboxDomain,
   anchor: ["block", "state", "execution", "storage"].map(id),
   initialProtocolVersion: 1,
@@ -128,7 +127,6 @@ const otherDeployment = deriveSettlement({
   genesisHash: id("other execution genesis"),
   network: id("other Metis network"),
   historyInstance: id("other history instance"),
-  gloasEpoch: external.gloasEpoch + 1,
   slotsPerEpoch: 32,
 });
 assert.notEqual(otherDeployment.predictedHistoryRegistry, history);
@@ -169,15 +167,14 @@ await assert.rejects(
 external.guestHistory = {
   genesisHash,
   historyVersion: 1,
-  gloasEpoch: 100,
   slotsPerEpoch: 8,
   settlementProgramCommitment: expected.settlementProgramCommitment,
 };
 for (const [field, wrong, reason] of [
   ["genesisHash", id("other Ethereum genesis"), /Guest Ethereum genesis/],
   ["historyVersion", 2, /Guest history version/],
-  ["gloasEpoch", 101, /Guest Gloas epoch/],
   ["slotsPerEpoch", 32, /Guest Beacon preset/],
+  ["gloasEpoch", 6, /Unsupported fork setting/],
   ["settlementProgramCommitment", id("other program"), /Guest program commitment/],
 ]) {
   await assert.rejects(
@@ -335,7 +332,6 @@ delete missingProgram.config.settlementProgram;
 const deploymentMismatches = [
   ["network", id("wrong Metis network"), /Settlement.network/],
   ["historyInstance", id("wrong history instance"), /HistoryRegistry.instance/],
-  ["gloasEpoch", external.gloasEpoch + 1, /HistoryRegistry.gloasEpoch/],
   ["slotsPerEpoch", 32, /HistoryRegistry.slotsPerEpoch/],
 ];
 try {
@@ -390,6 +386,7 @@ const bridge = {
   baseFee: 1,
   perByteFee: 1,
   perGasFee: 1,
+  assetServiceGasUnits: 50000,
   issuanceWei: "1000000000000000000",
   receiverCodeHash: id("receiver"),
   outboxCodeHash: id("outbox"),
@@ -419,6 +416,57 @@ assert.equal(
     args: [suite.contracts.Escrow.address],
   }),
   29n,
+);
+// Simulate a restart before writing route files and a second restart after the
+// business owner has changed both admission and prices. Export reads deployment state.
+const hubABI = JSON.parse(readFileSync("contracts/out/L1BridgeHub.sol/L1BridgeHub.json")).abi;
+const hub = suite.contracts.Hub.address;
+for (const [functionName, args] of [
+  ["setFees", [1n, 1n, 1n, 60000n]],
+  ["setGenericLimits", [120000n, 1024n]],
+]) {
+  const hash = await client.request({
+    method: "eth_sendTransaction",
+    params: [
+      {
+        from: bridge.owner,
+        to: hub,
+        data: encodeFunctionData({ abi: hubABI, functionName, args }),
+      },
+    ],
+  });
+  assert.equal((await client.waitForTransactionReceipt({ hash })).status, "success");
+}
+const resumed = await deployLocal("bridge", join(work, "bridge-fixtures"), bridge, url, []);
+assert.deepEqual(resumed.record, suite);
+assert.equal(await nonce(), afterBridge + 2);
+for (const [functionName, expected] of [
+  ["feeVersion", 2n],
+  ["assetServiceGasUnits", 60000n],
+  ["maxTargetGas", 120000n],
+  ["maxDataBytes", 1024n],
+]) {
+  assert.equal(await client.readContract({ address: hub, abi: hubABI, functionName }), expected);
+}
+const rates = await client.getContractEvents({
+  address: hub,
+  abi: hubABI,
+  eventName: "FeeConfigUpdated",
+  fromBlock: 0n,
+  strict: true,
+});
+assert.deepEqual(
+  rates.map(({ args: r }) => [
+    r.version,
+    r.baseFee,
+    r.bytePrice,
+    r.gasPrice,
+    r.assetServiceGasUnits,
+  ]),
+  [
+    [1n, 1n, 1n, 1n, 50000n],
+    [2n, 1n, 1n, 1n, 60000n],
+  ],
 );
 const full = {
   ...bridge,
@@ -655,9 +703,8 @@ assert.deepEqual(result.contracts.Settlement, verified.contracts.Settlement);
 const historyImplementation = {
   ...(await deployContract(
     JSON.parse(readFileSync("contracts/out/HistoryRegistry.sol/HistoryRegistry.json")),
-    [genesisHash, external.historyInstance, 120n, 8n, 2],
+    [genesisHash, external.historyInstance, 8n, 2],
   )),
-  gloasEpoch: 120,
   slotsPerEpoch: 8,
 };
 const historyRoutes = [];
@@ -681,7 +728,6 @@ for (const version of [1, 2, 3]) {
     guestHistory: {
       ...external.guestHistory,
       historyVersion: 2,
-      gloasEpoch: 120,
       settlementProgramCommitment: profile.settlementProgramCommitment,
     },
     rangeVerifier: await deployAdapter(profile.proofConfigHash),
@@ -693,10 +739,10 @@ for (const version of [1, 2, 3]) {
   );
   await assert.rejects(
     governance(
-      { ...route, guestHistory: { ...route.guestHistory, gloasEpoch: 121 } },
+      { ...route, guestHistory: { ...route.guestHistory, slotsPerEpoch: 32 } },
       "plan-proof",
     ),
-    /Guest Gloas epoch/,
+    /Guest Beacon preset/,
   );
   const hash = await submit(await governance(route, "plan-proof"));
   console.log("Approved proof pair", version, 2, hash);

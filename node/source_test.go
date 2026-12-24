@@ -152,7 +152,7 @@ func TestAuthenticatedFinalityHalt(t *testing.T) {
 	if err = json.Unmarshal(a["lightClient"], &light); err != nil {
 		t.Fatal(err)
 	}
-	light.Checkpoint = common.HexToHash("0x04da30658a7a2c5eb07c67fa903c91b693ac8b7debafe2519c91949ac3db7e77")
+	light.Checkpoint = common.HexToHash("0x7ae5f5b237cfb77c0f61ac98b0c24b5fc762a2f7735e8a20897e7a991dccf2e3")
 	a["lightClient"], err = json.Marshal(light)
 	if err != nil {
 		t.Fatal(err)

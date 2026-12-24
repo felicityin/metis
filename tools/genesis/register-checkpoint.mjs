@@ -45,10 +45,13 @@ const follow = mode === "follow";
 const audit = mode === "audit";
 const consume = mode === "consume-accepted";
 const settlementRun =
-  audit || follow || consume || mode === "settlement-fulu" || mode === "settlement-gloas";
+  audit || follow || consume || mode === "settlement-first" || mode === "settlement-next";
+const resume = mode === "recover-window";
+if (mode !== undefined && !settlementRun && !resume && mode !== "capture-window") {
+  throw new Error("unsupported checkpoint mode: " + mode);
+}
 const route = settlementRun && JSON.parse(readFileSync(join(work, "route.json")));
 const directory = join(work, "window");
-const resume = mode === "recover-window";
 
 const json = (name) => parseProtocolJSON(readFileSync(join(directory, name + ".json")));
 const save = (name, value) =>
@@ -69,6 +72,11 @@ const chain = defineChain({
   rpcUrls: { default: { http: [el0] } },
 });
 const reader = createPublicClient({ chain, transport: http(el0) });
+assert.equal(
+  await reader.getChainId(),
+  chain.id,
+  "registration requires the local development chain",
+);
 const account = audit
   ? undefined
   : settlementRun
@@ -118,6 +126,8 @@ async function mined(hash) {
   throw Error("timed out waiting for " + hash);
 }
 const { data: spec } = await (await fetch(bn0 + "/eth/v1/config/spec")).json();
+assert.equal(spec.PRESET_BASE, "minimal", "local checkpoint registration requires minimal");
+assert.equal(spec.GLOAS_FORK_EPOCH, "0", "Gloas genesis required");
 const windowSlots = Number(spec.SLOTS_PER_HISTORICAL_ROOT);
 mkdirSync(directory, { recursive: true });
 const deploymentPath = join(directory, "registry-" + network + ".json");
@@ -138,7 +148,7 @@ if (!address) {
       await wallet.deployContract({
         abi: artifact.abi,
         bytecode: artifact.bytecode.object,
-        args: [network, instance, BigInt(spec.GLOAS_FORK_EPOCH), BigInt(spec.SLOTS_PER_EPOCH), 1],
+        args: [network, instance, BigInt(spec.SLOTS_PER_EPOCH), 1],
       }),
     )
   ).contractAddress;
@@ -165,20 +175,17 @@ const contract = { address, abi: artifact.abi };
 // Genesis package. Settlement and recovery use their approved authority file.
 const auth = mode
   ? parseProtocolJSON(readFileSync(join(work, "source/authority.json")))
-  : { genesis: network, gloasEpoch: spec.GLOAS_FORK_EPOCH, preset: spec.PRESET_BASE };
-const [historyVersion, registryNetwork, registryInstance, gloasEpoch, slotsPerEpoch] =
-  await Promise.all(
-    ["historyVersion", "network", "instance", "gloasEpoch", "slotsPerEpoch"].map((functionName) =>
-      reader.readContract({ ...contract, functionName }),
-    ),
-  );
+  : { genesis: network, preset: spec.PRESET_BASE };
+const [historyVersion, registryNetwork, registryInstance, slotsPerEpoch] = await Promise.all(
+  ["historyVersion", "network", "instance", "slotsPerEpoch"].map((functionName) =>
+    reader.readContract({ ...contract, functionName }),
+  ),
+);
 assert.equal(registryNetwork, network, "Registry Ethereum genesis");
 assert.equal(registryInstance, instance, "Registry instance");
-assert.equal(gloasEpoch, BigInt(spec.GLOAS_FORK_EPOCH), "Beacon fork epoch");
 assert.equal(slotsPerEpoch, BigInt(spec.SLOTS_PER_EPOCH), "Beacon preset");
 const approved = route || { genesisHash: network, historyInstance: instance };
 const currentRules = historyRules(auth, network, historyVersion);
-assert.equal(gloasEpoch, currentRules.gloasEpoch, "approved Registry fork epoch");
 assert.equal(slotsPerEpoch, BigInt(currentRules.slotsPerEpoch), "approved Registry preset");
 async function isRegistered(id, expectedVersion, client = reader) {
   const version = await client.readContract({
@@ -217,14 +224,13 @@ function header(h) {
   };
 }
 
-const forkSlot = gloasEpoch * slotsPerEpoch;
 const genesis = await (await fetch(bn0 + "/eth/v1/beacon/genesis")).json();
 const genesisTime = BigInt(genesis.data.genesis_time),
   slotSeconds = BigInt(spec.SECONDS_PER_SLOT);
-async function register(gloas, minSlot = 1n, demand) {
+async function register(minSlot = 1n, demand) {
   const path = join(
     directory,
-    `registration-${network}-${address}-${gloas === null ? "all" : gloas ? "gloas" : "fulu"}-${minSlot}${demand ? "-" + demand.batchCommitment : ""}.json`,
+    `registration-${network}-${address}-${minSlot}${demand ? "-" + demand.batchCommitment : ""}.json`,
   );
   const reconcile = (task) =>
     reconcileRegistration(task, {
@@ -271,7 +277,7 @@ async function register(gloas, minSlot = 1n, demand) {
       return completed;
     }
   }
-  if (demand || gloas === null) {
+  if (settlementRun) {
     const events = await reader.getContractEvents({
       ...contract,
       eventName: "CheckpointRegistered",
@@ -280,7 +286,7 @@ async function register(gloas, minSlot = 1n, demand) {
       strict: true,
     });
     for (const { args } of events) {
-      if (args.slot < minSlot || (gloas !== null && args.slot >= forkSlot !== gloas)) continue;
+      if (args.slot < minSlot) continue;
       const checkpoint = registeredCheckpoint(args);
       if (!(await isRegistered(args.id, args.historyVersion))) continue;
       try {
@@ -304,10 +310,11 @@ async function register(gloas, minSlot = 1n, demand) {
       await delay(1500);
       continue;
     }
-    const { data } = await response.json();
+    const { version, data } = await response.json();
+    assert.equal(version, "gloas");
     const obs = header(data.attested_header.beacon),
       fin = header(data.finalized_header.beacon);
-    if (fin.slot < minSlot || (gloas !== null && fin.slot >= forkSlot !== gloas)) {
+    if (fin.slot < minSlot) {
       await delay(1500);
       continue;
     }
@@ -444,6 +451,18 @@ async function opening(checkpoint, target, name, period) {
     execFileSync(...checkpointRecoveryCommand([command, ...args, ...flags]), {
       encoding: "utf8",
     });
+  if (name === "recent") {
+    // The registered block itself is outside its state's historical ring.
+    const path = "/eth/v2/beacon/blocks/" + checkpoint.registration.BlockRoot;
+    await beaconBytes(path, "recent.block.ssz");
+    const signed = await (await fetch(bn0 + path)).json();
+    assert.equal(signed.version, "gloas");
+    const parent = signed.data.message.body.signed_execution_payload_bid.message.parent_block_hash;
+    const block = await reader.request({ method: "eth_getBlockByHash", params: [parent, false] });
+    assert.equal(block.hash, parent);
+    save("recent.execution", block);
+    run("verify-block", join(directory, "recent.block.ssz"), parent);
+  }
   const proof = join(directory, name + "-opening.json");
   writeFileSync(
     proof,
@@ -555,7 +574,7 @@ async function collectEndpoint(path, demand) {
   let checkpoint = demand.checkpoint;
   if (!checkpoint || !(await isRegistered(checkpoint.id, checkpoint.registration.HistoryVersion))) {
     const slot = (BigInt(demand.requestedAt) - genesisTime) / slotSeconds;
-    checkpoint = await register(null, BigInt(demand.nextSlot ?? slot + 4n));
+    checkpoint = await register(BigInt(demand.nextSlot ?? slot + 4n));
     demand.checkpoint = checkpoint;
     saveTask(path, demand);
   }
@@ -614,7 +633,7 @@ if (audit) {
       (await isRegistered(prior.checkpoint.id, prior.checkpoint.registration.HistoryVersion))
         ? BigInt(prior.checkpoint.registration.Slot) + 1n
         : BigInt(prior?.minSlot ?? 1);
-    const checkpoint = await register(null, min);
+    const checkpoint = await register(min);
     saveTask(cursor, { minSlot: String(min), checkpoint });
   }
 } else if (settlementRun) {
@@ -651,7 +670,7 @@ if (audit) {
   } else {
     minSlot = BigInt(process.argv[4] ?? 1);
   }
-  const checkpoint = await register(mode === "settlement-gloas", minSlot, demand);
+  const checkpoint = await register(minSlot, demand);
   if (demand)
     saveTask(demandPath, {
       ...record,
@@ -666,9 +685,9 @@ if (audit) {
     await isRegistered(baseline.recentID, json("recent-registration").HistoryVersion),
     true,
   );
-  const checkpoint = await register(true, BigInt(baseline.target + windowSlots + 1));
+  const checkpoint = await register(BigInt(baseline.target + windowSlots + 1));
   const nonceAfter = await reader.getTransactionCount({ address: account.address });
-  assert.deepEqual(await register(true, BigInt(baseline.target + windowSlots + 1)), checkpoint);
+  assert.deepEqual(await register(BigInt(baseline.target + windowSlots + 1)), checkpoint);
   assert.equal(await reader.getTransactionCount({ address: account.address }), nonceAfter);
   const end = historicalBoundary(spec.PRESET_BASE, checkpoint.registration.Slot, baseline.target);
   assert.notEqual(end, null);
@@ -723,16 +742,23 @@ if (audit) {
   });
   console.log(JSON.stringify(json("result")));
 } else {
-  await register(false);
-  const recent = await register(true);
+  const recent = await register(
+    mode === "capture-window"
+      ? BigInt(
+          JSON.parse(readFileSync(join(work, "source/evidence.json"))).light.data.finalized_header
+            .beacon.slot,
+        ) + 1n
+      : 1n,
+  );
   if (mode === "capture-window") {
     mkdirSync(directory, { recursive: true });
     const evidence = JSON.parse(readFileSync(join(work, "source/evidence.json")));
     const target = Number(evidence.light.data.finalized_header.beacon.slot);
     const path = "/eth/v2/beacon/blocks/" + target;
     await beaconBytes(path, "target.block.ssz");
-    const { data } = await (await fetch(bn0 + path)).json();
-    const hash = data.message.body.execution_payload.block_hash;
+    const { version, data } = await (await fetch(bn0 + path)).json();
+    assert.equal(version, "gloas");
+    const hash = data.message.body.signed_execution_payload_bid.message.parent_block_hash;
     assert.equal(hash, evidence.header.hash);
     const el = await reader.request({ method: "eth_getBlockByHash", params: [hash, false] });
     save("target.execution", el);
