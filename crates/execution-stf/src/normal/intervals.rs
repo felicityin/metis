@@ -184,14 +184,7 @@ fn installed_schedule_history() -> Result<()> {
         .body
         .context
         .parent;
-    let mut replay = RangeReplay::from_genesis(
-        genesis,
-        identity,
-        None,
-        authority,
-        metis_protocol::l1::Finality::LightClient,
-        &evidence,
-    )?;
+    let mut replay = RangeReplay::from_genesis(genesis, identity, None, authority, &evidence)?;
     assert_eq!(identity.instance, release.instance);
     let first = replay
         .advance(
@@ -382,14 +375,7 @@ fn predeploy_fork_history() -> Result<()> {
         .body
         .context
         .parent;
-    let mut replay = RangeReplay::from_genesis(
-        genesis,
-        identity,
-        None,
-        authority,
-        metis_protocol::l1::Finality::LightClient,
-        &evidence,
-    )?;
+    let mut replay = RangeReplay::from_genesis(genesis, identity, None, authority, &evidence)?;
     replay
         .advance(
             &raw,

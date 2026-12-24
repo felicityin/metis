@@ -99,6 +99,25 @@ func TestFreshGenesis(t *testing.T) {
 	}
 }
 
+func TestGenesisWorkingStateOwnership(t *testing.T) {
+	i := approvedFixture(t)
+	a, err := i.BidState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := a.Registered[0]
+	member := a.Members[first]
+	delete(a.Members, first)
+	a.Registered[0]++
+	b, err := i.BidState()
+	if err != nil || b.Registered[0] != first || b.Members[first] != member {
+		t.Fatal("opening Genesis reused mutable ledger state", err)
+	}
+	if err = b.RestoreCommitments(); err != nil || common.Hash(b.Tree.Root()) != i.Commitments.ConsensusStateRoot {
+		t.Fatal("working state does not reproduce committed rows", err)
+	}
+}
+
 // Preserve total supply so only bid eligibility can invalidate these manifests.
 func setAllBonds(m *Manifest, bond uint64) {
 	for i, member := range m.Sequencers {
@@ -128,11 +147,11 @@ func TestRewardPoolBoundaries(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		next, _, err := s.BeginNormal(&protocol.Bid{SequencerIndex: 0, Amount: 1}, 1)
+		next, _, err := s.BeginNormal(1)
 		if err != nil {
 			t.Fatal(err)
 		}
-		out, err := next.EndNormal(state.RequestContext{Parent: &s, Height: 1, ExecutionHeight: 1}, &protocol.Bid{SequencerIndex: 0, Amount: 1}, nil)
+		out, err := next.EndNormal(state.RequestContext{Parent: &s, Height: 1, ExecutionHeight: 1}, state.WinningBid(0, 1), nil)
 		want := uint64(0)
 		if pool == 5 {
 			want = 5

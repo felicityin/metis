@@ -36,12 +36,29 @@ build/metis-node run --history.mode full --datadir data/full --network "$SOURCE"
   --archive-peer "$ARCHIVE_A" --archive-peer "$ARCHIVE_B"
 ```
 
+### Check the configuration offline
+
+Use the same node inputs as `run`. For a new Archive, use the file above. For an existing Full node, supply its data directory and any temporary RPC overrides.
+
+```sh
+build/metis-node config check --config archive.json
+build/metis-node config check --datadir data/full --http --http.api eth,net,web3,metis
+```
+
+Compare `NetworkInstanceID` and `GenesisBlockID` with the approved network. Check the Observer role, public sync mode, listen and announcement addresses, effective history windows, Witness budget, enabled RPC namespaces and dependency counts. `RPC.KeyReveal` requires at least one endpoint serving `metis`. The report omits identity files, paths, reference URLs, PeerIDs and proof commands. The check reads existing inputs, including a saved identity and any supplied L1 references, settlement route and verifier configuration. It leaves data directories and keys unchanged.
+
+Stop a running Observer before checking its installed directory. The check opens the installed Genesis stores read-only and compares their consensus and execution commitments with the selected network. If they differ, verify the saved network path and selected data directory before starting. For `--http.addr` and `--ws.addr` use a host name or an IP literal such as `::1`. Set the port separately. The check rejects URLs, credentials, paths and embedded ports without echoing the host argument.
+
+For a migration network, a saved configuration alone is insufficient. If Genesis is absent, the check verifies the pending [snapshot import](#start-a-node-from-a-finalized-snapshot) journal and its Accepted endpoint. The check leaves the installation untouched. Startup resumes the installation and verifies the remaining state. After a rejected import, correct the inputs and repeat the import or install the verified migration Genesis offline.
+
+This offline check covers standalone Observer configurations. It does not bind ports, contact peers, run external proof commands, test archive coverage or enter signing. Missing or invalid configured verifier files fail the check even though a running node can continue without proof-based sync. Use live status to check readiness and actual retained history.
+
 ### Check the running node
 
 Set `NODE_DIR` to the running node's data directory, for example `data/archive`. In a second terminal, use the saved admin port and the PeerID reported by that node.
 
 ```sh
-build/metis-node status --datadir "$NODE_DIR" | jq '{PeerID, Head, L1Source, Ranges}'
+build/metis-node status --datadir "$NODE_DIR" | jq '{Role, PeerID, Head, SyncMode, State, Reason, L1Source, Ranges, RangesAtH}'
 peer=$(build/metis-node status --datadir "$NODE_DIR" | jq -er '.PeerID')
 port=$(jq -er '.AdminPort' "$NODE_DIR/network.json")
 NODE_ADMIN="http://127.0.0.1:$port/node/$peer"
@@ -50,15 +67,17 @@ curl -fsS "$NODE_ADMIN/ready"
 
 A successful readiness response returns the process ID. Check synchronization separately. Compare `Head.H` and `Head.BlockID` with the expected history at the same consensus height. A consensus-only result can advance `Head.H` without advancing `Head.E`. Use this `NODE_ADMIN` for the [DA Builder](da-settlement.md#start-the-builder) on the same host.
 
-See [Node logs, metrics and traces](node-observability.md) for the metric dictionary, startup flags and diagnostic queries.
+Every role supports [local status](node-observability.md#read-local-status), including Validator and Sequencer. `RangesAtH` identifies the installed `Head.H` used to read coverage. Indexing and pruning can advance independently of that height.
 
-The local `GET /status` endpoint returns the PeerID, installed `Head`, sync status, configured `Retention.Mode`, and actual history `Ranges`. `FirstRecord` is the first locally installed replay input and is zero when the range is empty. A node recovered from finalized DA serves unsigned inputs for those heights. A signed source serves retained Records even after it prunes their state Witnesses. The syncing node authenticates the L1 source and replays once from its installed parent state. For recovered heights it checks the signed decision window start in the final Record or authenticated replay input. Use an Archive with the required coverage to retrieve an old state Witness. `CLStateFrom` reports the state boundary, and `WitnessPrunedThrough` reports the consecutive pruned Witness prefix. Manual Witness pruning can also leave gaps above that prefix. `L1Source` reports the published and applied source roots, Beacon slot, execution block number, and timestamp. `GET /metrics` reports H/S/E, source time, sync status, background stream and byte budgets, and cumulative rejections. `Head.H` and `Head.E` are the last successfully installed native and execution heights. `checking_source` indicates that source checks are in progress. `syncing` means local replay has advanced, and `waiting_header` means a responding source supplied no height that can be installed next. For `waiting_source`, check seed nodes, advertised addresses, and reachability. For `blocked_history`, check `Source` and `Reason` and inspect the signed Record and required L1 source proof at the next height on that peer. `safety_halt` indicates that consensus recorded an authenticated conflict. `Source` identifies the history source tried during synchronization. The last Common Head is still available after restart, with an empty source. Pruning requires exactly two independent archives. Once both replays succeed, the command returns the range and the Common Head at its end.
+For a Full or Archive observer, compare the configured `Retention.Mode` with the current history `Ranges`. `FirstRecord` is the first locally installed replay input and is zero when the range is empty. A node recovered from finalized DA serves unsigned inputs for those heights. A signed source serves retained Records even after it prunes their state Witnesses. The syncing node authenticates the L1 source and replays once from its installed parent state. For recovered heights it checks the signed decision window start in the final Record or authenticated replay input. Use an Archive with the required coverage to retrieve an old state Witness. `CLStateFrom` reports the state boundary, and `WitnessPrunedThrough` reports the consecutive pruned Witness prefix. Manual Witness pruning can also leave gaps above that prefix. `L1Source` reports the published and applied source roots, Beacon slot, execution block number, and timestamp. `GET /metrics` reports H/S/E, source time, sync status, background stream and byte budgets, and cumulative rejections. `Head.H` and `Head.E` are the last successfully installed native and execution heights. `checking_source` indicates that source checks are in progress. `syncing` means local replay has advanced, and `waiting_header` means a responding source supplied no height that can be installed next. For `waiting_source`, check seed nodes, advertised addresses, and reachability. For `blocked_history`, check `Source` and `Reason` and inspect the signed Record and required L1 source proof at the next height on that peer. `safety_halt` indicates that consensus recorded an authenticated conflict. `Source` identifies the history source tried during synchronization. The last Common Head is still available after restart, with an empty source. Pruning requires exactly two independent archives. Once both replays succeed, the command returns the range and the Common Head at its end.
 
 ### Replay Witness budget
 
 Set `ReplayWitnessBytes` in the node configuration to limit the full length in bytes of a staged replay Witness. Zero selects 128 MiB for Full or 256 MiB for Archive. A Witness over 8 MiB travels separately in authenticated segments. If a valid index exceeds this local budget, provide sufficient memory and disk, raise the budget and restart to resume synchronization. A local refusal has no effect on consensus or penalties.
 
 ## JSON-RPC endpoints
+
+See [node RPC capabilities](node-rpc.md) for the method list, role restrictions, H/E pinning, missing results and recovery after a disconnect.
 
 On a standalone node the default endpoint is the private Unix socket `metis.ipc` in its data directory. IPC serves the methods available to the node's role. To enable HTTP and WebSocket on an initialized node, run:
 
@@ -91,7 +110,11 @@ Use JSON arrays for module, host and origin lists, or comma-separated values on 
 
 Save this as `rpc.json` and start the existing node with `build/metis-node run --datadir data/full --config rpc.json`. RPC settings supplied at restart apply to that run. Edit `network.json` to persist them. First startup saves the effective settings.
 
-Use `eth_subscribe` over WS or IPC with `["newHeads"]` or `["logs", {"address": "0x…", "topics": [...]}]`. Pass `["logs", {}]` for all new logs. Both log subscriptions and `eth_getLogs` accept up to 100 addresses per filter. Use the returned ID with `eth_unsubscribe`. Events start with the next installed execution block. When a connection drops, reconnect, subscribe again, and query blocks or logs from the last processed height to fill the gap.
+Use `eth_subscribe` over WS or IPC with `["newHeads"]` or `["logs", {"address": "0x…", "topics": [...]}]`. Pass `["logs", {}]` for all new logs. Both log subscriptions and `eth_getLogs` accept up to 100 addresses per filter. Use the returned ID with `eth_unsubscribe`. Events start with the next installed execution block. A single history installation can deliver several consecutive execution blocks. Consensus-only heights add no events.
+
+Each WS or IPC connection shares a budget of 128 pending execution blocks across its subscriptions. The writer removes an entire interval from this count when it starts delivery. A publication can take the pending count above 128 in one step. If at least 128 blocks are still pending when the next execution interval is published, the node disconnects that client.
+
+Save the last fully processed execution height for each stream. When a connection drops, reconnect, subscribe again, and query blocks or logs from the last processed height to fill the gap.
 
 ## Run a Node in Docker
 
@@ -147,6 +170,8 @@ build/metis-node history prune-witnesses --datadir data/full --from 2 --to 4
 build/metis-node status --datadir data/full
 ```
 
+If an Archive connection or transfer is interrupted, the command reports `503 Service Unavailable`. Check both Archives and retry the same interval once they are reachable. A failed verification leaves the local Witnesses and both Archive cursors in place. Check `Ranges.WitnessPrunedThrough` for the consecutive pruned prefix. For `409 Conflict`, inspect the reported cause, such as invalid evidence or another maintenance operation, before retrying.
+
 After deploying to independent hosts, record the on-site results in [Cross-Host Recovery Acceptance](../release.md#cross-host-recovery).
 
 ### Finalized signature retention
@@ -170,6 +195,8 @@ On a production network, enable reclamation only after the [production release g
 Each root uses the Publisher's object names `<NetworkInstanceID>/<BatchID>/manifest.abi` and `<NetworkInstanceID>/<BatchID>/blobs/<index>`. IDs include the `0x` prefix. Place the complete output of `metis-da settlement publications collect` in `finality/`, or in `finality/<AcceptedID>/` for per-target evidence. Place required source transitions in `history/<H>.history.json`. Each mount must be able to restore from Genesis through the target, with the approved Genesis and Settlement route as trusted inputs. Budget temporary disk and time for a fresh replay of the complete prefix on each mount.
 
 Maintenance advances one whole Accepted range at a time. Missing even one Blob of its last Batch in either domain keeps all signatures in the range and the previous cursor. To run the same check manually, use `metis-node history prune-signatures --datadir DATA`. The response includes the durable height, AcceptedID, domains, reclaimed sidecar count and logical bytes. Read the indexed `BatchCommitment` from the matching `RangeAccepted` event. Query `GET /signature-coverage/<BatchCommitment>` on the admin endpoint using the 0x-prefixed hash. The receipt covers the whole interval and identifies the AcceptedID and both verified domains. An individual BatchID has no receipt, even for a singleton. Current mount health comes from fresh recovery. When caught up, maintenance rechecks the pruned prefix hourly. Repair a failed mount and repeat the check. Monitor `metis_signature_pruned_through_height`, `metis_signature_prune_lag_heights`, `metis_signature_released_bytes_total` and `metis_signature_compaction_disk_delta_bytes`. Compare the CL watermark with `metis_signer_retired_through_height` on signing nodes. The CL delta includes concurrent writes. `metis_signer_compaction_disk_delta_bytes` reports the corresponding file-size change for the separate Signer Journal compaction. A proof-only height contributes zero removed sidecars.
+
+During shutdown the admin connection can close while local compaction is still running. The node waits for that operation before closing its stores. After restart, check the durable pruning height before retrying a disconnected request.
 
 A custodian that needs this node's original material reserves its range through the loopback admin API using `PUT /signature-pins/<owner>/<from>/<to>` with a unique 32-byte owner ID. A successful response means the entire native range is locally available and durably pinned. Release the pin with `DELETE /signature-pins/<owner>` only after fulfilling the duty or verifying the durable handoff. Pins survive restarts. Prepared Submitter batches hold their own content-addressed inputs. Preserve both originals independently whenever a penalty needs two signatures.
 

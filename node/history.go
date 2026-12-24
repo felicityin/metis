@@ -91,7 +91,7 @@ func (n *Node) authenticatedReplay(h uint64, allowOffline bool) (protocol.Replay
 		if len(ref) != 2*common.HashLength || !bytes.Equal(ref[common.HashLength:], digest[:]) {
 			return r, errors.New("invalid signer replay identity")
 		}
-		if err := n.checkRetainedRange(h, common.Hash(ref[:common.HashLength]), final); err != nil {
+		if err := n.working().checkRetainedRange(h, common.Hash(ref[:common.HashLength]), final); err != nil {
 			return r, err
 		}
 		err = protocol.UnmarshalSSZ(&r, raw)
@@ -117,14 +117,14 @@ func (n *Node) verifySigningRetirement(a rolesigner.SigningRetirement) error {
 		return errors.Join(err, errors.New("signer retirement block mismatch"))
 	}
 	for _, f := range n.FinalizedCandidates(a.Through - 1) {
-		if f.ID != a.AcceptedID || !sameSettlementHead(installed, f.Head) || f.RegisteredID == (common.Hash{}) || f.Outbox == nil {
+		if f.ID != a.AcceptedID || installed.BlockAnchor() != f.Head || f.RegisteredID == (common.Hash{}) || f.Outbox == nil {
 			continue
 		}
 		outbox, err := n.InstalledOutbox(installed)
 		if err != nil || outbox != *f.Outbox {
 			return errors.Join(err, errors.New("signer retirement Outbox mismatch"))
 		}
-		return n.checkRetainedRange(a.Through, a.AcceptedID, true)
+		return n.working().checkRetainedRange(a.Through, a.AcceptedID, true)
 	}
 	return errors.New("signer retirement awaits matching authenticated finalized history")
 }
@@ -404,8 +404,8 @@ func (n *Node) retainAuthenticatedHeader(h protocol.SignedHeader, retainReceipt 
 // ObserveSettlementRecord checks a conflicting Raw DA record for objective
 // equivocation against an installed signature. It never installs L2 data.
 func (n *Node) ObserveSettlementRecord(height uint64, raw []byte) error {
-	n.Coordinator().Lock()
-	defer n.Coordinator().Unlock()
+	n.runtime.coordinator.Lock()
+	defer n.runtime.coordinator.Unlock()
 	r, err := protocol.DecodeRecord(raw)
 	if err != nil {
 		return err

@@ -92,14 +92,8 @@ fn committee_transition() {
         "04da30658a7a2c5eb07c67fa903c91b693ac8b7debafe2519c91949ac3db7e77"
     ));
     let archive = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../spec/testvectors/committee-transition.json.gz");
-    let out = std::process::Command::new("gzip")
-        .arg("-dc")
-        .arg(archive)
-        .output()
-        .unwrap();
-    assert!(out.status.success());
-    let e: Value = serde_json::from_slice(&out.stdout).unwrap();
+        .join("../../spec/testvectors/committee-transition.json");
+    let e: Value = serde_json::from_slice(&std::fs::read(archive).unwrap()).unwrap();
     assert!(authenticate(&auth, &e).is_ok());
     for (path, replacement) in [
         ("/updates", serde_json::json!([])),
@@ -155,14 +149,8 @@ fn normalized_state_branches_and_exact_payload_branches() {
 #[test]
 fn gloas_inherit_and_skipped_signature_slots() {
     let archive = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../spec/testvectors/gloas-inherit.json.gz");
-    let raw = std::process::Command::new("gzip")
-        .arg("-dc")
-        .arg(archive)
-        .output()
-        .unwrap();
-    assert!(raw.status.success());
-    let v: Value = serde_json::from_slice(&raw.stdout).unwrap();
+        .join("../../spec/testvectors/gloas-inherit.json");
+    let v: Value = serde_json::from_slice(&std::fs::read(archive).unwrap()).unwrap();
     let a = &serde_json::from_value::<Authority>(v["authority"].clone()).unwrap();
     let mut e = v.clone();
     e["light"] = v["parent"].clone();
@@ -226,19 +214,13 @@ fn gloas_inherit_and_skipped_signature_slots() {
 #[test]
 fn prysm_period_one_finality() {
     for (archive, mismatch) in [
-        ("prysm-period-one.json.gz", BeaconPreset::Minimal),
-        ("minimal/period-one.json.gz", BeaconPreset::Mainnet),
+        ("prysm-period-one.json", BeaconPreset::Minimal),
+        ("minimal/period-one.json", BeaconPreset::Mainnet),
     ] {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../spec/testvectors/checkpoint-history")
             .join(archive);
-        let raw = std::process::Command::new("gzip")
-            .arg("-dc")
-            .arg(path)
-            .output()
-            .unwrap();
-        assert!(raw.status.success());
-        let sample: Value = serde_json::from_slice(&raw.stdout).unwrap();
+        let sample: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
         let authority: Authority = serde_json::from_value(sample["authority"].clone()).unwrap();
         let anchor = authenticate(&authority, &sample["evidence"]).unwrap();
         let reference = &sample["reference"];

@@ -13,6 +13,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/metisl2/metis/internal/settlementview"
+
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto/kzg4844"
 
@@ -27,6 +29,10 @@ type Anchor struct {
 }
 
 func Project(id common.Hash, h protocol.Head) Anchor {
+	return FromSettlement(id, h.BlockAnchor())
+}
+
+func FromSettlement(id common.Hash, h protocol.BlockAnchor) Anchor {
 	return Anchor{id, h.H, h.E, h.BlockID, h.ConsensusRoot, h.ExecutionHash, h.ExecutionRoot}
 }
 
@@ -260,15 +266,11 @@ func (l *Live) BlobBytes(ctx context.Context, id common.Hash, i int) ([]byte, er
 	}
 	b, err := l.archive.Blob(id, uint32(i)) // #nosec G115 -- bounded by the frozen hash list.
 	if err == nil {
-		hashes, e := da.BlobHashes([]kzg4844.Blob{b})
-		err = e
-		if err == nil && hashes[0] != p.BlobVersionedHashes[i] {
-			err = da.BlobMismatch(i)
-		}
+		_, err = da.MatchBlob(b[:], p.BlobVersionedHashes[i])
 	}
 	if err != nil {
 		l.failed(id)
-		return nil, errors.Join(ErrNotAvailable, err)
+		return nil, errors.Join(ErrNotAvailable, &da.BlobError{Index: i, Err: err})
 	}
 	return b[:], nil
 }
@@ -371,4 +373,8 @@ func (l *Live) Stop(name string) {
 	}
 	l.health.State = "Unavailable"
 	l.expires = time.Time{}
+}
+
+func Target(c settlementview.View) da.SettlementTarget {
+	return da.SettlementTarget{ChainID: c.ChainID, GenesisHash: c.GenesisHash, Address: c.Address, Instance: c.Instance}
 }

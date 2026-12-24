@@ -19,6 +19,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/types/bal"
 	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/params"
+	"github.com/ethereum/go-ethereum/triedb"
 	"github.com/holiman/uint256"
 
 	"github.com/metisl2/metis/internal/abimethod"
@@ -103,16 +104,18 @@ func MeterDA(tx *types.Transaction, envelopeUnits uint32) (uint64, error) {
 // NormalContext carries the parent-derived inputs for one NORMAL candidate.
 type NormalContext struct {
 	Release
-	AfterTransactions func(types.Transactions, types.Receipts) error
-	TraceSystemCall   func(SystemCall)
-	PenaltyGwei       uint64
-	ExecutionGenesis  uint64
-	Withdrawals       types.Withdrawals
+	// A nil price denotes validator production. Auction prices are
+	// either committed or computed once from this candidate's receipts.
+	PriceBid         func(types.Transactions, types.Receipts) (native.BidPayment, error)
+	TraceSystemCall  func(SystemCall)
+	PenaltyGwei      uint64
+	ExecutionGenesis uint64
+	Withdrawals      types.Withdrawals
 	Fees
 	Hub, Escrow, Origin common.Address
 	Outbox              common.Address
 	OutboxDomain        common.Hash
-	Consume             func([]protocol.HubRequest) (native.EndBlockResolution, error)
+	Consume             func(native.BidPayment, []protocol.HubRequest) (native.EndBlockResolution, error)
 	KeyReveals          []protocol.KeyRevealCommitment
 	KeyRevealWitnesses  []protocol.KeyRevealSidecar
 	OriginStorageRoot   common.Hash
@@ -133,18 +136,58 @@ type Candidate struct {
 	Outbox                 protocol.OutboxCheckpoint
 	Block                  *types.Block
 	Witness                *stateless.Witness
-	State                  *state.StateDB
+	postState              *state.StateDB
 	Header                 *types.Header
 	Receipts               types.Receipts
 	Accesses               *bal.ConstructionBlockAccessList
 }
 
+// StateFor returns the mutable post-state only to the owner of the backing
+// trie. A preview can carry the result without gaining a database handle.
+func (c *Candidate) StateFor(trie *triedb.Database) (*state.StateDB, error) {
+	if trie == nil || c.postState.Database().TrieDB() != trie {
+		return nil, errors.New("candidate belongs to a different execution state")
+	}
+	return c.postState, nil
+}
+
+// CandidateSource binds parent access to the witness lifecycle. Only the
+// collecting path can start a recorder and it always opens a fresh state:
+// a cached account can satisfy a read without opening the trie path.
+type CandidateSource struct {
+	database state.Database
+	code     *state.CodeDB
+	replay   func(common.Hash) (*state.StateDB, error)
+}
+
+func CollectFrom(db state.Database, code *state.CodeDB) CandidateSource {
+	return CandidateSource{database: db, code: code}
+}
+
+func ReplayFrom(open func(common.Hash) (*state.StateDB, error)) CandidateSource {
+	return CandidateSource{replay: open}
+}
+
+func (s CandidateSource) open(ctx context.Context, root common.Hash) (*state.StateDB, error) {
+	if s.replay != nil {
+		return s.replay(root)
+	}
+	db, err := state.New(root, s.database)
+	if err != nil && s.code != nil {
+		// Historical replays may need an older path layer.
+		return OpenState(ctx, root, s.database, s.code)
+	}
+	return db, err
+}
+
 // ExecuteNormal executes the EL side of a NORMAL candidate and its ordered system operations.
-// For witness collection, pass a newly opened parent state. geth can satisfy
-// reads from previously cached accounts without recording their trie paths.
-func ExecuteNormal(ctx context.Context, chain core.ChainContext, parent *types.Header, parentState *state.StateDB, header *types.Header, txs types.Transactions, frozen NormalContext, collectWitness bool) (result *Candidate, err error) {
+func ExecuteNormal(ctx context.Context, chain core.ChainContext, parent *types.Header, source CandidateSource, header *types.Header, txs types.Transactions, frozen NormalContext) (result *Candidate, err error) {
 	if header.ParentHash != parent.Hash() {
 		return nil, errors.New("candidate references different execution parent")
+	}
+	parentState, err := source.open(ctx, parent.Root)
+	if err != nil {
+		return nil, err
 	}
 	db := parentState.Copy()
 	// geth records failed state reads and can return an empty value to the EVM.
@@ -157,7 +200,7 @@ func ExecuteNormal(ctx context.Context, chain core.ChainContext, parent *types.H
 	h := types.CopyHeader(header)
 	var witness *stateless.Witness
 	headers := &witnessHeaders{chain: chain, genesis: frozen.ExecutionGenesis}
-	if collectWitness {
+	if source.replay == nil {
 		witness, err = stateless.NewWitness(h, headers, false)
 		if err != nil {
 			return nil, err
@@ -168,7 +211,7 @@ func ExecuteNormal(ctx context.Context, chain core.ChainContext, parent *types.H
 	blockContext := core.NewEVMBlockContext(h, chain, &h.Coinbase)
 	missingBlockHash := trackMissingBlockHash(&blockContext, frozen.ExecutionGenesis)
 	var missingAncestor bool
-	if !collectWitness {
+	if witness == nil {
 		trackWitnessAncestors(&blockContext, chain, &missingAncestor)
 	}
 	evm := vm.NewEVM(blockContext, db, chain.Config(), vm.Config{})
@@ -221,16 +264,22 @@ func trackWitnessAncestors(block *vm.BlockContext, chain core.ChainContext, miss
 	}
 }
 
+func (c *Candidate) runTransactions(evm *vm.EVM, txs types.Transactions, frozen NormalContext) (native.BidPayment, error) {
+	if err := c.applyTransactions(evm, txs, frozen.Fees); err != nil {
+		return native.BidPayment{}, err
+	}
+	if frozen.PriceBid == nil {
+		return native.BidPayment{}, nil
+	}
+	return frozen.PriceBid(txs, c.Receipts)
+}
+
 // executeBlockBody applies the user transactions, withdrawals, and end-of-block system calls in order.
 func (candidate *Candidate) executeBlockBody(evm *vm.EVM, txs types.Transactions, frozen NormalContext) (types.Withdrawals, *big.Int, error) {
 	accesses := candidate.Accesses
-	if err := candidate.applyTransactions(evm, txs, frozen.Fees); err != nil {
+	bid, err := candidate.runTransactions(evm, txs, frozen)
+	if err != nil {
 		return nil, nil, err
-	}
-	if frozen.AfterTransactions != nil {
-		if err := frozen.AfterTransactions(txs, candidate.Receipts); err != nil {
-			return nil, nil, err
-		}
 	}
 	post := uint32(len(txs) + 1) // #nosec G115 -- transaction count bounded by block gas limit.
 	withdrawals := frozen.Withdrawals
@@ -242,7 +291,7 @@ func (candidate *Candidate) executeBlockBody(evm *vm.EVM, txs types.Transactions
 	for _, w := range withdrawals {
 		expectedDelta.Add(expectedDelta, new(big.Int).Mul(new(big.Int).SetUint64(w.Amount), big.NewInt(params.GWei)))
 	}
-	if err := candidate.endBlock(evm, frozen, post, expectedDelta, candidate.systemCall); err != nil {
+	if err := candidate.endBlock(evm, frozen, bid, post, expectedDelta, candidate.systemCall); err != nil {
 		return nil, nil, err
 	}
 	if err := candidate.exportOutbox(evm, frozen, post); err != nil {
@@ -290,7 +339,7 @@ func (candidate *Candidate) setReceiptBlockHash() {
 
 type systemCaller func(*vm.EVM, common.Address, []byte, uint32) ([]byte, vm.GasBudget, error)
 
-func (candidate *Candidate) endBlock(evm *vm.EVM, frozen NormalContext, post uint32, expectedDelta *big.Int, call systemCaller) error {
+func (candidate *Candidate) endBlock(evm *vm.EVM, frozen NormalContext, bid native.BidPayment, post uint32, expectedDelta *big.Int, call systemCaller) error {
 	prefix, _, err := call(evm, frozen.Hub, dequeueSelector[:], post)
 	if err != nil {
 		return fmt.Errorf("export Hub prefix: %w", err)
@@ -308,11 +357,11 @@ func (candidate *Candidate) endBlock(evm *vm.EVM, frozen NormalContext, post uin
 	if frozen.Consume == nil {
 		return errors.New("missing native Hub consumer")
 	}
-	outcomes, err := frozen.Consume(requests)
+	outcomes, err := frozen.Consume(bid, requests)
 	if err != nil {
 		return err
 	}
-	exported, allocated, err := ReadHubCursors(candidate.State, frozen.Hub)
+	exported, allocated, err := ReadHubCursors(candidate.postState, frozen.Hub)
 	if err != nil {
 		return err
 	}
@@ -347,7 +396,7 @@ func (candidate *Candidate) endBlock(evm *vm.EVM, frozen NormalContext, post uin
 const systemGasLimit = 5_000_000
 
 func (candidate *Candidate) systemCall(evm *vm.EVM, addr common.Address, data []byte, post uint32) ([]byte, vm.GasBudget, error) {
-	db := candidate.State
+	db := candidate.postState
 	rules := evm.GetRules()
 	db.SetTxContext(common.Hash{}, 0, post)
 	db.Prepare(rules, params.SystemAddress, candidate.Header.Coinbase, &addr, vm.ActivePrecompiles(rules), nil)
@@ -371,7 +420,7 @@ func (candidate *Candidate) checkSupply(parentState *state.StateDB, expected *bi
 			continue
 		}
 		delta.Sub(delta, parentState.GetBalance(account.Address).ToBig())
-		delta.Add(delta, candidate.State.GetBalance(account.Address).ToBig())
+		delta.Add(delta, candidate.postState.GetBalance(account.Address).ToBig())
 	}
 	if err := parentState.Error(); err != nil {
 		return err
@@ -379,7 +428,7 @@ func (candidate *Candidate) checkSupply(parentState *state.StateDB, expected *bi
 	if delta.Cmp(expected) != 0 {
 		return fmt.Errorf("execution balance delta %s, expected %s", delta, expected)
 	}
-	return candidate.State.Error()
+	return candidate.postState.Error()
 }
 
 func (candidate *Candidate) applyTransactions(evm *vm.EVM, txs types.Transactions, fees Fees) error {
@@ -396,7 +445,7 @@ func (candidate *Candidate) applyTransactions(evm *vm.EVM, txs types.Transaction
 }
 
 func (candidate *Candidate) applyTransaction(evm *vm.EVM, signer types.Signer, tx *types.Transaction, fees Fees, pool *core.GasPool, index int) (*tracing.TxGasUsage, error) {
-	db, h := candidate.State, candidate.Header
+	db, h := candidate.postState, candidate.Header
 	msg, err := core.TransactionToMessage(tx, signer, h.BaseFee)
 	if err != nil {
 		return nil, &TransactionError{index, err}
@@ -420,7 +469,13 @@ func (candidate *Candidate) applyTransaction(evm *vm.EVM, signer types.Signer, t
 	base := new(big.Int).Mul(new(big.Int).SetUint64(result.UsedGas), h.BaseFee)
 	db.AddBalance(fees.Treasury, uint256.MustFromBig(base), tracing.BalanceIncreaseRewardTransactionFee)
 	candidate.Accesses.Merge(db.Finalise(evm.GetRules()))
-	receipt := core.MakeReceipt(evm, result, db, h.Number, common.Hash{}, h.Time, tx, pool.CumulativeUsed(), nil)
+	receipt := core.MakeReceipt(result, db, tx, pool.CumulativeUsed(), nil)
+	// Bid pricing checks the transaction hash before block assembly. The
+	// final block hash is filled in once all transactions have executed.
+	receipt.DeriveFields(signer, types.DeriveReceiptContext{
+		BlockNumber: h.Number.Uint64(), BlockTime: h.Time, BaseFee: h.BaseFee,
+		Tx: tx, TxIndex: uint(index), GasUsed: result.UsedGas, LogIndex: db.LogCount() - uint(len(receipt.Logs)),
+	})
 	candidate.Receipts = append(candidate.Receipts, receipt)
 	return result.GasUsage, nil
 }
@@ -477,7 +532,7 @@ func beforeOrigin(ctx context.Context, chain core.ChainContext, parent, h *types
 	if err := frozen.verifyRequestContracts(db, parent.Time); err != nil {
 		return nil, err
 	}
-	candidate := &Candidate{daEnvelopeUnits: frozen.Schedule.RulesAt(h.Time).DAEnvelopeUnits, traceSystemCall: frozen.TraceSystemCall, State: db, Header: h, Accesses: db.Finalise(evm.GetRules()), Witness: db.Witness()}
+	candidate := &Candidate{daEnvelopeUnits: frozen.Schedule.RulesAt(h.Time).DAEnvelopeUnits, traceSystemCall: frozen.TraceSystemCall, postState: db, Header: h, Accesses: db.Finalise(evm.GetRules()), Witness: db.Witness()}
 	if err := candidate.upgradePredeploys(evm, frozen, upgrades); err != nil {
 		return nil, err
 	}

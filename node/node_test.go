@@ -768,6 +768,10 @@ func TestInterruptedCommit(t *testing.T) {
 					t.Error(err)
 				}
 			}()
+			// Only a pending record publishes a new height in the restarted process.
+			if advanced := !n.History().LastAdvance().IsZero(); advanced != (installationStage && stage != "published") {
+				t.Fatalf("restart after %s reported advance=%t", stage, advanced)
+			}
 			if installationStage {
 				if n.Head() != wantHead {
 					t.Fatal("OpenNode did not restore the installed result before signer recovery")
@@ -878,8 +882,8 @@ func TestInterruptedCommit(t *testing.T) {
 			if n.Head() != wantHead || err != nil || !bytes.Equal(raw, want) {
 				t.Fatalf("recovered head/record mismatch: %v", err)
 			}
-			parent.Coordinator().Lock()
-			defer parent.Coordinator().Unlock()
+			parent.runtime.coordinator.Lock()
+			defer parent.runtime.coordinator.Unlock()
 			if got, err := parent.VerifyWitness(t.Context(), raw, w); err != nil || got != wantHead {
 				t.Fatalf("recovered witness: head %v, error %v", got, err)
 			}

@@ -8,15 +8,15 @@ import (
 	"github.com/metisl2/metis/storage"
 )
 
-func (n *Node) publishAuction(r *protocol.AuctionRecord) {
-	if n.OnPublicAuction == nil {
+func (n *Node) publishAuction(r *protocol.AuctionRecord, publish func(protocol.PublicAuction)) {
+	if publish == nil {
 		return
 	}
 	plan, err := n.PublicPlan(r.BuildContext().PublicationPlan)
 	if err != nil {
 		return
 	}
-	n.OnPublicAuction(r.PublicAuction(plan))
+	publish(r.PublicAuction(plan))
 }
 
 // VerifyPublicAuction authenticates an observation against the installed parent.
@@ -125,7 +125,8 @@ func (n *Node) observeInstalledAuction(a *protocol.PublicAuction, verifyRoute fu
 		return err
 	}
 	ref := key.Record(network)
-	if a.Open != r.Open {
+	installed, auction := r.Auction()
+	if !auction || a.Open != installed.Open {
 		parent := n.GetHeader(r.BuildContext().Parent.ExecutionHash, r.BuildContext().Parent.E)
 		open, err := consensus.Open(r.BuildContext().Parent, ref, n.image, parent, a.Open.PublicationPlan, a.Open.OpenTime, a.Open.Attempt, r.BuildContext().MaxCandidateBytes)
 		if err != nil {
@@ -147,7 +148,7 @@ func (n *Node) observeInstalledAuction(a *protocol.PublicAuction, verifyRoute fu
 	if err := verifyHistoricalAuction(a, policy, key); err != nil {
 		return err
 	}
-	if r.Validator == nil && !consensus.ConflictsWithResult(a, r.Open, r.Selection, r.Decision.DecisionWindowStart) {
+	if auction && !consensus.ConflictsWithResult(a, installed.Open, installed.Selection, installed.Decision.DecisionWindowStart) {
 		if a.Recovery.Notice == nil {
 			return nil
 		}

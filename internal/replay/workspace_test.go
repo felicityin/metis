@@ -1,7 +1,6 @@
 package replay
 
 import (
-	"compress/gzip"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,6 +14,8 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+
+	"github.com/metisl2/metis/internal/replay/settled"
 
 	pebblev2 "github.com/cockroachdb/pebble/v2"
 	"github.com/cockroachdb/pebble/v2/vfs"
@@ -38,21 +39,16 @@ import (
 
 func signedRecoveryHistory(t *testing.T) (*genesis.Image, *node.Node, [][]byte, string) {
 	t.Helper()
-	f, err := os.Open("../../spec/testvectors/requests/TestMaximumRecoveryRecords.json.gz")
+	f, err := os.Open("../../spec/testvectors/requests/TestMaximumRecoveryRecords.json")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = f.Close() }()
-	z, err := gzip.NewReader(f)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = z.Close() }()
 	var history struct {
 		Manifest json.RawMessage
 		Steps    []struct{ Record hexutil.Bytes }
 	}
-	if err := json.NewDecoder(z).Decode(&history); err != nil {
+	if err := json.NewDecoder(f).Decode(&history); err != nil {
 		t.Fatal(err)
 	}
 	network := t.TempDir()
@@ -103,7 +99,7 @@ func TestUnsignedReplayWorkspace(t *testing.T) {
 	commitment, _ := da.BatchCommitment([]common.Hash{id})
 	batch := l1sync.SettlementPublication{
 		AcceptedID: common.Hash{1},
-		Accepted:   checkpoint.VerifiedAccepted{BatchCommitment: commitment, Head: post, Outbox: outbox},
+		Accepted:   checkpoint.VerifiedAccepted{BatchCommitment: commitment, StateAnchor: post.Anchor(outbox)},
 		Batches:    []l1sync.BatchPublication{{BatchID: id, Manifest: manifest}},
 	}
 	if err := Finalized(t.Context(), io.Discard, image, dst, "", "", false, []l1sync.SettlementPublication{batch}, BlobSources{}); err == nil {
@@ -118,7 +114,13 @@ func TestUnsignedReplayWorkspace(t *testing.T) {
 		if wrongPost {
 			before := stage.node.Head()
 			substituted := inputs[0]
-			substituted.Winner.Bid.SequencerKeyID[0] ^= 1
+			edited, _ := substituted.Auction()
+			edited.Winner.Bid.SequencerKeyID[0] ^= 1
+			body, editErr := edited.Body()
+			if editErr != nil {
+				t.Fatal(editErr)
+			}
+			substituted.ResultBody = body
 			err := stage.node.ApplyAcceptedReplay(t.Context(), &substituted)
 			if err == nil || !strings.Contains(err.Error(), "bid KeyID differs from parent binding") || stage.node.Head() != before {
 				t.Fatalf("unsigned replay accepted a substituted historical key: %v", err)
@@ -133,13 +135,21 @@ func TestUnsignedReplayWorkspace(t *testing.T) {
 			}
 			other := inputs[0]
 			other.Header.Time++
-			if err := applyReplayInput(t.Context(), stage.node, "", 1, &other); err == nil {
-				t.Fatal("accepted mismatched installed replay inputs")
+			err := settled.Apply(t.Context(), stage.node, "", 1, &other)
+			conflict, ok := errors.AsType[*settled.Conflict](err)
+			if !ok || conflict.PublishedHeader == nil || *conflict.PublishedHeader != other.Header || stage.node.Halted() {
+				t.Fatal("unverified overlap must be rejected without halting")
+			}
+			other = inputs[0]
+			other.OriginalInput = append([]byte{1}, other.OriginalInput...)
+			err = settled.Apply(t.Context(), stage.node, "", 1, &other)
+			if _, ok := errors.AsType[*settled.Conflict](err); ok || err == nil || stage.node.Halted() {
+				t.Fatal("damaged input with an unchanged header is not a conflicting block")
 			}
 		}
 		for i := range inputs {
 			height := inputs[i].Header.Height
-			if err := applyReplayInput(t.Context(), stage.node, "", height, &inputs[i]); err != nil {
+			if err := settled.Apply(t.Context(), stage.node, "", height, &inputs[i]); err != nil {
 				t.Fatal(err)
 			}
 			want, err := signed.Records().InstalledHeadAt(height)
@@ -163,7 +173,7 @@ func TestUnsignedReplayWorkspace(t *testing.T) {
 		if wrongPost {
 			testBatch.Accepted.ExecutionRoot[0] ^= 1
 		}
-		_, err = installedReplayEndpoint(stage.node, testBatch)
+		_, err = settled.Endpoint(stage.node, testBatch)
 		if wrongPost {
 			if err == nil {
 				t.Fatal("accepted mismatched post anchor")
@@ -292,7 +302,7 @@ func TestReplaySettlementOfSeveralBatches(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return checkpoint.VerifiedAccepted{BatchCommitment: batch, Head: head, Outbox: outbox}
+		return checkpoint.VerifiedAccepted{BatchCommitment: batch, StateAnchor: head.Anchor(outbox)}
 	}
 	one, _ := da.BatchCommitment([]common.Hash{batches[0].BatchID})
 	many, _ := da.BatchCommitment([]common.Hash{batches[1].BatchID, batches[2].BatchID, batches[3].BatchID})
@@ -343,6 +353,12 @@ func TestReplaySettlementOfSeveralBatches(t *testing.T) {
 	if _, _, err := resumeReplay(n, interior, settlements, false); err == nil {
 		t.Fatal("resumed from the end of an interior Batch")
 	}
+	if err := saveReplayCheckpoint(filepath.Dir(interior), interior, replayCheckpoint{second.AcceptedID, installed(1)}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := resumeReplay(n, interior, settlements, false); err == nil || n.Halted() {
+		t.Fatal("a wrong cursor ID alone must fail without a halt")
+	}
 
 	with := func(change func(*l1sync.SettlementPublication)) l1sync.SettlementPublication {
 		changed := second
@@ -376,8 +392,16 @@ func TestReplaySettlementOfSeveralBatches(t *testing.T) {
 			batches[3].BatchID, "replayed endpoint differs from Accepted"},
 	} {
 		_, gap := replayToCheckpoint(t.Context(), image, n, "", cursor, test.settlement, sources)
-		if gap == nil || gap.BatchID != test.batch || !strings.Contains(gap.Reason, test.reason) {
+		if gap == nil || gap.BatchID != test.batch || !strings.Contains(gap.Cause.Error(), test.reason) || n.Halted() {
 			t.Fatalf("%s: %v", test.name, gap)
+		}
+		conflict, ok := errors.AsType[*settled.Conflict](gap)
+		if ok != (test.settlement.Accepted.StateAnchor != second.Accepted.StateAnchor) {
+			t.Fatalf("%s: wrong conflict classification: %v", test.name, gap)
+		}
+		if ok && (conflict.InstalledHead == nil || *conflict.InstalledHead != installed(6) ||
+			(test.settlement.Accepted.Outbox != second.Accepted.Outbox && (conflict.InstalledOutbox == nil || *conflict.InstalledOutbox != second.Accepted.Outbox))) {
+			t.Fatalf("%s: missing local endpoint evidence", test.name)
 		}
 		wantCursorAtFirst()
 	}

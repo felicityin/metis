@@ -24,12 +24,11 @@ import (
 // Compare the exact same three heights and execution inputs on loopback.
 // Time only the transfers and installation, with both endpoints in this process.
 func TestHistoryEvidenceCosts(t *testing.T) {
-	t.Chdir("../..")
 	ctx := t.Context()
 	src := unpackHistory(t, "consensus")
 	for _, mode := range []string{"native", "proof", "finalized", "mixed"} {
 		t.Run(mode, func(t *testing.T) {
-			sender := serviceAtGenesis(t, "spec/genesis", "")
+			sender := serviceAtGenesis(t, testGenesis, "")
 			if err := sender.bootstrap(ctx, src, 3); err != nil {
 				t.Fatal(err)
 			}
@@ -45,7 +44,7 @@ func TestHistoryEvidenceCosts(t *testing.T) {
 				}
 				raw = append(raw, record)
 			}
-			local := serviceAtGenesis(t, "spec/genesis", "")
+			local := serviceAtGenesis(t, testGenesis, "")
 			if err := local.host.Connect(ctx, peer.AddrInfo{ID: sender.host.ID(), Addrs: sender.host.Addrs()}); err != nil {
 				t.Fatal(err)
 			}
@@ -57,7 +56,7 @@ func TestHistoryEvidenceCosts(t *testing.T) {
 				}
 				proofBytes = serveCostProof(t, sender, local, end)
 			}
-			var view protocol.SettlementView
+			var view protocol.SettlementFacts
 			if mode == "finalized" || mode == "mixed" {
 				start, end := 1, 3
 				if mode == "mixed" {
@@ -83,7 +82,7 @@ func TestHistoryEvidenceCosts(t *testing.T) {
 				var before, after gethmetrics.CPUStats
 				gethmetrics.ReadCPUStats(&before)
 				start := time.Now()
-				ok, err := local.refreshPublicHistory(ctx, sender.host.ID())
+				ok, err := pullPublicPage(local, ctx, sender.host.ID())
 				elapsed += time.Since(start)
 				gethmetrics.ReadCPUStats(&after)
 				cpu += after.LocalTime - before.LocalTime
@@ -140,7 +139,7 @@ func serveCostProof(t *testing.T, sender, local *service, end uint64) int {
 	return len(wire)
 }
 
-func serveCostManifest(t *testing.T, sender *service, raw [][]byte, start, end int) protocol.SettlementView {
+func serveCostManifest(t *testing.T, sender *service, raw [][]byte, start, end int) protocol.SettlementFacts {
 	t.Helper()
 	id := common.Hash{1}
 	schedule := sender.image.Schedule
@@ -160,7 +159,7 @@ func serveCostManifest(t *testing.T, sender *service, raw [][]byte, start, end i
 	if err := os.WriteFile(filepath.Join(sender.retention.FinalityEvidence, batch.Hex()+".manifest.abi"), wire, 0600); err != nil {
 		t.Fatal(err)
 	}
-	view := protocol.SettlementView{Network: m.NetworkInstanceID, Genesis: sender.image.Commitments.GenesisBlockID, Instance: id}
+	view := protocol.SettlementFacts{Network: m.NetworkInstanceID, Genesis: sender.image.Commitments.GenesisBlockID, Instance: id}
 	for _, h := range []int{start - 1, end} {
 		if h == 0 {
 			continue
@@ -173,12 +172,12 @@ func serveCostManifest(t *testing.T, sender *service, raw [][]byte, start, end i
 		if err != nil {
 			t.Fatal(err)
 		}
-		f := protocol.FinalizedRange{Head: head, ID: common.Hash{byte(h)}, RegisteredID: id, Outbox: &box}
+		f := protocol.FinalizedRange{Head: head.BlockAnchor(), ID: common.Hash{byte(h)}, RegisteredID: id, Outbox: &box}
 		if h == end {
 			f.BatchCommitment = batch
 		}
 		view.FinalizedRecords = append(view.FinalizedRecords, f)
-		view.Finalized, view.FinalizedID = &head, f.ID
+		view.Finalized, view.FinalizedID = new(head.BlockAnchor()), f.ID
 	}
 	return view
 }

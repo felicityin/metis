@@ -24,13 +24,13 @@ import (
 )
 
 func (a *ethAPI) ChainId() *hexutil.Big {
-	return (*hexutil.Big)(a.read().ExecutionChain().Config().ChainID)
+	return (*hexutil.Big)(a.read().ExecutionHistory().Config().ChainID)
 }
 func (a *ethAPI) BlockNumber() hexutil.Uint64 {
 	return hexutil.Uint64(a.read().Head().E)
 }
 
-func rpcHeader(n execution.Chain, ref rpc.BlockNumberOrHash) (*types.Header, error) {
+func rpcHeader(n execution.History, ref rpc.BlockNumberOrHash) (*types.Header, error) {
 	if hash, ok := ref.Hash(); ok {
 		return n.CanonicalHeaderByHash(hash)
 	}
@@ -48,7 +48,7 @@ func rpcHeader(n execution.Chain, ref rpc.BlockNumberOrHash) (*types.Header, err
 	case num == rpc.EarliestBlockNumber:
 		height = n.GenesisHeight()
 	case num == rpc.SafeBlockNumber || num == rpc.FinalizedBlockNumber:
-		view, err := n.SettlementView()
+		view, err := n.ExecutionAnchors()
 		if err != nil {
 			return nil, err
 		}
@@ -64,8 +64,11 @@ func rpcHeader(n execution.Chain, ref rpc.BlockNumberOrHash) (*types.Header, err
 	return n.InstalledHeader(height)
 }
 
-func settlementHeight(view protocol.SettlementView, tag rpc.BlockNumber) (uint64, error) {
-	h := view.ExecutionAnchor(tag == rpc.FinalizedBlockNumber)
+func settlementHeight(view protocol.ExecutionAnchors, tag rpc.BlockNumber) (uint64, error) {
+	h := view.Safe
+	if tag == rpc.FinalizedBlockNumber {
+		h = view.Finalized
+	}
 	if h == nil {
 		return 0, errors.New(tag.String() + " execution anchor not reached")
 	}
@@ -80,7 +83,7 @@ func blockOrLatest(ref *rpc.BlockNumberOrHash) rpc.BlockNumberOrHash {
 }
 
 func rpcState(n execution.Chain, ref rpc.BlockNumberOrHash) (*types.Header, *state.StateDB, error) {
-	h, err := rpcHeader(n, ref)
+	h, err := rpcHeader(n.History, ref)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -91,8 +94,11 @@ func rpcState(n execution.Chain, ref rpc.BlockNumberOrHash) (*types.Header, *sta
 	return h, db, err
 }
 
-func (a *ethAPI) GetBalance(addr common.Address, ref rpc.BlockNumberOrHash) (*hexutil.Big, error) {
-	view, closeView := a.openState()
+func (a *ethAPI) GetBalance(ctx context.Context, addr common.Address, ref rpc.BlockNumberOrHash) (*hexutil.Big, error) {
+	view, closeView, err := a.openState(ctx)
+	if err != nil {
+		return nil, err
+	}
 	defer closeView()
 	_, db, err := rpcState(view.ExecutionChain(), ref)
 	if err != nil {
@@ -178,7 +184,10 @@ func (e callRevert) ErrorCode() int { return 3 }
 func (e callRevert) ErrorData() any { return e.data }
 
 func (a *ethAPI) Call(ctx context.Context, args callArgs, ref *rpc.BlockNumberOrHash) (hexutil.Bytes, error) {
-	view, closeView := a.openState()
+	view, closeView, err := a.openState(ctx)
+	if err != nil {
+		return nil, err
+	}
 	defer closeView()
 	n := view.ExecutionChain()
 	h, db, err := rpcState(n, blockOrLatest(ref))
@@ -212,7 +221,7 @@ func jsonFields(value json.Marshaler) (rpcFields, error) {
 	return fields, err
 }
 
-func rpcTx(n execution.Chain, tx *types.Transaction, h *types.Header, index uint64) (rpcFields, error) {
+func rpcTx(n execution.History, tx *types.Transaction, h *types.Header, index uint64) (rpcFields, error) {
 	fields, err := jsonFields(tx)
 	if err != nil {
 		return nil, err
@@ -243,13 +252,13 @@ func (a *ethAPI) GetTransactionByHash(ctx context.Context, hash common.Hash) (rp
 	return rpcTx(chain, tx, h, index)
 }
 
-func (a *ethAPI) transactionByHash(ctx context.Context, hash common.Hash) (execution.Chain, *types.Transaction, *types.Header, uint64, error) {
+func (a *ethAPI) transactionByHash(ctx context.Context, hash common.Hash) (execution.History, *types.Transaction, *types.Header, uint64, error) {
 	for {
 		if err := ctx.Err(); err != nil {
-			return execution.Chain{}, nil, nil, 0, err
+			return execution.History{}, nil, nil, 0, err
 		}
 		view := a.read()
-		chain := view.ExecutionChain()
+		chain := view.ExecutionHistory()
 		tx, h, index, err := chain.PublishedTransaction(hash)
 		if err != nil || tx != nil {
 			return chain, tx, h, index, err
@@ -267,7 +276,7 @@ func (a *ethAPI) GetBlockByNumber(num rpc.BlockNumber, full bool) (rpcFields, er
 func (a *ethAPI) GetBlockByHash(hash common.Hash, full bool) (rpcFields, error) {
 	return a.block(rpc.BlockNumberOrHashWithHash(hash, true), full)
 }
-func publishedBlock(n execution.Chain, ref rpc.BlockNumberOrHash) (*types.Block, error) {
+func publishedBlock(n execution.History, ref rpc.BlockNumberOrHash) (*types.Block, error) {
 	h, err := rpcHeader(n, ref)
 	if err != nil || h == nil {
 		return nil, err
@@ -280,7 +289,7 @@ func publishedBlock(n execution.Chain, ref rpc.BlockNumberOrHash) (*types.Block,
 }
 
 func (a *ethAPI) block(ref rpc.BlockNumberOrHash, full bool) (rpcFields, error) {
-	n := a.read().ExecutionChain()
+	n := a.read().ExecutionHistory()
 	b, err := publishedBlock(n, ref)
 	if err != nil || b == nil {
 		return nil, err
@@ -322,7 +331,7 @@ func (a *poolAPI) ContentFrom(addr common.Address) (map[string]map[string]rpcFie
 	if err != nil {
 		return nil, err
 	}
-	chain := a.eth.read().ExecutionChain()
+	chain := a.eth.read().ExecutionHistory()
 	content := make(map[string]map[string]rpcFields)
 	for group, txs := range map[string]types.Transactions{"pending": ready, "queued": queued} {
 		rows := make(map[string]rpcFields, len(txs))
@@ -345,7 +354,7 @@ func (a *ethAPI) GetBlockTransactionCountByHash(hash common.Hash) (*hexutil.Uint
 	return a.transactionCount(rpc.BlockNumberOrHashWithHash(hash, true))
 }
 func (a *ethAPI) transactionCount(ref rpc.BlockNumberOrHash) (*hexutil.Uint, error) {
-	b, err := publishedBlock(a.read().ExecutionChain(), ref)
+	b, err := publishedBlock(a.read().ExecutionHistory(), ref)
 	if err != nil || b == nil {
 		return nil, err
 	}
@@ -359,7 +368,7 @@ func (a *ethAPI) GetTransactionByBlockHashAndIndex(hash common.Hash, index hexut
 	return a.transactionAt(rpc.BlockNumberOrHashWithHash(hash, true), index)
 }
 func (a *ethAPI) transactionAt(ref rpc.BlockNumberOrHash, index hexutil.Uint) (rpcFields, error) {
-	chain := a.read().ExecutionChain()
+	chain := a.read().ExecutionHistory()
 	tx, h, err := transactionAt(chain, ref, index)
 	if err != nil || tx == nil {
 		return nil, err
@@ -367,7 +376,7 @@ func (a *ethAPI) transactionAt(ref rpc.BlockNumberOrHash, index hexutil.Uint) (r
 	return rpcTx(chain, tx, h, uint64(index))
 }
 
-func transactionAt(chain execution.Chain, ref rpc.BlockNumberOrHash, index hexutil.Uint) (*types.Transaction, *types.Header, error) {
+func transactionAt(chain execution.History, ref rpc.BlockNumberOrHash, index hexutil.Uint) (*types.Transaction, *types.Header, error) {
 	block, err := publishedBlock(chain, ref)
 	if err != nil || block == nil {
 		return nil, nil, err

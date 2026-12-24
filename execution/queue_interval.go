@@ -2,7 +2,6 @@ package execution
 
 import (
 	"context"
-	"errors"
 	"math/big"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -41,9 +40,6 @@ type QueueInterval struct {
 // The dequeue post-root precedes rewards. Each resolve post-root precedes
 // the corresponding native debit and any direct refund.
 func QueueTransition(ctx context.Context, chain core.ChainContext, db *state.StateDB, parent, header *types.Header, frozen NormalContext, txs types.Transactions) (*QueueInterval, error) {
-	if frozen.AfterTransactions != nil {
-		return nil, errors.New("queue replay requires a finalized bid")
-	}
 	block := core.NewEVMBlockContext(header, chain, &header.Coinbase)
 	evm := vm.NewEVM(block, db, chain.Config(), vm.Config{})
 	defer evm.Release()
@@ -51,7 +47,8 @@ func QueueTransition(ctx context.Context, chain core.ChainContext, db *state.Sta
 	if err != nil {
 		return nil, err
 	}
-	if err = c.applyTransactions(evm, txs, frozen.Fees); err != nil {
+	bid, err := c.runTransactions(evm, txs, frozen)
+	if err != nil {
 		return nil, err
 	}
 	post := uint32(len(txs) + 1) // #nosec G115 -- verified candidate count is bounded by the SSZ transaction list.
@@ -63,7 +60,7 @@ func QueueTransition(ctx context.Context, chain core.ChainContext, db *state.Sta
 	defer fresh.StopPrefetcher()
 	system := vm.NewEVM(block, fresh, chain.Config(), vm.Config{})
 	defer system.Release()
-	c.State = fresh
+	c.postState = fresh
 	out := &QueueInterval{ProtocolVersion: frozen.Schedule.VersionAt(header.Time), PreRoot: root, ChainID: chain.Config().ChainID.Uint64(), Number: header.Number.Uint64(), Slot: *header.SlotNumber, Timestamp: header.Time, GasLimit: header.GasLimit, BaseFee: (*hexutil.Big)(header.BaseFee), Coinbase: header.Coinbase}
 	capture := func(evm *vm.EVM, addr common.Address, input []byte, post uint32) ([]byte, vm.GasBudget, error) {
 		pre, err := prefixStateRoot(fresh, evm.GetRules(), false)
@@ -79,7 +76,7 @@ func QueueTransition(ctx context.Context, chain core.ChainContext, db *state.Sta
 		out.Calls = append(out.Calls, QueueCall{SystemCall: call, PreRoot: pre, PostRoot: root})
 		return output, gas, err
 	}
-	if err = c.endBlock(system, frozen, post, new(big.Int), capture); err != nil {
+	if err = c.endBlock(system, frozen, bid, post, new(big.Int), capture); err != nil {
 		return nil, err
 	}
 	out.PostRoot = fresh.IntermediateRoot(system.GetRules())

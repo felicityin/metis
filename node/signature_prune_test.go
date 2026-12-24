@@ -22,6 +22,7 @@ import (
 )
 
 func TestFinalizedSignaturePrune(t *testing.T) {
+	t.Parallel()
 	src := archivedSourceDirectory(t)
 	img := testgenesis.ApprovedFrom(t, src)
 	dir := t.TempDir()
@@ -54,7 +55,7 @@ func TestFinalizedSignaturePrune(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := protocol.FinalizedRange{Head: head, ID: common.Hash{1}, BatchCommitment: id, RegisteredID: common.Hash{2}, Outbox: &box}
+	f := protocol.FinalizedRange{Head: head.BlockAnchor(), ID: common.Hash{1}, BatchCommitment: id, RegisteredID: common.Hash{2}, Outbox: &box}
 	coverage, err := da.VerifyRecoveryPair([]da.RecoveryArchive{{FailureDomain: "east", Root: t.TempDir()}, {FailureDomain: "west", Root: t.TempDir()}}, f, func(da.RecoveryArchive) (da.SettledManifests, error) { return da.SettledManifests{m}, nil })
 	if err != nil {
 		t.Fatal(err)
@@ -65,7 +66,7 @@ func TestFinalizedSignaturePrune(t *testing.T) {
 	if err := n.PruneSignatureBatch(t.Context(), coverage, 2); err == nil {
 		t.Fatal("unfinalized prune succeeded")
 	}
-	if err := n.PublishSettlement(protocol.SettlementView{Network: n.image.NetworkInstanceID(), Genesis: img.Commitments.GenesisBlockID, Instance: common.Hash{3}, Finalized: &head, FinalizedID: f.ID, FinalizedRecords: []protocol.FinalizedRange{f}}); err != nil {
+	if err := n.PublishSettlement(protocol.SettlementFacts{Network: n.image.NetworkInstanceID(), Genesis: img.Commitments.GenesisBlockID, Instance: common.Hash{3}, Finalized: new(head.BlockAnchor()), FinalizedID: f.ID, FinalizedRecords: []protocol.FinalizedRange{f}}); err != nil {
 		t.Fatal(err)
 	}
 	if err := n.InstallFinalizedRange(t.Context(), da.SettledManifests{m}, nil); err != nil {
@@ -75,6 +76,20 @@ func TestFinalizedSignaturePrune(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	export := func() []byte {
+		t.Helper()
+		view := n.History()
+		input, err := view.Records().InstalledReplay(head.H)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var row bytes.Buffer
+		if err := view.WriteTransition(t.Context(), &row, &input); err != nil {
+			t.Fatal(err)
+		}
+		return row.Bytes()
+	}
+	wantRow := export()
 	pin := common.Hash{7}
 	if err := n.PinSignatureRange(pin, 1, 1); err != nil {
 		t.Fatal(err)
@@ -149,6 +164,9 @@ func TestFinalizedSignaturePrune(t *testing.T) {
 		if got, err := protocol.MarshalSSZ(&replay); err != nil || !bytes.Equal(got, wantReplay) {
 			t.Fatal("changed authenticated replay at pruned height", err)
 		}
+		if !bytes.Equal(export(), wantRow) {
+			t.Fatal("signature pruning changed conditional transition bytes")
+		}
 		fees.assertBlock(t, n)
 		fees.assertTxLookup(t, n, true)
 	}
@@ -175,6 +193,7 @@ func TestFinalizedSignaturePrune(t *testing.T) {
 // Interrupt the actual Pebble process, including the interval after Write
 // returns and before the explicit sync. Either durable outcome is valid there.
 func TestSignaturePruneCrash(t *testing.T) {
+	t.Parallel()
 	const childDir = "METIS_TEST_PRUNE_CRASH_DIR"
 	const exitAtBoundary = 84
 	dir := os.Getenv(childDir)
@@ -209,8 +228,8 @@ func TestSignaturePruneCrash(t *testing.T) {
 		if err != nil {
 			return da.RecoveryCoverage{}, err
 		}
-		f := protocol.FinalizedRange{Head: head, ID: common.Hash{1}, BatchCommitment: id, RegisteredID: common.Hash{2}, Outbox: &box}
-		if err := n.PublishSettlement(protocol.SettlementView{Network: n.image.NetworkInstanceID(), Genesis: img.Commitments.GenesisBlockID, Instance: common.Hash{3}, Finalized: &head, FinalizedID: f.ID, FinalizedRecords: []protocol.FinalizedRange{f}}); err != nil {
+		f := protocol.FinalizedRange{Head: head.BlockAnchor(), ID: common.Hash{1}, BatchCommitment: id, RegisteredID: common.Hash{2}, Outbox: &box}
+		if err := n.PublishSettlement(protocol.SettlementFacts{Network: n.image.NetworkInstanceID(), Genesis: img.Commitments.GenesisBlockID, Instance: common.Hash{3}, Finalized: new(head.BlockAnchor()), FinalizedID: f.ID, FinalizedRecords: []protocol.FinalizedRange{f}}); err != nil {
 			return da.RecoveryCoverage{}, err
 		}
 		if err := n.InstallFinalizedRange(t.Context(), da.SettledManifests{m}, nil); err != nil {
@@ -236,6 +255,7 @@ func TestSignaturePruneCrash(t *testing.T) {
 	}
 	for _, stage := range []string{"signature-prune-staged", "signature-prune-written", "signature-prune-synced"} {
 		t.Run(stage, func(t *testing.T) {
+			t.Parallel()
 			dir := t.TempDir()
 			n := installed(t, dir, img)
 			if err := n.ReplayDirectory(t.Context(), src, 3, nil); err != nil {
@@ -316,8 +336,8 @@ func checkPrunedKeyRevealPenalty(t *testing.T, n *Node, steps []requestStep, ref
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := protocol.FinalizedRange{ID: common.Hash{6}, BatchCommitment: id, RegisteredID: common.Hash{4}, Head: head, Outbox: &outbox}
-	if err := n.PublishSettlement(protocol.SettlementView{Network: n.image.NetworkInstanceID(), Genesis: n.image.Commitments.GenesisBlockID, Instance: common.Hash{3}, Finalized: &head, FinalizedID: f.ID, FinalizedRecords: []protocol.FinalizedRange{f}}); err != nil {
+	f := protocol.FinalizedRange{ID: common.Hash{6}, BatchCommitment: id, RegisteredID: common.Hash{4}, Head: head.BlockAnchor(), Outbox: &outbox}
+	if err := n.PublishSettlement(protocol.SettlementFacts{Network: n.image.NetworkInstanceID(), Genesis: n.image.Commitments.GenesisBlockID, Instance: common.Hash{3}, Finalized: new(head.BlockAnchor()), FinalizedID: f.ID, FinalizedRecords: []protocol.FinalizedRange{f}}); err != nil {
 		t.Fatal(err)
 	}
 	if err := n.InstallFinalizedRange(t.Context(), da.SettledManifests{m}, nil); err != nil {
@@ -379,7 +399,7 @@ func checkPrunedKeyRevealPenalty(t *testing.T, n *Node, steps []requestStep, ref
 				return input, nil
 			}
 			if method == "finalized" {
-				if err := dst.PublishSettlement(protocol.SettlementView{Network: n.image.NetworkInstanceID(), Genesis: n.image.Commitments.GenesisBlockID, Instance: common.Hash{3}, Finalized: &head, FinalizedID: f.ID, FinalizedRecords: []protocol.FinalizedRange{f}}); err != nil {
+				if err := dst.PublishSettlement(protocol.SettlementFacts{Network: n.image.NetworkInstanceID(), Genesis: n.image.Commitments.GenesisBlockID, Instance: common.Hash{3}, Finalized: new(head.BlockAnchor()), FinalizedID: f.ID, FinalizedRecords: []protocol.FinalizedRange{f}}); err != nil {
 					t.Fatal(err)
 				}
 			}

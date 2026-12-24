@@ -683,5 +683,5 @@ func TestSettlementStart(t *testing.T) {
 }
 
 func (a publicationAnchor) testRecord(commitment common.Hash) checkpoint.VerifiedAccepted {
-	return checkpoint.VerifiedAccepted{Head: a.head(), BatchCommitment: commitment, ProofConfigHash: common.Hash{3}, Outbox: a.Outbox}
+	return checkpoint.VerifiedAccepted{StateAnchor: a.anchor(), BatchCommitment: commitment, ProofConfigHash: common.Hash{3}}
 }

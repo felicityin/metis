@@ -80,7 +80,13 @@ type ReplayInput struct {
 // its block size; it is null for other heights and for heights installed
 // before it was kept.
 func (a *nativeAPI) GetReplayInput(ctx context.Context, height hexutil.Uint64) (*ReplayInput, error) {
-	in, err := a.read().ReplayInput(ctx, uint64(height))
+	view, closeView, err := a.openState(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer closeView()
+
+	in, err := view.ReplayInput(ctx, uint64(height))
 	if err != nil {
 		return nil, replayError(err)
 	}
@@ -126,8 +132,12 @@ type ReplayParent struct {
 // authenticates in the state of h: the published L1 source, and the latest
 // L1Origin record. The Witness of h+1 opens them only if h+1 touches them.
 func (a *nativeAPI) GetReplayParent(ctx context.Context, height hexutil.Uint64) (*ReplayParent, error) {
-	view, closeView := a.openState()
+	view, closeView, err := a.openState(ctx)
+	if err != nil {
+		return nil, err
+	}
 	defer closeView()
+
 	in, err := view.ReplayParent(ctx, uint64(height))
 	if err != nil {
 		return nil, replayError(err)
@@ -144,7 +154,13 @@ func (a *nativeAPI) GetReplayWitness(ctx context.Context, height, part hexutil.U
 	if uint64(part) > ^uint64(0)/replayWitnessPartBytes {
 		return nil, invalidParams(chainview.ErrWitnessPartSpan.Error())
 	}
-	raw, err := a.read().ReplayWitnessPart(ctx, uint64(height), uint64(part)*replayWitnessPartBytes, replayWitnessPartBytes)
+	view, closeView, err := a.openState(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer closeView()
+
+	raw, err := view.ReplayWitnessPart(ctx, uint64(height), uint64(part)*replayWitnessPartBytes, replayWitnessPartBytes)
 	return raw, replayError(err)
 }
 

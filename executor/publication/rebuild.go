@@ -9,17 +9,19 @@ import (
 	"slices"
 
 	"github.com/cockroachdb/pebble/v2"
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/crypto"
 
 	"github.com/metisl2/metis/executor/imt"
-	"github.com/metisl2/metis/executor/indexer"
 )
 
 var ErrNoCompleted = errors.New("no retained completed publications to rebuild")
 
-// Rebuild restores only the object coverage counters; it never rewinds queued
+// rebuildArchive restores only the object coverage counters; it never rewinds queued
 // responsibilities or removes remote objects. A crash can underestimate
 // coverage, so a later ordinary publication rechecks the missing prefix.
-func Rebuild(ctx context.Context, index *indexer.Index, ledger *pebble.DB, store Store, check RouteCheck) error {
+func (p Publisher) rebuildArchive(ctx context.Context, work string) error {
+	ledger := p.Ledger
 	tasks, err := completedTasks(ledger)
 	if err != nil {
 		return err
@@ -29,15 +31,15 @@ func Rebuild(ctx context.Context, index *indexer.Index, ledger *pebble.DB, store
 		return err
 	}
 	for _, t := range tasks {
-		if err = Publish(ctx, index, t.Height, t.Stage, t.Manifest, ledger, store, false, check); err != nil {
+		if err = p.publishRetained(ctx, work, t); err != nil {
 			// A damaged public catalog may prevent the normal append. Only
 			// a checked full repair may create discovery for this exact root.
-			if repairErr := Publish(ctx, index, t.Height, t.Stage, t.Manifest, ledger, store, true, check); repairErr != nil {
+			if repairErr := p.RepairPermanent(ctx, work, t); repairErr != nil {
 				return errors.Join(err, repairErr)
 			}
 		}
 		for _, dir := range catalogDirs(t.Manifest) {
-			if err = store.repairCatalog(ctx, ledger, dir, t.Manifest.RootRef); err != nil {
+			if err = p.Store.repairCatalog(ctx, ledger, dir, t.Manifest.RootRef); err != nil {
 				return err
 			}
 		}
@@ -80,23 +82,12 @@ func completedTasks(ledger *pebble.DB) ([]Task, error) {
 	return tasks, nil
 }
 
-// RunTask also freezes a one-shot invocation before it can expose the RootRef.
-// After a process exit the regular service may resume its exact dependencies.
-func RunTask(ctx context.Context, db *pebble.DB, t Task, publish func(context.Context, Task) error) error {
-	if prior, ok, err := taskValue[Task](db, jobKey(t)); err != nil {
-		return err
-	} else if ok {
-		if t.Manifest != prior.Manifest || t.Height != prior.Height {
-			return errors.New("conflicting frozen publication")
-		}
-		t = prior
-	}
+func commitPublication(db *pebble.DB, t Task, publish func() error) error {
 	raw, err := freezeReference(db, t)
 	if err != nil {
 		return err
 	}
-	err = publish(ctx, t)
-	if err != nil {
+	if err := publish(); err != nil {
 		return err
 	}
 	return finishTask(db, t, raw)
@@ -130,4 +121,63 @@ func freezeReference(db *pebble.DB, t Task) ([]byte, error) {
 		return nil, err
 	}
 	return raw, nil
+}
+
+func (s Store) PublishFirstProof(ctx context.Context, digest common.Hash, proof []byte) error {
+	return s.immutable(ctx, fmt.Sprintf("v1/first-proofs/%s.bin", digest), proof)
+}
+
+// Rebuild restores the retained bytes of first and live proofs, including
+// withdrawn branches. Only completed archive jobs can restore discovery.
+func (p Publisher) Rebuild(ctx context.Context, work string) error {
+	db, store := p.Ledger, p.Store
+	var retained bool
+	first := visitRetained(db, "first-bytes", func(key, proof []byte) error {
+		retained = true
+		digest := crypto.Keccak256Hash(proof)
+		if !bytes.Equal(key, []byte(digest.Hex())) {
+			return errors.New("retained first proof digest mismatch")
+		}
+		return store.PublishFirstProof(ctx, digest, proof)
+	})
+	live := visitRetained(db, "material", func(key, raw []byte) error {
+		retained = true
+		var intent liveIntent
+		if err := json.Unmarshal(raw, &intent); err != nil {
+			return err
+		}
+		t := intent.Task
+		if !bytes.Equal(key, []byte(t.Manifest.RootRef.Hex())) {
+			return errors.New("retained live task identity mismatch")
+		}
+		upload, err := p.prepare(t, func(f frozenEvidence) error {
+			return f.verifyLive(p.Image, intent.Post)
+		})
+		if err != nil {
+			return err
+		}
+		return upload.write(ctx, publicationCursor{})
+	})
+	archive := p.rebuildArchive(ctx, work)
+	// The ledger can contain only live publications before the first
+	// independently finalized endpoint.
+	if retained && errors.Is(archive, ErrNoCompleted) {
+		archive = nil
+	}
+	return errors.Join(first, live, archive)
+}
+
+func visitRetained(db *pebble.DB, name string, visit func([]byte, []byte) error) error {
+	prefix := []byte(name + "/")
+	it, err := db.NewIter(&pebble.IterOptions{LowerBound: prefix, UpperBound: []byte(name + "0")})
+	if err != nil {
+		return err
+	}
+	defer func() { _ = it.Close() }()
+	for it.First(); it.Valid(); it.Next() {
+		if err := visit(it.Key()[len(prefix):], it.Value()); err != nil {
+			return err
+		}
+	}
+	return it.Error()
 }

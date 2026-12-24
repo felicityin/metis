@@ -69,7 +69,7 @@ func (r *noCodeRPC) GetCode(_ context.Context, addr common.Address, block rpc.Bl
 func TestNoCodeWaitPolicy(t *testing.T) {
 	ctx := t.Context()
 	domain := common.Hash{1}
-	msg := scheduler.Message{MessageType: bridge.GenericCallKind, ID: common.Hash{2}, GenericTarget: common.Address{3}}
+	msg := bridge.Message{MessageType: bridge.GenericCallKind, ID: common.Hash{2}, GenericTarget: common.Address{3}}
 	backend := &noCodeRPC{target: msg.GenericTarget, delegate: common.Address{4}}
 	server := rpc.NewServer()
 	defer server.Stop()
@@ -108,9 +108,10 @@ func TestNoCodeWaitPolicy(t *testing.T) {
 		{name: "paused", blockTime: 20, wait: &wait, paused: true},
 		{name: "failed RPC", blockTime: 30, wait: &wait, rpcFailure: true},
 		{name: "reserved", blockTime: 40, wait: &wait, reserved: true},
-		{name: "first empty delegate", blockTime: 50, wait: &wait, code: types.AddressToDelegation(backend.delegate), observe: true},
+		{name: "only EIP-7702 redirects the code check", blockTime: 45, wait: &wait, code: types.AddressToEIP7851Delegation(backend.delegate), wantReady: true},
+		{name: "first empty delegate", blockTime: 50, wait: &wait, code: types.AddressToEIP7702Delegation(backend.delegate), observe: true},
 		{name: "before cutoff after restart", blockTime: 59, wait: &wait, observe: true},
-		{name: "delegate deployed at cutoff", blockTime: 60, wait: &wait, code: types.AddressToDelegation(backend.delegate), delegateCode: []byte{0}, wantReady: true},
+		{name: "delegate deployed at cutoff", blockTime: 60, wait: &wait, code: types.AddressToEIP7702Delegation(backend.delegate), delegateCode: []byte{0}, wantReady: true},
 		{name: "still empty at cutoff", blockTime: 60, wait: &wait, observe: true, stop: true},
 	} {
 		t.Log(step.name)

@@ -335,6 +335,11 @@ impl<'a> ReplaySchedule<'a> {
         })
     }
 
+    /// A Witness plan is restricted to the version in its journal.
+    pub fn selected_version(self) -> Option<crate::ProtocolVersion> {
+        self.selected
+    }
+
     pub fn network(self) -> B256 {
         self.network
     }
@@ -353,6 +358,28 @@ impl<'a> ReplaySchedule<'a> {
     pub fn plan(self) -> &'a crate::Schedule {
         self.plan
     }
+}
+
+/// Append one canonical unsigned SSZ record to the Batch fold.
+pub fn append_replay_height(prior: B256, height: u64, inputs: &[u8]) -> Result<B256> {
+    ensure!(
+        inputs.len() <= crate::normal::MAX_RECORD_BYTES,
+        "replay inputs exceed record size limit"
+    );
+    // One call over the whole record: a Guest runs `keccak256` on its
+    // precompile, and the incremental hasher in software. The domain, the
+    // height and the length come first: 32 + 8 + 4 bytes.
+    let mut record = Vec::with_capacity(44 + inputs.len());
+    record.extend_from_slice(keccak256(b"METIS_REPLAY_RECORD_V1").as_slice());
+    record.extend_from_slice(&height.to_be_bytes());
+    record.extend_from_slice(&u32::try_from(inputs.len())?.to_be_bytes());
+    record.extend_from_slice(inputs);
+
+    let mut step = Keccak256::new();
+    step.update(keccak256(b"METIS_REPLAY_STEP_V1"));
+    step.update(prior);
+    step.update(keccak256(record));
+    Ok(step.finalize())
 }
 
 /// Start the canonical record fold for a complete Batch. DA and the first

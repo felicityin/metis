@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -67,6 +68,31 @@ func TestTwoBlobRecovery(t *testing.T) {
 	if _, err := RecoverIndexedBatch(manifest, blobs, hashes, v1Schedule); err != nil {
 		t.Fatal(err)
 	}
+	t.Run("located copies stay bound to the ordered index", func(t *testing.T) {
+		positions := make([]MatchedBlob, len(blobs))
+		for i := range blobs {
+			input := bytes.Clone(blobs[i][:])
+			matched, err := MatchBlob(input, hashes[i])
+			if err != nil {
+				t.Fatal(err)
+			}
+			clear(input)
+			positions[i] = matched
+		}
+		got, _, err := RecoverLocatedBatch(manifest, hashes, v1Schedule, func(i int) (MatchedBlob, error) { return positions[i], nil })
+		if err != nil || len(got) != 2 || !got[1].EqualInputs(&history.records[1]) {
+			t.Fatal("lost ordered record", err)
+		}
+		_, _, err = RecoverLocatedBatch(manifest, hashes, v1Schedule, func(i int) (MatchedBlob, error) { return positions[0], nil })
+		if pos, ok := errors.AsType[*BlobError](err); !ok || pos.Index != 1 || !errors.Is(err, ErrBlobMismatch) {
+			t.Fatal("reused position", err)
+		}
+		unavailable := errors.New("missing source")
+		_, _, err = RecoverLocatedBatch(manifest, hashes, v1Schedule, func(i int) (MatchedBlob, error) { return MatchedBlob{}, unavailable })
+		if pos, ok := errors.AsType[*BlobError](err); !ok || pos.Index != 0 || !errors.Is(err, unavailable) || errors.Is(err, ErrBlobMismatch) {
+			t.Fatal("lost material error", err)
+		}
+	})
 	// A publisher can bind a genuine H1 stream to the correct installed
 	// H1-H2 commitments. Only recovery checks what those Blobs decode to.
 	short, content, index, err := packManifest(base, segments[:firstEnd], nil)
@@ -147,7 +173,7 @@ func (h journalHistory) BlockIDAt(height uint64) (common.Hash, error) {
 		return h.parent, nil
 	}
 	if height < uint64(len(h.records)) {
-		return h.records[height].Open.Parent.BlockID, nil
+		return h.records[height].BuildContext().Parent.BlockID, nil
 	}
 	return h.last, nil
 }
@@ -185,7 +211,15 @@ func TestInstalledSignatureJournal(t *testing.T) {
 		t.Fatal("accepted a different installed endpoint")
 	}
 	history.last = manifest.LastBlockID
-	history.records[1].Open.PublicationPlan[0] ^= 1
+	a, ok := history.records[1].Auction()
+	if !ok {
+		t.Fatal("expected auction record")
+	}
+	a.Open.PublicationPlan[0] ^= 1
+	history.records[1].ResultBody, err = a.Body()
+	if err != nil {
+		t.Fatal(err)
+	}
 	if _, err := derive(); err == nil {
 		t.Fatal("accepted a substituted record body")
 	}

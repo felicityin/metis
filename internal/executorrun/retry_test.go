@@ -234,7 +234,7 @@ func TestPreparedOccupiesIndexedReservation(t *testing.T) {
 	root := t.TempDir()
 	check(txmanager.Initialize(ctx, root, account, client, txmanager.View{Block: head}))
 	now, domain, id := time.Now(), common.Hash{1}, common.Hash{2}
-	indexed, err := txmanager.Open(root, account, client, nil, nil)
+	indexed, err := txmanager.Open(root, account, client, nil)
 	check(err)
 	tx := types.NewTx(&types.DynamicFeeTx{ChainID: account.ChainID, Nonce: 7, To: &sender, Gas: params.TxGas, GasTipCap: big.NewInt(params.GWei), GasFeeCap: big.NewInt(3 * params.GWei)})
 	// Leave an Indexed reservation on disk, then sign a single different
@@ -260,13 +260,14 @@ func TestPreparedOccupiesIndexedReservation(t *testing.T) {
 	check(indexed.Close())
 	local, err := signing.NewLocalKey(key)
 	check(err)
-	m, err := txmanager.Open(root, account, client, signing.Transaction{Key: local}, func(context.Context, txmanager.View, txmanager.Intent, *types.Transaction) (*txmanager.SpendingApproval, error) {
+	m, err := txmanager.Open(root, account, client, signing.Transaction{Key: local})
+	authorize := func(context.Context, txmanager.View, txmanager.Intent, *types.Transaction) (*txmanager.SpendingApproval, error) {
 		return testSpendingApproval(), nil
-	})
+	}
 	check(err)
 	defer func() { _ = m.Close() }()
 	intent := txmanager.Intent{Purpose: purpose, Authorization: common.Hash{1}, ProtocolVersion: 1, Messages: []common.Hash{{3}}}
-	hash, err := m.Submit(ctx, txmanager.View{Block: head}, intent, tx, false)
+	hash, err := (txmanager.Submission{Manager: m, Authorize: authorize}).Submit(ctx, txmanager.View{Block: head}, intent, tx, false)
 	check(err)
 	recoverRow := func(dir string, next uint64) {
 		t.Helper()
@@ -320,10 +321,10 @@ func TestPreparedOccupiesIndexedReservation(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		msg := scheduler.Message{ID: intent.Messages[0], SourceDomain: domain, MessageType: bridge.GenericCallKind}
+		msg := bridge.Message{ID: intent.Messages[0], SourceDomain: domain, MessageType: bridge.GenericCallKind}
 		sibling := msg
 		sibling.SourceNonce, sibling.ID = 1, common.Hash{4}
-		messages := []scheduler.Message{msg, sibling}
+		messages := []bridge.Message{msg, sibling}
 		q, e := scheduler.OpenQueue(t.TempDir(), account)
 		check(e)
 		defer func() { _ = q.Close() }()
@@ -339,7 +340,7 @@ func TestPreparedOccupiesIndexedReservation(t *testing.T) {
 		round := scanRound{worker: &worker{}, manager: m, queue: q, nonce: next, now: now, receipts: make(map[uint64]receiptReport)}
 		bad := msg
 		bad.ID = common.Hash{9}
-		if _, e = round.restoreMessages(ctx, []scheduler.Message{bad, sibling}); !errors.Is(e, errQueueProposal) {
+		if _, e = round.restoreMessages(ctx, []bridge.Message{bad, sibling}); !errors.Is(e, errQueueProposal) {
 			t.Fatal("displaced mismatched proposal", e)
 		}
 		_, e = round.restoreMessages(ctx, messages)
@@ -376,7 +377,7 @@ func TestInterruptedReservationRetryBeforeNonceReuse(t *testing.T) {
 	if err = txmanager.Initialize(ctx, root, account, client, txmanager.View{Block: head}); err != nil {
 		t.Fatal(err)
 	}
-	m, err := txmanager.Open(root, account, client, nil, nil)
+	m, err := txmanager.Open(root, account, client, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

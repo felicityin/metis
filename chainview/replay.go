@@ -95,7 +95,7 @@ func (n *View) ReplayInput(ctx context.Context, height uint64) (*ReplayInput, er
 		}
 	}
 
-	if protocol.CommitResult(r.Header.Kind) == protocol.InvalidPayload && (r.Decision.Predicate == protocol.InvalidExecutionHashPredicate || r.Decision.Predicate == protocol.InvalidExecutionBlockSizePredicate) {
+	if protocol.CommitResult(r.Header.Kind) == protocol.InvalidPayload && (r.Decision().Predicate == protocol.InvalidExecutionHashPredicate || r.Decision().Predicate == protocol.InvalidExecutionBlockSizePredicate) {
 		if in.CandidateHeader, err = storage.ReadCandidateHeader(n.cl, height); err != nil {
 			return nil, err
 		}
@@ -110,7 +110,7 @@ func (n *View) ReplayInput(ctx context.Context, height uint64) (*ReplayInput, er
 
 	// A record only plans a source other than the installed one when it was
 	// archived with that source's History, which a NORMAL has not yet consumed.
-	if r.Open.PublicationPlan != in.Published.AnchorRoot {
+	if r.BuildContext().PublicationPlan != in.Published.AnchorRoot {
 		if in.History == nil {
 			return nil, errors.New("missing pending source history")
 		}

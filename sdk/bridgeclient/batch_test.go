@@ -14,7 +14,6 @@ import (
 	"github.com/ethereum/go-ethereum/common/hexutil"
 
 	"github.com/metisl2/metis/executor/imt"
-	"github.com/metisl2/metis/executor/scheduler"
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/protocol/bridge"
 )
@@ -83,31 +82,31 @@ func TestExecuteMessages(t *testing.T) {
 			}
 		}
 	})
-	var ranges [2]Proof
+	var ranges [2]selection
 	for i := range ranges {
-		ranges[i], err = BuildRange(t.Context(), origin.Client(), base, fixture.Source, fixture.Next, uint64(i), 1, 1<<20)
+		ranges[i].Proof, err = BuildRange(t.Context(), origin.Client(), base, fixture.Source, fixture.Next, uint64(i), 1, 1<<20)
 		if err != nil {
 			t.Fatal(err)
 		}
 	}
 	opening := bridge.RootProof{Height: 2, AcceptedID: fixture.Batch.AcceptedID}
-	open := func(Proof) (bridge.RootProof, error) { return opening, nil }
-	data, err := batchCalldata(ranges[:], open)
+	ranges[0].auth.opening, ranges[1].auth.opening = opening, opening
+	data, err := batchCalldata(ranges[:])
 	if err != nil || !bytes.Equal(data, fixture.Batch.First) {
 		t.Fatal("first authentication calldata differs", err)
 	}
-	decoded, err := scheduler.BatchInputs(bridge.ExecuteMessagesMethod(), data)
+	decoded, err := bridge.BatchInputs(bridge.ExecuteMessagesMethod(), data)
 	if err != nil || len(decoded.Roots) != 1 || decoded.Roots[0].Identity != ranges[0].Identity ||
 		len(decoded.Ranges) != 2 || decoded.Ranges[1].StartNonce != 1 {
 		t.Fatal("dispatcher batch lost root identity or source range", err)
 	}
-	opening = bridge.RootProof{}
-	data, err = batchCalldata([]Proof{ranges[1], ranges[0]}, open)
+	ranges[0].auth.opening, ranges[1].auth.opening = bridge.RootProof{}, bridge.RootProof{}
+	data, err = batchCalldata([]selection{ranges[1], ranges[0]})
 	if err != nil || !bytes.Equal(data, fixture.Batch.Cached) {
 		t.Fatal("cached execution calldata differs", err)
 	}
-	for _, invalid := range [][]Proof{nil, {ranges[0], ranges[0]}, make([]Proof, scheduler.MaxBatchRanges+1), {{Envelopes: make([]hexutil.Bytes, scheduler.MaxBatchMessages+1)}}} {
-		if _, err = batchCalldata(invalid, open); err == nil {
+	for _, invalid := range [][]selection{nil, {ranges[0], ranges[0]}, make([]selection, bridge.MaxBatchRanges+1), {{Envelopes: make([]hexutil.Bytes, bridge.MaxBatchMessages+1)}}} {
+		if _, err = batchCalldata(invalid); err == nil {
 			t.Fatal("accepted invalid execution batch")
 		}
 	}

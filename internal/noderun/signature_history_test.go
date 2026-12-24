@@ -2,22 +2,23 @@ package noderun
 
 import (
 	"bytes"
-	"compress/gzip"
 	"context"
-	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/crypto"
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
 	"github.com/libp2p/go-libp2p/core/peer"
 
+	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/internal/proofverify"
+	"github.com/metisl2/metis/internal/testarchive"
 	"github.com/metisl2/metis/internal/testkeys"
 	"github.com/metisl2/metis/l1source"
 	metisnode "github.com/metisl2/metis/node"
@@ -26,6 +27,12 @@ import (
 	"github.com/metisl2/metis/snapshot"
 	"github.com/metisl2/metis/storage"
 )
+
+func pullPublicPage(s *service, ctx context.Context, id peer.ID) (bool, error) {
+	before := s.commonHead()
+	err := s.pullStep(ctx, id, before, false, s.refreshPublicHistory)
+	return s.commonHead().H > before.H, err
+}
 
 type historyFixtureVerifier struct {
 	journal protocol.SignaturePublicValues
@@ -38,8 +45,52 @@ func (v historyFixtureVerifier) Verify(_ context.Context, j protocol.SignaturePu
 	return nil
 }
 
+// A pinned RPC reader can still need the coordinator. Keep the read open
+// until the range writer is queued, then check that the reader can finish.
+func refreshWithPinnedReader(t *testing.T, local *service, source peer.ID) (bool, error) {
+	t.Helper()
+	view, release, err := local.openRPCState(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var advanced bool
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		advanced, err = pullPublicPage(local, t.Context(), source)
+	}()
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	for local.stateGeneration.TryAcquire(1) {
+		local.stateGeneration.Release(1)
+		select {
+		case <-done:
+			release()
+			t.Fatalf("range completed while the old generation was pinned: %v", err)
+		case <-tick.C:
+		}
+	}
+	if local.mu.TryLock() {
+		if local.node.Head() != view.Head() {
+			t.Error("range became visible before draining RPC readers")
+		}
+		local.mu.Unlock()
+	} else {
+		t.Error("range writer held the coordinator while draining RPC readers")
+	}
+	release()
+	<-done
+	return advanced, err
+}
+
+func (s *service) pullFinalized(ctx context.Context, id peer.ID) error {
+	return s.pullStep(ctx, id, s.commonHead(), false, func(ctx context.Context, step *historyStep) error {
+		return s.syncFinalizedRange(ctx, step, s.node.History().FinalizedCandidates(step.parent.H))
+	})
+}
+
 func TestMixedPublicHistory(t *testing.T) {
-	t.Chdir("../..")
+	t.Parallel()
 	ctx := t.Context()
 	nodes := archivedServices(t, "consensus", "consensus")
 	local, remote := nodes[0], nodes[1]
@@ -63,11 +114,51 @@ func TestMixedPublicHistory(t *testing.T) {
 	if err := remote.node.InstallSignatureRange(ctx, local.proofVerifier, &a, nil); err != nil {
 		t.Fatal(err)
 	}
+	local.historyWake, local.signatureWake = make(chan struct{}, 1), make(chan struct{}, 1)
 	advance := func(want uint64) {
 		t.Helper()
-		ok, err := local.refreshPublicHistory(ctx, remote.host.ID())
+		raw, err := remote.node.Records().InstalledRecord(want)
+		if err != nil {
+			t.Fatal(err)
+		}
+		record, err := protocol.DecodeRecord(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		plan, err := local.node.PublicPlan(record.Open.PublicationPlan)
+		if err != nil {
+			t.Fatal(err)
+		}
+		digest, err := protocol.SigningDigest(protocol.OpenSigning, &record.Open)
+		if err != nil {
+			t.Fatal(err)
+		}
+		open := protocol.PublicAuction{Open: record.Open, OpenSignature: alternateValidatorSignature(t, digest), Plan: plan}
+		ref, err := p2p.AuctionReference(&open)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := local.cacheAuction(ref, &open); err != nil || len(local.active.Inventory(want).Refs) != 1 {
+			t.Fatalf("cache live H%d Open: %v", want, err)
+		}
+		var ok bool
+		if want == 2 || want == 3 {
+			ok, err = refreshWithPinnedReader(t, local, remote.host.ID())
+		} else {
+			ok, err = pullPublicPage(local, ctx, remote.host.ID())
+		}
 		if err != nil || !ok || local.node.Head().H != want {
 			t.Fatalf("sync H%d: got H%d, %v", want, local.node.Head().H, err)
+		}
+		if len(local.active.Inventory(want).Refs) != 0 || local.active.Read(ref) != nil {
+			t.Errorf("H%d auction still active after installation", want)
+		}
+		for _, ch := range []chan struct{}{local.historyWake, local.signatureWake} {
+			select {
+			case <-ch:
+			default:
+				t.Errorf("missing H%d maintenance wake", want)
+			}
 		}
 	}
 	advance(2)
@@ -83,12 +174,12 @@ func TestMixedPublicHistory(t *testing.T) {
 		t.Fatalf("proof suffix has raw signatures: %v", err)
 	}
 	// A second observer can fetch the proof, replay and witness directly from a proof-only height.
-	mirror := serviceAtGenesis(t, "spec/genesis", "")
+	mirror := serviceAtGenesis(t, testGenesis, "")
 	if err := mirror.host.Connect(ctx, peer.AddrInfo{ID: local.host.ID(), Addrs: local.host.Addrs()}); err != nil {
 		t.Fatal(err)
 	}
 	mirror.proofConfig, mirror.proofVerifier = local.proofConfig, local.proofVerifier
-	if err := mirror.syncSignatureRange(ctx, local.host.ID()); err != nil || mirror.node.Head() != local.node.Head() {
+	if err := mirror.pullStep(ctx, local.host.ID(), mirror.commonHead(), false, mirror.syncSignatureRange); err != nil || mirror.node.Head() != local.node.Head() {
 		t.Fatalf("proof-only archive: %v", err)
 	}
 
@@ -114,19 +205,48 @@ func TestMixedPublicHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 	f := protocol.FinalizedRange{ID: common.Hash{3}, BatchCommitment: batch, RegisteredID: common.Hash{4}, Outbox: &protocol.OutboxCheckpoint{}}
-	f.Head, err = remote.node.Records().InstalledHeadAt(3)
+	observed, err := remote.node.Records().InstalledHeadAt(3)
 	if err != nil {
 		t.Fatal(err)
 	}
-	parent := protocol.FinalizedRange{ID: common.Hash{2}, RegisteredID: common.Hash{4}, Head: local.node.Head(), Outbox: &protocol.OutboxCheckpoint{}}
-	view := protocol.SettlementView{Network: j.NetworkInstanceID, Genesis: local.image.Commitments.GenesisBlockID, Instance: id, Finalized: &f.Head, FinalizedID: f.ID, FinalizedRecords: []protocol.FinalizedRange{parent, f}}
+	f.Head = observed.BlockAnchor()
+	parentHead := local.node.Head()
+	parent := protocol.FinalizedRange{ID: common.Hash{2}, RegisteredID: common.Hash{4}, Head: parentHead.BlockAnchor(), Outbox: &protocol.OutboxCheckpoint{}}
+	view := protocol.SettlementFacts{Network: j.NetworkInstanceID, Genesis: local.image.Commitments.GenesisBlockID, Instance: id, Finalized: &f.Head, FinalizedID: f.ID, FinalizedRecords: []protocol.FinalizedRange{parent, f}}
 	if err := local.node.PublishSettlement(view); err != nil {
 		t.Fatal(err)
 	}
+	t.Run("SigningConflict", func(t *testing.T) {
+		testSigningConflict(t, local, remote, view)
+	})
 	wrong := m
 	wrong.ReplayCommitment[0] ^= 1
-	if err := local.node.InstallFinalizedRange(ctx, da.SettledManifests{wrong}, nil); err == nil || local.node.Head() != parent.Head || local.node.Halted() {
+	if err := local.node.InstallFinalizedRange(ctx, da.SettledManifests{wrong}, nil); err == nil || local.node.Head() != parentHead || local.node.Halted() {
 		t.Fatalf("unmatched manifest changed history: %v", err)
+	}
+	// A well-formed local file can still be for a different commitment or
+	// height. Neither failure should mask the next usable candidate.
+	local.retention.FinalityEvidence = t.TempDir()
+	badID, badEnd := f, f
+	badID.BatchCommitment = common.Hash{9}
+	badEnd.Head.H++
+	if err := os.WriteFile(filepath.Join(local.retention.FinalityEvidence, badID.BatchCommitment.Hex()+".manifest.abi"), encoded, 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		candidates []protocol.FinalizedRange
+		want       string
+	}{
+		{nil, p2p.ErrMissingHistory.Error()},
+		{[]protocol.FinalizedRange{badID}, "commitment mismatch"},
+		{[]protocol.FinalizedRange{badID, badEnd}, "range H3-H3"},
+	} {
+		err := local.pullStep(ctx, remote.host.ID(), parentHead, false, func(ctx context.Context, step *historyStep) error {
+			return local.syncFinalizedRange(ctx, step, tc.candidates)
+		})
+		if !errors.Is(err, p2p.ErrMissingHistory) || !strings.Contains(err.Error(), tc.want) || local.commonHead() != parentHead {
+			t.Errorf("exhausted candidates, want %q with unchanged head, got %v", tc.want, err)
+		}
 	}
 	advance(3)
 	page, err = remote.host.HistoryAvailability(ctx, local.host.ID(), p2p.AvailabilityRequest{Height: 3})
@@ -148,12 +268,31 @@ func TestMixedPublicHistory(t *testing.T) {
 	if err := local.host.Connect(ctx, peer.AddrInfo{ID: mirror.host.ID(), Addrs: mirror.host.Addrs()}); err != nil {
 		t.Fatal(err)
 	}
+	// The bundle alone cannot authenticate a proof-only height.
+	history := mirror.node.History()
+	mirror.history.ServeSignatureEvidence(func(uint64) (*protocol.ProofArtifact, error) {
+		return nil, errors.New("interrupt archive proof")
+	}, history.EvidenceCoverage)
+	if _, err := local.replayArchive(ctx, mirror.host.ID(), local.node.History().GenesisArchiveCursor(), 2); !errors.Is(err, errArchiveUnavailable) || !p2p.HistoryInterrupted(err) {
+		t.Fatalf("interrupted archive proof: %v", err)
+	}
+	mirror.history.ServeSignatureEvidence(history.SignatureEvidence, history.EvidenceCoverage)
 	cursor, err := local.replayArchive(ctx, mirror.host.ID(), local.node.History().GenesisArchiveCursor(), 2)
 	if err != nil || cursor.Head != mirror.node.Head() {
 		t.Fatal("proof-only witness archive", err)
 	}
 	if _, err := local.recoverArchiveRange(ctx, mirror.host.ID(), snapshot.Trust{}, false, cursor.Head); err != nil {
 		t.Fatal("proof-only recovery workspace", err)
+	}
+	// A later valid candidate in the same step supersedes the diagnostic.
+	if err := mirror.node.PublishSettlement(view); err != nil {
+		t.Fatal(err)
+	}
+	err = mirror.pullStep(ctx, local.host.ID(), parentHead, false, func(ctx context.Context, step *historyStep) error {
+		return mirror.syncFinalizedRange(ctx, step, []protocol.FinalizedRange{badEnd, f})
+	})
+	if err != nil || mirror.commonHead() != observed {
+		t.Fatal("failed to use the next finalized candidate", err)
 	}
 	var prefix [][]byte
 	for h := uint64(1); h <= 2; h++ {
@@ -201,7 +340,7 @@ func TestMixedPublicHistory(t *testing.T) {
 	if _, err := local.pruneWitnesses(ctx, 1, 2); err != nil {
 		t.Fatalf("Full Gateway could not independently verify its two Archives: %v", err)
 	}
-	stale := serviceAtGenesis(t, "spec/genesis", "")
+	stale := serviceAtGenesis(t, testGenesis, "")
 	stale.proofConfig, stale.proofVerifier = local.proofConfig, local.proofVerifier
 	key, err := crypto.ToECDSA(common.LeftPadBytes([]byte{1}, 32))
 	if err != nil {
@@ -219,7 +358,7 @@ func TestMixedPublicHistory(t *testing.T) {
 	if _, err := stale.host.FetchBundle(ctx, gateway.ID, 1); err == nil {
 		t.Fatal("Gateway offered a relayed Witness as independently stored history")
 	}
-	if err := stale.syncSignatureRange(ctx, gateway.ID); err != nil || stale.node.Head() != parent.Head {
+	if err := stale.pullStep(ctx, gateway.ID, stale.commonHead(), false, stale.syncSignatureRange); err != nil || stale.node.Head() != parentHead {
 		t.Fatalf("stale signer could not replay proof-backed history through the Full Gateway: %v", err)
 	}
 	if err := stale.node.PublishSettlement(view); err != nil {
@@ -233,38 +372,89 @@ func TestMixedPublicHistory(t *testing.T) {
 	}
 }
 
+// Use the relay ACL of the fixture host to observe its cached authority.
+// The validator journal signed a different Selection at the installed H1.
+func testSigningConflict(t *testing.T, client, remote *service, view protocol.SettlementFacts) {
+	other := serviceAtGenesis(t, testGenesis, "")
+	anchor := other.image.Anchor()
+	facts := l1source.ArchivedFacts{anchor.Finality: anchor}
+	v, err := testkeys.Open(t.TempDir(), auctionFixtureKey(t, 1).Private, facts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = v.Close() }()
+	seq, err := testkeys.Open(t.TempDir(), auctionFixtureKey(t, 2).Private, facts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = seq.Close() }()
+	clock := nativeSigningClock(other.node.Head().Time)
+	if _, err := other.node.Produce(t.Context(), &clock, v, seq, protocol.Quote{BidGwei: 10}); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"signature", "finalized", "prune"} {
+		t.Run(path, func(t *testing.T) {
+			ctx := t.Context()
+			local := archivedServices(t, "consensus")[0]
+			if path == "finalized" {
+				if err := local.bootstrap(ctx, unpackHistory(t, "consensus"), 2); err != nil {
+					t.Fatal(err)
+				}
+				if err := local.node.PublishSettlement(view); err != nil {
+					t.Fatal(err)
+				}
+			}
+			local.role, local.signer = ValidatorRole, v
+			local.proofConfig, local.proofVerifier = client.proofConfig, client.proofVerifier
+			route, err := local.node.RouteAuthority().Sign(ctx, v, protocol.ValidatorRoute(), []byte(other.host.ID()), wallClock{}.Now())
+			if err != nil {
+				t.Fatal(err)
+			}
+			g := peer.AddrInfo{ID: local.host.ID(), Addrs: local.host.Addrs()}
+			if err := (p2p.Reservations{}).Ensure(ctx, other.host, g, route); err != nil || !local.host.AllowReserve(other.host.ID(), nil) {
+				t.Fatal("expected active route", err)
+			}
+			before := local.commonHead()
+			if err := local.host.Connect(ctx, peer.AddrInfo{ID: remote.host.ID(), Addrs: remote.host.Addrs()}); err != nil {
+				t.Fatal(err)
+			}
+			switch path {
+			case "signature":
+				err = local.pullStep(ctx, remote.host.ID(), local.commonHead(), false, local.syncSignatureRange)
+			case "finalized":
+				err = local.pullFinalized(ctx, remote.host.ID())
+			case "prune":
+				local.mu.Lock()
+				err = local.checkSignatureDuties(da.RecoveryCoverage{})
+				local.mu.Unlock()
+			}
+			if !errors.Is(err, consensus.ErrSafetyHalt) || !local.node.History().Halted() || local.commonHead() != before {
+				t.Fatalf("journal conflict at H%d: %v", before.H, err)
+			}
+			if local.host.AllowReserve(other.host.ID(), nil) {
+				t.Error("halted validator still authorizes the previously registered route")
+			}
+		})
+	}
+}
+
 func TestProofHistoryPublicKeys(t *testing.T) {
-	t.Chdir("../..")
+	t.Parallel()
 	ctx := t.Context()
-	native := serviceAtGenesis(t, "spec/genesis", HistoryArchive)
-	source := serviceAtGenesis(t, "spec/genesis", HistoryArchive)
-	keyPeer := serviceAtGenesis(t, "spec/genesis", HistoryArchive)
-	client := serviceAtGenesis(t, "spec/genesis", HistoryFull)
-	f, err := os.Open("spec/testvectors/requests/TestOperatorRotation.json.gz")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = f.Close() }()
-	z, err := gzip.NewReader(f)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = z.Close() }()
-	var fixture struct {
-		Steps []struct{ Record hexutil.Bytes }
-	}
-	if err := json.NewDecoder(z).Decode(&fixture); err != nil {
-		t.Fatal(err)
-	}
-	for _, step := range fixture.Steps[:2] {
-		if err := native.node.Import(ctx, step.Record); err != nil {
+	native := serviceAtGenesis(t, testGenesis, HistoryArchive)
+	source := serviceAtGenesis(t, testGenesis, HistoryArchive)
+	keyPeer := serviceAtGenesis(t, testGenesis, HistoryArchive)
+	client := serviceAtGenesis(t, testGenesis, HistoryFull)
+	records := testarchive.Records(t, validatorRotationHistory)
+	for _, raw := range records[:2] {
+		if err := native.node.Import(ctx, raw); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := source.node.Import(ctx, fixture.Steps[0].Record); err != nil {
+	if err := source.node.Import(ctx, records[0]); err != nil {
 		t.Fatal(err)
 	}
-	rotated, err := protocol.DecodeRecord(fixture.Steps[1].Record)
+	rotated, err := protocol.DecodeRecord(records[1])
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -314,6 +504,11 @@ func TestProofHistoryPublicKeys(t *testing.T) {
 	if _, err := client.fetchRangeKeys(ctx, client.node.History(), []peer.ID{sourcePeer.ID}, &replay); !errors.Is(err, protocol.ErrPublicKeyUnavailable) {
 		t.Fatal("accepted substituted opening", err)
 	}
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := client.fetchRangeKeys(canceled, client.node.History(), []peer.ID{sourcePeer.ID}, &replay); !errors.Is(err, context.Canceled) {
+		t.Fatal("lost key lookup cancellation", err)
+	}
 	if err := client.host.Connect(ctx, peer.AddrInfo{ID: keyPeer.host.ID(), Addrs: keyPeer.host.Addrs()}); err != nil {
 		t.Fatal(err)
 	}
@@ -332,10 +527,36 @@ func TestProofHistoryPublicKeys(t *testing.T) {
 	if _, err := client.node.Records().InstalledRecord(2); !errors.Is(err, storage.ErrSignedRecordUnavailable) {
 		t.Fatal("proof receiver got signed record", err)
 	}
+
+	// State rotation must recover the keys from this Archive alone, even
+	// though the live node already obtained them from a different peer.
+	recovery, err := openNodeImage(ctx, t.TempDir(), client.image)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = recovery.node.Close() }()
+	if err := recovery.node.Import(ctx, records[0]); err != nil {
+		t.Fatal(err)
+	}
+	parent := recovery.node.Head()
+	restore := func() error { return client.restoreArchiveHeight(ctx, sourcePeer.ID, recovery.node) }
+	if err := restore(); !errors.Is(err, protocol.ErrPublicKeyUnavailable) || errors.Is(err, errArchiveUnavailable) || recovery.node.Head() != parent {
+		t.Fatalf("substituted archive key at H%d: %v", recovery.node.Head().H, err)
+	}
+	source.host.Handle(p2p.PublicKeysByID, func(peer.ID, []byte) ([]byte, error) {
+		return nil, errors.New("interrupt archive key response")
+	})
+	if err := restore(); !errors.Is(err, errArchiveUnavailable) || !p2p.HistoryInterrupted(err) || recovery.node.Head() != parent {
+		t.Fatalf("interrupted archive key at H%d: %v", recovery.node.Head().H, err)
+	}
+	source.host.ServePublicKeys(ctx, true, native.node.History().PublicKey)
+	if err := restore(); err != nil || recovery.node.Head() != native.node.Head() {
+		t.Fatalf("archive key retry at H%d: %v", recovery.node.Head().H, err)
+	}
 }
 
 func TestFinalizedSettlementPeer(t *testing.T) {
-	t.Chdir("../..")
+	t.Parallel()
 	ctx := t.Context()
 	nodes := archivedServices(t, "consensus", "consensus")
 	local, remote := nodes[0], nodes[1]
@@ -366,8 +587,8 @@ func TestFinalizedSettlementPeer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := protocol.FinalizedRange{ID: common.Hash{1}, BatchCommitment: commitment, RegisteredID: common.Hash{2}, HistoryVersion: 1, Head: head, Outbox: &box}
-	view := protocol.SettlementView{Network: local.image.NetworkInstanceID(), Genesis: local.image.Commitments.GenesisBlockID, Instance: common.Hash{3}, Finalized: &head, FinalizedID: f.ID, FinalizedRecords: []protocol.FinalizedRange{f}}
+	f := protocol.FinalizedRange{ID: common.Hash{1}, BatchCommitment: commitment, RegisteredID: common.Hash{2}, HistoryVersion: 1, Head: head.BlockAnchor(), Outbox: &box}
+	view := protocol.SettlementFacts{Network: local.image.NetworkInstanceID(), Genesis: local.image.Commitments.GenesisBlockID, Instance: common.Hash{3}, Finalized: new(head.BlockAnchor()), FinalizedID: f.ID, FinalizedRecords: []protocol.FinalizedRange{f}}
 	if err := local.node.PublishSettlement(view); err != nil {
 		t.Fatal(err)
 	}
@@ -386,12 +607,12 @@ func TestFinalizedSettlementPeer(t *testing.T) {
 	parent := local.node.Head()
 	for _, bad := range []da.SettledManifests{manifests[:1], {manifests[1], manifests[0]}} {
 		offer(bad)
-		if err := local.syncFinalizedRange(ctx, remote.host.ID()); err == nil || local.node.Head() != parent {
+		if err := local.pullFinalized(ctx, remote.host.ID()); err == nil || local.node.Head() != parent {
 			t.Fatal("incomplete or unordered peer response advanced history", err)
 		}
 	}
 	offer(manifests)
-	if err := local.syncFinalizedRange(ctx, remote.host.ID()); err != nil || local.node.Head() != head {
+	if err := local.pullFinalized(ctx, remote.host.ID()); err != nil || local.node.Head() != head {
 		t.Fatal("complete settlement download", err)
 	}
 	for h := uint64(1); h <= 2; h++ {

@@ -2,13 +2,13 @@
 #[cfg(feature = "kzg")]
 use super::{BLOB_BYTES, unpack_blob};
 use super::{CAPACITY, decode_segment};
-use alloy_primitives::{B256, Keccak256, aliases::U96, keccak256};
+use alloy_primitives::{B256, aliases::U96, keccak256};
 use alloy_sol_types::SolValue;
 use anyhow::{Result, anyhow, ensure};
 use metis_protocol::{
     DACodecVersion, Hash, HeaderRoot, ProtocolVersion, ReplaySchedule, derive_block_id,
     normal::{ReplayInputs, ReplayRecord},
-    proof_artifact::initial_replay_commitment,
+    proof_artifact::{append_replay_height, initial_replay_commitment},
     signature_batch::{append_auth_height, initial_auth_list_commitment},
 };
 use ssz::{Decode, Encode};
@@ -497,8 +497,6 @@ pub struct ReplayAccumulator<'a> {
     auth: B256,
     count: u64,
     parent_time: Option<u64>,
-    record_domain: B256,
-    step_domain: B256,
 }
 
 impl<'a> ReplayAccumulator<'a> {
@@ -545,8 +543,6 @@ impl<'a> ReplayAccumulator<'a> {
             parent: manifest.parent_block_id,
             count: 0,
             parent_time: None,
-            record_domain: keccak256(b"METIS_REPLAY_RECORD_V1"),
-            step_domain: keccak256(b"METIS_REPLAY_STEP_V1"),
         })
     }
 
@@ -560,10 +556,6 @@ impl<'a> ReplayAccumulator<'a> {
     /// role authorization and the STF are separate relations.
     pub fn push_replay(&mut self, inputs: &ReplayInputs) -> Result<B256> {
         let raw = inputs.as_ssz_bytes();
-        ensure!(
-            raw.len() <= metis_protocol::normal::MAX_RECORD_BYTES,
-            "replay inputs exceed record size limit"
-        );
         self.push_inputs(inputs, &raw)?;
         Ok(self.digest)
     }
@@ -598,21 +590,9 @@ impl<'a> ReplayAccumulator<'a> {
                 && r.body.context.parent.block_id == h.parent_id,
             "record context differs from batch time, version or header"
         );
-        // One call over the whole record: a Guest runs `keccak256` on its
-        // precompile, and the incremental hasher in software. The domain,
-        // the height and the length come first: 32 + 8 + 4 bytes.
-        let mut record = Vec::with_capacity(44 + inputs.len());
-        record.extend_from_slice(self.record_domain.as_slice());
-        record.extend_from_slice(&height.to_be_bytes());
-        record.extend_from_slice(&u32::try_from(inputs.len())?.to_be_bytes());
-        record.extend_from_slice(inputs);
-
-        let mut step = Keccak256::new();
-        step.update(self.step_domain);
-        step.update(self.digest);
-        step.update(keccak256(record));
+        let digest = append_replay_height(self.digest, height, inputs)?;
         self.auth = append_auth_height(self.auth, height, &r.auth_roots()?)?;
-        self.digest = step.finalize();
+        self.digest = digest;
         self.parent_time = Some(h.time);
         self.parent = B256::from(derive_block_id(HeaderRoot(Hash(h.tree_hash_root().0))).0.0);
         self.count += 1;

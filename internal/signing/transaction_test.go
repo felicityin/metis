@@ -11,6 +11,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/service/kms"
 	"github.com/aws/smithy-go"
+	"github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
@@ -40,7 +41,12 @@ func included(t *testing.T, addr common.Address, worker txmanager.Backend) {
 		t.Fatal(err)
 	}
 	to := common.HexToAddress("0x2000")
-	tx := types.NewTx(&types.DynamicFeeTx{ChainID: chain, GasTipCap: big.NewInt(params.GWei), GasFeeCap: big.NewInt(2_000_000_000), Gas: 21000, To: &to, Value: big.NewInt(9)})
+	value := big.NewInt(9)
+	gas, err := client.EstimateGas(ctx, ethereum.CallMsg{From: addr, To: &to, Value: value})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx := types.NewTx(&types.DynamicFeeTx{ChainID: chain, GasTipCap: big.NewInt(params.GWei), GasFeeCap: big.NewInt(2_000_000_000), Gas: gas, To: &to, Value: value})
 	genesis, err := client.HeaderByNumber(ctx, big.NewInt(0))
 	if err != nil {
 		t.Fatal(err)
@@ -49,18 +55,19 @@ func included(t *testing.T, addr common.Address, worker txmanager.Backend) {
 	if err := txmanager.Initialize(ctx, dir, txmanager.Domain{Genesis: genesis.Hash(), ChainID: chain, Sender: addr}, client.(txmanager.Chain), txmanager.View{Block: genesis}); err != nil {
 		t.Fatal(err)
 	}
-	m, err := txmanager.Open(dir, txmanager.Domain{Genesis: genesis.Hash(), ChainID: chain, Sender: addr}, testChain{client.(txmanager.Chain)}, worker, func(_ context.Context, _ txmanager.View, _ txmanager.Intent, requested *types.Transaction) (*txmanager.SpendingApproval, error) {
+	m, err := txmanager.Open(dir, txmanager.Domain{Genesis: genesis.Hash(), ChainID: chain, Sender: addr}, testChain{client.(txmanager.Chain)}, worker)
+	authorize := func(_ context.Context, _ txmanager.View, _ txmanager.Intent, requested *types.Transaction) (*txmanager.SpendingApproval, error) {
 		if requested.Hash() != tx.Hash() {
 			return nil, errors.New("unexpected test transaction")
 		}
 		return transferApproval(genesis.Hash(), time.Now().Add(time.Hour)), nil
-	})
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = m.Close() }()
 	intent := txmanager.Intent{Purpose: "test-transfer", ProtocolVersion: 1, Authorization: common.HexToHash("0x2"), Messages: []common.Hash{common.HexToHash("0x3")}}
-	hash, err := m.Submit(ctx, txmanager.View{Block: genesis}, intent, tx, false)
+	hash, err := (txmanager.Submission{Manager: m, Authorize: authorize}).Submit(ctx, txmanager.View{Block: genesis}, intent, tx, false)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -23,6 +23,10 @@ import (
 	. "github.com/metisl2/metis/txmanager"
 )
 
+// A first payment to an empty account also pays for state growth on Amsterdam.
+const newAccountTransferGas = params.TxBaseCost2780 + params.ColdAccountAccessAmsterdam + params.TxValueCost2780 +
+	params.AccountCreationSize*params.CostPerStateByte
+
 type lostResponse struct {
 	Chain
 	lose          bool
@@ -105,7 +109,7 @@ func TestAccountDomainIsolation(t *testing.T) {
 		if err := Initialize(ctx, root, d, chain, View{genesis}); err != nil {
 			t.Fatal(tc, err)
 		}
-		m, err := Open(root, d, chain, nil, nil)
+		m, err := Open(root, d, chain, nil)
 		if err != nil {
 			t.Fatal(tc, err)
 		}
@@ -128,6 +132,29 @@ func TestAccountDomainIsolation(t *testing.T) {
 		wrong.ChainID = big.NewInt(77)
 		if err := Initialize(ctx, t.TempDir(), wrong, chain, View{genesis}); err == nil || err.Error() != "wrong execution chain instance" {
 			t.Fatal("wrong chain accepted", err)
+		}
+	}
+}
+
+// Geth builds the initial transaction index asynchronously. A missing
+// receipt is conclusive only once the first indexing pass completes.
+func waitForTxIndex(t *testing.T, client simulated.Client) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	reader := client.(ethereum.ChainSyncReader)
+	for {
+		progress, err := reader.SyncProgress(ctx)
+		if err != nil {
+			t.Fatal("query Geth transaction index", err)
+		}
+		if progress == nil || progress.TxIndexRemainingBlocks == 0 {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal("waiting for Geth transaction index", ctx.Err())
+		case <-time.After(time.Millisecond):
 		}
 	}
 }
@@ -165,6 +192,7 @@ func TestJournalOnGeth(t *testing.T) {
 	d := Domain{Genesis: genesis.Block.Hash(), ChainID: chainID, Sender: sender, AllowReorg: true}
 	dir := t.TempDir()
 	node.Commit()
+	waitForTxIndex(t, client)
 	if err := Initialize(ctx, dir, d, client.(Chain), view()); err != nil {
 		t.Fatal(err)
 	}
@@ -192,8 +220,8 @@ func TestJournalOnGeth(t *testing.T) {
 	active := policy
 	shorter := expires.Add(-30 * time.Minute)
 	var backend Backend = openingSigner{worker, func() { expires = shorter }}
-	open := func() *Manager {
-		m, err := Open(dir, d, chain, backend, func(c context.Context, v View, i Intent, t *types.Transaction) (*SpendingApproval, error) {
+	open := func() *Submission {
+		m, err := openSender(dir, d, chain, backend, func(c context.Context, v View, i Intent, t *types.Transaction) (*SpendingApproval, error) {
 			return active(c, v, i, t)
 		})
 		if err != nil {
@@ -205,14 +233,14 @@ func TestJournalOnGeth(t *testing.T) {
 	defer func() { _ = m.Close() }()
 	intent := Intent{Purpose: "execute", Authorization: common.HexToHash("0x01"), ProtocolVersion: 1, Messages: []common.Hash{common.HexToHash("0x02")}}
 	tx := func(n uint64, recipient common.Address) *types.Transaction {
-		return types.NewTx(&types.DynamicFeeTx{ChainID: chainID, Nonce: n, Gas: 50000, GasFeeCap: big.NewInt(3 * params.GWei), GasTipCap: big.NewInt(params.GWei), To: &recipient, Value: big.NewInt(9)})
+		return types.NewTx(&types.DynamicFeeTx{ChainID: chainID, Nonce: n, Gas: newAccountTransferGas, GasFeeCap: big.NewInt(3 * params.GWei), GasTipCap: big.NewInt(params.GWei), To: &recipient, Value: big.NewInt(9)})
 	}
 	first := tx(0, to)
 	active = func(context.Context, View, Intent, *types.Transaction) (*SpendingApproval, error) { return nil, nil }
 	if _, e := m.Submit(ctx, view(), intent, first, false); e == nil || worker.calls != 0 {
 		t.Fatal("empty approval reached signer", e)
 	}
-	if other, e := Open(dir, d, chain, nil, nil); e == nil {
+	if other, e := Open(dir, d, chain, nil); e == nil {
 		_ = other.Close()
 		t.Fatal("duplicate writer")
 	}
@@ -587,6 +615,7 @@ func TestPreviewPendingAttribution(t *testing.T) {
 	d := Domain{Genesis: head.Hash(), ChainID: id, Sender: sender, FirstNonce: 7}
 	// Geth needs a non-genesis block to finish its transaction index.
 	node.Commit()
+	waitForTxIndex(t, node.Client())
 	v.Block, err = chain.HeaderByNumber(ctx, nil)
 	check(err)
 	dir := t.TempDir()
@@ -595,7 +624,7 @@ func TestPreviewPendingAttribution(t *testing.T) {
 		return testApproval(), nil
 	}
 	signer := signing.Transaction{Key: local}
-	m, err := Open(dir, d, chain, signer, approve)
+	m, err := openSender(dir, d, chain, signer, approve)
 	check(err)
 	intent := Intent{Purpose: "execute", ProtocolVersion: 1, Authorization: common.Hash{2}, Messages: []common.Hash{{3}}}
 	tx := types.NewTx(&types.DynamicFeeTx{ChainID: id, Nonce: 7, Gas: params.TxGas, GasTipCap: big.NewInt(params.GWei), GasFeeCap: big.NewInt(3 * params.GWei), To: &sender})
@@ -621,7 +650,7 @@ func TestPreviewPendingAttribution(t *testing.T) {
 		}
 	}
 	check(reader.Close())
-	m, err = Open(dir, d, chain, signer, approve)
+	m, err = openSender(dir, d, chain, signer, approve)
 	check(err)
 	defer func() { _ = m.Close() }()
 	r, err := m.Record(7)
@@ -667,7 +696,7 @@ func TestPreviewAfterEthereumReorg(t *testing.T) {
 		return testApproval(), nil
 	}
 	signer := signing.Transaction{Key: local}
-	m, err := Open(dir, d, chain, signer, approve)
+	m, err := openSender(dir, d, chain, signer, approve)
 	check(err)
 	intent := Intent{Purpose: "execute", ProtocolVersion: 1, Authorization: common.Hash{2}, Messages: []common.Hash{{3}}}
 	call := func(n uint64, to common.Address) *types.Transaction {
@@ -676,6 +705,7 @@ func TestPreviewAfterEthereumReorg(t *testing.T) {
 	_, err = m.Submit(ctx, genesis, intent, call(7, sender), false)
 	check(err)
 	node.Commit()
+	waitForTxIndex(t, node.Client())
 	original := view()
 	_, err = m.Reconcile(ctx, original)
 	check(err)
@@ -708,7 +738,7 @@ func TestPreviewAfterEthereumReorg(t *testing.T) {
 		t.Errorf("preview did not require reconciliation after reorg: %v", err)
 	}
 	check(reader.Close())
-	m, err = Open(dir, d, chain, signer, approve)
+	m, err = openSender(dir, d, chain, signer, approve)
 	check(err)
 	defer func() { _ = m.Close() }()
 	prior, err := m.Record(7)
@@ -747,6 +777,7 @@ func TestFrozenReservePreviewTransitions(t *testing.T) {
 	check(e)
 	d := Domain{Genesis: head.Hash(), ChainID: id, Sender: sender}
 	node.Commit()
+	waitForTxIndex(t, client)
 	v.Block, e = client.HeaderByNumber(ctx, nil)
 	check(e)
 	dir := t.TempDir()
@@ -760,7 +791,7 @@ func TestFrozenReservePreviewTransitions(t *testing.T) {
 		q.DA.ReserveWei.SetUint64(price)
 		return q, nil
 	}
-	m, e := Open(dir, d, chain, signing.Transaction{Key: backend}, approve)
+	m, e := openSender(dir, d, chain, signing.Transaction{Key: backend}, approve)
 	check(e)
 	defer func() { _ = m.Close() }()
 	intent := Intent{Purpose: "execute", ProtocolVersion: 1, Authorization: common.Hash{2}, Messages: []common.Hash{{3}}}
@@ -848,7 +879,7 @@ func TestFinalizedCheckpointTransitions(t *testing.T) {
 	d := Domain{Genesis: genesis.Hash(), ChainID: id, Sender: sender, AllowReorg: true}
 	dir := t.TempDir()
 	check(Initialize(ctx, dir, d, chain, View{Block: genesis}))
-	m, err := Open(dir, d, chain, nil, nil)
+	m, err := Open(dir, d, chain, nil)
 	check(err)
 	defer func() { _ = m.Close() }()
 	node.Commit()
@@ -874,7 +905,7 @@ func TestFinalizedCheckpointTransitions(t *testing.T) {
 	step("lagging tag", tip, genesis, ErrNewView, false)
 	step("short view", genesis, genesis, ErrNewView, false)
 	check(m.Close())
-	m, err = Open(dir, d, chain, nil, nil)
+	m, err = Open(dir, d, chain, nil)
 	check(err)
 	step("still lagging", tip, genesis, ErrNewView, false)
 	step("caught up", tip, anchor, nil, false)
@@ -914,7 +945,7 @@ func TestResolveExternalFinalityConflict(t *testing.T) {
 	dir := t.TempDir()
 	chain := &lostResponse{Chain: client.(Chain), finalOverride: genesis}
 	check(Initialize(ctx, dir, d, chain, View{genesis}))
-	m, err := Open(dir, d, chain, signing.Transaction{Key: signer}, func(context.Context, View, Intent, *types.Transaction) (*SpendingApproval, error) {
+	m, err := openSender(dir, d, chain, signing.Transaction{Key: signer}, func(context.Context, View, Intent, *types.Transaction) (*SpendingApproval, error) {
 		return testApproval(), nil
 	})
 	check(err)
@@ -944,7 +975,7 @@ func TestResolveExternalFinalityConflict(t *testing.T) {
 	check(m.Close())
 	// The RPC recovers and supplies a valid local receipt after restart.
 	chain.Chain, chain.finalOverride = client.(Chain), genesis
-	m, err = Open(dir, d, chain, nil, nil)
+	m, err = openSender(dir, d, chain, nil, nil)
 	check(err)
 	n, err := m.Reconcile(ctx, View{head})
 	check(err)
@@ -989,9 +1020,9 @@ func TestMetisUnknownNonceHistory(t *testing.T) {
 			dir := t.TempDir()
 			check(Initialize(ctx, dir, d, chain, genesis))
 			backend := &observedSigner{backend: signing.Transaction{Key: signer}}
-			open := func() *Manager {
+			open := func() *Submission {
 				t.Helper()
-				m, err := Open(dir, d, chain, backend, func(context.Context, View, Intent, *types.Transaction) (*SpendingApproval, error) {
+				m, err := openSender(dir, d, chain, backend, func(context.Context, View, Intent, *types.Transaction) (*SpendingApproval, error) {
 					return testApproval(), nil
 				})
 				check(err)
@@ -1114,7 +1145,7 @@ func testSuccessiveForks(t *testing.T, delay bool) {
 	d := Domain{Genesis: genesis.Block.Hash(), ChainID: id, Sender: sender, AllowReorg: true}
 	dir := t.TempDir()
 	check(Initialize(ctx, dir, d, chain, genesis))
-	m, e := Open(dir, d, chain, signing.Transaction{Key: signer}, func(context.Context, View, Intent, *types.Transaction) (*SpendingApproval, error) {
+	m, e := openSender(dir, d, chain, signing.Transaction{Key: signer}, func(context.Context, View, Intent, *types.Transaction) (*SpendingApproval, error) {
 		return testApproval(), nil
 	})
 	check(e)
@@ -1143,22 +1174,7 @@ func testSuccessiveForks(t *testing.T, delay bool) {
 	}
 	node.Rollback()
 	commit(common.Address{2})
-	// Geth builds the initial transaction index asynchronously. A missing
-	// local receipt is conclusive only once that index is ready.
-	indexCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	for {
-		progress, err := client.(ethereum.ChainSyncReader).SyncProgress(indexCtx)
-		check(err)
-		if progress == nil || progress.TxIndexRemainingBlocks == 0 {
-			break
-		}
-		select {
-		case <-indexCtx.Done():
-			t.Fatal("waiting for Geth transaction index", indexCtx.Err())
-		case <-time.After(time.Millisecond):
-		}
-	}
+	waitForTxIndex(t, client)
 	unknown()
 	fork()
 	node.Commit()
@@ -1194,7 +1210,7 @@ func testSuccessiveForks(t *testing.T, delay bool) {
 		anchor = view()
 		check(m.Close())
 		chain.Chain = client.(Chain)
-		m, e = Open(dir, d, chain, nil, nil)
+		m, e = openSender(dir, d, chain, nil, nil)
 		check(e)
 	}
 	n, e := m.Reconcile(ctx, view())
@@ -1241,7 +1257,7 @@ func TestUnknownNonceReorg(t *testing.T) {
 	d := Domain{Genesis: genesis.Block.Hash(), ChainID: id, Sender: sender, AllowReorg: true}
 	dir := t.TempDir()
 	check(Initialize(ctx, dir, d, chain, genesis))
-	m, err := Open(dir, d, chain, nil, nil)
+	m, err := Open(dir, d, chain, nil)
 	check(err)
 	defer func() { _ = m.Close() }()
 	send := func(n uint64, to common.Address) {
@@ -1303,7 +1319,7 @@ func TestUnknownNonceReorg(t *testing.T) {
 		if e := Initialize(ctx, dir, d, chain, view()); e != nil {
 			t.Fatal(e)
 		}
-		wallet, e := Open(dir, d, chain, nil, nil)
+		wallet, e := Open(dir, d, chain, nil)
 		if e != nil {
 			t.Fatal(e)
 		}
@@ -1330,7 +1346,7 @@ func TestUnknownNonceReorg(t *testing.T) {
 	node.Commit()
 	freeze(6)
 	check(m.Close())
-	m, err = Open(dir, d, chain, nil, nil)
+	m, err = Open(dir, d, chain, nil)
 	check(err)
 	check(node.Fork(genesis.Block.Hash()))
 	node.Rollback()
@@ -1367,4 +1383,12 @@ func TestUnknownNonceReorg(t *testing.T) {
 	if _, e := m.ReconcileOperator(ctx, view(), op); !errors.Is(e, ErrReorg) {
 		t.Fatal("history conflict cleared", e)
 	}
+}
+
+func openSender(root string, d Domain, c Chain, backend Backend, authorize Authorize) (*Submission, error) {
+	m, err := Open(root, d, c, backend)
+	if err != nil {
+		return nil, err
+	}
+	return &Submission{Manager: m, Authorize: authorize}, nil
 }

@@ -31,18 +31,26 @@ func (n *Node) Produce(ctx context.Context, clock consensus.Clock, validator, se
 	key := sequencer.Key().Record(protocol.NetworkInstanceID(n.image.NetworkInstanceID()))
 	for index, member := range n.native.Members {
 		if member.Key == key {
-			return n.ProduceBlock(ctx, clock, validator, []consensus.Offer{{Index: index, Signer: sequencer, Input: input, KeyRevealWitnesses: witnesses}}, nil)
+			return n.ProduceBlock(ctx, clock, validator, Production{Offers: []consensus.Offer{{Index: index, Signer: sequencer, Input: input, KeyRevealWitnesses: witnesses}}})
 		}
 	}
 	return nil, errors.New("unknown sequencer signer")
 }
 
+// Production supplies resources for one attempt. BeforeOpen authorizes only
+// a fresh build. OnRecovery observes a saved auction after journal validation.
+type Production struct {
+	Offers          []consensus.Offer
+	Pool            consensus.TransactionSource
+	BeforeOpen      func() error
+	OnRecovery      func(protocol.SigningPurpose)
+	OnPublicAuction func(protocol.PublicAuction)
+}
+
 // ProduceBlock resolves prior duties before freezing the new production source.
-func (n *Node) ProduceBlock(ctx context.Context, clock consensus.Clock, validator *rolesigner.Signer, offers []consensus.Offer, pool consensus.TransactionSource) ([]byte, error) {
+func (n *Node) ProduceBlock(ctx context.Context, clock consensus.Clock, validator *rolesigner.Signer, p Production) ([]byte, error) {
 	return n.withProductionRecovery(ctx, validator, func() ([]byte, error) {
-		a := n.auction()
-		a.Pool = pool
-		return a.Produce(ctx, clock, validator, offers)
+		return p.auction(n).Produce(ctx, clock, validator, p.Offers)
 	})
 }
 
@@ -115,13 +123,16 @@ func (n *Node) resumeProduction(ctx context.Context, validator *rolesigner.Signe
 		if err != nil {
 			return nil, err
 		}
-		// Import compares any signed retry with the pending canonical record and
-		// installs the exact bytes already reserved by the joint commit.
-		if sealed == nil {
-			sealed = raw
-		}
-		if err = n.Import(ctx, sealed); err != nil {
-			return nil, err
+		// The caller installs once. Preserve the exact bytes owned by the
+		// outstanding commit even for an equivalent signature representation.
+		if sealed != nil && !bytes.Equal(sealed, raw) {
+			signed, err := protocol.DecodeRecord(sealed)
+			if err != nil {
+				return nil, err
+			}
+			if err = n.checkConflict(raw, sealed, signed); err != nil {
+				return nil, err
+			}
 		}
 		return raw, nil
 	}
@@ -253,50 +264,60 @@ func (n *Node) ImportLive(ctx context.Context, data []byte, received uint64) err
 	return n.Import(ctx, data)
 }
 
-func (n *Node) round() consensus.Round {
-	keys := storage.NewPublicKeyStore(n.cl, protocol.NetworkInstanceID(n.image.NetworkInstanceID()))
+func (n *installer) round() consensus.Round {
+	return n.working().round()
+}
+
+func (n *workingState) round() consensus.Round {
 	return consensus.Round{
-		Head: n.head, Native: n.native, Image: n.image, Chain: n,
+		Head: n.head, Native: n.native, Image: n.image, Chain: executionHeaders{n.head, n.config, n.el, n.image.Execution.Number},
 		Planned: n.planned, ParentPublication: n.source.parentRoot, Published: n.source.parent, AppliedPublication: n.source.applied,
-		Frozen: n.frozen, CollectWitness: true, OpenCandidateState: n.openCandidateState,
-		PublicKey: func(ref protocol.KeyRecord) ([]byte, error) {
-			return keys.Get(ref.Algorithm, ref.KeyID)
-		},
+		Frozen: n.frozen, Candidates: n.candidates, PublicKey: n.publicKey,
 	}
 }
 
 func (n *Node) verify(ctx context.Context, r *protocol.Record) (transition, error) {
-	result, err := n.verificationRound().Verify(ctx, r)
+	w := n.working()
+	result, err := w.verificationRound().Verify(ctx, r)
 	if err != nil {
 		return transition{}, err
 	}
-	return n.verifiedTransition(r.BuildContext().PublicationPlan, result)
+	return w.transitionFrom(r.BuildContext().PublicationPlan, result.Successor)
 }
 
-func (n *Node) verificationRound() consensus.Round {
-	replay := *n
-	parent := *n.native
+func (n *workingState) verificationRound() consensus.Round {
+	round := n.round()
+	parent := *round.Native
 	parent.Tree.Track()
-	replay.native = &parent
-	return replay.round()
+	round.Native = &parent
+	return round
 }
 
-func (n *Node) verifiedTransition(plan common.Hash, result consensus.VerifiedResult) (transition, error) {
+func (n *workingState) transitionFrom(plan common.Hash, result consensus.Successor) (transition, error) {
 	anchor, err := n.planned(plan)
 	if err != nil {
 		return transition{}, err
 	}
-	return transition{anchor, plan, result.Head, result.Native, result.Candidate}, nil
+	return transition{anchor, plan, result.Head, result.Native, result.Execution}, nil
 }
 
 func (n *Node) auction() *consensus.Auction {
+	return Production{}.auction(n)
+}
+
+func (p Production) auction(n *Node) *consensus.Auction {
 	return &consensus.Auction{
-		Round: n.round(), Halted: n.halted,
-		PrepareBuild: n.prepareBuild, PublicPlan: n.PublicPlan, PinValidator: n.pinValidatorSource, RequireAuctionKeys: n.requireActivePublicKeys,
+		Round: n.fork().round(), Halted: n.halted, Pool: p.Pool,
+		PrepareBuild: func(ctx context.Context, clock consensus.Clock, signer *rolesigner.Signer) (protocol.BuildContext, error) {
+			return n.prepareBuild(ctx, clock, signer, p.BeforeOpen)
+		},
+		PublicPlan: n.PublicPlan, PinValidator: n.pinValidatorSource, RequireAuctionKeys: n.requireActivePublicKeys,
 		LocalReveals: func(v protocol.ProtocolVersion) []protocol.KeyRevealSidecar {
 			return n.preferredKeyReveals(n.image.Schedule.Rules(v).Enrollment)
 		},
-		Publish: n.publishAuction, PinSource: n.pinL1Source, AdmitDeliveryWindow: n.admitDeliveryWindow,
+		OnRecovery: p.OnRecovery,
+		Publish:    func(r *protocol.AuctionRecord) { n.publishAuction(r, p.OnPublicAuction) },
+		PinSource:  n.pinL1Source, AdmitDeliveryWindow: n.admitDeliveryWindow,
 		HaltOnConflict: n.haltOnConflict, CheckSigningHistory: n.CheckSigningHistory,
 	}
 }

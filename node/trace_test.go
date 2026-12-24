@@ -15,6 +15,7 @@ import (
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/ethereum/go-ethereum/rpc"
 
+	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/internal/testgenesis"
 	"github.com/metisl2/metis/protocol"
 	metisrpc "github.com/metisl2/metis/rpc"
@@ -157,7 +158,7 @@ func checkNormalEnvironment(t *testing.T, f *requestHistory) {
 			if member == index {
 				want.Add(want, new(big.Int).SetUint64(transition.Execution.Receipts[0].GasUsed+params.GWei))
 			}
-			if got := transition.Execution.State.GetBalance(payout).ToBig(); got.Cmp(want) != 0 {
+			if got := candidateState(t, f.n, transition.Execution).GetBalance(payout).ToBig(); got.Cmp(want) != 0 {
 				t.Fatalf("bidder %d, payout %d: balance %v, want %v", index, member, got, want)
 			}
 		}
@@ -181,7 +182,7 @@ func checkNormalEnvironment(t *testing.T, f *requestHistory) {
 		bad := types.CopyHeader(correct)
 		change(bad)
 		frozen := f.n.frozenExecution()
-		if _, err := f.n.round().BeginNormal(&frozen, bad, open.Height, &protocol.Bid{SequencerIndex: 0, Amount: 1}); err == nil {
+		if _, err := f.n.round().BeginNormal(t.Context(), &frozen, bad, open.Height, consensus.FixedBid(0, 1)); err == nil {
 			t.Fatalf("accepted wrong header %s", bad.Hash())
 		}
 	}

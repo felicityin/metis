@@ -85,7 +85,7 @@ func Enqueue(out io.Writer, file string, t Task) error {
 	return json.NewEncoder(out).Encode(struct{ Queued Task }{t})
 }
 
-func (a *account) ingest(ctx context.Context) error {
+func (a *publicationRound) ingest(ctx context.Context) error {
 	if err := os.MkdirAll(a.TaskDirectory, 0700); err != nil {
 		return err
 	}
@@ -127,7 +127,7 @@ func (a *account) ingest(ctx context.Context) error {
 
 var errOutsidePermission = errors.New("publication group outside permission")
 
-func (a *account) acceptTask(ctx context.Context, name string, permission *Permission) error {
+func (a *publicationRound) acceptTask(ctx context.Context, name string, permission *Permission) error {
 	path := filepath.Join(a.TaskDirectory, name)
 	e, err := jsonfile.Strict[envelope](path)
 	t := Task{BatchID: e.BatchID}
@@ -157,7 +157,7 @@ func (a *account) acceptTask(ctx context.Context, name string, permission *Permi
 		}
 	}
 	if err == nil {
-		err = a.loadIndex(ctx, o)
+		err = a.reader().loadIndex(ctx, o)
 	}
 	if err == nil {
 		err = o.saveTracked(a.manager, true)
@@ -173,7 +173,7 @@ func (a *account) acceptTask(ctx context.Context, name string, permission *Permi
 	return os.Remove(path)
 }
 
-func loadAccount(file, permit string) (*account, error) {
+func loadAccount(file, permit string) (*publicationRound, error) {
 	c, err := jsonfile.Strict[Configuration](file)
 	if err != nil {
 		return nil, err
@@ -181,7 +181,7 @@ func loadAccount(file, permit string) (*account, error) {
 	return configuredAccount(c, permit)
 }
 
-func configuredAccount(c Configuration, permit string) (*account, error) {
+func configuredAccount(c Configuration, permit string) (*publicationRound, error) {
 	if c.Network == "" || c.Route == "" {
 		return nil, errors.New("missing approved network or route")
 	}
@@ -189,9 +189,9 @@ func configuredAccount(c Configuration, permit string) (*account, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &account{Configuration: c, permit: permit, readView: func(ctx context.Context) (settlementView, error) {
+	return &publicationRound{account: &account{Configuration: c, permit: permit, readView: func(ctx context.Context) (settlementView, error) {
 		return readSettlementView(ctx, c.Route, image)
-	}}, nil
+	}}}, nil
 }
 
 func Run(ctx context.Context, out io.Writer, file, permit string, t *Task) error {
@@ -202,7 +202,7 @@ func Run(ctx context.Context, out io.Writer, file, permit string, t *Task) error
 	return a.run(ctx, out, t)
 }
 
-func (a *account) run(ctx context.Context, out io.Writer, t *Task) error {
+func (a *publicationRound) run(ctx context.Context, out io.Writer, t *Task) error {
 	if a.Indexed && a.source == nil {
 		u, err := url.Parse(a.Prepared)
 		if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
@@ -243,7 +243,7 @@ func (a *account) run(ctx context.Context, out io.Writer, t *Task) error {
 		}()
 	}
 	if t == nil {
-		observer := account{Configuration: a.Configuration, readView: a.readView, client: a.client}
+		observer := publicationRound{account: a.account, view: a.view}
 		monitor.WatchBalance(ctx, a.manager.Policy, func(ctx context.Context) (*big.Int, error) {
 			if err := observer.sample(ctx); err != nil {
 				return nil, err
@@ -254,7 +254,7 @@ func (a *account) run(ctx context.Context, out io.Writer, t *Task) error {
 	return a.poll(ctx, out, t, monitor)
 }
 
-func (a *account) poll(ctx context.Context, out io.Writer, t *Task, monitor *telemetry.Worker) error {
+func (a *publicationRound) poll(ctx context.Context, out io.Writer, t *Task, monitor *telemetry.Worker) error {
 	var after string
 	a.result, a.confirmation = nil, nil
 	for {
@@ -314,7 +314,59 @@ func publicationReason(err error) string {
 	}
 }
 
-func (a *account) publishStatus(monitor *telemetry.Worker, err error) error {
+// Recovery belongs to the nonce owner, even when another group supplied
+// the last receipt displayed by an all-groups request.
+func (a *publicationRound) recoveryReason() string {
+	r, err := a.manager.NextPending()
+	if err != nil {
+		return txmanager.Reason(err)
+	}
+	if r == nil || r.Intent.Publication == nil {
+		return ""
+	}
+	if err := r.Versions[len(r.Versions)-1].CheckSignLimit(a.manager.Policy); err != nil {
+		return txmanager.Reason(err)
+	}
+	if r.ManualRecoveryRequired(time.Now(), a.manager.Policy) {
+		return "operator_recovery_required"
+	}
+	if !r.HasBroadcastAttempt() {
+		o, err := a.fromPublication(r.Intent.Publication)
+		if err != nil {
+			return publicationReason(err)
+		}
+		if o.Included != nil {
+			return "operator_recovery_required"
+		}
+	}
+	return ""
+}
+
+// A failed coverage check must reach the caller, but an existing block on
+// the nonce owner takes priority in the worker status.
+type observationFailure struct {
+	error
+	primary error
+}
+
+func (e *observationFailure) Unwrap() error { return e.error }
+
+func (a *publicationRound) statusReason(err error) string {
+	if failure, ok := errors.AsType[*observationFailure](err); ok {
+		if failure.primary != nil {
+			return publicationReason(failure.primary)
+		}
+		if reason := a.recoveryReason(); reason != "" {
+			return reason
+		}
+	}
+	if err != nil {
+		return publicationReason(err)
+	}
+	return a.recoveryReason()
+}
+
+func (a *publicationRound) publishStatus(monitor *telemetry.Worker, err error) error {
 	deployment := "Standalone"
 	if a.live != nil {
 		deployment = "Integrated"
@@ -333,8 +385,8 @@ func (a *account) publishStatus(monitor *telemetry.Worker, err error) error {
 		}
 	}
 	var waiting *uint64
-	if a.task != nil && !a.task.pendingSince.IsZero() {
-		seconds := uint64(max(0, time.Since(a.task.pendingSince)/time.Second))
+	if a.reported != nil && !a.reported.pendingSince.IsZero() {
+		seconds := uint64(max(0, time.Since(a.reported.pendingSince)/time.Second))
 		waiting = &seconds
 	}
 	task, e := json.Marshal(struct {
@@ -344,7 +396,7 @@ func (a *account) publishStatus(monitor *telemetry.Worker, err error) error {
 		Progress         *progress `json:",omitempty"`
 		*publicationObservation
 		Intake *intake `json:",omitempty"`
-	}{waiting, builder, txmanager.PublicationSource(a.Indexed), deployment, selected, a.task, a.intake})
+	}{waiting, builder, txmanager.PublicationSource(a.Indexed), deployment, selected, a.reported, a.intake})
 	if e != nil {
 		return e
 	}
@@ -356,14 +408,10 @@ func (a *account) publishStatus(monitor *telemetry.Worker, err error) error {
 	if selected != nil && !selected.Known {
 		enabled = false
 	}
-	reason := publicationReason(err)
-	if reason == "" && a.task != nil && a.task.operatorRecoveryRequired {
-		reason = "operator_recovery_required"
-	}
-	return monitor.Publish(a.manager, a.DailyBudgetWei, a.BalanceWarningWei, task, enabled, reason)
+	return monitor.Publish(a.manager, a.DailyBudgetWei, a.BalanceWarningWei, task, enabled, a.statusReason(err))
 }
 
-func (a *account) publishResult(out io.Writer, t *Task, err error) error {
+func (a *publicationRound) publishResult(out io.Writer, t *Task, err error) error {
 	if err != nil {
 		var timeout interface{ Timeout() bool }
 		if errors.As(err, &timeout) && timeout.Timeout() {
@@ -380,13 +428,13 @@ func (a *account) publishResult(out io.Writer, t *Task, err error) error {
 	return json.NewEncoder(out).Encode(a.result)
 }
 
-func (a *account) round(parent context.Context, t *Task, after *string, monitor *telemetry.Worker) (result error) {
+func (a *publicationRound) round(parent context.Context, t *Task, after *string, monitor *telemetry.Worker) (result error) {
 	ctx, cancel := context.WithTimeout(parent, 2*time.Minute)
 	defer cancel()
-	a.task = nil
+	a.reported = nil
 	a.result = nil
 
-	a.resident = t == nil
+	a.plan = nil
 	a.progress.Known = false
 	if a.Indexed {
 		// Discovery can grant credit before a later check loses the branch.
@@ -413,33 +461,29 @@ func (a *account) round(parent context.Context, t *Task, after *string, monitor 
 	}
 	// A balance outage disables spending but leaves the reconciled nonce
 	// and the independent finality check available to every observer.
-	process := func(ctx context.Context, task Task, observeOnly bool) error {
-		if !observeOnly && balanceErr == nil {
-			return a.process(ctx, task, n, reconcileErr, txmanager.Operation{})
+	process := func(ctx context.Context, task Task) error {
+		if balanceErr != nil {
+			o := a.position(task.BatchID, task.GroupIndex)
+			a.reported = o
+			_, err := (&positionCheck{a.reader(), o, observeOnly}).inspect(ctx, n, reconcileErr)
+			return err
 		}
-		observer := *a
-		observer.permit = ""
-		observer.rotating = observeOnly
-		err := observer.process(ctx, task, n, reconcileErr, txmanager.Operation{})
-		if a.task == nil {
-			a.task = observer.task
-		}
-		return err
+		return a.process(ctx, task, n, reconcileErr)
 	}
 	if t != nil {
 		target, err := a.nextRequested(ctx, t, n, reconcileErr)
 		if err != nil || target == nil {
 			return err
 		}
-		return process(ctx, *target, false)
+		return process(ctx, *target)
 	}
 	return a.runQueued(parent, ctx, after, n, reconcileErr, process)
 }
 
-func (a *account) runQueued(parent, ctx context.Context, after *string, n uint64, reconcileErr error, process func(context.Context, Task, bool) error) (result error) {
+func (a *publicationRound) runQueued(parent, ctx context.Context, after *string, n uint64, reconcileErr error, process func(context.Context, Task) error) (result error) {
 	if a.Indexed {
 		primary := a.runIndexed(parent, ctx, n, reconcileErr, process)
-		return a.rotate(parent, ctx, after, true, primary, reconcileErr, process)
+		return a.rotate(parent, ctx, after, n, true, primary, reconcileErr, process)
 	}
 	intakeCtx, cancel := context.WithTimeout(ctx, a.manager.Policy.RPCTimeout)
 	ingestErr := a.ingest(intakeCtx)
@@ -460,47 +504,57 @@ func (a *account) runQueued(parent, ctx context.Context, after *string, n uint64
 				if e != nil {
 					primaryErr = e
 				} else {
-					primaryErr = process(ctx, Task{BatchID: p.BatchID, GroupIndex: o.GroupIndex}, false)
+					primaryErr = process(ctx, Task{BatchID: p.BatchID, GroupIndex: o.GroupIndex})
 				}
 			}
 		} else if err != nil && !errors.Is(err, pebble.ErrNotFound) {
 			return err
 		}
 	}
-	return a.rotate(parent, ctx, after, occupied, primaryErr, reconcileErr, process)
+	return a.rotate(parent, ctx, after, n, occupied, primaryErr, reconcileErr, process)
 }
-func (a *account) rotate(parent, ctx context.Context, after *string, occupied bool, primaryErr, reconcileErr error, process func(context.Context, Task, bool) error) error {
+
+func (a *publicationRound) rotate(parent, ctx context.Context, after *string, n uint64, occupied bool, primaryErr, reconcileErr error, process func(context.Context, Task) error) error {
 	// A stalled nonce may pause sends while other groups still need observation.
 	if occupied {
 		after = &a.watchAfter
 	}
+	combine := func(watchErr error) error {
+		if watchErr == nil {
+			return primaryErr
+		}
+		if occupied {
+			return &observationFailure{errors.Join(primaryErr, watchErr), primaryErr}
+		}
+		return watchErr
+	}
 	key, err := a.manager.NextTask(*after)
 	if err != nil || key == "" {
-		return errors.Join(primaryErr, reconcileErr, err)
+		return combine(errors.Join(reconcileErr, err))
 	}
 	*after = key
-	if a.task != nil && key == a.task.key() {
+	if a.reported != nil && key == a.reported.key() {
 		return primaryErr
 	}
 	raw, err := a.manager.Task(key)
 	if err != nil {
-		return errors.Join(primaryErr, err)
+		return combine(err)
 	}
 	var o publicationObservation
 	if err = json.Unmarshal(raw, &o); err != nil {
-		return errors.Join(primaryErr, err)
+		return combine(err)
 	}
 	if o.Target != a.view.SettlementTarget || o.Network != a.view.Network || o.Publisher != a.Domain.Sender || key != o.key() {
-		return errors.Join(primaryErr, txmanager.ErrBusy)
+		return combine(txmanager.ErrBusy)
 	}
 	if occupied || o.Indexed {
 		// Rotate through coverage independently of the lowest unresolved nonce.
 		// Only the priority task may sign or broadcast in this round.
 		// Coverage and finality each get a fresh RPC window even after
 		// the send deadline expires. Shutdown still cancels both.
-		return errors.Join(primaryErr, process(parent, Task{BatchID: o.BatchID, GroupIndex: o.GroupIndex}, true))
+		return combine(a.watch(parent, Task{BatchID: o.BatchID, GroupIndex: o.GroupIndex}, n, reconcileErr))
 	}
-	err = process(ctx, Task{BatchID: o.BatchID, GroupIndex: o.GroupIndex}, false)
+	err = process(ctx, Task{BatchID: o.BatchID, GroupIndex: o.GroupIndex})
 	return err
 }
 
@@ -586,7 +640,7 @@ func previewTransaction(ctx context.Context, out io.Writer, file, permit string,
 	return a.preview(ctx, out, op, r)
 }
 
-func (a *account) preview(ctx context.Context, out io.Writer, op txmanager.Operation, r txmanager.Record) error {
+func (a *publicationRound) preview(ctx context.Context, out io.Writer, op txmanager.Operation, r txmanager.Record) error {
 	m := a.manager
 	if op.RetireUnexposed {
 		return a.retire(ctx, out, op, r)
@@ -614,27 +668,24 @@ func (a *account) preview(ctx context.Context, out io.Writer, op txmanager.Opera
 	if pub == nil || pub.Target != a.view.Key() || pub.Network != a.view.Network {
 		return txmanager.ErrBusy
 	}
-	a.manual = true
-	a.acknowledgeDuplicate = op.AcknowledgeDuplicate
-	a.action = r.ManualAction(op.Action)
 	o, err := a.fromPublication(pub)
 	if err != nil {
 		return err
 	}
-	a.task = o
-	a.task.adopt(op.Nonce, r)
-	if err := a.observe(ctx, a.task); err != nil {
+	decision := publicationAction{publicationRound: a, task: o, operation: op, action: r.ManualAction(op.Action)}
+	decision.task.adopt(op.Nonce, r)
+	if err := decision.reader().observe(ctx, decision.task); err != nil {
 		return err
 	}
-	p, err := a.permission()
+	p, err := decision.permission()
 	if err != nil {
 		return err
 	}
-	tx, err := a.prepare(ctx, op.Nonce, p, r)
+	tx, err := decision.prepare(ctx, op.Nonce, p, r)
 	if err != nil {
 		return err
 	}
-	risk, err := m.Preview(ctx, a.client, a.authorize, a.workingKey().KeyID(), txmanager.View{Block: a.view.Head}, r.Intent, tx)
+	risk, err := m.Preview(ctx, decision.client, decision.authorize, decision.workingKey().KeyID(), txmanager.View{Block: decision.view.Head}, r.Intent, tx)
 	if err != nil {
 		return err
 	}
@@ -647,13 +698,13 @@ func (a *account) preview(ctx context.Context, out io.Writer, op txmanager.Opera
 		SelectionChecked        bool
 		SignatureOnly           bool `json:",omitempty"`
 	}{
-		Record: r.Public(), GroupIndex: a.task.GroupIndex, Reservation: risk,
+		Record: r.Public(), GroupIndex: decision.task.GroupIndex, Reservation: risk,
 		FeeWei: tx.GasFeeCap().String(), TipWei: tx.GasTipCap().String(), BlobWei: tx.BlobGasFeeCap().String(),
-		DuplicateSpend: a.duplicate, SelectionChecked: false, SignatureOnly: a.signatureOnly,
+		DuplicateSpend: decision.duplicate, SelectionChecked: false, SignatureOnly: decision.signatureOnly,
 	})
 }
 
-func (a *account) applyTransaction(ctx context.Context, out io.Writer, op txmanager.Operation) error {
+func (a *publicationRound) applyTransaction(ctx context.Context, out io.Writer, op txmanager.Operation) error {
 	r, err := a.manager.Target(op)
 	if err != nil {
 		return err
@@ -690,16 +741,23 @@ func (a *account) applyTransaction(ctx context.Context, out io.Writer, op txmana
 	if err != nil {
 		return err
 	}
-	if err = a.process(ctx, Task{BatchID: p.BatchID, GroupIndex: o.GroupIndex}, n, nil, op); err != nil {
+	decision, err := a.choose(ctx, Task{BatchID: p.BatchID, GroupIndex: o.GroupIndex}, n, nil, op)
+	if err != nil {
+		return err
+	}
+	if decision == nil {
+		return txmanager.ErrBusy
+	}
+	if err = decision.commit(ctx); err != nil {
 		return err
 	}
 	return json.NewEncoder(out).Encode(struct {
 		*publicationObservation
 		SignatureOnly bool `json:",omitempty"`
-	}{a.task, a.signatureOnly})
+	}{decision.task, decision.signatureOnly})
 }
 
-func (a *account) observeExternal(ctx context.Context, r txmanager.Record) error {
+func (a *publicationRound) observeExternal(ctx context.Context, r txmanager.Record) error {
 	p := r.Intent.Publication
 	if p == nil {
 		return nil
@@ -711,13 +769,13 @@ func (a *account) observeExternal(ctx context.Context, r txmanager.Record) error
 	if err != nil {
 		return err
 	}
-	if err = a.observe(ctx, o); err != nil {
+	if err = a.reader().observe(ctx, o); err != nil {
 		return err
 	}
 	return o.saveTracked(a.manager, true)
 }
 
-func (a *account) retire(ctx context.Context, out io.Writer, op txmanager.Operation, r txmanager.Record) error {
+func (a *publicationRound) retire(ctx context.Context, out io.Writer, op txmanager.Operation, r txmanager.Record) error {
 	p := r.Intent.Publication
 	if p == nil || p.Target != a.view.Key() || p.Network != a.view.Network {
 		return txmanager.ErrBusy
@@ -726,7 +784,7 @@ func (a *account) retire(ctx context.Context, out io.Writer, op txmanager.Operat
 	if err != nil {
 		return err
 	}
-	if err = a.observe(ctx, o); err != nil {
+	if err = a.reader().observe(ctx, o); err != nil {
 		return err
 	}
 	if o.Included == nil {

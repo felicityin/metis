@@ -36,7 +36,7 @@ func (a *ethAPI) GetLogs(ctx context.Context, criteria filters.FilterCriteria) (
 		return nil, err
 	}
 	view := a.read()
-	chain := view.ExecutionChain()
+	chain := view.ExecutionHistory()
 	first, last, err := logRange(chain, criteria)
 	if err != nil {
 		return nil, err
@@ -75,7 +75,7 @@ func (a *ethAPI) GetLogs(ctx context.Context, criteria filters.FilterCriteria) (
 	return logs, nil
 }
 
-func indexedLogs(ctx context.Context, chain execution.Chain, matcher filtermaps.MatcherBackend, requested common.Range[uint64], criteria filters.FilterCriteria) (common.Range[uint64], []*types.Log) {
+func indexedLogs(ctx context.Context, chain execution.History, matcher filtermaps.MatcherBackend, requested common.Range[uint64], criteria filters.FilterCriteria) (common.Range[uint64], []*types.Log) {
 	defer matcher.Close()
 	before, err := syncLogIndex(ctx, matcher)
 	if err != nil {
@@ -115,7 +115,7 @@ func syncLogIndex(ctx context.Context, matcher filtermaps.MatcherBackend) (filte
 	return matcher.SyncLogIndex(ctx)
 }
 
-func scanLogs(ctx context.Context, chain execution.Chain, first, last uint64, logs []*types.Log, criteria filters.FilterCriteria) ([]*types.Log, error) {
+func scanLogs(ctx context.Context, chain execution.History, first, last uint64, logs []*types.Log, criteria filters.FilterCriteria) ([]*types.Log, error) {
 	for height := first; ; height++ {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -145,7 +145,7 @@ func scanLogs(ctx context.Context, chain execution.Chain, first, last uint64, lo
 	return logs, nil
 }
 
-func logRange(chain execution.Chain, criteria filters.FilterCriteria) (uint64, uint64, error) {
+func logRange(chain execution.History, criteria filters.FilterCriteria) (uint64, uint64, error) {
 	if criteria.BlockHash != nil {
 		h, err := chain.CanonicalHeaderByHash(*criteria.BlockHash)
 		if err != nil {
@@ -157,11 +157,11 @@ func logRange(chain execution.Chain, criteria filters.FilterCriteria) (uint64, u
 		return h.Number.Uint64(), h.Number.Uint64(), nil
 	}
 	head, genesis := chain.ExecutionHeight(), chain.GenesisHeight()
-	var view protocol.SettlementView
+	var view protocol.ExecutionAnchors
 	for _, n := range []*big.Int{criteria.FromBlock, criteria.ToBlock} {
 		if n != nil && (rpc.BlockNumber(n.Int64()) == rpc.SafeBlockNumber || rpc.BlockNumber(n.Int64()) == rpc.FinalizedBlockNumber) {
 			var err error
-			view, err = chain.SettlementView()
+			view, err = chain.ExecutionAnchors()
 			if err != nil {
 				return 0, 0, err
 			}
@@ -182,7 +182,7 @@ func logRange(chain execution.Chain, criteria filters.FilterCriteria) (uint64, u
 	return first, last, nil
 }
 
-func logHeight(n *big.Int, head, genesis uint64, view protocol.SettlementView) (uint64, error) {
+func logHeight(n *big.Int, head, genesis uint64, view protocol.ExecutionAnchors) (uint64, error) {
 	if n == nil {
 		return head, nil
 	}

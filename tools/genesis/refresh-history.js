@@ -123,8 +123,8 @@ try {
     env.METIS_SOURCE_HISTORY_ARCHIVE = join(work, "source-history.tar.gz");
   }
   const requests = readdirSync(join(vectors, "requests"))
-    .filter((name) => name.endsWith(".json.gz"))
-    .map((name) => name.slice(0, -".json.gz".length));
+    .filter((name) => /^Test.*\.json(?:\.gz)?$/.test(name))
+    .map((name) => name.split(".")[0]);
   const maximumBlobs = join(work, "maximum-record-blobs.json");
   const blocks = ["full-block-interval", "state-block-interval"];
   const combined = join(work, "origin-queue-minbond");
@@ -152,6 +152,8 @@ try {
           "TestFullBlockStateInterval",
           "TestExecutionBlockSize",
           "TestExecutionHashArchive",
+          "TestPenaltyTransitionExport",
+          "TestScheduledHubBacklog",
         ].join("|") +
         ")$",
     ],
@@ -185,7 +187,7 @@ try {
     },
   );
   if (rebuild) {
-    const sourceFees = "source-update-fees.json.gz";
+    const sourceFees = "source-update-fees.json";
     execFileSync(
       "go",
       ["test", "-count=1", "./node", "-run", "^Test(SourceUpdateFees|FullOriginQueueAndMinBond)$"],
@@ -246,10 +248,16 @@ try {
   for (const file of generatedGenesisFiles) {
     copyFileSync(join(work, file), join(genesis, file));
   }
+  copyFileSync(
+    join(work, "outbox-execution.json"),
+    join(vectors, "bridge", "outbox-execution.json"),
+  );
   for (const file of [
     "oversized.json.gz",
     "oversized-wrong-hash.json.gz",
-    "wrong-hash.json.gz",
+    "wrong-hash.json",
+    "penalty-transitions.json.gz",
+    "scheduled-backlog.json.gz",
     "stale-open.json.gz",
   ]) {
     copyFileSync(join(work, file), join(vectors, "execution-parameters", file));

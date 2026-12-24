@@ -5,8 +5,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
+
+	"github.com/metisl2/metis/internal/settlementview"
 
 	"github.com/ethereum/go-ethereum/common"
 
@@ -39,7 +40,7 @@ func TestProxyUpgradeHistory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	el, err := openExecution(ctx, archive)
+	el, err := archive.OpenExecution(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -97,7 +98,7 @@ func TestProxyUpgradeHistory(t *testing.T) {
 			upgrade.Number <= before.Number || upgrade.Number > after.Number {
 			t.Fatalf("%s upgrade outside authenticated interval %d..%d: %+v %v", name, before.Number, after.Number, upgrade, err)
 		}
-		header, err := atNumber(ctx, el, upgrade.Number)
+		header, err := l1source.ExecutionHeader(ctx, el, upgrade.Number)
 		if err != nil || header.Hash() != upgrade.Block {
 			t.Fatal("upgrade block is not canonical", name, err)
 		}
@@ -205,7 +206,7 @@ func TestProxyUpgradeHistory(t *testing.T) {
 	if err = n.ReplayDirectory(ctx, filepath.Join(work, "history"), record.H, nil); err != nil {
 		t.Fatal(err)
 	}
-	s, err := Open(data, path, out, image, n, nil, new(sync.RWMutex), primary, archive)
+	s, err := Open(data, path, out, image, n, nil, func() (*node.History, func()) { return n.History(), func() {} }, primary, archive)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -217,10 +218,10 @@ func TestProxyUpgradeHistory(t *testing.T) {
 	if err != nil || view.Finalized == nil || *view.Finalized != n.Head() || view.FinalizedID != first.AcceptedID {
 		t.Fatalf("new node lost historical Accepted: %+v %v", view, err)
 	}
-	if err = r.verify(ctx, el, history.Evidence.Header, n.History().Records().GenesisHead()); err != nil {
+	if err = r.Verify(ctx, el, history.Evidence.Header, n.History().Records().GenesisHead().BlockAnchor()); err != nil {
 		t.Fatal(err)
 	}
-	cut := CanonicalSettlement{AcceptedRoute: r.AcceptedRoute, ExecutionHead: history.Evidence.Header}
+	cut := settlementview.View{AcceptedRoute: r.AcceptedRoute, ExecutionHead: history.Evidence.Header}
 	if err = cut.VerifyDispatcher(ctx, el, image, after.Execution); err != nil {
 		t.Fatal(err)
 	}

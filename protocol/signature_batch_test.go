@@ -2,13 +2,14 @@ package protocol
 
 import (
 	"bytes"
-	"compress/gzip"
 	"encoding/json"
 	"os"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
+
+	"github.com/metisl2/metis/internal/testarchive"
 )
 
 func TestSignaturePublicValues(t *testing.T) {
@@ -25,36 +26,13 @@ func TestSignaturePublicValues(t *testing.T) {
 	if err := json.Unmarshal(raw, &vector); err != nil {
 		t.Fatal(err)
 	}
-	f, err := os.Open("../spec/testvectors/requests/TestMaximumRecoveryRecords.json.gz")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if err := f.Close(); err != nil {
-			t.Fatal(err)
-		}
-	})
-	z, err := gzip.NewReader(f)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if err := z.Close(); err != nil {
-			t.Fatal(err)
-		}
-	})
-	var history struct {
-		Steps []struct{ Record hexutil.Bytes }
-	}
-	if err := json.NewDecoder(z).Decode(&history); err != nil {
-		t.Fatal(err)
-	}
-	if len(history.Steps) == 0 {
+	records := testarchive.Records(t, "../spec/testvectors/requests/TestMaximumRecoveryRecords.json")
+	if len(records) == 0 {
 		t.Fatal("signature vector lacks signed history")
 	}
-	replays := make([]ReplayRecord, len(history.Steps))
-	for i, step := range history.Steps {
-		record, err := DecodeRecord(step.Record)
+	replays := make([]ReplayRecord, len(records))
+	for i, wire := range records {
+		record, err := DecodeRecord(wire)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -69,7 +47,7 @@ func TestSignaturePublicValues(t *testing.T) {
 		t.Fatal(err)
 	}
 	derived := SignaturePublicValues{
-		NetworkInstanceID: first.Open.NetworkInstanceID, ProtocolVersion: first.Open.ProtocolVersion,
+		NetworkInstanceID: first.BuildContext().NetworkInstanceID, ProtocolVersion: first.BuildContext().ProtocolVersion,
 		SignatureProofVersion: 1, StartHeight: first.Header.Height, EndHeight: last.Header.Height,
 		ParentBlockID: first.Header.ParentID, LastBlockID: common.Hash(DeriveBlockID(HeaderRoot(lastRoot))),
 	}

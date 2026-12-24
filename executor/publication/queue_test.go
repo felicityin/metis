@@ -46,11 +46,11 @@ func TestFrozenPublicationRecovery(t *testing.T) {
 		}
 		return nil
 	}
-	if err := Drain(t.Context(), db, start.Add(time.Minute-time.Nanosecond), run); err != nil || len(attempted) != 0 {
+	if err := drain(t.Context(), db, start.Add(time.Minute-time.Nanosecond), run); err != nil || len(attempted) != 0 {
 		t.Fatal(attempted, err)
 	}
 	offer(3, time.Minute)
-	if err := Drain(t.Context(), db, start.Add(time.Minute), run); err == nil || len(attempted) != 1 || attempted[0] != 2 {
+	if err := drain(t.Context(), db, start.Add(time.Minute), run); err == nil || len(attempted) != 1 || attempted[0] != 2 {
 		t.Fatal(attempted, err)
 	}
 	other := task(4)
@@ -60,26 +60,26 @@ func TestFrozenPublicationRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	calls := 0
-	err := Drain(t.Context(), db, start.Add(time.Minute), func(context.Context, Task) error {
+	err := drain(t.Context(), db, start.Add(time.Minute), func(context.Context, Task) error {
 		calls++
 		return l1source.ErrFinalityConflict
 	})
 	if !errors.Is(err, l1source.ErrFinalityConflict) || calls != 1 {
 		t.Fatal("continued publication after finality conflict", calls, err)
 	}
-	if err := Drain(t.Context(), db, start.Add(time.Minute), run); err == nil {
+	if err := drain(t.Context(), db, start.Add(time.Minute), run); err == nil {
 		t.Fatal("lost failed task")
 	}
 	if _, ok, err := taskValue[Task](db, completedKey(other)); err != nil || !ok {
 		t.Fatal("independent final epoch blocked", err)
 	}
 	fail = false
-	if err := Drain(t.Context(), db, start.Add(2*time.Minute), run); err != nil {
+	if err := drain(t.Context(), db, start.Add(2*time.Minute), run); err != nil {
 		t.Fatal(err)
 	}
 	offer(2, 3*time.Minute)
 	n := len(attempted)
-	if err := Drain(t.Context(), db, start.Add(4*time.Minute), run); err != nil || len(attempted) != n {
+	if err := drain(t.Context(), db, start.Add(4*time.Minute), run); err != nil || len(attempted) != n {
 		t.Fatal("replayed completed task", err)
 	}
 }
@@ -99,7 +99,7 @@ func TestCollectPreservesAlternateEvidence(t *testing.T) {
 		}
 	}
 	seen := map[common.Hash]bool{}
-	if err := Drain(t.Context(), db, now.Add(time.Minute), func(_ context.Context, task Task) error { seen[task.Manifest.RootRef] = true; return nil }); err != nil {
+	if err := drain(t.Context(), db, now.Add(time.Minute), func(_ context.Context, task Task) error { seen[task.Manifest.RootRef] = true; return nil }); err != nil {
 		t.Fatal(err)
 	}
 	if !seen[common.Hash{1}] || !seen[common.Hash{2}] {
@@ -108,16 +108,17 @@ func TestCollectPreservesAlternateEvidence(t *testing.T) {
 }
 
 func TestOneShotPublicationFreezesBeforeFirstWrite(t *testing.T) {
-	db, err := pebble.Open(t.TempDir(), &pebble.Options{})
+	dir := t.TempDir()
+	db, err := pebble.Open(dir, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = db.Close() }()
 	task := Task{Manifest: Manifest{RootRef: common.Hash{4}, Count: 5}, Height: 9, Stage: "frozen"}
 	stop := errors.New("process exited after sending PUT")
-	err = RunTask(t.Context(), db, task, func(_ context.Context, got Task) error {
+	err = commitPublication(db, task, func() error {
 		frozen, ok, err := taskValue[Task](db, jobKey(task))
-		if err != nil || !ok || frozen != got {
+		if err != nil || !ok || frozen != task {
 			t.Fatal(frozen, ok, err)
 		}
 		return stop
@@ -125,7 +126,19 @@ func TestOneShotPublicationFreezesBeforeFirstWrite(t *testing.T) {
 	if !errors.Is(err, stop) {
 		t.Fatal(err)
 	}
-	if err = Drain(t.Context(), db, time.Now(), func(_ context.Context, got Task) error {
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err = pebble.Open(dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrong := task
+	wrong.Height++
+	if err := (Publisher{Ledger: db}).PublishPermanent(t.Context(), "", wrong); err == nil {
+		t.Fatal("overwrote uncertain PUT")
+	}
+	if err = drain(t.Context(), db, time.Now(), func(_ context.Context, got Task) error {
 		if got != task {
 			t.Fatal(got)
 		}
@@ -136,4 +149,50 @@ func TestOneShotPublicationFreezesBeforeFirstWrite(t *testing.T) {
 	if _, ok, err := taskValue[Task](db, completedKey(task)); err != nil || !ok {
 		t.Fatal(err)
 	}
+}
+
+func TestPromotionAfterRestart(t *testing.T) {
+	dir := t.TempDir()
+	open := func() *pebble.DB {
+		db, err := pebble.Open(dir, &pebble.Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return db
+	}
+	db := open()
+	defer func() { _ = db.Close() }()
+	now := time.Unix(100, 0)
+	a := Task{Height: 10, Stage: "objects", FinalEpoch: true, Manifest: Manifest{Count: 1, RootIdentity: common.Hash{1}, RootRef: common.Hash{2}}}
+	b := a
+	b.Height, b.Manifest.RootRef = 11, common.Hash{3}
+	if err := Observe(db, a, now, 0); err != nil {
+		t.Fatal(err)
+	}
+	intent := liveIntent{Task: b, Accepted: common.Hash{4}}
+	if err := intent.save(db); err != nil {
+		t.Fatal(err)
+	}
+	drain := func(want Task) {
+		t.Helper()
+		if err := PromoteLive(db); err != nil {
+			t.Fatal(err)
+		}
+		var published []Task
+		if err := drain(t.Context(), db, now, func(_ context.Context, task Task) error {
+			published = append(published, task)
+			return nil
+		}); err != nil || len(published) != 1 || published[0] != want {
+			t.Fatal("unexpected archive tasks", published, err)
+		}
+	}
+	drain(a)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db = open()
+	if err := db.Set(NativeHeightKey(b.Height), intent.Accepted[:], pebble.Sync); err != nil {
+		t.Fatal(err)
+	}
+	drain(b)
 }

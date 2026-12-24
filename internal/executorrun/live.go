@@ -5,10 +5,13 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math/big"
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/metisl2/metis/internal/settlementview"
 
 	"github.com/cockroachdb/pebble/v2"
 	"github.com/ethereum/go-ethereum"
@@ -29,21 +32,11 @@ import (
 	"github.com/metisl2/metis/protocol/bridge"
 )
 
-// An intent survives ambiguous PUTs. Withdrawing a pointer leaves its
-// immutable bundle and the verified history needed to regenerate it.
-type liveIntent struct {
-	Block          uint64
-	Hash, Accepted common.Hash
-	Task           publication.Task
-	Post           checkpoint.VerifiedAccepted
-	Ready          bool
-}
-
 func liveCycle(ctx context.Context, c proofConfig, image *genesis.Image, index *indexer.Index, db *pebble.DB, store publication.Store) error {
-	if err := checkConflict(db); err != nil {
+	if err := publication.CheckConflict(db); err != nil {
 		return err
 	}
-	cut, err := l1sync.ReadCanonicalSettlement(ctx, filepath.Join(c.EvidenceWork, "route.json"), image)
+	cut, err := settlementview.Read(ctx, filepath.Join(c.EvidenceWork, "route.json"), image)
 	if err != nil {
 		return err
 	}
@@ -52,30 +45,44 @@ func liveCycle(ctx context.Context, c proofConfig, image *genesis.Image, index *
 		return err
 	}
 	defer el.Close()
-	if err := cut.VerifyDispatcher(ctx, el, image, cut.ExecutionHead.Hash()); err != nil {
+	pub := publication.Publisher{Image: image, Index: index, Ledger: db, Store: store}
+	return publishLiveView(ctx, c, pub, cut, el)
+}
+
+func publishLiveView(ctx context.Context, c proofConfig, pub publication.Publisher, cut settlementview.View, el *ethclient.Client) (result error) {
+	live, err := pub.OpenLive(ctx, cut, el)
+	if err != nil {
 		return err
 	}
 	var faults []error
-	if err := collectFirstProofs(ctx, cut, el, image, db, store); err != nil {
+	// The monitor replaces the whole live status on each pass. Keep earlier
+	// faults even if a later staging, task or ledger operation stops the pass.
+	defer func() { result = errors.Join(append(faults, result)...) }()
+	if err := collectFirstProofs(ctx, cut, el, pub.Image, pub.Ledger, pub.Store); err != nil {
 		faults = append(faults, err)
 	}
-	if err := reconcileLive(ctx, cut, el, db, store); err != nil {
-		return errors.Join(err, errors.Join(faults...))
+	if err := reconcileLive(ctx, cut, el, pub.Ledger, live); err != nil {
+		if !errors.Is(err, publication.ErrLiveRepairPending) {
+			return err
+		}
+		// Withdrawal completed. A newly installed tip may supply the
+		// missing coverage. Keep reporting the fault until rechecked.
+		faults = append(faults, err)
 	}
 	if cut.Accepted.H == 0 {
-		return errors.Join(faults...)
+		return nil
 	}
 	// A live observation cannot authorize Archive catch-up.
-	ready, err := installedForLive(index, cut.Accepted)
+	ready, err := installedForLive(pub.Index, cut.Accepted)
 	if err != nil || !ready {
-		return errors.Join(append(faults, err)...)
+		return err
 	}
 	c.Inbox = filepath.Join(c.EvidenceWork, "executor-live", cut.AcceptedID.Hex())
 	if err = publication.EnsureStagingDir(c.Inbox); err != nil {
 		return err
 	}
 	d := readyEvidence{AcceptedID: cut.AcceptedID, Height: cut.Accepted.H}
-	staged := stageEndpoint(ctx, c, image, index, db, d, cut.Accepted, true)
+	staged := stageEndpoint(ctx, c, pub.Image, pub.Index, pub.Ledger, d, cut.Accepted, true)
 	faults = append(faults, staged)
 	complete := staged == nil
 	covered := make(map[common.Hash]uint64)
@@ -94,7 +101,7 @@ func liveCycle(ctx context.Context, c proofConfig, image *genesis.Image, index *
 		if f.Name() != t.Manifest.RootRef.Hex()+".json" || t.Height != d.Height {
 			return errors.New("live task differs from observed endpoint")
 		}
-		if err = publishLive(ctx, cut, t, el, image, index, db, store); err != nil {
+		if err = live.Publish(ctx, t); err != nil {
 			faults = append(faults, err)
 			complete = false
 		} else if t.FinalEpoch {
@@ -104,19 +111,19 @@ func liveCycle(ctx context.Context, c proofConfig, image *genesis.Image, index *
 	// Only a fully published prefix can be reused at the next Accepted.
 	if complete {
 		for tree, next := range covered {
-			if err := db.Set(liveCoverageKey(tree), binary.BigEndian.AppendUint64(nil, next), pebble.Sync); err != nil {
+			if err := pub.Ledger.Set(liveCoverageKey(tree), binary.BigEndian.AppendUint64(nil, next), pebble.Sync); err != nil {
 				return err
 			}
 		}
 	}
-	return errors.Join(faults...)
+	return nil
 }
 
 var liveCursor = []byte("live-cursor")
 
 func liveCoverageKey(tree common.Hash) []byte { return append([]byte("live-covered/"), tree[:]...) }
 
-func reconcileLive(ctx context.Context, cut l1sync.CanonicalSettlement, el *ethclient.Client, db *pebble.DB, store publication.Store) error {
+func reconcileLive(ctx context.Context, cut settlementview.View, el *ethclient.Client, db *pebble.DB, live *publication.Live) error {
 	// Accepted records on an extending branch are append-only. Pin each
 	// observation before publishing so a crash cannot hide an orphaned PUT.
 	end := cut.ExecutionHead.Number.Uint64()
@@ -124,80 +131,31 @@ func reconcileLive(ctx context.Context, cut l1sync.CanonicalSettlement, el *ethc
 	if err != nil {
 		return err
 	}
-	if !extends {
-		if err := rewindLive(ctx, cut, el, db, store); err != nil {
+	if extends {
+		err = live.RetryRepairs(ctx)
+	} else {
+		// An interrupted rewind must still recheck the full branch, even
+		// if the old head becomes canonical again before the restart.
+		if err := db.Delete(liveCursor, pebble.Sync); err != nil {
 			return err
 		}
+		err = live.Rewind(ctx)
 	}
-	if err := cut.Canonical(ctx, el); err != nil {
+	if err != nil && !errors.Is(err, publication.ErrLiveRepairPending) {
 		return err
 	}
-	point, _ := json.Marshal(scanPoint{end, cut.ExecutionHead.Hash()})
-	return db.Set(liveCursor, point, pebble.Sync)
-}
-
-func rewindLive(ctx context.Context, cut l1sync.CanonicalSettlement, el *ethclient.Client, db *pebble.DB, store publication.Store) error {
-	// Rebuild the contiguous prefix on this branch. Never forget immutable
-	// material or the permanent archive cursor.
-	for _, prefix := range []string{"live-covered", "live-staged"} {
-		if err := db.DeleteRange([]byte(prefix+"/"), []byte(prefix+"0"), pebble.Sync); err != nil {
-			return err
-		}
+	// Pending predecessors are durable now. Pin the branch before
+	// staging new epochs so an ordinary retry keeps that progress.
+	pinErr := cut.Canonical(ctx, el)
+	if pinErr == nil {
+		point, _ := json.Marshal(scanPoint{end, cut.ExecutionHead.Hash()})
+		pinErr = db.Set(liveCursor, point, pebble.Sync)
 	}
-	check := liveGuard(ctx, db, cut, el)
-	// Revisit old epochs and the predecessor tree even after a Genesis fallback.
-	it, err := db.NewIter(&pebble.IterOptions{LowerBound: []byte("live/"), UpperBound: []byte("live0")})
-	if err != nil {
-		return err
+	if pinErr != nil && err != nil {
+		// Keep the diagnostic without advertising permission to proceed.
+		return fmt.Errorf("%w\n%s", pinErr, err.Error())
 	}
-	defer func() { _ = it.Close() }()
-	type epoch struct {
-		tree   common.Hash
-		number uint64
-	}
-	best := map[epoch]liveIntent{}
-	var withdrawn []liveIntent
-	for it.First(); it.Valid(); it.Next() {
-		var intent liveIntent
-		if err = json.Unmarshal(it.Value(), &intent); err != nil {
-			return err
-		}
-		valid, err := cut.Recheck(ctx, el, intent.Task.Height, intent.Accepted)
-		if err != nil {
-			return err
-		}
-		m := intent.Task.Manifest
-		if valid {
-			k := epoch{m.Tree, m.Epoch}
-			if intent.Ready && intent.Task.Height > best[k].Task.Height {
-				best[k] = intent
-			}
-		} else {
-			withdrawn = append(withdrawn, intent)
-		}
-	}
-	if err = it.Error(); err != nil {
-		return err
-	}
-	// Prefer a still valid lower endpoint even when the replacement tip has
-	// not been installed locally. Only replace the displaced reference.
-	for _, intent := range withdrawn {
-		m := intent.Task.Manifest
-		var next *publication.Manifest
-		if older, ok := best[epoch{m.Tree, m.Epoch}]; ok {
-			next = &older.Task.Manifest
-		}
-		if err := store.ReplaceLive(ctx, m, next, check); err != nil {
-			return err
-		}
-		if err := db.Delete(promotionKey(m.RootRef), pebble.Sync); err != nil {
-			return err
-		}
-		if err := db.Delete([]byte("live/"+m.RootRef.Hex()), pebble.Sync); err != nil {
-			return err
-		}
-	}
-	return nil
+	return errors.Join(pinErr, err)
 }
 
 func installedForLive(index *indexer.Index, post checkpoint.VerifiedAccepted) (bool, error) {
@@ -214,69 +172,6 @@ func installedForLive(index *indexer.Index, post checkpoint.VerifiedAccepted) (b
 	return true, nil
 }
 
-func publishLive(ctx context.Context, cut l1sync.CanonicalSettlement, t publication.Task, el *ethclient.Client, image *genesis.Image, index *indexer.Index, db *pebble.DB, store publication.Store) error {
-	m := t.Manifest
-	key := []byte("live/" + m.RootRef.Hex())
-	prior, closer, err := db.Get(key)
-	if err == nil {
-		var prev liveIntent
-		err = json.Unmarshal(prior, &prev)
-		_ = closer.Close()
-		if err != nil {
-			return err
-		}
-		if prev.Ready {
-			return store.SetLive(ctx, m, &m, liveGuard(ctx, db, cut, el))
-		}
-	} else if !errors.Is(err, pebble.ErrNotFound) {
-		return err
-	}
-	intent := liveIntent{Block: cut.ExecutionHead.Number.Uint64(), Hash: cut.ExecutionHead.Hash(), Accepted: cut.AcceptedID, Post: cut.Accepted, Task: t}
-	if err = intent.save(db); err != nil {
-		return err
-	}
-	check := liveGuard(ctx, db, cut, el)
-	verify := func(ctx context.Context, f publication.FrozenEvidence) error {
-		if f.Proof.AcceptedID != cut.AcceptedID {
-			return errors.New("live AcceptedID changed")
-		}
-		if err := verifyFrozen(image, cut.Accepted, f); err != nil {
-			return err
-		}
-		return check()
-	}
-	if err = publication.Upload(ctx, index, t.Height, t.Stage, m, db, store, publication.Live, verify); err != nil {
-		return err
-	}
-	if err = store.SetLive(ctx, m, &m, check); err != nil {
-		return err
-	}
-	intent.Ready = true
-	return intent.save(db)
-}
-
-// Record uncertain writes and keep the original opening through withdrawal.
-// Acknowledgement changes only live status, never permanent publication.
-func (intent liveIntent) save(db *pebble.DB) error {
-	ref := intent.Task.Manifest.RootRef
-	key := []byte("live/" + ref.Hex())
-	raw, err := json.Marshal(intent)
-	if err != nil {
-		return err
-	}
-	if intent.Ready {
-		return db.Set(key, raw, pebble.Sync)
-	}
-	change := db.NewBatch()
-	defer func() { _ = change.Close() }()
-	for _, k := range [][]byte{key, []byte("material/" + ref.Hex()), promotionKey(ref)} {
-		if err := change.Set(k, raw, nil); err != nil {
-			return err
-		}
-	}
-	return change.Commit(pebble.Sync)
-}
-
 var proofEventData = func() abi.Arguments {
 	b, _ := abi.NewType("bytes", "", nil)
 	return abi.Arguments{{Type: b}}
@@ -291,7 +186,7 @@ type scanPoint struct {
 
 // The complete tuple in the event covers internal calls and waiting messages.
 // On reorg replay branch associations, retaining bytes by digest forever.
-func collectFirstProofs(ctx context.Context, cut l1sync.CanonicalSettlement, el *ethclient.Client, image *genesis.Image, db *pebble.DB, store publication.Store) error {
+func collectFirstProofs(ctx context.Context, cut settlementview.View, el *ethclient.Client, image *genesis.Image, db *pebble.DB, store publication.Store) error {
 	end := cut.ExecutionHead.Number.Uint64()
 	start := cut.FromBlock
 	extends, previous, err := canonicalCursor(ctx, el, db, firstCursor, end)
@@ -373,7 +268,7 @@ func retainFirstProof(ctx context.Context, el *ethclient.Client, db *pebble.DB, 
 	if err = db.Set([]byte("first-bytes/"+digest.Hex()), proof, pebble.Sync); err != nil {
 		return err
 	}
-	if err = publishFirstProof(ctx, store, digest, proof); err != nil {
+	if err = store.PublishFirstProof(ctx, digest, proof); err != nil {
 		return err
 	}
 	if err = change.Set([]byte("first/"+id.Hex()), append(log.BlockHash.Bytes(), digest[:]...), nil); err != nil {
@@ -403,13 +298,4 @@ func canonicalCursor(ctx context.Context, el *ethclient.Client, db *pebble.DB, k
 		return false, 0, err
 	}
 	return h.Hash() == point.Hash, point.Number, nil
-}
-
-func liveGuard(ctx context.Context, db *pebble.DB, cut l1sync.CanonicalSettlement, el *ethclient.Client) func() error {
-	return func() error {
-		if err := checkConflict(db); err != nil {
-			return err
-		}
-		return cut.Current(ctx, el)
-	}
 }

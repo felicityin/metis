@@ -42,6 +42,7 @@ import (
 	"github.com/metisl2/metis/internal/testkeys"
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/protocol"
+	"github.com/metisl2/metis/prover"
 	metisrpc "github.com/metisl2/metis/rpc"
 	rolesigner "github.com/metisl2/metis/signer"
 	chainsnapshot "github.com/metisl2/metis/snapshot"
@@ -61,6 +62,7 @@ type requestStep struct {
 	FalseNormal            hexutil.Bytes                  `json:",omitempty"`
 	WrongPayoutHeader      hexutil.Bytes                  `json:",omitempty"`
 	CandidateHeader        hexutil.Bytes                  `json:",omitempty"`
+	CandidateRequests      []hexutil.Bytes                `json:",omitzero"`
 	FalseKeyRevealPenalty  hexutil.Bytes                  `json:",omitempty"`
 	WrongKeyRevealFault    hexutil.Bytes                  `json:",omitempty"`
 	Record, Header         hexutil.Bytes
@@ -70,6 +72,7 @@ type requestStep struct {
 	Receipts               []hexutil.Bytes `json:",omitempty"`
 }
 type requestHistory struct {
+	publish         func(protocol.PublicAuction)
 	Manifest        *genesis.Manifest
 	steps           []requestStep
 	t               *testing.T
@@ -124,7 +127,10 @@ func (f *requestHistory) vector() {
 	if f.t.Failed() {
 		return
 	}
-	name := f.t.Name() + ".json.gz"
+	name := f.t.Name() + ".json"
+	if f.t.Name() == "TestMaximumCountPenalty" {
+		name += ".gz"
+	}
 	data, err := json.Marshal(struct {
 		Manifest         *genesis.Manifest `json:",omitempty"`
 		Genesis          genesis.Commitments
@@ -134,49 +140,63 @@ func (f *requestHistory) vector() {
 	if err != nil {
 		f.t.Fatal(err)
 	}
-	checkGzipVector(f.t, "METIS_REQUEST_HISTORY_EXPORT", "requests", name, data)
+	checkVector(f.t, "METIS_REQUEST_HISTORY_EXPORT", "requests", name, data)
 }
 
-func checkGzipVector(t *testing.T, exportEnv, category, name string, data []byte) {
+func checkVector(t *testing.T, exportEnv, category, name string, data []byte) {
 	t.Helper()
+	if filepath.Ext(name) == ".json" {
+		var formatted bytes.Buffer
+		if err := json.Indent(&formatted, data, "", "  "); err != nil {
+			t.Fatal(err)
+		}
+		formatted.WriteByte('\n')
+		data = formatted.Bytes()
+	}
 	if dir := os.Getenv(exportEnv); dir != "" {
 		if err := os.MkdirAll(dir, 0755); err != nil {
 			t.Fatal(err)
 		}
-		out, err := os.Create(filepath.Join(dir, name))
-		if err != nil {
-			t.Fatal(err)
+		if filepath.Ext(name) == ".gz" {
+			var packed bytes.Buffer
+			w := gzip.NewWriter(&packed)
+			if _, err := w.Write(data); err != nil {
+				t.Fatal(err)
+			}
+			if err := w.Close(); err != nil {
+				t.Fatal(err)
+			}
+			data = packed.Bytes()
 		}
-		w := gzip.NewWriter(out)
-		if _, err = w.Write(data); err != nil {
-			t.Fatal(err)
-		}
-		if err = w.Close(); err != nil {
-			t.Fatal(err)
-		}
-		if err = out.Close(); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, name), data, 0644); err != nil {
 			t.Fatal(err)
 		}
 		return
 	}
-	in, err := os.Open(filepath.Join("../spec/testvectors", category, name))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() {
-		if err := in.Close(); err != nil {
-			t.Error(err)
-		}
-	}()
-	z, err := gzip.NewReader(in)
-	if err != nil {
-		t.Fatal(err)
-	}
-	want, err := io.ReadAll(z)
-	if err != nil || !bytes.Equal(want, data) {
-		t.Fatal("compressed test vector differs", err)
+	if !bytes.Equal(readVector(t, filepath.Join("../spec/testvectors", category, name)), data) {
+		t.Fatalf("test vector %s differs", name)
 	}
 }
+
+func readVector(t *testing.T, path string) []byte {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if filepath.Ext(path) == ".gz" {
+		z, err := gzip.NewReader(bytes.NewReader(data))
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err = io.ReadAll(z)
+		if err := errors.Join(err, z.Close()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return data
+}
+
 func (f *requestHistory) rpcClient() *rpc.Client {
 	f.t.Helper()
 	pool, err := txpool.New(f.replica.InstalledView, new(uint64(1)))
@@ -285,7 +305,7 @@ func (f *requestHistory) signedTxGas(k byte, to common.Address, wei *big.Int, da
 }
 func (f *requestHistory) block(offers ...consensus.Offer) {
 	f.t.Helper()
-	raw, err := f.n.ProduceBlock(f.t.Context(), &f.clock, f.val, offers, nil)
+	raw, err := f.n.ProduceBlock(f.t.Context(), &f.clock, f.val, Production{Offers: offers, OnPublicAuction: f.publish})
 	if err != nil {
 		if len(offers) == 1 && offers[0].Submit == nil {
 			if open, e := f.n.open(f.clock.Now(), protocol.FirstAttempt); e == nil {
@@ -303,7 +323,13 @@ func (f *requestHistory) installRecord(raw []byte) {
 	if err := f.n.Import(f.t.Context(), raw); err != nil {
 		f.t.Fatal(err)
 	}
-	_, w, err := f.n.Export(f.n.head.H)
+	history := f.n.History()
+	input, err := history.Records().InstalledReplay(history.Head().H)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	material, err := history.TransitionWitness(f.t.Context(), &input)
+	w := material.Witness
 	if err != nil {
 		f.t.Fatal(err)
 	}
@@ -351,6 +377,8 @@ func (f *requestHistory) installRecord(raw []byte) {
 	if err != nil {
 		f.t.Fatal(err)
 	}
+	// Header and Requests in the vectors describe the installed head.
+	// Only a NORMAL also uses them as execution input for this height.
 	step := requestStep{Record: raw, Header: header, Withdrawals: b.Withdrawals(), Witness: w}
 	var requests [][]byte
 	if b.NumberU64() != f.n.image.Execution.Number {
@@ -361,6 +389,22 @@ func (f *requestHistory) installRecord(raw []byte) {
 	}
 	if types.CalcRequestsHash(requests) != *b.RequestsHash() {
 		f.t.Fatal("installed EIP-7685 commitment")
+	}
+	switch o := material.Opening.(type) {
+	case NormalOpening:
+		if !bytes.Equal(o.Header, header) || len(o.BAL) == 0 || !slices.EqualFunc(o.Requests, requests, bytes.Equal) {
+			f.t.Fatal("wrong installed NORMAL opening")
+		}
+	case PenaltyOpening:
+		step.CandidateHeader = o.Header
+		step.CandidateRequests = make([]hexutil.Bytes, len(o.Requests))
+		for i, req := range o.Requests {
+			step.CandidateRequests[i] = req
+		}
+	case nil:
+		if protocol.CommitResult(input.Header.Kind) == protocol.Normal {
+			f.t.Fatal("missing NORMAL execution")
+		}
 	}
 	for _, req := range requests {
 		step.Requests = append(step.Requests, req)
@@ -605,12 +649,51 @@ func TestScheduledHubBacklog(t *testing.T) {
 	img.Schedule = upgradeSchedule(t, start, start+10, start+25)
 	f := newRequestNodes(t, img)
 	checkHubBacklog(t, f)
+	var vector struct {
+		Upgrades []protocol.ProtocolUpgrade
+		Prefixes []common.Hash
+		Rows     []json.RawMessage
+		Heads    []protocol.Head
+		Batches  []da.BatchManifest
+	}
+	vector.Upgrades = img.Schedule.Upgrades()
 	for i, want := range []protocol.ProtocolVersion{1, 2, 3, 3, 3} {
 		r, err := protocol.DecodeRecord(f.steps[i].Record)
 		if err != nil || r.Open.ProtocolVersion != want || r.Header.ExecutionTime != r.Open.ExecutionTime {
 			t.Fatalf("H%d want V%d: %v", i+1, want, err)
 		}
+		inputs, err := r.ReplayInputs()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var row bytes.Buffer
+		if err := f.n.History().WriteTransition(t.Context(), &row, &inputs); err != nil {
+			t.Fatal(err)
+		}
+		head, err := f.n.Records().InstalledHeadAt(r.Header.Height)
+		if err != nil {
+			t.Fatal(err)
+		}
+		vector.Rows = append(vector.Rows, row.Bytes())
+		vector.Heads = append(vector.Heads, head)
 	}
+	for i, end := range []uint64{1, 2, 5} {
+		prefix, err := prover.ScheduleCommitment(img.Schedule, protocol.ProtocolVersion(i+1))
+		if err != nil {
+			t.Fatal(err)
+		}
+		batch, err := da.SummarizeReplayRange(uint64(i+1), end, f.n.Records().InstalledReplay, img.Schedule)
+		if err != nil {
+			t.Fatal(err)
+		}
+		vector.Prefixes = append(vector.Prefixes, prefix)
+		vector.Batches = append(vector.Batches, batch)
+	}
+	data, err := json.Marshal(vector)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkVector(t, "METIS_EXECUTION_VECTOR_EXPORT", "execution-parameters", "scheduled-backlog.json.gz", data)
 }
 
 func checkHubBacklog(t *testing.T, f *requestHistory) {
@@ -628,12 +711,13 @@ func checkHubBacklog(t *testing.T, f *requestHistory) {
 			t.Fatal(err)
 		}
 		base := chainsnapshot.Base{Header: signed.Header}
-		if err := base.VerifyHeader(f.replica.image, head); err != nil {
-			t.Fatal(err)
+		anchor := head.Anchor(protocol.OutboxCheckpoint{})
+		if opened, err := base.OpenHead(f.replica.image, anchor); err != nil || opened != head {
+			t.Fatalf("snapshot head %+v, want %+v: %v", opened, head, err)
 		}
-		wrongHead := head
+		wrongHead := anchor
 		wrongHead.BlockID[0] ^= 1
-		if err := base.VerifyHeader(img, wrongHead); err == nil {
+		if _, err := base.OpenHead(img, wrongHead); err == nil {
 			t.Fatal("snapshot accepted wrong BlockID")
 		}
 		foreign := base
@@ -643,7 +727,7 @@ func checkHubBacklog(t *testing.T, f *requestHistory) {
 			t.Fatal(err)
 		}
 		wrongHead.BlockID = common.Hash(protocol.DeriveBlockID(protocol.HeaderRoot(root)))
-		if err := foreign.VerifyHeader(img, wrongHead); err == nil {
+		if _, err := foreign.OpenHead(img, wrongHead); err == nil {
 			t.Fatal("snapshot accepted foreign network")
 		}
 		if err := base.CaptureNative(*f.replica.native); err != nil {
@@ -677,7 +761,7 @@ func checkHubBacklog(t *testing.T, f *requestHistory) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if pre.Execution.State.GetCodeHash(hub) != protocol.V1Rules().HubCodeHash || len(pre.Execution.ExecutionRequests) != 1 {
+		if candidateState(t, f.n, pre.Execution).GetCodeHash(hub) != protocol.V1Rules().HubCodeHash || len(pre.Execution.ExecutionRequests) != 1 {
 			t.Fatal("discarded candidate changed Hub identity or request count")
 		}
 		out := pre.Execution.ExecutionRequests[0]
@@ -788,12 +872,12 @@ func checkHubBacklog(t *testing.T, f *requestHistory) {
 		t.Fatal(err)
 	}
 	e := recovered.head.E + 1
-	trial, _, err := recovered.native.BeginNormal(&protocol.Bid{SequencerIndex: 1, Amount: 1}, e)
+	trial, _, err := recovered.native.BeginNormal(e)
 	if err != nil {
 		t.Fatal(err)
 	}
 	ctx := state.RequestContext{SignaturePolicy: protocol.SignaturePolicyFor(testkeys.Version), Instance: recovered.image.NetworkInstanceID(), Hub: hub, Height: nextOpen.Height, ExecutionHeight: e, Time: nextOpen.ExecutionTime, Parent: recovered.native}
-	if _, err := trial.EndNormal(ctx, &protocol.Bid{SequencerIndex: 1, Amount: 1}, prefix[:1]); err == nil || err.Error() != "hub request sequence mismatch" {
+	if _, err := trial.EndNormal(ctx, state.WinningBid(1, 1), prefix[:1]); err == nil || err.Error() != "hub request sequence mismatch" {
 		t.Fatalf("resubmitted original sequence 17 after recovery: %v", err)
 	}
 	f.normal()
@@ -1676,7 +1760,7 @@ func TestRecommittedBeneficiary(t *testing.T) {
 	// Member 1 signs the actual execution result for member 2. Keep the bid,
 	// selection and original input identical for both validator judgments.
 	offer := f.committedCandidate(0, f.seq, raw, other.Execution.Block.Hash())
-	penalty, err := f.n.ProduceBlock(t.Context(), &f.clock, f.val, []consensus.Offer{offer}, nil)
+	penalty, err := f.n.ProduceBlock(t.Context(), &f.clock, f.val, Production{Offers: []consensus.Offer{offer}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1740,14 +1824,18 @@ func TestRecommittedBeneficiary(t *testing.T) {
 	if err != nil || material.Candidate == nil || len(material.Header) != 0 || len(material.BAL) != 0 || crypto.Keccak256Hash(material.Candidate.Header) != actual.Execution.Block.Hash() {
 		t.Fatal("missing isolated candidate after restart", err)
 	}
-	step.CandidateHeader = material.Candidate.Header
+	if !bytes.Equal(step.CandidateHeader, material.Candidate.Header) {
+		t.Fatal("reopened penalty header differs")
+	}
 }
 
 func TestRetainedPenaltyArchive(t *testing.T) {
+	t.Parallel()
 	f := newRequestNodes(t, testgenesis.Approved(t))
 	for range 12 {
 		f.normal()
 	}
+	parent := f.n.Head()
 	raw, err := protocol.MarshalSSZ(&protocol.CandidateInput{Transactions: f.creationTransactions(1, 1000)})
 	if err != nil {
 		t.Fatal(err)
@@ -1770,8 +1858,8 @@ func TestRetainedPenaltyArchive(t *testing.T) {
 	view := n.History()
 	done := make(chan error, 1)
 	go func() {
-		n.Coordinator().Lock()
-		defer n.Coordinator().Unlock()
+		n.runtime.coordinator.Lock()
+		defer n.runtime.coordinator.Unlock()
 		done <- n.Import(t.Context(), f.steps[penalty.H].Record)
 	}()
 	during, err := view.ExportArchive(t.Context(), penalty.H)
@@ -1797,11 +1885,19 @@ func TestRetainedPenaltyArchive(t *testing.T) {
 	if err != nil || !reflect.DeepEqual(before, after) {
 		t.Fatal("retained penalty depends on reclaimed parent", err)
 	}
+	// With a nonzero import the parent has no local Replay.
+	backend.historyBase = &installedBase{Head: parent, Source: sourceState{parentRoot: n.image.GenesisAnchorRoot()}}
+	if got, err := view.ExportArchive(t.Context(), penalty.H); err != nil || !reflect.DeepEqual(before, got) {
+		t.Fatal("retained penalty lost its imported publication", err)
+	}
 	if n.Head() != f.n.Head() || n.Head().E != penalty.E+1 || rawdb.ReadCanonicalHash(n.el, penalty.E+1) != n.Head().ExecutionHash || rawdb.HasHeader(n.el, crypto.Keccak256Hash(before.Candidate.Header), penalty.E+1) {
 		t.Fatal("penalty candidate entered canonical history")
 	}
 	if err := n.PruneWitnesses(penalty.H, penalty.H); err != nil {
 		t.Fatal(err)
+	}
+	if _, err := view.ExportArchive(t.Context(), penalty.H); err == nil {
+		t.Fatal("exported a pruned penalty archive")
 	}
 	if found, err := n.cl.Has(storage.CandidateKey(penalty.H)); err != nil || found {
 		t.Fatal("candidate outlived its Witness", err)
@@ -2065,7 +2161,7 @@ func TestReplayTransactionEnvelopes(t *testing.T) {
 	f.normal(sign(&types.LegacyTx{To: &addr, Gas: 8_000_000, GasPrice: price, Value: big.NewInt(1)}),
 		sign(&types.AccessListTx{ChainID: chain, Nonce: 1, To: &addr, Gas: 8_000_000, GasPrice: price, Value: big.NewInt(1), AccessList: types.AccessList{{Address: addr}}}),
 		setCode(2, 0, target))
-	if got := f.el().GetCode(addr); !bytes.Equal(got, types.AddressToDelegation(target)) {
+	if got := f.el().GetCode(addr); !bytes.Equal(got, types.AddressToEIP7702Delegation(target)) {
 		t.Fatalf("delegated code %x", got)
 	}
 	f.normal(setCode(3, 1, common.Address{}))
@@ -2091,6 +2187,7 @@ func TestReplayTransactionEnvelopes(t *testing.T) {
 }
 
 func TestFinalizedKeyRotationRecovery(t *testing.T) {
+	t.Parallel()
 	f := newRequestNodes(t, testgenesis.Approved(t))
 	next := validatorSigner(t, t.TempDir(), 7)
 	t.Cleanup(func() { _ = next.Close() })
@@ -2186,7 +2283,7 @@ func TestTransactionCountBeforeDeliveryWitnesses(t *testing.T) {
 			}
 			parent := f.n.Head()
 			offer := f.committedCandidate(0, f.seq, raw, common.Hash{})
-			signed, err := f.n.ProduceBlock(t.Context(), &f.clock, f.val, []consensus.Offer{offer}, nil)
+			signed, err := f.n.ProduceBlock(t.Context(), &f.clock, f.val, Production{Offers: []consensus.Offer{offer}})
 			_, stored, readErr := f.val.ReceivedDelivery(parent.H+1, 0)
 			if readErr != nil {
 				t.Fatal(readErr)
@@ -2235,7 +2332,7 @@ func TestUnavailableKeyRevealCannotSettleDelivery(t *testing.T) {
 	substitute.Proof[0] ^= 1
 	for _, sidecars := range [][]protocol.KeyRevealSidecar{nil, {substitute}} {
 		offer := f.committedCandidate(0, f.seq, raw, common.Hash{}, sidecars...)
-		if _, err := f.n.ProduceBlock(t.Context(), &f.clock, f.val, []consensus.Offer{offer}, nil); !errors.Is(err, protocol.ErrKeyRevealUnavailable) {
+		if _, err := f.n.ProduceBlock(t.Context(), &f.clock, f.val, Production{Offers: []consensus.Offer{offer}}); !errors.Is(err, protocol.ErrKeyRevealUnavailable) {
 			t.Fatalf("unavailable witness produced a delivery judgment: %v", err)
 		}
 		_, received, err := f.val.ReceivedDelivery(parent.H+1, 0)
@@ -2385,7 +2482,7 @@ func TestInvalidKeyReveal(t *testing.T) {
 				t.Fatal(err)
 			}
 			inputs.Header = r.Header
-			if _, err := verifier.verificationRound().ReplayAccepted(t.Context(), &inputs); err == nil {
+			if _, err := verifier.working().verificationRound().ReplayConditional(t.Context(), &inputs); err == nil {
 				t.Fatalf("finalized replay with incorrect fault locator: %v", err)
 			}
 		}
@@ -2821,6 +2918,7 @@ func sameReplayBytes(input protocol.ReplayRecord, signed []byte) bool {
 }
 
 func TestBusinessRejectedKeyAvailability(t *testing.T) {
+	t.Parallel()
 	img, _ := auctionGenesis(t, 50)
 	f := newRequestNodes(t, img)
 	const sequence = protocol.MaxKeyRevealsPerCandidate
