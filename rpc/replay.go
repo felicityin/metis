@@ -150,7 +150,11 @@ func (a *nativeAPI) GetReplayParent(ctx context.Context, height hexutil.Uint64) 
 	if err != nil {
 		return nil, replayError(err)
 	}
-	out := &ReplayParent{Header: in.Header, ExecutionHeader: in.ExecutionHeader, SourceFrontier: in.SourceFrontier, OriginNodes: make([]hexutil.Bytes, len(in.OriginNodes))}
+
+	out := &ReplayParent{
+		Header: in.Header, ExecutionHeader: in.ExecutionHeader, SourceFrontier: in.SourceFrontier,
+		OriginNodes: make([]hexutil.Bytes, len(in.OriginNodes)),
+	}
 	for i, node := range in.OriginNodes {
 		out.OriginNodes[i] = node
 	}

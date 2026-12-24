@@ -102,7 +102,7 @@ func (n *View) ReplayInput(ctx context.Context, height uint64) (*ReplayInput, er
 		}
 	}
 
-	if protocol.CommitResult(r.Header.Kind) == protocol.InvalidPayload && (r.Decision().Predicate == protocol.InvalidExecutionHashPredicate || r.Decision().Predicate == protocol.InvalidExecutionBlockSizePredicate) {
+	if rejectedAfterExecution(&r) {
 		if in.CandidateHeader, err = storage.ReadCandidateHeader(n.cl, height); err != nil {
 			return nil, err
 		}
@@ -125,6 +125,20 @@ func (n *View) ReplayInput(ctx context.Context, height uint64) (*ReplayInput, er
 	}
 
 	return in, nil
+}
+
+// rejectedAfterExecution reports whether the height rejected a candidate it
+// had to execute first: for its execution hash or for its block size.
+func rejectedAfterExecution(r *protocol.ReplayRecord) bool {
+	if protocol.CommitResult(r.Header.Kind) != protocol.InvalidPayload {
+		return false
+	}
+
+	switch r.Decision().Predicate {
+	case protocol.InvalidExecutionHashPredicate, protocol.InvalidExecutionBlockSizePredicate:
+		return true
+	}
+	return false
 }
 
 // ReplayParent opens, in the state of an installed height, what a replay
