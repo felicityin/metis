@@ -53,6 +53,7 @@ type L1Source struct {
 	// AuthenticationVersion is the version the source was published under.
 	// It enters AnchorRoot.
 	AuthenticationVersion common.Hash `json:"authenticationVersion"`
+
 	// Input is the SSZ anchor preimage whose hash tree root is AnchorRoot.
 	Input hexutil.Bytes `json:"input"`
 }
@@ -125,8 +126,10 @@ type ReplayParent struct {
 	// ExecutionHeader is the RLP of the execution header that the result
 	// header names by hash; it gives the head's execution height and root.
 	ExecutionHeader hexutil.Bytes `json:"executionHeader"`
+
 	// SourceFrontier opens the published L1 source leaf against the height's consensus root.
 	SourceFrontier hexutil.Bytes `json:"sourceFrontier"`
+
 	// OriginNodes open L1Origin's latest record against the height's execution root.
 	OriginNodes []hexutil.Bytes `json:"originNodes"`
 }

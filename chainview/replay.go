@@ -46,6 +46,7 @@ type ReplayInput struct {
 	// without its signatures, which an unsigned replay consumes.
 	Replay  []byte
 	Witness ReplayWitness
+
 	// Header is the execution header RLP of a NORMAL, else nil.
 	Header []byte
 
@@ -53,6 +54,7 @@ type ReplayInput struct {
 	// height rejected for its execution hash or its block size, else nil.
 	// Heights installed before the node kept it have none.
 	CandidateHeader []byte
+
 	// History is the l1source.History JSON archived with this record, if any.
 	History []byte
 

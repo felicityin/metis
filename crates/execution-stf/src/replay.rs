@@ -451,10 +451,12 @@ impl RangeReplay {
     pub fn outbox(&self) -> Option<metis_protocol::bridge::Checkpoint> {
         self.outbox
     }
+
     /// The published L1 source.
     pub fn published(&self) -> &metis_protocol::l1::Anchor {
         &self.published
     }
+
     /// The authentication version the published L1 source is held under.
     pub fn published_auth_version(&self) -> [u8; 32] {
         self.published_auth_version
@@ -464,6 +466,7 @@ impl RangeReplay {
     pub fn pending(&self) -> Option<&metis_protocol::l1::Anchor> {
         self.pending.as_ref()
     }
+
     pub fn head(&self) -> &metis_protocol::normal::Head {
         &self.head
     }
@@ -971,8 +974,42 @@ impl<'a> StateReplay<'a> {
         requests: &[Bytes],
         history: Option<&serde_json::Value>,
     ) -> Result<UnsignedResult> {
-        use metis_protocol::proof_artifact::append_replay_height;
         use ssz::Encode;
+
+        let encoded = input.as_ssz_bytes();
+        self.advance_folding(input, &encoded, witness, header, requests, history)
+    }
+
+    /// [`advance`](Self::advance) from the SSZ of the inputs, folded as given
+    /// and not encoded again. The fold is the record's only if `encoded` is
+    /// the canonical encoding, which is not checked here: the caller compares
+    /// the fold with one over canonical bytes.
+    pub fn advance_encoded(
+        &mut self,
+        encoded: &[u8],
+        witness: &[u8],
+        header: &[u8],
+        requests: &[Bytes],
+        history: Option<&serde_json::Value>,
+    ) -> Result<UnsignedResult> {
+        use ssz::Decode;
+
+        let input = ReplayInputs::from_ssz_bytes(encoded)
+            .map_err(|e| anyhow::anyhow!("replay SSZ: {e:?}"))?;
+        self.advance_folding(input, encoded, witness, header, requests, history)
+    }
+
+    fn advance_folding(
+        &mut self,
+        input: ReplayInputs,
+        encoded: &[u8],
+        witness: &[u8],
+        header: &[u8],
+        requests: &[Bytes],
+        history: Option<&serde_json::Value>,
+    ) -> Result<UnsignedResult> {
+        use metis_protocol::proof_artifact::append_replay_height;
+
         let height = input.header.height;
         ensure!(
             self.head().h < self.batch.end
@@ -981,7 +1018,7 @@ impl<'a> StateReplay<'a> {
             "outside State Batch"
         );
         let mut fold = Fold {
-            replay: append_replay_height(self.cumulative.replay, height, &input.as_ssz_bytes())?,
+            replay: append_replay_height(self.cumulative.replay, height, encoded)?,
             ..self.cumulative
         };
         let (block, auth_roots) = self.parent.cursor.advance_inputs(
@@ -1070,14 +1107,17 @@ pub struct ParentEvidence<'a> {
     /// RLP of the execution header the parent header names by hash: the
     /// parent's own block for a NORMAL, else the last block before it.
     pub execution_header: &'a [u8],
+
     /// Outbox checkpoint of the parent anchor.
     pub outbox: Option<metis_protocol::bridge::Checkpoint>,
+
     /// L1 source the parent CL state publishes.
     pub published: metis_protocol::l1::Anchor,
 
     /// Authentication version the source was published under. It enters the
     /// source's value root, so the parent CL state authenticates it.
     pub published_auth_version: [u8; 32],
+
     /// CL frontier opening the `L1_ANCHOR` leaf against the parent consensus root.
     pub source_frontier: &'a [u8],
 
