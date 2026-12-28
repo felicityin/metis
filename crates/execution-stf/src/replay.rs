@@ -764,8 +764,7 @@ impl<'a> StateParent<'a> {
     /// authority's light client, or the caller. With
     /// [`Finality::External`](metis_protocol::l1::Finality::External) the
     /// caller takes over the whole obligation of the History proof for the
-    /// History Facts a sealed shard returns
-    /// ([proof.md §10.2](../../../docs/design/da-settlement/proof.md#102-history-facts-set)).
+    /// History Facts a sealed shard returns.
     /// A fact is the tuple of slot, Beacon block root and execution hash, and
     /// a finalized execution hash alone does not show the other two. The
     /// caller must show, under one authenticated finalized Beacon checkpoint

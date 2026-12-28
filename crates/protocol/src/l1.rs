@@ -495,10 +495,8 @@ pub enum Finality {
     /// ([`external`]): nothing here shows that the header is finalized, nor
     /// that its Beacon root is canonical at its slot. The caller must show,
     /// outside this crate, the whole of the History proof for every source it
-    /// used
-    /// ([proof.md §10.2](../../../docs/design/da-settlement/proof.md#102-history-facts-set)),
-    /// under one authenticated finalized Beacon checkpoint of the authority's
-    /// Ethereum, for example a registered history checkpoint:
+    /// used, under one authenticated finalized Beacon checkpoint of the
+    /// authority's Ethereum, for example a registered history checkpoint:
     ///
     /// - that the Beacon block root of the source is canonical at its slot;
     /// - that the block of that root is associated with the completed
