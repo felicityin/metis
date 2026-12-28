@@ -263,30 +263,34 @@ impl BatchManifest {
         max_raw_bytes: usize,
         visit: impl FnMut(ReplayInputs) -> Result<()>,
     ) -> Result<metis_protocol::proof_artifact::AvailabilityStatement> {
+        // Fail before unpacking: the full check of the hashes is the last step.
         ensure!(self.id() == expected_id, "unexpected batch");
         let (hashes, blobs) = carriers;
-        self.verify_blob_hashes(hashes)?;
-        ensure!(blobs.len() == hashes.len(), "invalid carrier length");
+        ensure!(
+            blobs.len() == hashes.len() && hashes.len() == self.blob_count()?,
+            "invalid carrier length"
+        );
         let length = usize::try_from(self.encoded_length)?;
         let mut stream = Vec::with_capacity(length);
         for (blob, hash) in blobs.iter().zip(hashes) {
             let used = (length - stream.len()).min(CAPACITY);
             stream.extend(unpack_blob(blob, *hash, used)?);
         }
-        self.bind_stream_with(schedule, &stream, max_raw_bytes, visit)
+
+        let replayed = self.bind_stream_with(schedule, &stream, max_raw_bytes, visit)?;
+        self.available(expected_id, hashes, replayed)
     }
 
-    /// Replay the unsigned records of the Batch stream. The caller has
-    /// unpacked `stream` from the complete ordered Blobs with
-    /// [`unpack_payload`](super::unpack_payload) and authenticated every Blob
-    /// against its versioned hash, for example by a KZG opening.
+    /// Replay the unsigned records of a Batch stream. The result says that
+    /// `stream` replays to the folds of this Manifest, and nothing of where
+    /// the stream came from: [`available`](Self::available) finishes.
     pub fn bind_stream_with(
         &self,
         schedule: ReplaySchedule<'_>,
         stream: &[u8],
         max_raw_bytes: usize,
         visit: impl FnMut(ReplayInputs) -> Result<()>,
-    ) -> Result<metis_protocol::proof_artifact::AvailabilityStatement> {
+    ) -> Result<ReplayedStream> {
         ensure!(
             u64::try_from(stream.len())? == self.encoded_length,
             "stream length differs from Manifest"
@@ -298,8 +302,55 @@ impl BatchManifest {
             |inputs, encoded| replay.push_inputs(inputs, encoded).map(Some),
             visit,
         )?;
-        replay.finish()?;
+
+        Ok(ReplayedStream {
+            batch: self.id(),
+            replay_commitment: replay.finish()?,
+        })
+    }
+
+    /// The one place a replayed stream becomes the DA statement: under the
+    /// BatchID the caller expects and the ordered Blob hashes of the
+    /// Manifest. The caller has unpacked the stream from the complete Blobs
+    /// of `hashes`, in order, with [`unpack_payload`](super::unpack_payload),
+    /// and authenticated every Blob against its hash, for example by a KZG
+    /// opening. [`bind_replay_with`](Self::bind_replay_with) does so itself.
+    pub fn available(
+        &self,
+        expected_id: B256,
+        hashes: &[B256],
+        replayed: ReplayedStream,
+    ) -> Result<metis_protocol::proof_artifact::AvailabilityStatement> {
+        ensure!(self.id() == expected_id, "unexpected batch");
+        ensure!(
+            replayed.batch == expected_id && replayed.replay_commitment == self.replay_commitment,
+            "stream replayed for another Manifest"
+        );
+        self.verify_blob_hashes(hashes)?;
+
         Ok(self.statement())
+    }
+}
+
+/// What [`BatchManifest::bind_stream_with`] checked: a stream replayed to the
+/// two folds of the Manifest of this BatchID, which commits to both. Only
+/// that replay makes one. It is no statement of availability.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub struct ReplayedStream {
+    batch: B256,
+    replay_commitment: B256,
+}
+
+impl ReplayedStream {
+    /// The Batch whose Manifest replayed the stream.
+    pub fn batch(&self) -> B256 {
+        self.batch
+    }
+
+    /// The fold of the replayed records, which is the Manifest's.
+    pub fn replay_commitment(&self) -> B256 {
+        self.replay_commitment
     }
 }
 

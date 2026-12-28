@@ -25,9 +25,10 @@ fn bind_replay(
         use metis_da_blob::{CAPACITY, unpack_payload};
 
         let (hashes, blobs) = carriers;
-        anyhow::ensure!(manifest.id() == id, "unexpected batch");
-        manifest.verify_blob_hashes(hashes)?;
-        anyhow::ensure!(blobs.len() == hashes.len(), "invalid carrier length");
+        anyhow::ensure!(
+            blobs.len() == hashes.len() && hashes.len() == manifest.blob_count()?,
+            "invalid carrier length"
+        );
         let length = usize::try_from(manifest.encoded_length)?;
         let mut stream = Vec::with_capacity(length);
 
@@ -37,7 +38,8 @@ fn bind_replay(
         }
 
         let schedule = metis_protocol::ReplaySchedule::client(manifest.network_instance_id);
-        manifest.bind_stream_with(schedule, &stream, max_raw_bytes, visit)
+        let replayed = manifest.bind_stream_with(schedule, &stream, max_raw_bytes, visit)?;
+        manifest.available(id, hashes, replayed)
     }
 }
 
@@ -156,10 +158,26 @@ fn zstd_and_plain_record_share_replay_commitment() -> anyhow::Result<()> {
     // A stream of another length is not the stream of the Manifest.
     let stream = metis_da_blob::unpack_payload(blob, usize::try_from(m.encoded_length)?)?;
     let schedule = metis_protocol::ReplaySchedule::client(m.network_instance_id);
+    let replayed = m.bind_stream_with(schedule, &stream, expanded_bytes, |_| Ok(()))?;
     assert_eq!(
-        m.bind_stream_with(schedule, &stream, expanded_bytes, |_| Ok(()))?,
-        m.statement()
+        (replayed.batch(), replayed.replay_commitment()),
+        (m.id(), m.replay_commitment)
     );
+
+    // The replayed stream is the statement only under the expected BatchID
+    // and the ordered hashes of the Manifest, and for the Manifest it was
+    // replayed with.
+    let id = hash("Batch");
+    assert_eq!(m.available(id, &hashes, replayed)?, m.statement());
+    assert!(m.available(B256::ZERO, &hashes, replayed).is_err());
+    assert!(m.available(id, &[], replayed).is_err());
+    assert!(m.available(id, &[hashes[0], hashes[0]], replayed).is_err());
+
+    // A Manifest that differs in a field the replay does not fold has not
+    // replayed this stream.
+    let mut other = m.clone();
+    other.encoded_length += 1;
+    assert!(other.available(other.id(), &hashes, replayed).is_err());
     let short = &stream[..stream.len() - 1];
     assert!(
         m.bind_stream_with(schedule, short, expanded_bytes, |_| Ok(()))
