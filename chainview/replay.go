@@ -227,8 +227,17 @@ func (n *View) sourceFrontier(ctx context.Context, head protocol.Head, native st
 	return frontier, nil
 }
 
-// originNodes proves the L1Origin account, its header slot and its latest
-// record under an execution state root, without repeating a trie node.
+// The storage of L1Origin after its header slot: the Ethereum network
+// identity, then the records, each of originRecordSlots slots.
+const (
+	originIdentitySlot = 1
+	originRecordsSlot  = 2
+	originRecordSlots  = 4
+)
+
+// originNodes proves the L1Origin account, its header slot, its network
+// identity and its latest record under an execution state root, without
+// repeating a trie node.
 func originNodes(ctx context.Context, db *elstate.StateDB, root common.Hash) ([][]byte, error) {
 	var out [][]byte
 	var err error
@@ -263,14 +272,14 @@ func originNodes(ctx context.Context, db *elstate.StateDB, root common.Hash) ([]
 		return nil, err
 	}
 
-	// L1Origin: slot 0 packs latestSequence in its low 8 bytes; records is
-	// the mapping at slot 1 of five-slot records, keyed by sequence % CAPACITY.
+	// L1Origin: slot 0 holds latestSequence in its low 8 bytes and slot 1 the
+	// Ethereum network identity; records is the array from slot 2 on, of
+	// four-slot records at sequence % CAPACITY.
 	var header common.Hash
 	latest := db.GetState(origin, header).Big().Uint64() % genesis.OriginCapacity()
-	base := crypto.Keccak256Hash(common.BigToHash(new(big.Int).SetUint64(latest)).Bytes(), common.BigToHash(big.NewInt(1)).Bytes()).Big()
-	slots := []common.Hash{header}
-	for i := range int64(5) {
-		slots = append(slots, common.BigToHash(new(big.Int).Add(base, big.NewInt(i))))
+	slots := []common.Hash{header, common.BigToHash(big.NewInt(originIdentitySlot))}
+	for i := range uint64(originRecordSlots) {
+		slots = append(slots, common.BigToHash(new(big.Int).SetUint64(originRecordsSlot+originRecordSlots*latest+i)))
 	}
 
 	for _, slot := range slots {

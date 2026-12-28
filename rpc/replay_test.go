@@ -116,21 +116,33 @@ func checkReplayParent(t *testing.T, client *rpc.Client, instance common.Hash, h
 	if err := gethrlp.DecodeBytes(raw, &account); err != nil {
 		t.Fatal(err)
 	}
+
+	// The header slot holds latestSequence, and is absent while that is zero.
 	header, err := trie.VerifyProof(account.Root, crypto.Keccak256(make([]byte, 32)), nodes)
-	if err != nil || header == nil {
+	if err != nil {
 		t.Fatalf("height %d L1Origin header slot: %v", head.H, err)
 	}
 	var packed []byte
-	if err := gethrlp.DecodeBytes(header, &packed); err != nil {
-		t.Fatal(err)
+
+	if header != nil {
+		if err := gethrlp.DecodeBytes(header, &packed); err != nil {
+			t.Fatal(err)
+		}
 	}
 	latest := common.BytesToHash(packed).Big().Uint64() % genesis.OriginCapacity()
-	base := crypto.Keccak256Hash(common.BigToHash(new(big.Int).SetUint64(latest)).Bytes(), common.BigToHash(big.NewInt(1)).Bytes()).Big()
 
-	for i := range int64(5) {
-		slot := common.BigToHash(new(big.Int).Add(base, big.NewInt(i)))
-		if _, err := trie.VerifyProof(account.Root, crypto.Keccak256(slot[:]), nodes); err != nil {
-			t.Fatalf("height %d L1Origin record slot %d: %v", head.H, i, err)
+	// The network identity at slot 1, then the four slots of the latest
+	// record in the array from slot 2 on. None of them is zero.
+	slots := []uint64{1}
+	for i := range uint64(4) {
+		slots = append(slots, 2+4*latest+i)
+	}
+
+	for _, index := range slots {
+		slot := common.BigToHash(new(big.Int).SetUint64(index))
+		value, err := trie.VerifyProof(account.Root, crypto.Keccak256(slot[:]), nodes)
+		if err != nil || value == nil {
+			t.Fatalf("height %d L1Origin slot %d: %v", head.H, index, err)
 		}
 	}
 }
