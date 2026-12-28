@@ -2,11 +2,13 @@ package node
 
 import (
 	"bytes"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/rlp"
 
 	"github.com/metisl2/metis/consensus"
@@ -161,4 +163,96 @@ func TestReplayInputWithoutSignedRecord(t *testing.T) {
 	if !bytes.Equal(parent.Header, header) || len(parent.ExecutionHeader) == 0 {
 		t.Fatal("parent openings differ from the accepted replay record")
 	}
+}
+
+// A height that runs no block leaves the execution head at Genesis. Export
+// such a height and the NORMAL after it, with the openings of the first as a
+// parent, for the Rust replay that seals a shard there and resumes from it.
+// The last case starts its execution chain above height zero.
+func TestParentBeforeNormalExport(t *testing.T) {
+	t.Parallel()
+
+	const origin = 41
+	manifest, err := jsonfile.Read[genesis.Manifest]("../spec/genesis/manifest.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest.ExecutionGenesisHeight = origin
+	input, err := json.Marshal(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raised := filepath.Join(t.TempDir(), "manifest.json")
+	if err := os.WriteFile(raised, input, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	type parentCase struct {
+		Name             string
+		Instance         common.Hash
+		ChainID          uint64
+		ExecutionGenesis uint64
+		Genesis          protocol.Head
+		Rows             []json.RawMessage
+		Header           hexutil.Bytes
+		ExecutionHeader  hexutil.Bytes
+		SourceFrontier   hexutil.Bytes
+		OriginNodes      []hexutil.Bytes
+	}
+	var cases []parentCase
+
+	for _, c := range []struct {
+		name  string
+		image *genesis.Image
+		first protocol.CommitResult
+	}{
+		{"no reveal", testgenesis.Approved(t), protocol.NoReveal},
+		{"invalid payload", testgenesis.Approved(t), protocol.InvalidPayload},
+		{"no reveal above height zero", testgenesis.FreshPackage(t, raised), protocol.NoReveal},
+	} {
+		f := newRequestNodes(t, c.image)
+		frozen := c.image.FrozenExecution()
+		out := parentCase{
+			Name:             c.name,
+			Instance:         c.image.NetworkInstanceID(),
+			ChainID:          c.image.Execution.Config.ChainID.Uint64(),
+			ExecutionGenesis: frozen.ExecutionGenesis,
+			Genesis:          f.n.Head(),
+		}
+
+		f.outcome(c.first, 0, f.seq)
+		f.outcome(protocol.Normal, 1, f.other)
+		if head := f.n.Head(); head.H != 2 || head.E != out.Genesis.E+1 {
+			t.Fatalf("%s: head %d at execution height %d", c.name, head.H, head.E)
+		}
+
+		view := f.n.History()
+		for h := uint64(1); h <= 2; h++ {
+			r, err := view.Records().InstalledReplay(h)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var row bytes.Buffer
+			if err := view.WriteTransition(t.Context(), &row, &r); err != nil {
+				t.Fatal(err)
+			}
+			out.Rows = append(out.Rows, row.Bytes())
+		}
+
+		parent, err := f.n.InstalledView().ReplayParent(t.Context(), 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out.Header, out.ExecutionHeader, out.SourceFrontier = parent.Header, parent.ExecutionHeader, parent.SourceFrontier
+		for _, node := range parent.OriginNodes {
+			out.OriginNodes = append(out.OriginNodes, node)
+		}
+		cases = append(cases, out)
+	}
+
+	data, err := json.Marshal(cases)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkVector(t, "METIS_EXECUTION_VECTOR_EXPORT", "execution-parameters", "parent-before-normal.json.gz", data)
 }
