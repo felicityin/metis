@@ -97,15 +97,23 @@ type CandidateOpening struct {
 	Requests [][]byte
 }
 
-// Check reports whether the header commits to the requests of the opening.
+// Check returns an error unless the header of the opening commits to its
+// requests.
 func (o CandidateOpening) Check() error {
+	return CheckRequests(o.Header, o.Requests)
+}
+
+// CheckRequests returns an error unless the RLP execution header commits to
+// the ordered execution requests.
+func CheckRequests(header []byte, requests [][]byte) error {
 	var h types.Header
-	if err := rlp.DecodeBytes(o.Header, &h); err != nil {
+	if err := rlp.DecodeBytes(header, &h); err != nil {
 		return err
 	}
-	if h.RequestsHash == nil || *h.RequestsHash != types.CalcRequestsHash(o.Requests) {
+	if h.RequestsHash == nil || *h.RequestsHash != types.CalcRequestsHash(requests) {
 		return errors.New("execution requests differ from header")
 	}
+
 	return nil
 }
 

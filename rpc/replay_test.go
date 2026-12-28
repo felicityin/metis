@@ -264,6 +264,7 @@ func TestReplayInputRPC(t *testing.T) {
 				t.Fatalf("height %d request %d differs from archive", h, i)
 			}
 		}
+
 		wantHistory := readArchiveFile(t, archive, name(".history.json"))
 		equalJSON(t, "history "+itoa(h), in.History, wantHistory)
 		history = history || wantHistory != nil

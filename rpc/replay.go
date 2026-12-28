@@ -120,6 +120,7 @@ func (a *nativeAPI) GetReplayInput(ctx context.Context, height hexutil.Uint64) (
 			out.Requests[i] = request
 		}
 	}
+
 	return out, nil
 }
 

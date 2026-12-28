@@ -108,7 +108,7 @@ func (n *View) ReplayInput(ctx context.Context, height uint64) (*ReplayInput, er
 		if in.Requests, err = n.ExecutionRequests(head.ExecutionHash); err != nil {
 			return nil, err
 		}
-		if err = (consensus.CandidateOpening{Header: in.Header, Requests: in.Requests}).Check(); err != nil {
+		if err = consensus.CheckRequests(in.Header, in.Requests); err != nil {
 			return nil, err
 		}
 	}

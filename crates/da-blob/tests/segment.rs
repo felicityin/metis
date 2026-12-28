@@ -151,6 +151,7 @@ fn zstd_and_plain_record_share_replay_commitment() -> anyhow::Result<()> {
         |_| anyhow::bail!("visited record outside budget"),
     )
     .unwrap_err();
+    assert_eq!(error.to_string(), "batch raw byte budget exceeded");
 
     // A stream of another length is not the stream of the Manifest.
     let stream = metis_da_blob::unpack_payload(blob, usize::try_from(m.encoded_length)?)?;
@@ -164,7 +165,7 @@ fn zstd_and_plain_record_share_replay_commitment() -> anyhow::Result<()> {
         m.bind_stream_with(schedule, short, expanded_bytes, |_| Ok(()))
             .is_err()
     );
-    assert_eq!(error.to_string(), "batch raw byte budget exceeded");
+
     let mut tampered = signed;
     tampered.body.auction_mut().unwrap().selection.signed_time += 1;
     assert!(tampered.replay_inputs().verify_body_commitments().is_err());

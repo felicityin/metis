@@ -80,7 +80,10 @@ func TestReplayMissingHeaderCode(t *testing.T) {
 	t.Cleanup(server.Stop)
 	client := gethrpc.DialInProc(server)
 	t.Cleanup(client.Close)
-	calls := map[string]any{"metis_getReplayInput": new(metisrpc.ReplayInput), "metis_getReplayParent": new(metisrpc.ReplayParent)}
+	calls := map[string]any{
+		"metis_getReplayInput":  new(metisrpc.ReplayInput),
+		"metis_getReplayParent": new(metisrpc.ReplayParent),
+	}
 
 	for method, out := range calls {
 		if err := client.CallContext(t.Context(), out, method, hexutil.Uint64(1)); err != nil {

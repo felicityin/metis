@@ -1252,8 +1252,14 @@ func TestPenaltyTransitionExport(t *testing.T) {
 	if err := client.CallContext(t.Context(), &in, "metis_getReplayInput", hexutil.Uint64(3)); err != nil {
 		t.Fatal(err)
 	}
-	if in.Record != nil || in.Header != nil || in.CandidateHeader == nil || !bytes.Equal(*in.CandidateHeader, last.CandidateHeader) || len(in.Requests) != len(last.CandidateRequests) {
-		t.Fatalf("replay input of the rejected candidate: %d requests", len(in.Requests))
+	if in.Record != nil || in.Header != nil {
+		t.Fatal("replay input of H3 has a signed record or a block header")
+	}
+	if in.CandidateHeader == nil || !bytes.Equal(*in.CandidateHeader, last.CandidateHeader) {
+		t.Fatal("candidate header differs from the candidate's")
+	}
+	if len(in.Requests) != len(last.CandidateRequests) {
+		t.Fatalf("%d requests, the candidate has %d", len(in.Requests), len(last.CandidateRequests))
 	}
 
 	for i, request := range in.Requests {
@@ -1261,6 +1267,7 @@ func TestPenaltyTransitionExport(t *testing.T) {
 			t.Fatalf("request %d differs from the candidate's", i)
 		}
 	}
+
 	data, err := json.Marshal(struct {
 		Parent, Head                       protocol.Head
 		Domain, Applied, OriginStorageRoot common.Hash
