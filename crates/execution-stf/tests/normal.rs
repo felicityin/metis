@@ -440,24 +440,152 @@ fn resume_before_first_normal() -> Result<()> {
         })?;
         assert_eq!(state, prior.post, "{name}");
 
-        let mut rest =
-            replay::StateParent::from_approved(schedule, state, opening)?.resume(&prior)?;
+        let reopen = || {
+            Ok::<_, anyhow::Error>(replay::ParentOpening {
+                consensus: opening.consensus.clone(),
+                execution: opening.execution.clone(),
+                published: opening.published.clone(),
+            })
+        };
+        let mut rest = replay::StateParent::from_approved(schedule, state.clone(), reopen()?)?
+            .resume(&prior)?;
         let block = whole.advance_export(&row(1)?)?;
         assert!(block.block.is_some(), "{name}");
         assert_eq!(rest.advance_export(&row(1)?)?.head, block.head, "{name}");
 
-        let (rest, whole) = (rest.seal_shard()?, whole.seal_shard()?);
-        assert_eq!(rest.post, whole.post, "{name}");
-        assert!(rest.post.origin_storage_root.is_some(), "{name}");
-        assert_eq!(
-            (rest.batch, rest.cumulative),
-            (whole.batch, whole.cumulative),
-            "{name}"
-        );
+        // The same height from folds the caller holds, with the bytes of the
+        // row folded as given: the replay record, the Witness, the header and
+        // its requests, as `metis_getReplayInput` serves them.
+        let next = &case["Rows"][1];
+        let field = |name: &str| serde_json::from_value::<Bytes>(next[name].clone());
+        let requests: Vec<Bytes> = serde_json::from_value(next["Requests"].clone())?;
+        let mut optimized = replay::StateParent::from_approved(schedule, state, reopen()?)?
+            .resume_at(prior.batch, prior.cumulative)?;
+        optimized.advance_encoded(
+            &field("Replay")?,
+            &field("Witness")?,
+            &field("Header")?,
+            &requests,
+            next.get("Source"),
+        )?;
+
+        // Both shards end where the replay that never stopped ends: the
+        // post-state and both cumulative commitments.
+        let whole = whole.seal_shard()?;
+        assert!(whole.post.origin_storage_root.is_some(), "{name}");
+
+        for (path, shard) in [
+            ("resumed", rest.seal_shard()?),
+            ("optimized", optimized.seal_shard()?),
+        ] {
+            assert_eq!(shard.post, whole.post, "{name}: {path}");
+            assert_eq!(
+                (shard.batch, shard.initial, shard.cumulative),
+                (whole.batch, prior.cumulative, whole.cumulative),
+                "{name}: {path}"
+            );
+        }
         origins.push(execution_genesis);
     }
 
     assert!(origins.contains(&0) && origins.iter().any(|origin| *origin != 0));
+    Ok(())
+}
+
+/// A successor supplied under `Finality::External` is the caller's to show
+/// final. It is not published by a replay that has switched to the light
+/// client, which asks for its History again.
+#[test]
+fn external_successor_not_kept_for_light_client() -> Result<()> {
+    use metis_protocol::l1::Finality;
+
+    let history = Fixture::open(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../spec/testvectors/source-history.tar.gz"),
+        None,
+    )?;
+    let read = |entry: &str| history.read(entry);
+    let json =
+        |entry: &str| -> Result<serde_json::Value> { Ok(serde_json::from_slice(&read(entry)?)?) };
+    let authority = metis_protocol::l1::Authority::from_json(&json("authority.json")?)?;
+    let evidence = json("evidence.json")?;
+    let initial = metis_protocol::l1::authenticate(&authority, &evidence)?;
+    let identity: replay::GenesisIdentity = serde_json::from_value(json("manifest.json")?)?;
+    let version = identity.protocol_version;
+    let genesis = || {
+        replay::RangeReplay::from_genesis(
+            genesis_head(&json("commitments.json")?, initial.time)?,
+            identity,
+            None,
+            authority.clone(),
+            &evidence,
+        )
+    };
+
+    // The evidence a caller that shows finality itself supplies: no
+    // bootstrap, committee update or signature.
+    let bare = |e: &serde_json::Value| {
+        serde_json::json!({ "Evidence": { "light": { "version": e["light"]["version"], "data": {
+            "finalized_header": e["light"]["data"]["finalized_header"],
+        } }, "header": e["header"] } })
+    };
+    let advance =
+        |replay: &mut replay::StateReplay<'_>, h: u64, history: Option<&serde_json::Value>| {
+            let record = ReplayRecord::decode_canonical(&read(&format!("{h}.ssz"))?)?;
+            let header = match (record.header.kind, record.body.predicate()) {
+                (1, _) => read(&format!("{h}.header.rlp"))?,
+                (3, 2) => read(&format!("{h}.candidate-header.rlp"))?,
+                _ => vec![],
+            };
+            replay.advance(
+                record.replay_inputs(),
+                &read(&format!("{h}.witness.rlp"))?,
+                &header,
+                &[],
+                history,
+            )
+        };
+
+    // The UPDATE of height 2 is pending when the first Batch ends. Its
+    // reduced History is none the light client accepts.
+    let update = json("2.history.json")?;
+    let mut first = genesis()?
+        .into_state()
+        .with_finality(Finality::External)
+        .batch(version, 2)?;
+    advance(
+        &mut first,
+        1,
+        Some(&bare(&json("1.history.json")?["Evidence"])),
+    )?;
+    advance(&mut first, 2, Some(&bare(&update["Evidence"])))?;
+    first.seal_shard()?;
+
+    let mut second = first
+        .finish_batch()?
+        .with_finality(Finality::LightClient)
+        .batch(version, 4)?;
+    let error = advance(&mut second, 3, None)
+        .err()
+        .context("kept the successor")?;
+    assert_eq!(error.to_string(), "missing authenticated publication");
+    assert!(advance(&mut second, 3, Some(&bare(&update["Evidence"]))).is_err());
+
+    // With the History the light client checks, the replay goes on to the
+    // NORMAL that publishes the source, as one under the light client
+    // throughout.
+    advance(&mut second, 3, Some(&update))?;
+    advance(&mut second, 4, None)?;
+
+    let mut whole = genesis()?.into_state().batch(version, 4)?;
+    for h in 1..=4 {
+        let history = read(&format!("{h}.history.json"))
+            .ok()
+            .map(|raw| serde_json::from_slice::<serde_json::Value>(&raw))
+            .transpose()?;
+        advance(&mut whole, h, history.as_ref())?;
+    }
+    assert_eq!(second.seal_shard()?.post, whole.seal_shard()?.post);
+
     Ok(())
 }
 

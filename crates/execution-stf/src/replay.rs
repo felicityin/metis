@@ -840,8 +840,19 @@ impl<'a> StateParent<'a> {
     /// Who shows that the L1 sources of the heights replayed from here on
     /// are finalized history, as in
     /// [`from_witness_genesis_with`](Self::from_witness_genesis_with).
+    ///
+    /// A successor supplied but not yet published was checked as the mode
+    /// before required. Under `External` its finality is the caller's to
+    /// show, so it is not kept for the light client: the first height that
+    /// needs it gets its History again.
     pub fn with_finality(mut self, finality: metis_protocol::l1::Finality) -> Self {
+        use metis_protocol::l1::Finality;
+
+        if self.cursor.finality == Finality::External && finality == Finality::LightClient {
+            self.cursor.pending = None;
+        }
         self.cursor.finality = finality;
+
         self
     }
 
