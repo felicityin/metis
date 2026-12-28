@@ -360,11 +360,11 @@ func (n *History) openTransition(ctx context.Context, record *protocol.ReplayRec
 		if err != nil {
 			return out, fmt.Errorf("parent publication: %w", err)
 		}
-		if parent == nil || parent.AnchorRoot != record.BuildContext().PublicationPlan {
+		if consensus.PlansUpdate(record, parent) {
 			return out, errors.New("missing UPDATE history")
 		}
 	}
-	decision := record.Decision()
+
 	switch {
 	case protocol.CommitResult(record.Header.Kind) == protocol.Normal:
 		db := storage.NewExecution(n.el, n.cl)
@@ -381,7 +381,7 @@ func (n *History) openTransition(ctx context.Context, record *protocol.ReplayRec
 			return out, err
 		}
 		out.Opening = opening
-	case decision.Predicate == consensus.InvalidExecutionHash || decision.Predicate == consensus.InvalidExecutionBlockSize:
+	case consensus.ReplaysCandidate(record):
 		raw, err := n.cl.Get(storage.CandidateKey(h))
 		if err != nil {
 			return out, fmt.Errorf("penalty candidate: %w", err)

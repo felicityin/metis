@@ -113,14 +113,17 @@ func (n *View) ReplayInput(ctx context.Context, height uint64) (*ReplayInput, er
 		}
 	}
 
-	if rejectedAfterExecution(&r) {
+	// The replay of such a height executes the candidate, so its opening is
+	// required. It is kept with the Witness, which was found above.
+	if consensus.ReplaysCandidate(&r) {
 		opening, err := n.candidateOpening(height)
 		if err != nil {
 			return nil, err
 		}
-		if opening != nil {
-			in.CandidateHeader, in.Requests = opening.Header, opening.Requests
+		if opening == nil {
+			return nil, &execution.MissingHistory{Kind: "candidate opening", Unit: "H", Height: height}
 		}
+		in.CandidateHeader, in.Requests = opening.Header, opening.Requests
 	}
 
 	// A header without requests commits to none, which is not a missing list.
@@ -128,37 +131,50 @@ func (n *View) ReplayInput(ctx context.Context, height uint64) (*ReplayInput, er
 		in.Requests = [][]byte{}
 	}
 
-	if in.History, err = storage.ReadArchiveSource(n.cl, height); err != nil {
+	if err = n.readSource(in, &r); err != nil {
 		return nil, err
-	}
-	if in.Published, in.AnchorInput, err = n.installedSource(height); err != nil {
-		return nil, err
-	}
-
-	// A record only plans a source other than the installed one when it was
-	// archived with that source's History, which a NORMAL has not yet consumed.
-	if r.BuildContext().PublicationPlan != in.Published.AnchorRoot {
-		if in.History == nil {
-			return nil, errors.New("missing pending source history")
-		}
-		in.PendingHistory = in.History
 	}
 
 	return in, nil
 }
 
-// rejectedAfterExecution reports whether the height rejected a candidate it
-// had to execute first: for its execution hash or for its block size.
-func rejectedAfterExecution(r *protocol.ReplayRecord) bool {
-	if protocol.CommitResult(r.Header.Kind) != protocol.InvalidPayload {
-		return false
+// readSource fills the L1 source of a replay input: the source installed at
+// its head, and the History of the source its record plans.
+func (n *View) readSource(in *ReplayInput, r *protocol.ReplayRecord) (err error) {
+	height := in.Head.H
+
+	if in.History, err = storage.ReadArchiveSource(n.cl, height); err != nil {
+		return err
+	}
+	if in.Published, in.AnchorInput, err = n.sourceAt(in.Head); err != nil {
+		return err
 	}
 
-	switch r.Decision().Predicate {
-	case protocol.InvalidExecutionHashPredicate, protocol.InvalidExecutionBlockSizePredicate:
-		return true
+	// A record that plans a source other than the installed one was archived
+	// with that source's History, which a NORMAL has not yet consumed.
+	pending := r.BuildContext().PublicationPlan != in.Published.AnchorRoot
+	if pending {
+		in.PendingHistory = in.History
 	}
-	return false
+	if in.History != nil {
+		return nil
+	}
+	if pending {
+		return &execution.MissingHistory{Kind: "pending source history", Unit: "H", Height: height}
+	}
+
+	// A NORMAL publishes the source its record plans, so the source
+	// installed at this height does not show whether the record is an
+	// UPDATE. The one its parent published does.
+	parent, err := n.InstalledPublication(height - 1)
+	if err != nil {
+		return err
+	}
+	if consensus.PlansUpdate(r, parent) {
+		return &execution.MissingHistory{Kind: "UPDATE history", Unit: "H", Height: height}
+	}
+
+	return nil
 }
 
 // ReplayParent opens, in the state of an installed height, what a replay

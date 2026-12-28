@@ -37,6 +37,12 @@ func (n *View) installedSource(height uint64) (*protocol.SourcePublication, []by
 	if err != nil {
 		return nil, nil, err
 	}
+
+	return n.sourceAt(head)
+}
+
+// sourceAt is installedSource for a caller that holds the head of the height.
+func (n *View) sourceAt(head protocol.Head) (*protocol.SourcePublication, []byte, error) {
 	block := n.GetHeader(head.ExecutionHash, head.E)
 	if block == nil {
 		return nil, nil, storage.ErrInstalledHeaderUnavailable

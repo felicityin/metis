@@ -81,11 +81,18 @@ type ReplayInput struct {
 
 // GetReplayInput returns the retained inputs of installed height h. The
 // candidate header is that of a candidate rejected for its execution hash or
-// its block size; it is null for other heights and once the Witness of the
-// height is pruned. The requests are the ordered execution requests of the
-// header or the candidate header, null when the height has neither.
+// its block size; it is null for other heights. The requests are the ordered
+// execution requests of the header or the candidate header, null when the
+// height has neither.
+//
+// The whole call fails with the history-unavailable code (-32001) when a row
+// the replay of h needs is gone: its Witness, which pruning removes with the
+// candidate opening, the execution header, or the History of a source the
+// record plans.
 //
 // It reads installed rows only, so it does not wait for a state generation.
+// The result holds the signed record and the replay record, which can pass
+// the 32 MiB a geth WebSocket client reads by default: see node-rpc.md.
 func (a *nativeAPI) GetReplayInput(ctx context.Context, height hexutil.Uint64) (*ReplayInput, error) {
 	in, err := a.read().ReplayInput(ctx, uint64(height))
 	if err != nil {

@@ -1152,6 +1152,7 @@ func TestExecutionBlockSize(t *testing.T) {
 		t.Fatal("wrong size penalty", err)
 	}
 	exportExecutionPenalty(t, f, cursor, "oversized.json.gz", consensus.InvalidExecutionBlockSize, true)
+	checkLargeReplayInput(t, f.n, f.n.Head().H)
 
 	// Sign the same oversized input on a separate history so neither signer
 	// needs to equivocate. The size fault must still win over the wrong hash.

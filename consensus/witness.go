@@ -103,6 +103,29 @@ func (o CandidateOpening) Check() error {
 	return CheckRequests(o.Header, o.Requests)
 }
 
+// ReplaysCandidate reports whether the replay of r executes the candidate
+// its height rejected: one rejected for its execution hash or its block size,
+// which the node had to execute first. Such a height keeps the candidate's
+// opening with its Witness.
+func ReplaysCandidate(r *protocol.ReplayRecord) bool {
+	if protocol.CommitResult(r.Header.Kind) != protocol.InvalidPayload {
+		return false
+	}
+
+	switch r.Decision().Predicate {
+	case InvalidExecutionHash, InvalidExecutionBlockSize:
+		return true
+	}
+
+	return false
+}
+
+// PlansUpdate reports whether r plans another L1 source than the one its
+// parent height published. The History of that source is archived with r.
+func PlansUpdate(r *protocol.ReplayRecord, parent *protocol.SourcePublication) bool {
+	return parent == nil || parent.AnchorRoot != r.BuildContext().PublicationPlan
+}
+
 // CheckRequests returns an error unless the RLP execution header commits to
 // the ordered execution requests.
 func CheckRequests(header []byte, requests [][]byte) error {

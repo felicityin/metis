@@ -2,7 +2,9 @@ package node
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -121,5 +123,104 @@ func TestReplayParentCancellation(t *testing.T) {
 
 	if _, err := view.ReplayParent(ctx, 1); !errors.Is(err, stopped) || !errors.Is(seen, stopped) {
 		t.Fatalf("cancellation did not reach the state lookup: %v, %v", err, seen)
+	}
+}
+
+// A row the replay of a height needs and the node no longer has is missing
+// history. The call fails with that code and does not answer without the row,
+// which a client could not tell from a height that needs none.
+func TestReplayMissingRowCode(t *testing.T) {
+	t.Parallel()
+	n := replayedSource(t, 5)
+	server, err := metisrpc.NewServer(n.InstalledView, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(server.Stop)
+	client := gethrpc.DialInProc(server)
+	t.Cleanup(client.Close)
+	input := func(height uint64) (*metisrpc.ReplayInput, error) {
+		in := new(metisrpc.ReplayInput)
+		return in, client.CallContext(t.Context(), in, "metis_getReplayInput", hexutil.Uint64(height))
+	}
+
+	// A null field is decoded as the four bytes of the word.
+	present := func(raw json.RawMessage) bool { return len(raw) != 0 && string(raw) != "null" }
+
+	// The archive has an UPDATE a NORMAL publishes at once, one that stays
+	// pending, and a candidate that was executed.
+	first, _ := input(1)
+	pending, _ := input(2)
+	rejected, _ := input(5)
+	if first == nil || !present(first.History) || present(first.PendingHistory) {
+		t.Fatal("height 1 is not an UPDATE its NORMAL publishes")
+	}
+	if pending == nil || !present(pending.PendingHistory) {
+		t.Fatal("height 2 leaves no source pending")
+	}
+	if rejected == nil || rejected.CandidateHeader == nil {
+		t.Fatal("height 5 rejects no executed candidate")
+	}
+
+	for _, c := range []struct {
+		name   string
+		height uint64
+		key    []byte
+	}{
+		{"UPDATE history", 1, storage.ArchiveSourceKey(1)},
+		{"pending source history", 2, storage.ArchiveSourceKey(2)},
+		{"candidate opening", 5, storage.CandidateKey(5)},
+	} {
+		if err := n.cl.Delete(c.key); err != nil {
+			t.Fatal(err)
+		}
+		_, err := input(c.height)
+		coded, ok := errors.AsType[gethrpc.Error](err)
+		if !ok || coded.ErrorCode() != storage.HistoryUnavailableCode || !strings.Contains(err.Error(), c.name) {
+			t.Fatalf("height %d without its %s: %v", c.height, c.name, err)
+		}
+	}
+}
+
+// The replay input of a height with a large record passes the 32 MiB a geth
+// WebSocket client reads by default: it carries the signed record and the
+// replay record. HTTP returns it, and so does a WebSocket client that raises
+// its limit.
+func checkLargeReplayInput(t *testing.T, n *Node, height uint64) {
+	t.Helper()
+
+	const defaultLimit = 32 << 20
+	server, err := metisrpc.NewServer(n.InstalledView, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(server.Stop)
+	plain := httptest.NewServer(server)
+	t.Cleanup(plain.Close)
+	socket := httptest.NewServer(server.WebsocketHandler([]string{"*"}))
+	t.Cleanup(socket.Close)
+	socketURL := "ws" + strings.TrimPrefix(socket.URL, "http")
+
+	call := func(url string, options ...gethrpc.ClientOption) (int, error) {
+		client, err := gethrpc.DialOptions(t.Context(), url, options...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer client.Close()
+
+		var result json.RawMessage
+		err = client.CallContext(t.Context(), &result, "metis_getReplayInput", hexutil.Uint64(height))
+		return len(result), err
+	}
+
+	size, err := call(plain.URL)
+	if err != nil || size <= defaultLimit {
+		t.Fatalf("replay input of %d bytes over HTTP: %v", size, err)
+	}
+	if _, err := call(socketURL); err == nil {
+		t.Fatal("the default WebSocket client read a result over its limit")
+	}
+	if raised, err := call(socketURL, gethrpc.WithWebsocketMessageSizeLimit(2*defaultLimit)); err != nil || raised != size {
+		t.Fatalf("replay input of %d bytes over a raised WebSocket limit: %v", raised, err)
 	}
 }

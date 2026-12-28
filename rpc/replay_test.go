@@ -199,7 +199,7 @@ func TestReplayInputRPC(t *testing.T) {
 
 	served := map[uint64]*metisrpc.ReplayInput{}
 	var instance common.Hash
-	var multipart, pending, normal, history bool
+	var multipart, pending, normal, history, inherited bool
 
 	for h := uint64(1); h <= last; h++ {
 		if err := n.ReplayDirectory(t.Context(), archive.Name(), h, nil); err != nil {
@@ -268,6 +268,7 @@ func TestReplayInputRPC(t *testing.T) {
 		wantHistory := readArchiveFile(t, archive, name(".history.json"))
 		equalJSON(t, "history "+itoa(h), in.History, wantHistory)
 		history = history || wantHistory != nil
+		inherited = inherited || wantHistory == nil
 
 		// The publication matches the node's replayed source and opens its SSZ input.
 		p, status := in.Published, n.SourceStatus()
@@ -316,8 +317,8 @@ func TestReplayInputRPC(t *testing.T) {
 		pending = pending || wantPending != nil
 	}
 
-	if !multipart || !pending || !normal || !history {
-		t.Fatalf("archive coverage: multipart %v pending %v normal %v history %v", multipart, pending, normal, history)
+	if !multipart || !pending || !normal || !history || !inherited {
+		t.Fatalf("archive coverage: multipart %v pending %v normal %v history %v inherited %v", multipart, pending, normal, history, inherited)
 	}
 
 	// Later heads serve the same inputs for earlier heights.

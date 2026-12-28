@@ -108,10 +108,15 @@ func run(ctx context.Context, dir string, cfg *runtimeConfig, obs telemetry.Conf
 	}
 	n := chain.node
 	defer func() { _ = n.Close() }()
-	replayConfig, err := optionalReplayConfig(cfg.Network, img)
-	if err != nil {
-		return err
+
+	// Only the RPC serves the network files.
+	var replayConfig *metisrpc.ReplayConfig
+	if cfg.rpc {
+		if replayConfig, err = optionalReplayConfig(cfg.Network, img); err != nil {
+			return err
+		}
 	}
+
 	s := &service{
 		dataDir: dir, metrics: metrics, liveChain: chain, image: img,
 		role: cfg.Role, observer: cfg.Role == ObserverRole, syncMode: cfg.syncMode(),
