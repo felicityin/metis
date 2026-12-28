@@ -72,7 +72,7 @@ fn exported_snapshot_batches() -> Result<()> {
     let read = |file: &str| -> Result<serde_json::Value> {
         Ok(serde_json::from_slice(&std::fs::read(run.join(file))?)?)
     };
-    let authority: metis_protocol::l1::Authority = serde_json::from_value(read("authority.json")?)?;
+    let authority = metis_protocol::l1::Authority::from_json(&read("authority.json")?)?;
     let evidence = read("evidence.json")?;
     let initial = metis_protocol::l1::authenticate(&authority, &evidence)?;
     let identity: replay::GenesisIdentity = serde_json::from_value(read("manifest.json")?)?;
@@ -199,7 +199,9 @@ fn scheduled_hub_backlog() -> Result<()> {
     use metis_protocol::{ProtocolVersion, ReplaySchedule, Schedule, normal::ReplayInputs};
     let v = execution_vector("scheduled-backlog.json.gz")?;
     let rows = &v["Rows"];
-    let authority = serde_json::from_str(include_str!("../../../spec/genesis/authority.json"))?;
+    let authority = metis_protocol::l1::Authority::from_json(&serde_json::from_str(
+        include_str!("../../../spec/genesis/authority.json"),
+    )?)?;
     let evidence = serde_json::from_str(include_str!("../../../spec/genesis/evidence.json"))?;
     let identity: replay::GenesisIdentity =
         serde_json::from_str(include_str!("../../../spec/genesis/manifest.json"))?;
@@ -372,7 +374,9 @@ fn exported_penalty_shards() -> Result<()> {
         Path::new("../../spec/testvectors/source-history.tar.gz").to_path_buf(),
         None,
     )?;
-    let authority = serde_json::from_slice(&archive.read("authority.json")?)?;
+    let authority = metis_protocol::l1::Authority::from_json(&serde_json::from_slice(
+        &archive.read("authority.json")?,
+    )?)?;
     let evidence = serde_json::from_slice(&archive.read("evidence.json")?)?;
     let genesis = || metis_protocol::l1::authenticate(&authority, &evidence);
     let field = |object: &serde_json::Value, field: &str| {
@@ -703,7 +707,9 @@ fn check(sample: &str, height: u64, public: &str) -> Result<()> {
         metis_protocol::Hash(parent.header.consensus_root),
         &witness,
     )?;
-    let authority = serde_json::from_slice(&read("authority.json")?)?;
+    let authority = metis_protocol::l1::Authority::from_json(&serde_json::from_slice(&read(
+        "authority.json",
+    )?)?)?;
     let evidence = serde_json::from_slice(&read("evidence.json")?)?;
     let mut anchor = metis_protocol::l1::authenticate(&authority, &evidence)?;
     if sample == "wallet-interval" {
@@ -1192,8 +1198,9 @@ fn request_histories() -> Result<()> {
     let directory = std::env::var_os("METIS_REQUEST_HISTORY_DIR").map(Into::into);
     for (name, path) in history::cases(directory)? {
         let history = history::read(&path)?;
-        let authority: metis_protocol::l1::Authority =
-            serde_json::from_str(include_str!("../../../spec/genesis/authority.json"))?;
+        let authority = metis_protocol::l1::Authority::from_json(&serde_json::from_str(
+            include_str!("../../../spec/genesis/authority.json"),
+        )?)?;
         let evidence: serde_json::Value =
             serde_json::from_str(include_str!("../../../spec/genesis/evidence.json"))?;
         let manifest: serde_json::Value =
@@ -2123,7 +2130,9 @@ fn unsigned_state_replays_and_binds_historical_roles() -> Result<()> {
     let journal = SignaturePublicValues::decode(&alloy_primitives::hex::decode(
         fixture["journal"].as_str().unwrap(),
     )?)?;
-    let authority = serde_json::from_str(include_str!("../../../spec/genesis/authority.json"))?;
+    let authority = metis_protocol::l1::Authority::from_json(&serde_json::from_str(
+        include_str!("../../../spec/genesis/authority.json"),
+    )?)?;
     let evidence = serde_json::from_str(include_str!("../../../spec/genesis/evidence.json"))?;
     let initial = metis_protocol::l1::authenticate(&authority, &evidence)?;
     let identity: replay::GenesisIdentity =
@@ -2737,8 +2746,7 @@ fn maximum_recovery_settlement() -> Result<()> {
         Ok(serde_json::from_slice(&fixture.read(path)?)?)
     };
     let history = json("maximum.json")?;
-    let authority: metis_protocol::l1::Authority =
-        serde_json::from_value(json("source/authority.json")?)?;
+    let authority = metis_protocol::l1::Authority::from_json(&json("source/authority.json")?)?;
     let evidence = json("source/evidence.json")?;
     let initial = metis_protocol::l1::authenticate(&authority, &evidence)?;
     let identity: replay::GenesisIdentity = serde_json::from_value(json("source/manifest.json")?)?;
@@ -2869,8 +2877,7 @@ fn check_capacity(history: Fixture, ranges: &[(&str, &[usize])]) -> Result<()> {
     let json =
         |path: &str| -> Result<serde_json::Value> { Ok(serde_json::from_slice(&read(path)?)?) };
     let identity: replay::GenesisIdentity = serde_json::from_value(json("source/manifest.json")?)?;
-    let authority: metis_protocol::l1::Authority =
-        serde_json::from_value(json("source/authority.json")?)?;
+    let authority = metis_protocol::l1::Authority::from_json(&json("source/authority.json")?)?;
     let evidence = json("source/evidence.json")?;
     let initial = metis_protocol::l1::authenticate(&authority, &evidence)?;
     let (route, chain_id) =
@@ -2991,7 +2998,7 @@ fn source_replay(sample: &str, fees: Option<&serde_json::Value>) -> Result<()> {
     let json =
         |entry: &str| -> Result<serde_json::Value> { Ok(serde_json::from_slice(&read(entry)?)?) };
     let manifest = json("manifest.json")?;
-    let authority: metis_protocol::l1::Authority = serde_json::from_value(json("authority.json")?)?;
+    let authority = metis_protocol::l1::Authority::from_json(&json("authority.json")?)?;
     let evidence = json("evidence.json")?;
     let initial = metis_protocol::l1::authenticate(&authority, &evidence)?;
     let commitments = json("commitments.json")?;
@@ -3224,8 +3231,7 @@ fn isolated_networks() -> Result<()> {
         let read = |name: &str| std::fs::read(path.join(name));
         let json =
             |name: &str| -> Result<serde_json::Value> { Ok(serde_json::from_slice(&read(name)?)?) };
-        let authority: metis_protocol::l1::Authority =
-            serde_json::from_value(json("authority.json")?)?;
+        let authority = metis_protocol::l1::Authority::from_json(&json("authority.json")?)?;
         let evidence = json("evidence.json")?;
         let initial = metis_protocol::l1::authenticate(&authority, &evidence)?;
         let mut range = replay::RangeReplay::from_genesis(
@@ -3283,8 +3289,7 @@ fn bridge_ranges() -> Result<()> {
     let json = |p: &str| -> Result<serde_json::Value> {
         Ok(serde_json::from_slice(&std::fs::read(dir.join(p))?)?)
     };
-    let auth: metis_protocol::l1::Authority =
-        serde_json::from_value(json("source/authority.json")?)?;
+    let auth = metis_protocol::l1::Authority::from_json(&json("source/authority.json")?)?;
     let proof = json("source/evidence.json")?;
     let initial = metis_protocol::l1::authenticate(&auth, &proof)?;
     let m = json("source/manifest.json")?;
@@ -3506,8 +3511,7 @@ fn source_resume() -> Result<()> {
             Ok(serde_json::from_slice(&read(entry)?)?)
         };
         let manifest = json("manifest.json")?;
-        let authority: metis_protocol::l1::Authority =
-            serde_json::from_value(json("authority.json")?)?;
+        let authority = metis_protocol::l1::Authority::from_json(&json("authority.json")?)?;
         let evidence = json("evidence.json")?;
         let initial = metis_protocol::l1::authenticate(&authority, &evidence)?;
         let commitments = json("commitments.json")?;

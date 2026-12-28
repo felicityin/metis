@@ -1,8 +1,12 @@
 //! The L1 authority of a network: the Ethereum whose finalized history its L1
-//! sources are. Read from `authority.json`; only the fields this crate uses
-//! are kept, so two files that differ elsewhere are the same authority.
+//! sources are. [`Authority::from_json`] reads it from `authority.json` and
+//! keeps only the fields this crate uses, so two files that differ elsewhere
+//! are the same authority. The file of a pinned network is compared whole
+//! with its profile before that. The types here read and write the kept
+//! fields only: they refuse a file that carries others.
 use alloy_primitives::hex;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
+use serde_json::Value;
 
 /// Bytes of a fixed length, in JSON as hex after one `0x`: written in
 /// lowercase, read in either case.
@@ -57,7 +61,6 @@ pub enum BeaconPreset {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Authority {
-    #[serde(default)]
     pub preset: BeaconPreset,
     pub chain: Chain,
     /// Hash of the execution Genesis block.
@@ -69,8 +72,8 @@ pub struct Authority {
 
 /// Execution chain configuration: the chain ID and the fork times and blob
 /// schedules that decide a header's fork and blob base fee.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Chain {
     pub chain_id: u64,
     pub cancun_time: Option<u64>,
@@ -88,6 +91,7 @@ pub struct Chain {
 
 /// The blob schedule of each fork that has one, by the fork's name.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BlobSchedules {
     pub cancun: Option<BlobSchedule>,
     pub prague: Option<BlobSchedule>,
@@ -99,8 +103,8 @@ pub struct BlobSchedules {
 }
 
 /// Most blobs of a block and the blob base fee update fraction of one fork.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct BlobSchedule {
     pub max: u64,
     pub base_fee_update_fraction: u64,
@@ -109,7 +113,36 @@ pub struct BlobSchedule {
 /// Number of forks that can carry a blob schedule.
 pub const BLOB_FORKS: usize = 7;
 
+/// Drop the fields of a JSON object that `kept` does not have.
+fn retain_fields(object: &mut Value, kept: &impl Serialize) -> serde_json::Result<()> {
+    let kept = serde_json::to_value(kept)?;
+
+    if let (Value::Object(fields), Value::Object(kept)) = (object, kept) {
+        fields.retain(|name, _| kept.contains_key(name));
+    }
+
+    Ok(())
+}
+
 impl Chain {
+    /// The kept fields of a complete execution chain configuration, which
+    /// carries many this crate does not read.
+    pub fn from_json(config: &Value) -> serde_json::Result<Self> {
+        let mut config = config.clone();
+        retain_fields(&mut config, &Self::default())?;
+
+        if let Some(schedules) = config.get_mut("blobSchedule") {
+            retain_fields(schedules, &BlobSchedules::default())?;
+            let forks = schedules.as_object_mut().into_iter().flatten();
+
+            for (_, schedule) in forks {
+                retain_fields(schedule, &BlobSchedule::default())?;
+            }
+        }
+
+        serde_json::from_value(config)
+    }
+
     /// The activation time and blob schedule of each fork that can carry
     /// one, in activation order: Cancun, Prague, BPO1 to BPO5.
     pub fn blob_forks(&self) -> [(Option<u64>, Option<BlobSchedule>); BLOB_FORKS] {

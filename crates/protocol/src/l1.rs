@@ -338,11 +338,60 @@ fn verify_committee_slots(
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct HoodiProfile {
-    chain: Chain,
+    /// The complete execution configuration, of which an [`Authority`] keeps
+    /// some fields.
+    chain: Value,
     beacon_genesis: BeaconGenesis,
     preset: BeaconPreset,
     slot_seconds: u64,
     fork_version: Hex<4>,
+}
+
+impl HoodiProfile {
+    fn read() -> Result<Self> {
+        Ok(serde_json::from_str(include_str!(
+            "../../../spec/protocol/hoodi.json"
+        ))?)
+    }
+}
+
+impl Authority {
+    /// Read `authority.json`. A file with Hoodi's genesis must carry the
+    /// complete execution configuration of the pinned profile and name the
+    /// mainnet preset: the fields kept here do not show either, so they are
+    /// checked before the others are dropped. Any other file without a
+    /// preset is mainnet.
+    pub fn from_json(file: &Value) -> Result<Self> {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct File {
+            preset: Option<BeaconPreset>,
+            chain: Value,
+            genesis: Hex<32>,
+            beacon_genesis: BeaconGenesis,
+            slot_seconds: u64,
+            light_client: authority::LightClient,
+        }
+
+        let file = <File as serde::Deserialize>::deserialize(file)?;
+
+        if file.genesis.0 == HOODI_GENESIS.0 {
+            let network = HoodiProfile::read()?;
+            ensure!(
+                file.chain == network.chain && file.preset == Some(network.preset),
+                "wrong Hoodi network profile"
+            );
+        }
+
+        Ok(Self {
+            preset: file.preset.unwrap_or_default(),
+            chain: Chain::from_json(&file.chain)?,
+            genesis: file.genesis,
+            beacon_genesis: file.beacon_genesis,
+            slot_seconds: file.slot_seconds,
+            light_client: file.light_client,
+        })
+    }
 }
 
 /// The network of an authority: its preset and the first slot its evidence
@@ -365,10 +414,9 @@ impl<'a> Network<'a> {
         let hoodi = auth.genesis.0 == HOODI_GENESIS.0;
 
         let first_slot = if hoodi {
-            let network: HoodiProfile =
-                serde_json::from_str(include_str!("../../../spec/protocol/hoodi.json"))?;
+            let network = HoodiProfile::read()?;
             ensure!(
-                config == &network.chain
+                config == &Chain::from_json(&network.chain)?
                     && auth.beacon_genesis == network.beacon_genesis
                     && auth.preset == network.preset
                     && auth.slot_seconds == network.slot_seconds

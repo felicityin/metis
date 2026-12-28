@@ -143,7 +143,7 @@ fn gloas_checkpoint_uses_completed_parent_execution() -> Result<()> {
     ))?;
     source["light"] = source["child"].clone();
     let anchor = authenticate(
-        &serde_json::from_value(source["authority"].clone())?,
+        &crate::l1::Authority::from_json(&source["authority"])?,
         &source,
     )?;
     let fact = HistoryFact::from(&anchor);
@@ -163,7 +163,7 @@ fn gloas_checkpoint_uses_completed_parent_execution() -> Result<()> {
     let evidence: Value =
         serde_json::from_str(include_str!("../../../../../spec/genesis/evidence.json"))?;
     let initial = HistoryFact::from(&authenticate(
-        &serde_json::from_value(authority.clone())?,
+        &crate::l1::Authority::from_json(&authority)?,
         &evidence,
     )?);
     let parent = &source["parent"]["data"]["finalized_header"];
@@ -382,7 +382,7 @@ fn hoodi_history() -> Result<()> {
     };
     let authority = read("authority")?;
     let evidence = read("evidence")?;
-    let tip = authenticate(&serde_json::from_value(authority.clone())?, &evidence)?;
+    let tip = authenticate(&crate::l1::Authority::from_json(&authority)?, &evidence)?;
     let request = read("request")?;
     ensure!(
         fixed::<32>(&authority["genesis"])? == HOODI_GENESIS.0

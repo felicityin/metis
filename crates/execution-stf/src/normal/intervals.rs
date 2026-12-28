@@ -173,7 +173,9 @@ fn installed_schedule_history() -> Result<()> {
     let release = fixture::load()?;
     let identity: GenesisIdentity =
         serde_json::from_str(include_str!("../../../../spec/genesis/manifest.json"))?;
-    let authority = serde_json::from_str(include_str!("../../../../spec/genesis/authority.json"))?;
+    let authority = metis_protocol::l1::Authority::from_json(&serde_json::from_str(
+        include_str!("../../../../spec/genesis/authority.json"),
+    )?)?;
     let evidence = serde_json::from_str(include_str!("../../../../spec/genesis/evidence.json"))?;
     let initial = metis_protocol::l1::authenticate(&authority, &evidence)?;
     let parent_plan = initial.value_root(&authority, release.rules[0].auth_version.0)?;
@@ -365,7 +367,9 @@ fn predeploy_fork_history() -> Result<()> {
     let (release, code) = fixture::predeploy_fork()?;
     let identity: GenesisIdentity =
         serde_json::from_str(include_str!("../../../../spec/genesis/manifest.json"))?;
-    let authority = serde_json::from_str(include_str!("../../../../spec/genesis/authority.json"))?;
+    let authority = metis_protocol::l1::Authority::from_json(&serde_json::from_str(
+        include_str!("../../../../spec/genesis/authority.json"),
+    )?)?;
     let evidence = serde_json::from_str(include_str!("../../../../spec/genesis/evidence.json"))?;
     let initial = metis_protocol::l1::authenticate(&authority, &evidence)?;
     let first = &release.steps[0];

@@ -6,8 +6,14 @@ use metis_protocol::l1::{
 use serde_json::Value;
 
 /// The authority of a JSON document, read as the node reads it.
-fn authority(v: &Value) -> serde_json::Result<Authority> {
-    serde_json::from_value(v.clone())
+fn authority(v: &Value) -> anyhow::Result<Authority> {
+    Authority::from_json(v)
+}
+
+/// The authority of the development Genesis.
+fn genesis_authority() -> Authority {
+    let file = serde_json::from_str(include_str!("../../../spec/genesis/authority.json")).unwrap();
+    authority(&file).unwrap()
 }
 
 #[test]
@@ -49,8 +55,7 @@ fn gloas_genesis() {
 /// its execution header, but its finality is the caller's to show.
 #[test]
 fn external_finality() {
-    let auth: Authority =
-        serde_json::from_str(include_str!("../../../spec/genesis/authority.json")).unwrap();
+    let auth = genesis_authority();
     let e: Value =
         serde_json::from_str(include_str!("../../../spec/genesis/evidence.json")).unwrap();
     let anchor = authenticate(&auth, &e).unwrap();
@@ -110,8 +115,7 @@ fn external_finality() {
 
 #[test]
 fn committee_transition() {
-    let mut auth: Authority =
-        serde_json::from_str(include_str!("../../../spec/genesis/authority.json")).unwrap();
+    let mut auth = genesis_authority();
     auth.light_client.checkpoint = Hex(hex!(
         "7ae5f5b237cfb77c0f61ac98b0c24b5fc762a2f7735e8a20897e7a991dccf2e3"
     ));
@@ -153,8 +157,7 @@ fn committee_transition() {
 
 #[test]
 fn normalized_state_branches_and_exact_payload_branches() {
-    let auth: Authority =
-        serde_json::from_str(include_str!("../../../spec/genesis/authority.json")).unwrap();
+    let auth = genesis_authority();
     let evidence: Value =
         serde_json::from_str(include_str!("../../../spec/genesis/evidence.json")).unwrap();
     let expected = authenticate(&auth, &evidence).unwrap();
@@ -182,7 +185,7 @@ fn gloas_inherit_and_skipped_signature_slots() {
     let archive = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../spec/testvectors/gloas-inherit.json");
     let v: Value = serde_json::from_slice(&std::fs::read(archive).unwrap()).unwrap();
-    let a = &serde_json::from_value::<Authority>(v["authority"].clone()).unwrap();
+    let a = &authority(&v["authority"]).unwrap();
     let mut e = v.clone();
     e["light"] = v["parent"].clone();
     let parent = authenticate(a, &e).unwrap();
@@ -317,6 +320,36 @@ fn hoodi_checkpoint_boundary() {
             authority(&bad["authority"]).is_ok_and(|auth| authenticate(&auth, &bad).is_ok());
         assert!(!accepted, "{path}");
     }
+
+    // The profile is pinned whole: an execution configuration that differs
+    // in a field replay does not read, and a preset left to its default, are
+    // not Hoodi's. The fields replay keeps would not show either.
+    let mut unnamed = e["authority"].clone();
+    unnamed.as_object_mut().unwrap().remove("preset");
+    let mut shanghai = e["authority"].clone();
+    shanghai["chain"]["shanghaiTime"] = 1.into();
+    let mut target = e["authority"].clone();
+    assert_eq!(target["chain"]["blobSchedule"]["bpo2"]["target"], 14);
+    target["chain"]["blobSchedule"]["bpo2"]["target"] = 13.into();
+
+    for (name, file) in [
+        ("preset", unnamed),
+        ("shanghaiTime", shanghai),
+        ("target", target),
+    ] {
+        assert_eq!(
+            authority(&file).unwrap_err().to_string(),
+            "wrong Hoodi network profile",
+            "{name}"
+        );
+        // The complete file is not the form of the kept fields either.
+        assert!(serde_json::from_value::<Authority>(file).is_err(), "{name}");
+    }
+
+    // What is kept of the file is read back as it was written.
+    let kept = serde_json::to_value(auth).unwrap();
+    assert_eq!(&serde_json::from_value::<Authority>(kept).unwrap(), auth);
+
     let mut early = e.clone();
     early["header"] = e["before"]["header"].clone();
     early["light"] = e["before"]["light"].clone();
