@@ -1129,6 +1129,14 @@ pub struct ParentEvidence<'a> {
     /// L1Origin account, its slots 0 and 1 and the four slots of its latest
     /// record.
     pub origin_nodes: Vec<Bytes>,
+
+    /// Root of the source the parent execution state has projected, as the
+    /// post of the preceding shard holds it, for a caller that goes on with
+    /// [`StateParent::resume`]. The execution state holds the record of that
+    /// source and not its root, so nothing here opens the root: `resume`
+    /// checks it with the rest of the parent against that post. `None` lets
+    /// the hash of the record stand for it, which is enough to start a Batch.
+    pub applied: Option<[u8; 32]>,
 }
 
 /// The parent [`StateParent::from_approved`] takes, authenticated against the
@@ -1144,7 +1152,10 @@ pub struct ParentEvidence<'a> {
 ///   under, from the parent CL state (`L1_ANCHOR`);
 /// - the storage root of the L1Origin account and whether that source is
 ///   already projected into the execution state, from the account and its
-///   latest record in the parent execution state.
+///   latest record in the parent execution state. The record is read in the
+///   layout of the version active at the parent's execution block, which is
+///   the version before the Batch's when the Batch is the first of its
+///   version.
 ///
 /// The Outbox checkpoint is the parent anchor's, bound by the caller, as are
 /// `chain_id` and `execution_genesis`, which no parent state names.
@@ -1180,7 +1191,10 @@ pub fn approve_parent(
         source,
     )?;
 
-    let rules = schedule.open_rules(consensus.execution_time)?;
+    // The parent's execution block wrote the record under its own version.
+    // The result header can be later than that block and the Batch can
+    // select the next version, so neither gives the layout.
+    let rules = schedule.plan().rules_at(execution.timestamp)?;
     let (record, origin_storage_root) = latest_origin(
         head.execution_root.into(),
         evidence.origin_nodes,
@@ -1198,15 +1212,18 @@ pub fn approve_parent(
         ];
 
     // The replay reads of the applied root only whether it is the published
-    // one. When it is not, the hash of the latest record stands for the
-    // source that record projects, whose root the execution state does not
-    // hold.
-    let applied = if projected {
-        source
-    } else {
-        keccak256(record.abi_encode()).0
+    // one. When it is not, the execution state does not hold the root of the
+    // source its latest record projects: the caller supplies it from the
+    // preceding shard, or the hash of the record stands for it.
+    let applied = match evidence.applied {
+        Some(root) => root,
+        None if projected => source,
+        None => keccak256(record.abi_encode()).0,
     };
-    ensure!(projected || applied != source, "applied source collides");
+    ensure!(
+        projected == (applied == source),
+        "applied source differs from the opened record"
+    );
 
     let parent = ParentState {
         instance,

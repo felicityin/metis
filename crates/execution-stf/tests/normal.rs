@@ -3602,24 +3602,32 @@ fn source_resume() -> Result<()> {
             })
             .collect::<Result<Vec<_>>>()?;
         let version = genesis.published_auth_version();
+        let approve_with = |schedule: metis_protocol::ReplaySchedule<'_>,
+                            applied: Option<[u8; 32]>,
+                            header: &[u8],
+                            execution_header: &[u8],
+                            published: metis_protocol::l1::Anchor| {
+            replay::approve_parent(
+                schedule,
+                identity.chain_id,
+                execution_genesis,
+                None,
+                authority.clone(),
+                replay::ParentEvidence {
+                    header,
+                    execution_header,
+                    outbox: genesis.outbox(),
+                    published,
+                    published_auth_version: version,
+                    source_frontier: sections.native_frontier,
+                    origin_nodes: nodes.clone(),
+                    applied,
+                },
+            )
+        };
         let approve =
             |header: &[u8], execution_header: &[u8], published: metis_protocol::l1::Anchor| {
-                replay::approve_parent(
-                    schedule,
-                    identity.chain_id,
-                    execution_genesis,
-                    None,
-                    authority.clone(),
-                    replay::ParentEvidence {
-                        header,
-                        execution_header,
-                        outbox: genesis.outbox(),
-                        published,
-                        published_auth_version: version,
-                        source_frontier: sections.native_frontier,
-                        origin_nodes: nodes.clone(),
-                    },
-                )
+                approve_with(schedule, None, header, execution_header, published)
             };
 
         // The parent has switched source but not yet projected it: its latest
@@ -3698,6 +3706,71 @@ fn source_resume() -> Result<()> {
             held,
             "{sample}"
         );
+
+        // Inside a Batch the parent is the post of the shard sealed at it,
+        // which holds the root of the applied source. A parent opened without
+        // that root is not that post, and the published root is not accepted
+        // in its place.
+        let prior = external.seal_shard()?;
+        assert_eq!(prior.post, held, "{sample}");
+        let reopen_external = |applied: Option<[u8; 32]>| -> Result<replay::StateParent<'_>> {
+            let (state, opening) = approve_with(
+                schedule,
+                applied,
+                &parent_header,
+                execution_header,
+                genesis.published().clone(),
+            )?;
+            Ok(
+                replay::StateParent::from_approved(schedule, state, opening)?
+                    .with_finality(Finality::External),
+            )
+        };
+        let error = reopen_external(None)?
+            .resume(&prior)
+            .err()
+            .context("resumed a shard without its applied root")?;
+        assert_eq!(error.to_string(), "disconnected State shard", "{sample}");
+        assert!(reopen_external(Some(held.published)).is_err(), "{sample}");
+        let mut resumed_shard = reopen_external(Some(held.applied))?.resume(&prior)?;
+
+        // The first Batch of a version starts at a parent of the version
+        // before it, whose record is read in the layout of that version.
+        #[cfg(metis_test_versions)]
+        {
+            let v2 = metis_protocol::ProtocolVersion(2);
+            let plan = metis_protocol::Schedule::new(
+                identity.protocol_version,
+                0,
+                vec![metis_protocol::ProtocolUpgrade {
+                    timestamp: parent_record.header.execution_time + 1,
+                    version: v2,
+                }],
+            )?;
+            let upgraded = metis_protocol::ReplaySchedule::from_witness(
+                identity.instance,
+                v2,
+                metis_protocol::proof_artifact::schedule_commitment(&plan, v2)?,
+                &plan,
+            )?;
+            let (state, opening) = approve_with(
+                upgraded,
+                None,
+                &parent_header,
+                execution_header,
+                genesis.published().clone(),
+            )?;
+            assert_eq!(
+                replay::ParentState {
+                    applied: held.applied,
+                    ..state.clone()
+                },
+                held,
+                "{sample}: parent before the upgrade"
+            );
+            replay::StateParent::from_approved(upgraded, state, opening)?.batch(v2, last)?;
+        }
+
         let reopen = || {
             Ok::<_, anyhow::Error>(replay::ParentOpening {
                 consensus: opening.consensus.clone(),
@@ -3723,7 +3796,7 @@ fn source_resume() -> Result<()> {
 
             resumed.advance(&raw, &witness, &header, &[], history.as_ref())?;
 
-            for replay in [&mut external, &mut resumed_external] {
+            for replay in [&mut external, &mut resumed_external, &mut resumed_shard] {
                 replay.advance(
                     ReplayRecord::decode_canonical(&raw)?.replay_inputs(),
                     &witness,
@@ -3743,6 +3816,11 @@ fn source_resume() -> Result<()> {
         assert_eq!(resumed.parent_state()?, end, "{sample}");
         assert_eq!(external.seal_shard()?.post, end, "{sample}");
         assert_eq!(resumed_external.seal_shard()?.post, end, "{sample}");
+
+        // The resumed shard closes the Batch the first shard opened.
+        let rest = resumed_shard.seal_shard()?;
+        assert_eq!(rest.post, end, "{sample}");
+        assert_eq!((rest.batch, rest.initial), (prior.batch, prior.cumulative));
     }
 
     Ok(())
