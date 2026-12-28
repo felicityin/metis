@@ -42,6 +42,8 @@ type historyView interface {
 	ExecutionRequests(common.Hash) ([][]byte, error)
 	InstalledRecord(uint64) ([]byte, error)
 	PublishedAnchorAt(uint64, common.Hash) (*protocol.SourcePublication, error)
+	ReplayInput(context.Context, uint64) (*chainview.ReplayInput, error)
+	ReplayWitnessPart(ctx context.Context, height, offset, size uint64) ([]byte, error)
 }
 
 // InstalledView pins both state domains until the caller releases its read.
@@ -58,8 +60,6 @@ type InstalledView interface {
 	LedgerStateAt(context.Context, uint64) (protocol.Head, state.BidState, error)
 	NativeStateAt(uint64) (protocol.Head, state.BidState, error)
 	PublicKey(protocol.KeyRecord) ([]byte, error)
-	ReplayInput(context.Context, uint64) (*chainview.ReplayInput, error)
-	ReplayWitnessPart(ctx context.Context, height, offset, size uint64) ([]byte, error)
 	ReplayParent(context.Context, uint64) (*chainview.ReplayParent, error)
 }
 

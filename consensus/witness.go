@@ -10,6 +10,7 @@ import (
 	"github.com/ethereum/go-ethereum/core"
 	elstate "github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/stateless"
+	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/ethereum/go-ethereum/rlp"
 	"github.com/ethereum/go-ethereum/triedb"
@@ -94,6 +95,18 @@ func NativeValues(s state.BidState) ([][]byte, error) {
 type CandidateOpening struct {
 	Header   []byte
 	Requests [][]byte
+}
+
+// Check reports whether the header commits to the requests of the opening.
+func (o CandidateOpening) Check() error {
+	var h types.Header
+	if err := rlp.DecodeBytes(o.Header, &h); err != nil {
+		return err
+	}
+	if h.RequestsHash == nil || *h.RequestsHash != types.CalcRequestsHash(o.Requests) {
+		return errors.New("execution requests differ from header")
+	}
+	return nil
 }
 
 func NewCandidateOpening(c *execution.Candidate) (*CandidateOpening, error) {

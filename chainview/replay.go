@@ -8,12 +8,12 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	elstate "github.com/ethereum/go-ethereum/core/state"
-	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/ethereum/go-ethereum/rlp"
 	"github.com/ethereum/go-ethereum/trie/trienode"
 
+	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/execution"
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/protocol"
@@ -55,6 +55,10 @@ type ReplayInput struct {
 	// height rejected for its execution hash or its block size, else nil.
 	// It is kept with the Witness of the height.
 	CandidateHeader []byte
+
+	// Requests are the ordered execution requests that Header or
+	// CandidateHeader commits to. It is nil when the height has neither.
+	Requests [][]byte
 
 	// History is the l1source.History JSON archived with this record, if any.
 	History []byte
@@ -99,14 +103,29 @@ func (n *View) ReplayInput(ctx context.Context, height uint64) (*ReplayInput, er
 	if protocol.CommitResult(r.Header.Kind) == protocol.Normal {
 		in.Header = rawdb.ReadHeaderRLP(n.el, head.ExecutionHash, head.E)
 		if len(in.Header) == 0 {
-			return nil, errors.New("missing installed execution header")
+			return nil, storage.ErrInstalledHeaderUnavailable
+		}
+		if in.Requests, err = n.ExecutionRequests(head.ExecutionHash); err != nil {
+			return nil, err
+		}
+		if err = (consensus.CandidateOpening{Header: in.Header, Requests: in.Requests}).Check(); err != nil {
+			return nil, err
 		}
 	}
 
 	if rejectedAfterExecution(&r) {
-		if in.CandidateHeader, err = n.candidateHeader(height); err != nil {
+		opening, err := n.candidateOpening(height)
+		if err != nil {
 			return nil, err
 		}
+		if opening != nil {
+			in.CandidateHeader, in.Requests = opening.Header, opening.Requests
+		}
+	}
+
+	// A header without requests commits to none, which is not a missing list.
+	if in.Requests == nil && (in.Header != nil || in.CandidateHeader != nil) {
+		in.Requests = [][]byte{}
 	}
 
 	if in.History, err = storage.ReadArchiveSource(n.cl, height); err != nil {
@@ -189,13 +208,16 @@ func (n *View) ReplayParent(ctx context.Context, height uint64) (*ReplayParent, 
 		return nil, err
 	}
 	block := n.GetHeader(head.ExecutionHash, head.E)
-	if block == nil || block.Root != head.ExecutionRoot {
-		return nil, errors.New("missing installed execution header")
+	if block == nil {
+		return nil, storage.ErrInstalledHeaderUnavailable
+	}
+	if block.Root != head.ExecutionRoot {
+		return nil, errors.New("installed execution header differs from the head")
 	}
 	if out.ExecutionHeader = rawdb.ReadHeaderRLP(n.el, head.ExecutionHash, head.E); len(out.ExecutionHeader) == 0 {
-		return nil, errors.New("missing installed execution header")
+		return nil, storage.ErrInstalledHeaderUnavailable
 	}
-	db, err := n.StateAt(block.Root, block.Number, block.Time)
+	db, err := n.StateAtContext(ctx, block.Root, block.Number)
 	if err != nil {
 		return nil, err
 	}
@@ -228,30 +250,23 @@ func (n *View) sourceFrontier(ctx context.Context, head protocol.Head, native st
 	return frontier, nil
 }
 
-// candidateHeader returns the header of the candidate opening kept with the
-// Witness of height, after checking that it commits to the opening's
+// candidateOpening returns the opening of the rejected candidate kept with
+// the Witness of height, after checking that its header commits to its
 // execution requests. It is nil when the height has no opening.
-func (n *View) candidateHeader(height uint64) ([]byte, error) {
+func (n *View) candidateOpening(height uint64) (*consensus.CandidateOpening, error) {
 	raw, err := storage.ReadCandidateOpening(n.cl, height)
 	if raw == nil || err != nil {
 		return nil, err
 	}
-	var opening struct {
-		Header   []byte
-		Requests [][]byte
-	}
-	if err := rlp.DecodeBytes(raw, &opening); err != nil {
+	opening := new(consensus.CandidateOpening)
+	if err := rlp.DecodeBytes(raw, opening); err != nil {
 		return nil, err
 	}
-	var header types.Header
-	if err := rlp.DecodeBytes(opening.Header, &header); err != nil {
+	if err := opening.Check(); err != nil {
 		return nil, err
-	}
-	if header.RequestsHash == nil || *header.RequestsHash != types.CalcRequestsHash(opening.Requests) {
-		return nil, errors.New("execution requests differ from candidate header")
 	}
 
-	return opening.Header, nil
+	return opening, nil
 }
 
 // The storage of L1Origin after its header slot: the Ethereum network

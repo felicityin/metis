@@ -73,6 +73,7 @@ type ReplayInput struct {
 	WitnessParts     hexutil.Uint64  `json:"witnessParts"`
 	Header           *hexutil.Bytes  `json:"header"`
 	CandidateHeader  *hexutil.Bytes  `json:"candidateHeader"`
+	Requests         []hexutil.Bytes `json:"requests"`
 	History          json.RawMessage `json:"history"`
 	PendingHistory   json.RawMessage `json:"pendingHistory"`
 	Published        L1Source        `json:"published"`
@@ -80,16 +81,13 @@ type ReplayInput struct {
 
 // GetReplayInput returns the retained inputs of installed height h. The
 // candidate header is that of a candidate rejected for its execution hash or
-// its block size; it is null for other heights and for heights installed
-// before it was kept.
+// its block size; it is null for other heights and once the Witness of the
+// height is pruned. The requests are the ordered execution requests of the
+// header or the candidate header, null when the height has neither.
+//
+// It reads installed rows only, so it does not wait for a state generation.
 func (a *nativeAPI) GetReplayInput(ctx context.Context, height hexutil.Uint64) (*ReplayInput, error) {
-	view, closeView, err := a.openState(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer closeView()
-
-	in, err := view.ReplayInput(ctx, uint64(height))
+	in, err := a.read().ReplayInput(ctx, uint64(height))
 	if err != nil {
 		return nil, replayError(err)
 	}
@@ -114,6 +112,13 @@ func (a *nativeAPI) GetReplayInput(ctx context.Context, height hexutil.Uint64) (
 	}
 	if in.CandidateHeader != nil {
 		out.CandidateHeader = (*hexutil.Bytes)(&in.CandidateHeader)
+	}
+	if in.Requests != nil {
+		out.Requests = make([]hexutil.Bytes, len(in.Requests))
+
+		for i, request := range in.Requests {
+			out.Requests[i] = request
+		}
 	}
 	return out, nil
 }
@@ -166,13 +171,7 @@ func (a *nativeAPI) GetReplayWitness(ctx context.Context, height, part hexutil.U
 	if uint64(part) > ^uint64(0)/replayWitnessPartBytes {
 		return nil, invalidParams(chainview.ErrWitnessPartSpan.Error())
 	}
-	view, closeView, err := a.openState(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer closeView()
-
-	raw, err := view.ReplayWitnessPart(ctx, uint64(height), uint64(part)*replayWitnessPartBytes, replayWitnessPartBytes)
+	raw, err := a.read().ReplayWitnessPart(ctx, uint64(height), uint64(part)*replayWitnessPartBytes, replayWitnessPartBytes)
 	return raw, replayError(err)
 }
 

@@ -25,6 +25,7 @@ import (
 	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/ethereum/go-ethereum/rlp"
+	gethrpc "github.com/ethereum/go-ethereum/rpc"
 
 	"github.com/metisl2/metis/execution"
 
@@ -37,6 +38,7 @@ import (
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/protocol"
 	"github.com/metisl2/metis/protocol/bridge"
+	metisrpc "github.com/metisl2/metis/rpc"
 	"github.com/metisl2/metis/storage"
 )
 
@@ -1234,6 +1236,30 @@ func TestPenaltyTransitionExport(t *testing.T) {
 			t.Fatal(err)
 		}
 		rows = append(rows, row.Bytes())
+	}
+
+	// H3 has no signed record and no block. Its replay input carries the
+	// candidate header with the requests that header commits to, which are
+	// not those of the block E2 the height inherits.
+	server, err := metisrpc.NewServer(f.n.InstalledView, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Stop()
+	client := gethrpc.DialInProc(server)
+	defer client.Close()
+	var in metisrpc.ReplayInput
+	if err := client.CallContext(t.Context(), &in, "metis_getReplayInput", hexutil.Uint64(3)); err != nil {
+		t.Fatal(err)
+	}
+	if in.Record != nil || in.Header != nil || in.CandidateHeader == nil || !bytes.Equal(*in.CandidateHeader, last.CandidateHeader) || len(in.Requests) != len(last.CandidateRequests) {
+		t.Fatalf("replay input of the rejected candidate: %d requests", len(in.Requests))
+	}
+
+	for i, request := range in.Requests {
+		if !bytes.Equal(request, last.CandidateRequests[i]) {
+			t.Fatalf("request %d differs from the candidate's", i)
+		}
 	}
 	data, err := json.Marshal(struct {
 		Parent, Head                       protocol.Head

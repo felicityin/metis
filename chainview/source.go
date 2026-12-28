@@ -1,7 +1,6 @@
 package chainview
 
 import (
-	"errors"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -10,6 +9,7 @@ import (
 
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/protocol"
+	"github.com/metisl2/metis/storage"
 )
 
 // PublishedAnchorAt matches an independently authenticated execution hash against
@@ -39,7 +39,7 @@ func (n *View) installedSource(height uint64) (*protocol.SourcePublication, []by
 	}
 	block := n.GetHeader(head.ExecutionHash, head.E)
 	if block == nil {
-		return nil, nil, errors.New("missing installed execution header")
+		return nil, nil, storage.ErrInstalledHeaderUnavailable
 	}
 	source, raw, err := n.OpenExecutionPublication(block)
 	if err != nil {

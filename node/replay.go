@@ -10,7 +10,6 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
-	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/rlp"
 
 	"github.com/metisl2/metis/consensus"
@@ -378,7 +377,7 @@ func (n *History) openTransition(ctx context.Context, record *protocol.ReplayRec
 		if err != nil {
 			return out, fmt.Errorf("requests: %w", err)
 		}
-		if err := checkRequestOpening(opening.CandidateOpening); err != nil {
+		if err := opening.Check(); err != nil {
 			return out, err
 		}
 		out.Opening = opening
@@ -391,23 +390,12 @@ func (n *History) openTransition(ctx context.Context, record *protocol.ReplayRec
 		if err := rlp.DecodeBytes(raw, &opening); err != nil {
 			return out, err
 		}
-		if err := checkRequestOpening(consensus.CandidateOpening(opening)); err != nil {
+		if err := consensus.CandidateOpening(opening).Check(); err != nil {
 			return out, err
 		}
 		out.Opening = opening
 	}
 	return out, nil
-}
-
-func checkRequestOpening(opening consensus.CandidateOpening) error {
-	var h types.Header
-	if err := rlp.DecodeBytes(opening.Header, &h); err != nil {
-		return err
-	}
-	if h.RequestsHash == nil || *h.RequestsHash != types.CalcRequestsHash(opening.Requests) {
-		return errors.New("execution requests differ from header")
-	}
-	return nil
 }
 
 // Archive includes the execution material used by independent clients.

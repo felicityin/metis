@@ -2,6 +2,7 @@ package rpc_test
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"math/big"
 	"os"
@@ -245,6 +246,24 @@ func TestReplayInputRPC(t *testing.T) {
 		if in.CandidateHeader != nil {
 			t.Fatalf("height %d has no rejected candidate", h)
 		}
+
+		// The requests of a NORMAL are those archived with it; other heights
+		// of this archive have no header and so no list.
+		var wantRequests []hexutil.Bytes
+		if raw := readArchiveFile(t, archive, name(".requests.json")); raw != nil {
+			if err := json.Unmarshal(raw, &wantRequests); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if (in.Requests != nil) != isNormal || len(in.Requests) != len(wantRequests) {
+			t.Fatalf("height %d requests differ from archive", h)
+		}
+
+		for i, request := range in.Requests {
+			if !bytes.Equal(request, wantRequests[i]) {
+				t.Fatalf("height %d request %d differs from archive", h, i)
+			}
+		}
 		wantHistory := readArchiveFile(t, archive, name(".history.json"))
 		equalJSON(t, "history "+itoa(h), in.History, wantHistory)
 		history = history || wantHistory != nil
@@ -396,6 +415,9 @@ func TestReplayCandidateHeaderRPC(t *testing.T) {
 		}
 		if !bytes.Equal(got, want) || (in.CandidateHeader == nil) != (want == nil) {
 			t.Fatalf("height %d candidate header differs from archive", h)
+		}
+		if (in.Requests != nil) != (in.Header != nil || in.CandidateHeader != nil) {
+			t.Fatalf("height %d requests without a header, or a header without them", h)
 		}
 		rejected = rejected || want != nil
 	}
