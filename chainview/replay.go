@@ -8,6 +8,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	elstate "github.com/ethereum/go-ethereum/core/state"
+	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/ethereum/go-ethereum/rlp"
@@ -52,7 +53,7 @@ type ReplayInput struct {
 
 	// CandidateHeader is the execution header RLP of the candidate this
 	// height rejected for its execution hash or its block size, else nil.
-	// Heights installed before the node kept it have none.
+	// It is kept with the Witness of the height.
 	CandidateHeader []byte
 
 	// History is the l1source.History JSON archived with this record, if any.
@@ -103,7 +104,7 @@ func (n *View) ReplayInput(ctx context.Context, height uint64) (*ReplayInput, er
 	}
 
 	if rejectedAfterExecution(&r) {
-		if in.CandidateHeader, err = storage.ReadCandidateHeader(n.cl, height); err != nil {
+		if in.CandidateHeader, err = n.candidateHeader(height); err != nil {
 			return nil, err
 		}
 	}
@@ -225,6 +226,32 @@ func (n *View) sourceFrontier(ctx context.Context, head protocol.Head, native st
 		return state.Frontier{}, errors.New("published source leaf does not open under the consensus root")
 	}
 	return frontier, nil
+}
+
+// candidateHeader returns the header of the candidate opening kept with the
+// Witness of height, after checking that it commits to the opening's
+// execution requests. It is nil when the height has no opening.
+func (n *View) candidateHeader(height uint64) ([]byte, error) {
+	raw, err := storage.ReadCandidateOpening(n.cl, height)
+	if raw == nil || err != nil {
+		return nil, err
+	}
+	var opening struct {
+		Header   []byte
+		Requests [][]byte
+	}
+	if err := rlp.DecodeBytes(raw, &opening); err != nil {
+		return nil, err
+	}
+	var header types.Header
+	if err := rlp.DecodeBytes(opening.Header, &header); err != nil {
+		return nil, err
+	}
+	if header.RequestsHash == nil || *header.RequestsHash != types.CalcRequestsHash(opening.Requests) {
+		return nil, errors.New("execution requests differ from candidate header")
+	}
+
+	return opening.Header, nil
 }
 
 // The storage of L1Origin after its header slot: the Ethereum network
