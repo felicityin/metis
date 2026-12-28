@@ -250,6 +250,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "kzg")]
     #[test]
     fn sparse_vector() {
         let vector: serde_json::Value = serde_json::from_str(include_str!(
@@ -304,8 +305,10 @@ mod tests {
         let blob = common::pack_blob(&stream);
         // Duplicate records exercise decompression only. They cannot form a
         // consecutive Batch, so test the authenticated carrier before its fold.
-        let payload = unpack_blob(&blob, blob_versioned_hash(&blob)?, stream.len())?;
-        let mut records = Keccak256::new();
+        #[cfg(feature = "kzg")]
+        assert!(unpack_blob(&blob, blob_versioned_hash(&blob)?, stream.len()).is_ok());
+        let payload = unpack_payload(&blob, stream.len())?;
+        let mut records = alloy_primitives::Keccak256::new();
         manifest::visit_proven_stream(&payload, manifest::MAX_BATCH_BYTES, |record| {
             let bytes = record.as_ssz_bytes();
             records.update(u32::try_from(bytes.len())?.to_le_bytes());
