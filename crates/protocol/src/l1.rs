@@ -492,11 +492,20 @@ pub enum Finality {
 
     /// The caller. Evidence is checked only for the association of its
     /// finalized header with an execution header and that header's fields
-    /// ([`external`]). The caller must show, outside this crate, that the
-    /// execution block of every source it used is finalized history of the
-    /// authority's Ethereum, for example under a registered history
-    /// checkpoint. The Beacon root and slot of a source are then bound to its
-    /// execution block only as far as the header's body proves it.
+    /// ([`external`]): nothing here shows that the header is finalized, nor
+    /// that its Beacon root is canonical at its slot. The caller must show,
+    /// outside this crate, the whole of the History proof for every source it
+    /// used
+    /// ([proof.md §10.2](../../../docs/design/da-settlement/proof.md#102-history-facts-set)),
+    /// under one authenticated finalized Beacon checkpoint of the authority's
+    /// Ethereum, for example a registered history checkpoint:
+    ///
+    /// - that the Beacon block root of the source is canonical at its slot;
+    /// - that the block of that root is associated with the completed
+    ///   execution hash of the source;
+    /// - that the History Facts it proves this for are exactly those the
+    ///   replay collected: slot, Beacon block root and execution hash of
+    ///   every source, under the same commitment.
     External,
 }
 

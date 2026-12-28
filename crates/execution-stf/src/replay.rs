@@ -763,8 +763,20 @@ impl<'a> StateParent<'a> {
     /// of who shows that the L1 sources are finalized history: the
     /// authority's light client, or the caller. With
     /// [`Finality::External`](metis_protocol::l1::Finality::External) the
-    /// caller must authenticate the execution block of every History Fact a
-    /// sealed shard returns.
+    /// caller takes over the whole obligation of the History proof for the
+    /// History Facts a sealed shard returns
+    /// ([proof.md §10.2](../../../docs/design/da-settlement/proof.md#102-history-facts-set)).
+    /// A fact is the tuple of slot, Beacon block root and execution hash, and
+    /// a finalized execution hash alone does not show the other two. The
+    /// caller must show, under one authenticated finalized Beacon checkpoint
+    /// that is not older than the greatest slot of the facts:
+    ///
+    /// - that the Beacon block root of every fact is canonical at its slot;
+    /// - that the block of that root is associated with the completed
+    ///   execution hash of the fact;
+    /// - that the set it proves this for is the set the State shards
+    ///   returned: the same facts under the same commitment, with none added
+    ///   or left out.
     #[allow(clippy::too_many_arguments)]
     pub fn from_witness_genesis_with(
         schedule: ReplaySchedule<'a>,
