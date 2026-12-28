@@ -1269,6 +1269,38 @@ func TestPenaltyTransitionExport(t *testing.T) {
 		}
 	}
 
+	// The replay of H3 executes its candidate. Without the candidate opening
+	// the whole call fails, as it does once the Witness is pruned: neither
+	// leaves a null header on a result.
+	unavailable := func(cause string) {
+		t.Helper()
+
+		err := client.CallContext(t.Context(), new(metisrpc.ReplayInput), "metis_getReplayInput", hexutil.Uint64(3))
+		coded, ok := errors.AsType[gethrpc.Error](err)
+		if !ok || coded.ErrorCode() != storage.HistoryUnavailableCode {
+			t.Fatalf("replay input of H3 without its %s: %v", cause, err)
+		}
+	}
+	opening, err := f.n.cl.Get(storage.CandidateKey(3))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.n.cl.Delete(storage.CandidateKey(3)); err != nil {
+		t.Fatal(err)
+	}
+	unavailable("candidate opening")
+
+	if err := f.n.cl.Put(storage.CandidateKey(3), opening); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.CallContext(t.Context(), new(metisrpc.ReplayInput), "metis_getReplayInput", hexutil.Uint64(3)); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.n.PruneWitnesses(3, 3); err != nil {
+		t.Fatal(err)
+	}
+	unavailable("Witness")
+
 	data, err := json.Marshal(struct {
 		Parent, Head                       protocol.Head
 		Domain, Applied, OriginStorageRoot common.Hash

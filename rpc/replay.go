@@ -85,10 +85,11 @@ type ReplayInput struct {
 // execution requests of the header or the candidate header, null when the
 // height has neither.
 //
-// The whole call fails with the history-unavailable code (-32001) when a row
-// the replay of h needs is gone: its Witness, which pruning removes with the
-// candidate opening, the execution header, or the History of a source the
-// record plans.
+// On a successful call, candidateHeader is null unless replay requires the
+// header of a rejected candidate. If the Witness has been pruned, the call
+// fails with -32001, as it does when another row the replay of h needs is
+// gone: the candidate opening, the execution header, or the History of a
+// source the record plans.
 //
 // It reads installed rows only, so it does not wait for a state generation.
 // The result holds the signed record and the replay record, which can pass

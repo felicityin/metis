@@ -6,6 +6,7 @@ import (
 	"errors"
 	"math/big"
 	"os"
+	"reflect"
 	"strconv"
 	"testing"
 
@@ -368,6 +369,13 @@ func TestReplayInputRPC(t *testing.T) {
 
 	if err := client.CallContext(t.Context(), new(metisrpc.ReplayInput), "metis_getReplayInput", hexutil.Uint64(3)); err != nil {
 		t.Fatal(err)
+	}
+
+	// The network files take no height and need no Witness: they are served
+	// unchanged after the pruning.
+	var pruned metisrpc.ReplayConfig
+	if err := client.CallContext(t.Context(), &pruned, "metis_getReplayConfig"); err != nil || !reflect.DeepEqual(pruned, gotConfig) {
+		t.Fatal("replay config changed with the pruning", err)
 	}
 
 	// A server without the startup network files reports that explicitly.
