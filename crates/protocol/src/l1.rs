@@ -360,11 +360,17 @@ impl Authority {
     /// complete execution configuration of the pinned profile and name the
     /// mainnet preset: the fields kept here do not show either, so they are
     /// checked before the others are dropped. Any other file without a
-    /// preset is mainnet.
+    /// preset is mainnet. A preset that is there is one of the names: null
+    /// is not a file without one.
     pub fn from_json(file: &Value) -> Result<Self> {
+        fn named<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<BeaconPreset>, D::Error> {
+            <BeaconPreset as serde::Deserialize>::deserialize(d).map(Some)
+        }
+
         #[derive(serde::Deserialize)]
         #[serde(rename_all = "camelCase", deny_unknown_fields)]
         struct File {
+            #[serde(default, deserialize_with = "named")]
             preset: Option<BeaconPreset>,
             chain: Value,
             genesis: Hex<32>,

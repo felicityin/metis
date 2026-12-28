@@ -284,6 +284,65 @@ fn prysm_period_one_finality() {
     assert!(authenticate(&wrong, &sample["evidence"]).is_err());
 }
 
+/// The file is read as the Go node reads it (`TestAuthorityFile`): the same
+/// files are refused, and for the same field.
+#[test]
+fn authority_file() {
+    let file: Value =
+        serde_json::from_str(include_str!("../../../spec/genesis/authority.json")).unwrap();
+    let with = |path: &str, value: Value| {
+        let mut file = file.clone();
+        *file.pointer_mut(path).unwrap() = value;
+        file
+    };
+    let version = file["lightClient"]["ForkVersion"].as_str().unwrap();
+    let genesis = file["genesis"].as_str().unwrap();
+    assert_eq!(file["preset"], "minimal");
+
+    // One prefix, then the digits of the field and nothing else.
+    for text in [
+        format!("0x{version}"),
+        version[2..].to_string(),
+        format!("{version}00"),
+        version[..version.len() - 2].to_string(),
+        format!("{}0x", &version[..version.len() - 2]),
+    ] {
+        let bad = with("/lightClient/ForkVersion", text.clone().into());
+        assert!(authority(&bad).is_err(), "{text}");
+    }
+
+    // Digits are read in either case.
+    let upper = format!("0x{}", genesis[2..].to_uppercase());
+    assert_ne!(upper, genesis);
+    assert_eq!(
+        authority(&with("/genesis", upper.into())).unwrap(),
+        genesis_authority()
+    );
+
+    // The Beacon Genesis has no field the reader drops.
+    let mut extra = file.clone();
+    extra["beaconGenesis"]["genesis_fork_version"] = "0x10000910".into();
+    assert!(authority(&extra).is_err());
+
+    // A file without a preset is mainnet. A preset that is there is named.
+    let mut unnamed = file.clone();
+    unnamed.as_object_mut().unwrap().remove("preset");
+    assert_eq!(authority(&unnamed).unwrap().preset, BeaconPreset::Mainnet);
+    assert!(authority(&with("/preset", Value::Null)).is_err());
+    assert!(authority(&with("/preset", "".into())).is_err());
+    assert!(authority(&with("/preset", "Mainnet".into())).is_err());
+
+    for (name, preset) in [
+        ("mainnet", BeaconPreset::Mainnet),
+        ("minimal", BeaconPreset::Minimal),
+    ] {
+        assert_eq!(
+            authority(&with("/preset", name.into())).unwrap().preset,
+            preset
+        );
+    }
+}
+
 #[test]
 fn hoodi_checkpoint_boundary() {
     let mut e: Value = serde_json::from_str(include_str!(
@@ -320,6 +379,12 @@ fn hoodi_checkpoint_boundary() {
             authority(&bad["authority"]).is_ok_and(|auth| authenticate(&auth, &bad).is_ok());
         assert!(!accepted, "{path}");
     }
+
+    // A Beacon Genesis field the reader would drop is not compared with the
+    // profile, so the file is refused.
+    let mut extra = e["authority"].clone();
+    extra["beaconGenesis"]["genesis_fork_version"] = "0x10000910".into();
+    assert!(authority(&extra).is_err());
 
     // The profile is pinned whole: an execution configuration that differs
     // in a field replay does not read, and a preset left to its default, are

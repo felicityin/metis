@@ -25,10 +25,16 @@ impl<'de, const N: usize> Deserialize<'de> for Hex<N> {
         let digits = text
             .strip_prefix("0x")
             .ok_or_else(|| D::Error::custom("hex prefix"))?;
-        let bytes: [u8; N] = hex::decode(digits)
-            .map_err(D::Error::custom)?
-            .try_into()
-            .map_err(|_| D::Error::custom("wrong field length"))?;
+
+        // The decoder would skip a prefix of its own, so a second `0x` is
+        // refused here with any other length.
+        if digits.len() != 2 * N {
+            return Err(D::Error::custom("wrong field length"));
+        }
+
+        let mut bytes = [0; N];
+        hex::decode_to_slice(digits, &mut bytes).map_err(D::Error::custom)?;
+
         Ok(Self(bytes))
     }
 }
@@ -161,6 +167,7 @@ impl Chain {
 
 /// The Beacon Genesis the light client's signing domain is derived from.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BeaconGenesis {
     #[serde(with = "decimal")]
     pub genesis_time: u64,

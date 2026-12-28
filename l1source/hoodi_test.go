@@ -2,10 +2,13 @@ package l1source
 
 import (
 	"encoding/json"
+	"maps"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/types"
 
@@ -80,5 +83,100 @@ func TestHoodiCheckpoint(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+// The Rust prover reads the file with the same result (`authority_file`):
+// the same files are refused, and for the same field.
+func TestAuthorityFile(t *testing.T) {
+	t.Parallel()
+
+	raw, err := os.ReadFile("../spec/genesis/authority.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var file map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &file); err != nil {
+		t.Fatal(err)
+	}
+	var want Authority
+	if err := json.Unmarshal(raw, &want); err != nil {
+		t.Fatal(err)
+	}
+	if want.Preset != Minimal {
+		t.Fatal("the development authority names another preset")
+	}
+
+	// A copy of the file with one field replaced, or removed for a nil
+	// value, and a field of one of its objects set.
+	read := func(key string, value any, inner ...any) (Authority, error) {
+		t.Helper()
+
+		edited := maps.Clone(file)
+		switch {
+		case len(inner) == 2:
+			var object map[string]any
+			if err := json.Unmarshal(file[key], &object); err != nil {
+				t.Fatal(err)
+			}
+			object[inner[0].(string)] = inner[1]
+			value = object
+			fallthrough
+		case value != nil:
+			field, err := json.Marshal(value)
+			if err != nil {
+				t.Fatal(err)
+			}
+			edited[key] = field
+		default:
+			delete(edited, key)
+		}
+
+		data, err := json.Marshal(edited)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var a Authority
+		return a, json.Unmarshal(data, &a)
+	}
+
+	// One prefix, then the digits of the field and nothing else.
+	version := hexutil.Encode(want.LightClient.ForkVersion)
+	for _, text := range []string{
+		"0x" + version,
+		version[2:],
+		version + "00",
+		version[:len(version)-2],
+		version[:len(version)-2] + "0x",
+	} {
+		if _, err := read("lightClient", nil, "ForkVersion", text); err == nil {
+			t.Fatalf("fork version %q accepted", text)
+		}
+	}
+
+	// Digits are read in either case.
+	upper := "0x" + strings.ToUpper(want.Genesis.Hex()[2:])
+	if got, err := read("genesis", upper); err != nil || got.Genesis != want.Genesis || upper == want.Genesis.Hex() {
+		t.Fatal("uppercase digits refused", err)
+	}
+
+	// The Beacon Genesis has no field the reader drops.
+	if _, err := read("beaconGenesis", nil, "genesis_fork_version", "0x10000910"); err == nil {
+		t.Fatal("unknown Beacon Genesis field accepted")
+	}
+
+	// A file without a preset is mainnet. A preset that is there is named.
+	if got, err := read("preset", nil); err != nil || got.Preset != "" || got.Preset.SlotsPerEpoch() != Mainnet.SlotsPerEpoch() {
+		t.Fatal("file without a preset is not mainnet", err)
+	}
+	for _, bad := range []json.RawMessage{json.RawMessage("null"), json.RawMessage(`""`), json.RawMessage(`"Mainnet"`)} {
+		if _, err := read("preset", bad); err == nil {
+			t.Fatalf("preset %s accepted", bad)
+		}
+	}
+	for _, preset := range []Preset{Mainnet, Minimal} {
+		if got, err := read("preset", preset); err != nil || got.Preset != preset {
+			t.Fatalf("preset %s refused: %v", preset, err)
+		}
 	}
 }

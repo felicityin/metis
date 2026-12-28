@@ -47,7 +47,17 @@ func (a *Authority) UnmarshalJSON(raw []byte) error {
 	type authority Authority
 	d := json.NewDecoder(bytes.NewReader(raw))
 	d.DisallowUnknownFields()
-	return d.Decode((*authority)(a))
+	if err := d.Decode((*authority)(a)); err != nil {
+		return err
+	}
+
+	// A fork version is four bytes. The Rust reader refuses another length
+	// here too, before any evidence is read.
+	if a.LightClient != nil && len(a.LightClient.ForkVersion) != 4 {
+		return errors.New("fork version is not four bytes")
+	}
+
+	return nil
 }
 
 // The Beacon API encodes integers as decimal strings. geth accepts that form
