@@ -324,6 +324,25 @@ fn authority_file() {
     extra["beaconGenesis"]["genesis_fork_version"] = "0x10000910".into();
     assert!(authority(&extra).is_err());
 
+    // A blob schedule the node refuses: another fork or field name, or a
+    // negative blob count.
+    let mut osaka = file.clone();
+    let prague = osaka["chain"]["blobSchedule"]["prague"].clone();
+    osaka["chain"]["blobSchedule"]["osaka"] = prague;
+    assert!(authority(&osaka).is_err());
+    assert!(authority(&with("/chain/blobSchedule/prague/target", (-1).into())).is_err());
+    assert!(authority(&with("/chain/blobSchedule/prague/max", (-1).into())).is_err());
+    let mut other = file.clone();
+    other["chain"]["blobSchedule"]["prague"]["other"] = 1.into();
+    assert!(authority(&other).is_err());
+    assert!(
+        authority(&with(
+            "/chain/blobSchedule/prague/baseFeeUpdateFraction",
+            (-1).into()
+        ))
+        .is_err()
+    );
+
     // A file without a preset is mainnet. A preset that is there is named.
     let mut unnamed = file.clone();
     unnamed.as_object_mut().unwrap().remove("preset");
@@ -331,6 +350,23 @@ fn authority_file() {
     assert!(authority(&with("/preset", Value::Null)).is_err());
     assert!(authority(&with("/preset", "".into())).is_err());
     assert!(authority(&with("/preset", "Mainnet".into())).is_err());
+
+    // The file spelling and the node's exported spelling of one field.
+    let mut twice = file.clone();
+    twice["Chain"] = file["chain"].clone();
+    assert!(authority(&twice).is_err());
+
+    // An unknown field is refused in either spelling.
+    let mut unknown = file.clone();
+    unknown["Foo"] = 1.into();
+    assert!(authority(&unknown).is_err());
+
+    // Every fork name the node schedules a blob count for is accepted.
+    let mut all = file.clone();
+    for fork in ["cancun", "prague", "bpo1", "bpo2", "bpo3", "bpo4", "bpo5"] {
+        all["chain"]["blobSchedule"][fork] = file["chain"]["blobSchedule"]["prague"].clone();
+    }
+    assert!(authority(&all).is_ok());
 
     for (name, preset) in [
         ("mainnet", BeaconPreset::Mainnet),
@@ -422,4 +458,15 @@ fn hoodi_checkpoint_boundary() {
         authenticate(auth, &early).unwrap_err().to_string(),
         "execution timestamp"
     );
+}
+
+// The authority as the node exports it, under Go's field names. The fixture
+// is the export of the development authority and is checked by the Go
+// test of the exporter.
+#[test]
+fn authority_export() {
+    let exported: Value =
+        serde_json::from_str(include_str!("../../../spec/genesis/authority.export.json")).unwrap();
+    assert!(exported.get("BeaconGenesis").is_some());
+    assert_eq!(authority(&exported).unwrap(), genesis_authority());
 }

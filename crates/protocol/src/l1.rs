@@ -379,7 +379,30 @@ impl Authority {
             light_client: authority::LightClient,
         }
 
-        let file = <File as serde::Deserialize>::deserialize(file)?;
+        // The node exports its own file under Go's field names, which
+        // capitalize the first letter of each, and serves those bytes
+        // through `metis_getReplayConfig`.
+        let mut file = file.clone();
+        if let Some(fields) = file.as_object_mut() {
+            let exported: Vec<String> = fields.keys().cloned().collect();
+            for name in exported {
+                let Some(first) = name.chars().next() else {
+                    continue;
+                };
+                if !first.is_ascii_uppercase() {
+                    continue;
+                }
+
+                let read = format!("{}{}", first.to_ascii_lowercase(), &name[1..]);
+                let value = fields.remove(&name).expect("listed just above");
+                ensure!(
+                    fields.insert(read, value).is_none(),
+                    "authority names a field twice"
+                );
+            }
+        }
+
+        let file = <File as serde::Deserialize>::deserialize(&file)?;
 
         if file.genesis.0 == HOODI_GENESIS.0 {
             let network = HoodiProfile::read()?;

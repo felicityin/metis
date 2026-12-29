@@ -130,6 +130,60 @@ fn retain_fields(object: &mut Value, kept: &impl Serialize) -> serde_json::Resul
     Ok(())
 }
 
+/// Refuse a blob schedule the node refuses: an unknown fork or field name,
+/// a negative `max` or `target`, or a `baseFeeUpdateFraction` that is not an
+/// unsigned integer. Only the fields projected to the fee calculation are
+/// kept; the others are checked before they are dropped.
+fn check_blob_schedules(schedules: &Value) -> serde_json::Result<()> {
+    let Some(forks) = schedules.as_object() else {
+        return Ok(());
+    };
+
+    // The names `BlobSchedules` and `BlobSchedule` read are the names the
+    // node accepts, so a fork added to either is accepted here too. `target`
+    // is the node's own blob count, which this crate does not read.
+    let forks_read = serde_json::to_value(BlobSchedules::default())?;
+    let fields_read = serde_json::to_value(BlobSchedule::default())?;
+
+    for (fork, schedule) in forks {
+        if forks_read.get(fork).is_none() {
+            return Err(<serde_json::Error as Error>::custom(format!(
+                "unknown blobSchedule field `{fork}`"
+            )));
+        }
+
+        let Some(fields) = schedule.as_object() else {
+            continue;
+        };
+
+        for (name, value) in fields {
+            if fields_read.get(name).is_none() && name.as_str() != "target" {
+                return Err(<serde_json::Error as Error>::custom(format!(
+                    "unknown blobSchedule field `{fork}.{name}`"
+                )));
+            }
+
+            let valid = match name.as_str() {
+                "max" | "target" => non_negative(value),
+                "baseFeeUpdateFraction" => value.as_u64().is_some(),
+                _ => false,
+            };
+
+            if !valid {
+                return Err(<serde_json::Error as Error>::custom(format!(
+                    "invalid blobSchedule field `{fork}.{name}`"
+                )));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn non_negative(value: &Value) -> bool {
+    value.as_u64().is_some() || value.as_i64().is_some_and(|v| v >= 0)
+}
+
 impl Chain {
     /// The kept fields of a complete execution chain configuration, which
     /// carries many this crate does not read.
@@ -138,6 +192,7 @@ impl Chain {
         retain_fields(&mut config, &Self::default())?;
 
         if let Some(schedules) = config.get_mut("blobSchedule") {
+            check_blob_schedules(schedules)?;
             retain_fields(schedules, &BlobSchedules::default())?;
             let forks = schedules.as_object_mut().into_iter().flatten();
 
