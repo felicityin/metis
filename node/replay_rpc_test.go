@@ -182,6 +182,7 @@ func TestReplayMissingRowCode(t *testing.T) {
 		{"pending source history", 2, storage.ArchiveSourceKey(2)},
 		{"archived source", 1, historyRow(1)},
 		{"archived source", 2, historyRow(2)},
+		{"parent publication", 5, storage.CommitKey(4)},
 		{"candidate opening", 5, storage.CandidateKey(5)},
 		{"replay record", 1, storage.ReplayKey(1)},
 		{"header commit", 1, storage.CommitKey(1)},
@@ -205,6 +206,21 @@ func TestReplayMissingRowCode(t *testing.T) {
 		}
 	}
 
+	// An installed block whose canonical hash mapping is gone is missing
+	// history, while a mapping naming another block stays outside published
+	// history.
+	head, err := n.InstalledView().InstalledHeadAt(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawdb.DeleteCanonicalHash(n.el, head.E)
+	_, err = input(1)
+	rawdb.WriteCanonicalHash(n.el, head.ExecutionHash, head.E)
+	coded, ok := errors.AsType[gethrpc.Error](err)
+	if !ok || coded.ErrorCode() != storage.HistoryUnavailableCode || !strings.Contains(err.Error(), "execution canonical hash") {
+		t.Fatalf("height 1 without its canonical hash: %v", err)
+	}
+
 	// A retired signature does not hide the unsigned replay.
 	sidecar, err := n.cl.Get(storage.SignatureSidecarKey(1))
 	if err != nil {
@@ -219,6 +235,57 @@ func TestReplayMissingRowCode(t *testing.T) {
 	}
 	if err != nil || unsigned == nil || unsigned.Record != nil && len(*unsigned.Record) != 0 {
 		t.Fatalf("unsigned replay without its signature sidecar: %v, %v", unsigned, err)
+	}
+}
+
+// A row that opening a replay parent needs is missing history as well: the
+// call fails with that code rather than a generic error.
+func TestReplayParentMissingRowCode(t *testing.T) {
+	t.Parallel()
+	n := replayedSource(t, 5)
+	server, err := metisrpc.NewServer(n.InstalledView, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(server.Stop)
+	client := gethrpc.DialInProc(server)
+	t.Cleanup(client.Close)
+	parent := func(height uint64) error {
+		out := new(metisrpc.ReplayParent)
+		return client.CallContext(t.Context(), out, "metis_getReplayParent", hexutil.Uint64(height))
+	}
+
+	if err := parent(1); err != nil {
+		t.Fatal(err)
+	}
+	if err := parent(5); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, c := range []struct {
+		name   string
+		height uint64
+		key    []byte
+	}{
+		{"header commit", 1, storage.CommitKey(1)},
+		{"replay record", 1, storage.ReplayKey(1)},
+		{"replay record", 5, storage.ReplayKey(5)},
+	} {
+		row, err := n.cl.Get(c.key)
+		if err != nil {
+			t.Fatalf("%s row: %v", c.name, err)
+		}
+		if err := n.cl.Delete(c.key); err != nil {
+			t.Fatal(err)
+		}
+		err = parent(c.height)
+		if err := n.cl.Put(c.key, row); err != nil {
+			t.Fatal(err)
+		}
+		coded, ok := errors.AsType[gethrpc.Error](err)
+		if !ok || coded.ErrorCode() != storage.HistoryUnavailableCode || !strings.Contains(err.Error(), c.name) {
+			t.Fatalf("parent at height %d without its %s: %v", c.height, c.name, err)
+		}
 	}
 }
 

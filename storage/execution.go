@@ -4,6 +4,7 @@ package storage
 import (
 	"encoding/binary"
 	"errors"
+	"fmt"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/rawdb"
@@ -189,9 +190,22 @@ func InstallBlock(db ethdb.KeyValueStore, b *types.Block, receipts types.Receipt
 	return db.SyncKeyValue()
 }
 
+// ErrMissingCanonicalHash reports an installed block whose canonical hash
+// mapping is gone. It is missing history, unlike a mapping that names another
+// block.
+var ErrMissingCanonicalHash = fmt.Errorf("%w: canonical hash", ErrMissingRow)
+
 func (s Execution) Requests(block common.Hash, published uint64) ([][]byte, error) {
 	height, ok := rawdb.ReadHeaderNumber(s.el, block)
-	if !ok || height > published || rawdb.ReadCanonicalHash(s.el, height) != block {
+	if !ok || height > published {
+		return nil, errors.New("execution block outside published history")
+	}
+	if canonical := rawdb.ReadCanonicalHash(s.el, height); canonical != block {
+		// A zero hash is a missing canonical mapping; another hash names a
+		// block that is not the published one.
+		if canonical == (common.Hash{}) {
+			return nil, fmt.Errorf("%w of block %d", ErrMissingCanonicalHash, height)
+		}
 		return nil, errors.New("execution block outside published history")
 	}
 	b, err := ReadRequired(s.cl, requestsKey(block))

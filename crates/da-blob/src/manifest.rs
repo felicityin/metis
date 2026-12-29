@@ -311,15 +311,16 @@ impl BatchManifest {
         })
     }
 
-    /// The one place a replayed stream becomes the DA statement: under the
-    /// BatchID the caller expects and the ordered Blob hashes of the
-    /// Manifest. The caller has unpacked the stream from the complete Blobs
-    /// of `hashes`, in order, with [`unpack_payload`](super::unpack_payload),
-    /// and authenticated every Blob against its hash. This checks only the
-    /// ordered hashes: the DA Guest still recomputes each Blob's commitment
-    /// from all 4,096 field elements, and a valid Blob proof is accepted
-    /// only at Host admission. [`bind_replay_with`](Self::bind_replay_with)
-    /// authenticates the Blobs itself.
+    /// The public entry point for a caller-supplied [`ReplayedStream`]: it
+    /// checks the ordered Blob hashes of the Manifest and then the statement
+    /// under the BatchID the caller expects. The caller has unpacked the
+    /// stream from the complete Blobs of `hashes`, in order, with
+    /// [`unpack_payload`](super::unpack_payload), and authenticated every
+    /// Blob against its hash. This checks only the ordered hashes: the DA
+    /// Guest still recomputes each Blob's commitment from all 4,096 field
+    /// elements, and a valid Blob proof is accepted only at Host admission.
+    /// [`bind_replay_with`](Self::bind_replay_with) authenticates the Blobs
+    /// itself and ends in [`checked_statement`](Self::checked_statement).
     pub fn available(
         &self,
         expected_id: B256,
@@ -331,8 +332,10 @@ impl BatchManifest {
     }
 
     /// The statement of a replayed stream under the BatchID the caller
-    /// expects and the folds of this Manifest. The ordered Blob hashes are
-    /// the caller's to have checked: [`available`](Self::available) does.
+    /// expects and the folds of this Manifest: the last step of both
+    /// [`available`](Self::available) and
+    /// [`bind_replay_with`](Self::bind_replay_with). The ordered Blob hashes
+    /// are the caller's to have checked: [`available`](Self::available) does.
     fn checked_statement(
         &self,
         expected_id: B256,

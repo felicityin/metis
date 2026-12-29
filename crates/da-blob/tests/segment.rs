@@ -7,9 +7,10 @@ use metis_protocol::normal::ReplayInputs;
 use metis_protocol::proof_artifact::AvailabilityStatement;
 
 /// Replay a Batch from its Blobs. With `kzg` this is `bind_replay`, which
-/// recomputes the commitment of every Blob. Without it the Blobs are taken as
-/// authenticated, as a Guest that opens them by KZG takes them, and the stream
-/// they unpack to is replayed with `bind_stream_with`.
+/// recomputes the commitment of every Blob. Without it the Blobs are already
+/// authenticated test inputs, supplied as a caller that verified them does,
+/// and the stream they unpack to is replayed with `bind_stream_with`. The
+/// fixture performs no Blob authentication itself.
 fn bind_replay(
     manifest: &BatchManifest,
     id: B256,

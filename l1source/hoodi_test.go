@@ -179,4 +179,72 @@ func TestAuthorityFile(t *testing.T) {
 			t.Fatalf("preset %s refused: %v", preset, err)
 		}
 	}
+
+	// A blob schedule the node refuses: the edits and the field each must
+	// name are shared with the Rust reader.
+	invalidRaw, err := os.ReadFile("../spec/testvectors/invalid-authority.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var invalid struct {
+		Edits []struct {
+			Name    string          `json:"name"`
+			Op      string          `json:"op"`
+			Pointer string          `json:"pointer"`
+			Value   json.RawMessage `json:"value"`
+			Field   string          `json:"field"`
+			Reason  string          `json:"reason"`
+		} `json:"edits"`
+	}
+	if err = json.Unmarshal(invalidRaw, &invalid); err != nil {
+		t.Fatal(err)
+	}
+	for _, edit := range invalid.Edits {
+		var document map[string]any
+		if err := json.Unmarshal(raw, &document); err != nil {
+			t.Fatal(err)
+		}
+		parts := strings.Split(strings.TrimPrefix(edit.Pointer, "/"), "/")
+		node := any(document)
+		for _, part := range parts[:len(parts)-1] {
+			node = node.(map[string]any)[part]
+		}
+		object := node.(map[string]any)
+		key := parts[len(parts)-1]
+		if _, exists := object[key]; exists == (edit.Op == "add") {
+			t.Fatalf("%s: %s does not match whether the key exists", edit.Name, edit.Op)
+		}
+		var value any
+		if err := json.Unmarshal(edit.Value, &value); err != nil {
+			t.Fatal(err)
+		}
+		object[key] = value
+		data, err := json.Marshal(document)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var a Authority
+		err = json.Unmarshal(data, &a)
+		if err == nil {
+			err = a.validate()
+		}
+		if err == nil {
+			t.Fatalf("%s accepted", edit.Name)
+		}
+		if !strings.Contains(err.Error(), edit.Field) {
+			t.Fatalf("%s: error does not name %s: %v", edit.Name, edit.Field, err)
+		}
+		switch edit.Reason {
+		case "unknown":
+			if !strings.Contains(err.Error(), "unknown") {
+				t.Fatalf("%s: %v", edit.Name, err)
+			}
+		case "negative":
+			if !strings.Contains(err.Error(), "< 0") && !strings.Contains(err.Error(), "-1") {
+				t.Fatalf("%s: %v", edit.Name, err)
+			}
+		default:
+			t.Fatalf("%s: unknown reason %q", edit.Name, edit.Reason)
+		}
+	}
 }

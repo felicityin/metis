@@ -324,24 +324,44 @@ fn authority_file() {
     extra["beaconGenesis"]["genesis_fork_version"] = "0x10000910".into();
     assert!(authority(&extra).is_err());
 
-    // A blob schedule the node refuses: another fork or field name, or a
-    // negative blob count.
-    let mut osaka = file.clone();
-    let prague = osaka["chain"]["blobSchedule"]["prague"].clone();
-    osaka["chain"]["blobSchedule"]["osaka"] = prague;
-    assert!(authority(&osaka).is_err());
-    assert!(authority(&with("/chain/blobSchedule/prague/target", (-1).into())).is_err());
-    assert!(authority(&with("/chain/blobSchedule/prague/max", (-1).into())).is_err());
-    let mut other = file.clone();
-    other["chain"]["blobSchedule"]["prague"]["other"] = 1.into();
-    assert!(authority(&other).is_err());
-    assert!(
-        authority(&with(
-            "/chain/blobSchedule/prague/baseFeeUpdateFraction",
-            (-1).into()
-        ))
-        .is_err()
-    );
+    // A blob schedule the node refuses: the edits and the field each must
+    // name are shared with the Go node test.
+    let invalid: Value = serde_json::from_str(include_str!(
+        "../../../spec/testvectors/invalid-authority.json"
+    ))
+    .unwrap();
+    for edit in invalid["edits"].as_array().unwrap() {
+        let pointer = edit["pointer"].as_str().unwrap();
+        let field = edit["field"].as_str().unwrap();
+        let mut edited = file.clone();
+        let (parent, key) = pointer.rsplit_once('/').unwrap();
+        let object = edited.pointer_mut(parent).unwrap().as_object_mut().unwrap();
+        match edit["op"].as_str().unwrap() {
+            "set" => {
+                assert!(object.contains_key(key), "{pointer}");
+                object.insert(key.to_string(), edit["value"].clone());
+            }
+            "add" => {
+                assert!(
+                    object
+                        .insert(key.to_string(), edit["value"].clone())
+                        .is_none(),
+                    "{pointer}"
+                );
+            }
+            op => panic!("unknown edit {op}"),
+        }
+        let err = authority(&edited).unwrap_err().to_string();
+        assert!(err.contains(field), "{pointer}: {err}");
+        match edit["reason"].as_str().unwrap() {
+            "unknown" => assert!(err.contains("unknown"), "{pointer}: {err}"),
+            "negative" => assert!(
+                err.contains("invalid blobSchedule field"),
+                "{pointer}: {err}"
+            ),
+            reason => panic!("unknown reason {reason}"),
+        }
+    }
 
     // A file without a preset is mainnet. A preset that is there is named.
     let mut unnamed = file.clone();

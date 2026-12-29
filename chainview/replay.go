@@ -116,7 +116,11 @@ func (n *View) ReplayInput(ctx context.Context, height uint64) (*ReplayInput, er
 			return nil, storage.ErrInstalledHeaderUnavailable
 		}
 		if in.Requests, err = n.ExecutionRequests(head.ExecutionHash); err != nil {
-			return nil, missingHistory(err, "execution requests", height)
+			kind := "execution requests"
+			if errors.Is(err, storage.ErrMissingCanonicalHash) {
+				kind = "execution canonical hash"
+			}
+			return nil, missingHistory(err, kind, height)
 		}
 		if err = consensus.CheckRequests(in.Header, in.Requests); err != nil {
 			return nil, err
@@ -178,7 +182,7 @@ func (n *View) readSource(in *ReplayInput, r *protocol.ReplayRecord) (err error)
 	// UPDATE. The one its parent published does.
 	parent, err := n.InstalledPublication(height - 1)
 	if err != nil {
-		return err
+		return missingHistory(err, "parent publication", height-1)
 	}
 	if consensus.PlansUpdate(r, parent) {
 		return &execution.MissingHistory{Kind: "UPDATE history", Unit: "H", Height: height}
@@ -214,9 +218,15 @@ func (n *View) ReplayParent(ctx context.Context, height uint64) (*ReplayParent, 
 	if err := n.checkReplayHeight(height); err != nil {
 		return nil, err
 	}
+	record, err := n.InstalledReplay(height)
+	if err != nil {
+		return nil, missingHistory(err, "replay record", height)
+	}
 	head, native, err := n.NativeStateAt(height)
 	if err != nil {
-		return nil, err
+		// InstalledHeadAt reads the replay record, which was found above, and
+		// then the block commit.
+		return nil, missingHistory(err, "header commit", height)
 	}
 	frontier, err := n.sourceFrontier(ctx, head, native)
 	if err != nil {
@@ -224,10 +234,6 @@ func (n *View) ReplayParent(ctx context.Context, height uint64) (*ReplayParent, 
 	}
 	out := new(ReplayParent)
 	if out.SourceFrontier, err = rlp.EncodeToBytes(frontier); err != nil {
-		return nil, err
-	}
-	record, err := n.InstalledReplay(height)
-	if err != nil {
 		return nil, err
 	}
 	if out.Header, err = protocol.MarshalSSZ(&record.Header); err != nil {
