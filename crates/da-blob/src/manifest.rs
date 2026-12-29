@@ -263,13 +263,15 @@ impl BatchManifest {
         max_raw_bytes: usize,
         visit: impl FnMut(ReplayInputs) -> Result<()>,
     ) -> Result<metis_protocol::proof_artifact::AvailabilityStatement> {
-        // Fail before unpacking: the full check of the hashes is the last step.
+        // Fail before unpacking or visiting a record: a caller's state
+        // changes only under the hashes the Manifest commits to.
         ensure!(self.id() == expected_id, "unexpected batch");
         let (hashes, blobs) = carriers;
         ensure!(
             blobs.len() == hashes.len() && hashes.len() == self.blob_count()?,
             "invalid carrier length"
         );
+        self.verify_blob_hashes(hashes)?;
         let length = usize::try_from(self.encoded_length)?;
         let mut stream = Vec::with_capacity(length);
         for (blob, hash) in blobs.iter().zip(hashes) {
@@ -278,7 +280,7 @@ impl BatchManifest {
         }
 
         let replayed = self.bind_stream_with(schedule, &stream, max_raw_bytes, visit)?;
-        self.available(expected_id, hashes, replayed)
+        self.checked_statement(expected_id, replayed)
     }
 
     /// Replay the unsigned records of a Batch stream. The result says that
@@ -313,12 +315,27 @@ impl BatchManifest {
     /// BatchID the caller expects and the ordered Blob hashes of the
     /// Manifest. The caller has unpacked the stream from the complete Blobs
     /// of `hashes`, in order, with [`unpack_payload`](super::unpack_payload),
-    /// and authenticated every Blob against its hash, for example by a KZG
-    /// opening. [`bind_replay_with`](Self::bind_replay_with) does so itself.
+    /// and authenticated every Blob against its hash. This checks only the
+    /// ordered hashes: the DA Guest still recomputes each Blob's commitment
+    /// from all 4,096 field elements, and a valid Blob proof is accepted
+    /// only at Host admission. [`bind_replay_with`](Self::bind_replay_with)
+    /// authenticates the Blobs itself.
     pub fn available(
         &self,
         expected_id: B256,
         hashes: &[B256],
+        replayed: ReplayedStream,
+    ) -> Result<metis_protocol::proof_artifact::AvailabilityStatement> {
+        self.verify_blob_hashes(hashes)?;
+        self.checked_statement(expected_id, replayed)
+    }
+
+    /// The statement of a replayed stream under the BatchID the caller
+    /// expects and the folds of this Manifest. The ordered Blob hashes are
+    /// the caller's to have checked: [`available`](Self::available) does.
+    fn checked_statement(
+        &self,
+        expected_id: B256,
         replayed: ReplayedStream,
     ) -> Result<metis_protocol::proof_artifact::AvailabilityStatement> {
         ensure!(self.id() == expected_id, "unexpected batch");
@@ -326,7 +343,6 @@ impl BatchManifest {
             replayed.batch == expected_id && replayed.replay_commitment == self.replay_commitment,
             "stream replayed for another Manifest"
         );
-        self.verify_blob_hashes(hashes)?;
 
         Ok(self.statement())
     }

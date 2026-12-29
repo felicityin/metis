@@ -162,6 +162,17 @@ func TestReplayMissingRowCode(t *testing.T) {
 		t.Fatal("height 5 rejects no executed candidate")
 	}
 
+	// An archived History is a reference to another row; removing the row
+	// it names leaves the reference in place.
+	historyRow := func(height uint64) []byte {
+		t.Helper()
+		ref, err := n.cl.Get(storage.ArchiveSourceKey(height))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ref
+	}
+
 	for _, c := range []struct {
 		name   string
 		height uint64
@@ -169,16 +180,45 @@ func TestReplayMissingRowCode(t *testing.T) {
 	}{
 		{"UPDATE history", 1, storage.ArchiveSourceKey(1)},
 		{"pending source history", 2, storage.ArchiveSourceKey(2)},
+		{"archived source", 1, historyRow(1)},
+		{"archived source", 2, historyRow(2)},
 		{"candidate opening", 5, storage.CandidateKey(5)},
+		{"replay record", 1, storage.ReplayKey(1)},
+		{"header commit", 1, storage.CommitKey(1)},
+		{"execution requests", 1, append([]byte("metis/requests/"), first.Head.ExecutionHash[:]...)},
+		{"source input", 1, storage.SourceInputKey(first.Published.AnchorRoot)},
 	} {
+		row, err := n.cl.Get(c.key)
+		if err != nil {
+			t.Fatalf("%s row: %v", c.name, err)
+		}
 		if err := n.cl.Delete(c.key); err != nil {
 			t.Fatal(err)
 		}
-		_, err := input(c.height)
+		_, err = input(c.height)
+		if err := n.cl.Put(c.key, row); err != nil {
+			t.Fatal(err)
+		}
 		coded, ok := errors.AsType[gethrpc.Error](err)
 		if !ok || coded.ErrorCode() != storage.HistoryUnavailableCode || !strings.Contains(err.Error(), c.name) {
 			t.Fatalf("height %d without its %s: %v", c.height, c.name, err)
 		}
+	}
+
+	// A retired signature does not hide the unsigned replay.
+	sidecar, err := n.cl.Get(storage.SignatureSidecarKey(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := n.cl.Delete(storage.SignatureSidecarKey(1)); err != nil {
+		t.Fatal(err)
+	}
+	unsigned, err := input(1)
+	if err := n.cl.Put(storage.SignatureSidecarKey(1), sidecar); err != nil {
+		t.Fatal(err)
+	}
+	if err != nil || unsigned == nil || unsigned.Record != nil && len(*unsigned.Record) != 0 {
+		t.Fatalf("unsigned replay without its signature sidecar: %v, %v", unsigned, err)
 	}
 }
 

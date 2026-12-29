@@ -194,7 +194,7 @@ func (s Execution) Requests(block common.Hash, published uint64) ([][]byte, erro
 	if !ok || height > published || rawdb.ReadCanonicalHash(s.el, height) != block {
 		return nil, errors.New("execution block outside published history")
 	}
-	b, err := s.cl.Get(requestsKey(block))
+	b, err := ReadRequired(s.cl, requestsKey(block))
 	if err != nil {
 		return nil, err
 	}

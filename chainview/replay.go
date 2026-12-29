@@ -3,6 +3,7 @@ package chainview
 import (
 	"context"
 	"errors"
+	"io"
 	"math/big"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -27,6 +28,15 @@ var (
 	ErrUnpublished     = errors.New("unpublished height")
 	ErrWitnessPartSpan = errors.New("witness part outside witness")
 )
+
+// missingHistory names a required row the installed history no longer holds.
+// Any other error, a failing database included, is its own.
+func missingHistory(err error, kind string, height uint64) error {
+	if errors.Is(err, storage.ErrMissingRow) {
+		return &execution.MissingHistory{Kind: kind, Unit: "H", Height: height}
+	}
+	return err
+}
 
 // ReplayWitness locates the archived replay Witness of one height without loading it.
 type ReplayWitness struct {
@@ -80,11 +90,11 @@ func (n *View) ReplayInput(ctx context.Context, height uint64) (*ReplayInput, er
 	}
 	raw, err := n.InstalledRecord(height)
 	if err != nil && !errors.Is(err, ErrSignedRecordUnavailable) {
-		return nil, err
+		return nil, missingHistory(err, "replay record", height)
 	}
 	r, err := n.InstalledReplay(height)
 	if err != nil {
-		return nil, err
+		return nil, missingHistory(err, "replay record", height)
 	}
 	replay, err := protocol.MarshalSSZ(&r)
 	if err != nil {
@@ -92,7 +102,7 @@ func (n *View) ReplayInput(ctx context.Context, height uint64) (*ReplayInput, er
 	}
 	head, err := n.InstalledHeadAt(height)
 	if err != nil {
-		return nil, err
+		return nil, missingHistory(err, "header commit", height)
 	}
 	witness, err := n.replayWitness(ctx, height)
 	if err != nil {
@@ -106,7 +116,7 @@ func (n *View) ReplayInput(ctx context.Context, height uint64) (*ReplayInput, er
 			return nil, storage.ErrInstalledHeaderUnavailable
 		}
 		if in.Requests, err = n.ExecutionRequests(head.ExecutionHash); err != nil {
-			return nil, err
+			return nil, missingHistory(err, "execution requests", height)
 		}
 		if err = consensus.CheckRequests(in.Header, in.Requests); err != nil {
 			return nil, err
@@ -144,10 +154,10 @@ func (n *View) readSource(in *ReplayInput, r *protocol.ReplayRecord) (err error)
 	height := in.Head.H
 
 	if in.History, err = storage.ReadArchiveSource(n.cl, height); err != nil {
-		return err
+		return missingHistory(err, "archived source", height)
 	}
 	if in.Published, in.AnchorInput, err = n.sourceAt(in.Head); err != nil {
-		return err
+		return missingHistory(err, "source input", height)
 	}
 
 	// A record that plans a source other than the installed one was archived
@@ -370,7 +380,7 @@ func (n *View) ReplayWitnessPart(ctx context.Context, height, offset, size uint6
 		}
 		segment, start = offset/storage.WitnessSegmentBytes, offset%storage.WitnessSegmentBytes
 		if row, err = storage.ReadWitnessPart(n.cl, height, segment); err != nil {
-			return nil, err
+			return nil, missingHistory(err, "witness segment", height)
 		}
 		if want, err := index.SizeAt(segment); err != nil || uint64(len(row)) != want {
 			return nil, errors.New("incomplete stored witness")
@@ -428,8 +438,24 @@ func (n *View) witnessRows(ctx context.Context, height uint64) (storage.WitnessI
 	}
 
 	raw, err := storage.ReadWitnessPart(n.cl, height, 0)
-	if err == nil && len(raw) == 0 {
-		err = errors.New("empty stored witness")
+	if err != nil {
+		return index, nil, missingHistory(err, "execution witness", height)
 	}
-	return index, raw, err
+	if len(raw) == 0 {
+		return index, nil, &execution.MissingHistory{Kind: "execution witness", Unit: "H", Height: height}
+	}
+	// A row of one segment is the whole Witness or the first segment of a
+	// longer one whose index is gone. Only a row that holds the whole RLP
+	// list is the Witness.
+	_, rest, err := rlp.SplitList(raw)
+	if errors.Is(err, rlp.ErrValueTooLarge) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return index, nil, &execution.MissingHistory{Kind: "execution witness", Unit: "H", Height: height}
+	}
+	if err != nil {
+		return index, nil, err
+	}
+	if len(rest) != 0 {
+		return index, nil, errors.New("stored witness has trailing bytes")
+	}
+	return index, raw, nil
 }

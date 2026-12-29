@@ -485,6 +485,28 @@ fn maximum_signed_record_matches_geth_blobs() -> anyhow::Result<()> {
             changed.bind_replay(changed.id(), (&hashes, &blobs), expanded_bytes, |_| Ok(()));
         assert!(result.is_err());
     }
+
+    // The root of the swapped order is not the root the Manifest commits to:
+    // the hashes are checked before any Blob is unpacked or record visited.
+    let mut reordered = hashes.clone();
+    reordered.swap(0, 1);
+    let mut root = manifest.clone();
+    root.blob_hashes_root = metis_da_blob::manifest::blob_hash_root(&reordered);
+    let mut visits = 0;
+    let error = root
+        .bind_replay(root.id(), (&hashes, &blobs), expanded_bytes, |_| {
+            visits += 1;
+            Ok(())
+        })
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("ordered Blob hashes differ from Manifest"),
+        "{error}"
+    );
+    assert_eq!(visits, 0);
+
     Ok(())
 }
 
@@ -819,5 +841,50 @@ fn proven_replay_stream_rejects_authentication_suffix_and_over_budget() -> anyho
     })
     .unwrap_err();
     assert_eq!(err.to_string(), "batch raw byte budget exceeded");
+    Ok(())
+}
+
+// The ordered Blob hashes are checked before any record is visited, also for
+// a single Blob whose Manifest commits to another hash root.
+#[cfg(feature = "kzg")]
+#[test]
+fn mismatched_blob_root_visits_no_record() -> anyhow::Result<()> {
+    use alloy_primitives::B256;
+    use metis_da_blob::manifest::BatchManifest;
+
+    let v: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../spec/testvectors/da/segment/manifest.json"
+    ))?;
+    let m: BatchManifest = serde_json::from_value(v["Manifest"].clone())?;
+    let hashes: Vec<B256> = serde_json::from_value(v["BlobVersionedHashes"].clone())?;
+    let blob = include_bytes!("../../../spec/testvectors/da/segment/blob.bin");
+    let replay = |manifest: &BatchManifest| {
+        let mut visits = 0;
+        let result = manifest.bind_replay(
+            manifest.id(),
+            (&hashes, std::slice::from_ref(blob)),
+            usize::MAX,
+            |_| {
+                visits += 1;
+                Ok(())
+            },
+        );
+        (visits, result)
+    };
+
+    let mut changed = m.clone();
+    changed.blob_hashes_root.0[0] ^= 1;
+    let (visits, result) = replay(&changed);
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("ordered Blob hashes differ from Manifest")
+    );
+    assert_eq!(visits, 0);
+
+    let (visits, result) = replay(&m);
+    assert_eq!(result?, m.statement());
+    assert_eq!(visits, 1);
     Ok(())
 }
