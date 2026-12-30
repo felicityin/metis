@@ -13,6 +13,7 @@ import (
 	"github.com/ethereum/go-ethereum/rlp"
 
 	"github.com/metisl2/metis/consensus"
+	"github.com/metisl2/metis/execution"
 	"github.com/metisl2/metis/internal/telemetry"
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/protocol"
@@ -382,7 +383,10 @@ func (n *History) openTransition(ctx context.Context, record *protocol.ReplayRec
 		}
 		out.Opening = opening
 	case consensus.ReplaysCandidate(record):
-		raw, err := n.cl.Get(storage.CandidateKey(h))
+		raw, err := storage.ReadRequired(n.cl, storage.CandidateKey(h))
+		if errors.Is(err, storage.ErrMissingRow) {
+			return out, &execution.MissingHistory{Kind: "candidate opening", Unit: "H", Height: h}
+		}
 		if err != nil {
 			return out, fmt.Errorf("penalty candidate: %w", err)
 		}

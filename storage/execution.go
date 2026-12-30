@@ -195,6 +195,12 @@ func InstallBlock(db ethdb.KeyValueStore, b *types.Block, receipts types.Receipt
 // block.
 var ErrMissingCanonicalHash = fmt.Errorf("%w: canonical hash", ErrMissingRow)
 
+// canonicalHashKey is the key geth keeps the canonical hash of a number under:
+// the prefix "h", the number as eight big-endian bytes, and "n".
+func canonicalHashKey(number uint64) []byte {
+	return append(binary.BigEndian.AppendUint64([]byte("h"), number), 'n')
+}
+
 func (s Execution) Requests(block common.Hash, published uint64) ([][]byte, error) {
 	height, ok := rawdb.ReadHeaderNumber(s.el, block)
 	if !ok || height > published {
@@ -204,7 +210,16 @@ func (s Execution) Requests(block common.Hash, published uint64) ([][]byte, erro
 		// A zero hash is a missing canonical mapping; another hash names a
 		// block that is not the published one.
 		if canonical == (common.Hash{}) {
-			return nil, fmt.Errorf("%w of block %d", ErrMissingCanonicalHash, height)
+			// ReadCanonicalHash folds a failed read into a zero hash too, so
+			// the mapping is read again: a failing database is returned as
+			// is, and only an absent mapping is missing history.
+			if _, err := ReadRequired(s.el, canonicalHashKey(height)); err != nil {
+				if errors.Is(err, ErrMissingRow) {
+					return nil, fmt.Errorf("%w of block %d", ErrMissingCanonicalHash, height)
+				}
+				return nil, fmt.Errorf("canonical hash of block %d: %w", height, err)
+			}
+			return nil, fmt.Errorf("canonical hash of block %d unreadable", height)
 		}
 		return nil, errors.New("execution block outside published history")
 	}
