@@ -355,7 +355,7 @@ fn authority_file() {
         assert!(err.contains(field), "{pointer}: {err}");
         match edit["reason"].as_str().unwrap() {
             "unknown" => assert!(err.contains("unknown"), "{pointer}: {err}"),
-            "negative" => assert!(
+            "negative" | "zero" => assert!(
                 err.contains("invalid blobSchedule field"),
                 "{pointer}: {err}"
             ),

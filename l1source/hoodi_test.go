@@ -231,7 +231,9 @@ func TestAuthorityFile(t *testing.T) {
 		if err == nil {
 			t.Fatalf("%s accepted", edit.Name)
 		}
-		if !strings.Contains(err.Error(), edit.Field) {
+		// The zero fraction fails in the node's fork-order validation, which
+		// names the value rather than the JSON field.
+		if edit.Reason != "zero" && !strings.Contains(err.Error(), edit.Field) {
 			t.Fatalf("%s: error does not name %s: %v", edit.Name, edit.Field, err)
 		}
 		switch edit.Reason {
@@ -241,6 +243,10 @@ func TestAuthorityFile(t *testing.T) {
 			}
 		case "negative":
 			if !strings.Contains(err.Error(), "< 0") && !strings.Contains(err.Error(), "-1") {
+				t.Fatalf("%s: %v", edit.Name, err)
+			}
+		case "zero":
+			if !strings.Contains(err.Error(), "non-zero") {
 				t.Fatalf("%s: %v", edit.Name, err)
 			}
 		default:

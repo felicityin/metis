@@ -43,6 +43,14 @@
       "value": -1,
       "field": "baseFeeUpdateFraction",
       "reason": "negative"
+    },
+    {
+      "name": "zero fraction",
+      "op": "set",
+      "pointer": "/chain/blobSchedule/prague/baseFeeUpdateFraction",
+      "value": 0,
+      "field": "baseFeeUpdateFraction",
+      "reason": "zero"
     }
   ]
 }

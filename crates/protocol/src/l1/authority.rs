@@ -131,8 +131,8 @@ fn retain_fields(object: &mut Value, kept: &impl Serialize) -> serde_json::Resul
 }
 
 /// Refuse a blob schedule the node refuses: an unknown fork or field name,
-/// a negative `max` or `target`, or a `baseFeeUpdateFraction` that is not an
-/// unsigned integer. Only the fields projected to the fee calculation are
+/// a negative `max` or `target`, or a `baseFeeUpdateFraction` that is zero or
+/// not an unsigned integer. Only the fields projected to the fee calculation are
 /// kept; the others are checked before they are dropped.
 fn check_blob_schedules(schedules: &Value) -> serde_json::Result<()> {
     let Some(forks) = schedules.as_object() else {
@@ -165,7 +165,7 @@ fn check_blob_schedules(schedules: &Value) -> serde_json::Result<()> {
 
             let valid = match name.as_str() {
                 "max" | "target" => non_negative(value),
-                "baseFeeUpdateFraction" => value.as_u64().is_some(),
+                "baseFeeUpdateFraction" => value.as_u64().is_some_and(|v| v != 0),
                 _ => false,
             };
 
