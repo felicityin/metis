@@ -229,7 +229,12 @@ func (s Execution) RequireReverseIndex(block common.Hash) error {
 
 func (s Execution) Requests(block common.Hash, published uint64) ([][]byte, error) {
 	height, ok := rawdb.ReadHeaderNumber(s.el, block)
-	if !ok || height > published {
+	// A block without its hash-to-number row is unpublished here. Callers that
+	// know the block is installed check that row with RequireReverseIndex first.
+	if !ok {
+		return nil, errors.New("execution block outside published history")
+	}
+	if height > published {
 		return nil, errors.New("execution block outside published history")
 	}
 	if canonical := rawdb.ReadCanonicalHash(s.el, height); canonical != block {

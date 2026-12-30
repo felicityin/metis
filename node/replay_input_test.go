@@ -145,7 +145,7 @@ func TestReplayParentBeforeStoredOpening(t *testing.T) {
 	if err := n.cl.Put(storage.SignatureSidecarKey(2), sidecar); err != nil {
 		t.Fatal(err)
 	}
-	if !errors.As(err, &missing) || missing.Kind != "signed record" {
+	if !errors.As(err, &missing) || missing.Kind != "signed record" || missing.Height != last-2 {
 		t.Fatalf("parent without a signature sidecar: %v", err)
 	}
 	if inputErr != nil || unsigned == nil {

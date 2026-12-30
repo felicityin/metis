@@ -115,6 +115,11 @@ func (n *View) ReplayInput(ctx context.Context, height uint64) (*ReplayInput, er
 		if len(in.Header) == 0 {
 			return nil, storage.ErrInstalledHeaderUnavailable
 		}
+		// The installed block must keep its hash-to-number row. Without it the
+		// requests cannot be located, which is missing history.
+		if err := storage.NewExecution(n.el, n.cl).RequireReverseIndex(head.ExecutionHash); err != nil {
+			return nil, missingHistory(err, "execution block number", height)
+		}
 		if in.Requests, err = n.ExecutionRequests(head.ExecutionHash); err != nil {
 			kind := "execution requests"
 			if errors.Is(err, storage.ErrMissingCanonicalHash) {
@@ -230,7 +235,10 @@ func (n *View) ReplayParent(ctx context.Context, height uint64) (*ReplayParent, 
 	}
 	frontier, err := n.sourceFrontier(ctx, head, native)
 	if errors.Is(err, storage.ErrSignedRecordUnavailable) {
-		return nil, &execution.MissingHistory{Kind: "signed record", Unit: "H", Height: head.H}
+		// The ledger replay that reaches head may need the signed record of an
+		// earlier height, which the error does not name. The parent's own
+		// height is the one whose replay is incomplete.
+		return nil, &execution.MissingHistory{Kind: "signed record", Unit: "H", Height: height}
 	}
 	if err != nil {
 		return nil, missingHistory(err, "replayed ledger", head.H)
