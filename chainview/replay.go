@@ -13,6 +13,7 @@ import (
 	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/ethereum/go-ethereum/rlp"
 	"github.com/ethereum/go-ethereum/trie/trienode"
+	"github.com/ethereum/go-ethereum/triedb/database"
 
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/execution"
@@ -262,6 +263,10 @@ func (n *View) ReplayParent(ctx context.Context, height uint64) (*ReplayParent, 
 	}
 	db, err := n.StateAtContext(ctx, block.Root, block.Number)
 	if err != nil {
+		// A pruned execution state fails to open with no typed error.
+		if errors.Is(err, database.ErrStateUnavailable) {
+			return nil, &execution.MissingHistory{Kind: "execution state", Unit: "H", Height: height}
+		}
 		return nil, err
 	}
 	if out.OriginNodes, err = originNodes(ctx, db, block.Root); err != nil {
