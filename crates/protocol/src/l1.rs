@@ -15,7 +15,7 @@ use std::{cmp::Ordering, fmt, num::NonZeroU64};
 mod authority;
 pub mod history;
 
-pub use authority::{Authority, decode_authority};
+pub use authority::{Authority, blob_forks, decode_authority};
 
 const HOODI_GENESIS: alloy_primitives::B256 =
     alloy_primitives::b256!("bbe312868b376a3001692a646dd2d7d1e4406380dfd86b98aa8a34d1557c971b");

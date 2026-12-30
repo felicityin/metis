@@ -264,6 +264,14 @@ const TIME_FORKS: &[(&str, Option<&str>)] = &[
     ("bpo5Time", Some("bpo5")),
 ];
 
+/// The blob forks of the authority: the activation key of each and its
+/// schedule name, in activation order.
+pub fn blob_forks() -> impl Iterator<Item = (&'static str, &'static str)> {
+    TIME_FORKS
+        .iter()
+        .filter_map(|&(time, name)| name.map(|name| (time, name)))
+}
+
 fn check_fields(value: &Value, allowed: &[&str]) -> Result<()> {
     for key in value
         .as_object()
