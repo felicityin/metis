@@ -3,6 +3,7 @@ package node
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -12,6 +13,7 @@ import (
 	"github.com/ethereum/go-ethereum/rlp"
 
 	"github.com/metisl2/metis/consensus"
+	"github.com/metisl2/metis/execution"
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/internal/testgenesis"
@@ -107,6 +109,24 @@ func TestReplayParentBeforeStoredOpening(t *testing.T) {
 		if len(resume.OriginNodes) == 0 {
 			t.Fatalf("height %d: no L1Origin nodes", h)
 		}
+	}
+
+	// A replay row the ledger fallback reads is missing history, not a
+	// generic failure.
+	row, err := n.cl.Get(storage.ReplayKey(2))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := n.cl.Delete(storage.ReplayKey(2)); err != nil {
+		t.Fatal(err)
+	}
+	_, err = n.InstalledView().ReplayParent(t.Context(), last-2)
+	if err := n.cl.Put(storage.ReplayKey(2), row); err != nil {
+		t.Fatal(err)
+	}
+	var missing *execution.MissingHistory
+	if !errors.As(err, &missing) || missing.Kind != "replayed ledger" {
+		t.Fatalf("parent without a replayed ledger row: %v", err)
 	}
 }
 

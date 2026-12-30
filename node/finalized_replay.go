@@ -77,7 +77,7 @@ func (n *workingState) verifyStoredTransition(ctx context.Context, height uint64
 			}
 			ref = ref[common.HashLength:]
 		}
-		data, err := n.cl.Get(storage.ReplayKey(height))
+		data, err := storage.ReadRequired(n.cl, storage.ReplayKey(height))
 		if err != nil {
 			return transition{}, nil, err
 		}

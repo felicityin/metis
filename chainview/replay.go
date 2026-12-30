@@ -224,13 +224,13 @@ func (n *View) ReplayParent(ctx context.Context, height uint64) (*ReplayParent, 
 	}
 	head, native, err := n.NativeStateAt(height)
 	if err != nil {
-		// InstalledHeadAt reads the replay record, which was found above, and
-		// then the block commit.
+		// For a past height InstalledHeadAt reads the replay record, which was
+		// found above, and then the block commit.
 		return nil, missingHistory(err, "header commit", height)
 	}
 	frontier, err := n.sourceFrontier(ctx, head, native)
 	if err != nil {
-		return nil, err
+		return nil, missingHistory(err, "replayed ledger", head.H)
 	}
 	out := new(ReplayParent)
 	if out.SourceFrontier, err = rlp.EncodeToBytes(frontier); err != nil {

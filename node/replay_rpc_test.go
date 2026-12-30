@@ -287,6 +287,28 @@ func TestReplayParentMissingRowCode(t *testing.T) {
 			t.Fatalf("parent at height %d without its %s: %v", c.height, c.name, err)
 		}
 	}
+
+	// The native state kept for the parent is a required row too.
+	head, err := n.InstalledView().InstalledHeadAt(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := storage.NativeSnapshotKey(head.ConsensusRoot)
+	row, err := n.stateDB.Get(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := n.stateDB.Delete(key); err != nil {
+		t.Fatal(err)
+	}
+	err = parent(1)
+	if putErr := n.stateDB.Put(key, row); putErr != nil {
+		t.Fatal(putErr)
+	}
+	coded, ok := errors.AsType[gethrpc.Error](err)
+	if !ok || coded.ErrorCode() != storage.HistoryUnavailableCode || !strings.Contains(err.Error(), "native state") {
+		t.Fatalf("parent at height 1 without its native state: %v", err)
+	}
 }
 
 // The replay input of a height with a large record passes the 32 MiB a geth

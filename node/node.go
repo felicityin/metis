@@ -729,8 +729,11 @@ func (n *History) NativeAtHead(h protocol.Head) (state.BidState, error) {
 	if h.H == 0 {
 		return n.image.BidState()
 	}
-	stored, err := n.stateDB.Get(storage.NativeSnapshotKey(h.ConsensusRoot))
+	stored, err := storage.ReadRequired(n.stateDB, storage.NativeSnapshotKey(h.ConsensusRoot))
 	if err != nil {
+		if errors.Is(err, storage.ErrMissingRow) {
+			return state.BidState{}, &execution.MissingHistory{Kind: "native state", Unit: "H", Height: h.H}
+		}
 		return state.BidState{}, err
 	}
 	var native nativeSnapshot
