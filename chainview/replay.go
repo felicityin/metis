@@ -12,6 +12,7 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/ethereum/go-ethereum/rlp"
+	"github.com/ethereum/go-ethereum/trie"
 	"github.com/ethereum/go-ethereum/trie/trienode"
 	"github.com/ethereum/go-ethereum/triedb/database"
 
@@ -270,7 +271,7 @@ func (n *View) ReplayParent(ctx context.Context, height uint64) (*ReplayParent, 
 		return nil, err
 	}
 	if out.OriginNodes, err = originNodes(ctx, db, block.Root); err != nil {
-		return nil, err
+		return nil, originMissing(err, height)
 	}
 	return out, db.Error()
 }
@@ -324,6 +325,15 @@ const (
 	originRecordsSlot  = 2
 	originRecordSlots  = 4
 )
+
+// originMissing reports a trie node the L1Origin proof of height needs and the
+// execution state no longer holds as missing history. Any other error is its own.
+func originMissing(err error, height uint64) error {
+	if _, ok := errors.AsType[*trie.MissingNodeError](err); ok {
+		return &execution.MissingHistory{Kind: "execution state", Unit: "H", Height: height}
+	}
+	return err
+}
 
 // originNodes proves the L1Origin account, its header slot, its network
 // identity and its latest record under an execution state root, without
