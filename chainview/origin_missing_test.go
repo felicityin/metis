@@ -68,7 +68,7 @@ func TestOriginNodesPrunedStorageIsMissingHistory(t *testing.T) {
 	}
 	// Any other error is returned as is.
 	other := errors.New("decode failed")
-	if got := originMissing(other, 3); got != other {
+	if got := originMissing(other, 3); !errors.Is(got, other) || errors.As(got, &missing) {
 		t.Fatalf("other error: %v", got)
 	}
 }
