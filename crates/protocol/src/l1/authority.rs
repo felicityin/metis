@@ -66,6 +66,7 @@ impl<'de> Visitor<'de> for FieldVisitor {
 }
 
 /// An Ethereum network validated against the supported V1 profiles.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Authority {
     network: Value,
     pub(super) genesis: B256,
@@ -145,11 +146,9 @@ impl Authority {
         Ok(())
     }
 
-    /// Validate a network file the way the node reads it, and return the file
-    /// for the functions that take it.
-    pub fn from_json(auth: &Value) -> Result<Value> {
-        Self::parse(auth)?;
-        Ok(auth.clone())
+    /// Validate a network file the way the node reads it.
+    pub fn from_json(auth: &Value) -> Result<Self> {
+        Self::parse(auth)
     }
 
     /// Validate a network file or an approved parent, including all configured forks.
@@ -333,12 +332,14 @@ fn check_chain(config: &Value) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct BlobFork {
     time: u64,
     max: i64,
     fraction: NonZeroU64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct BlobSchedule(Vec<BlobFork>);
 
 impl BlobSchedule {

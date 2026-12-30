@@ -1,6 +1,6 @@
 use alloy_primitives::hex;
 use metis_protocol::l1::{
-    Authority, FinalityConflict, advancing_anchor, authenticate, decode_authority,
+    Authority, Finality, FinalityConflict, advancing_anchor, authenticate, decode_authority,
 };
 use serde_json::Value;
 #[test]
@@ -366,4 +366,38 @@ fn authority_files() -> anyhow::Result<()> {
         assert_eq!(original.value_root(source, version)?, expected.0);
     }
     Ok(())
+}
+
+#[test]
+fn external_finality() {
+    let auth: Value =
+        serde_json::from_str(include_str!("../../../spec/genesis/authority.json")).unwrap();
+    let e: Value =
+        serde_json::from_str(include_str!("../../../spec/genesis/evidence.json")).unwrap();
+    let trusted = Authority::parse(&auth).unwrap();
+
+    // Both modes give the same anchor for a valid source.
+    let light = Finality::LightClient.anchor(&trusted, &e).unwrap();
+    let external = Finality::External.anchor(&trusted, &e).unwrap();
+    assert_eq!(external, light);
+
+    // External reads no bootstrap, so a bootstrap the light client rejects
+    // still gives the anchor of the finalized execution header.
+    let mut bootstrap = e.clone();
+    bootstrap["bootstrap"]["version"] = "fulu".into();
+    assert!(Finality::LightClient.anchor(&trusted, &bootstrap).is_err());
+    assert_eq!(
+        Finality::External.anchor(&trusted, &bootstrap).unwrap(),
+        light
+    );
+
+    // The execution header must be the one the finalized header names.
+    let mut header = e.clone();
+    header["header"]["baseFeePerGas"] = "0x11".into();
+    assert!(Finality::External.anchor(&trusted, &header).is_err());
+
+    // The finalized fork is still checked.
+    let mut fork = e.clone();
+    fork["light"]["version"] = "fulu".into();
+    assert!(Finality::External.anchor(&trusted, &fork).is_err());
 }
