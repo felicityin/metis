@@ -401,3 +401,19 @@ fn external_finality() {
     fork["light"]["version"] = "fulu".into();
     assert!(Finality::External.anchor(&trusted, &fork).is_err());
 }
+
+/// `Authority::from_json` keeps the network file it parses. The prover
+/// serializes its config as that file and hashes it, so the file must come
+/// back unchanged from `as_json`, and parsing it again must give the same
+/// `Authority`.
+#[test]
+fn authority_json_round_trips() {
+    let file: Value =
+        serde_json::from_str(include_str!("../../../spec/genesis/authority.json")).unwrap();
+    let authority = Authority::from_json(&file).unwrap();
+    assert_eq!(authority.as_json(), &file);
+    assert_eq!(
+        Authority::from_json(authority.as_json()).unwrap(),
+        authority
+    );
+}
