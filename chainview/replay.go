@@ -391,7 +391,11 @@ func (n *View) ReplayWitnessPart(ctx context.Context, height, offset, size uint6
 		if row, err = storage.ReadWitnessPart(n.cl, height, segment); err != nil {
 			return nil, missingHistory(err, "witness segment", height)
 		}
-		if want, err := index.SizeAt(segment); err != nil || uint64(len(row)) != want {
+		want, err := index.SizeAt(segment)
+		if err != nil {
+			return nil, err
+		}
+		if uint64(len(row)) != want {
 			return nil, errors.New("incomplete stored witness")
 		}
 	}
@@ -440,7 +444,10 @@ func (n *View) witnessRows(ctx context.Context, height uint64) (storage.WitnessI
 
 	if !available {
 		through, err := n.backend.WitnessPrunedThrough()
-		if err == nil && height <= through {
+		if err != nil {
+			return index, nil, err
+		}
+		if height <= through {
 			return index, nil, execution.HistoryUnavailable("execution witness", "H", through+1)
 		}
 		return index, nil, &execution.MissingHistory{Kind: "execution witness", Unit: "H", Height: height}
