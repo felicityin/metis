@@ -11,6 +11,7 @@ mod hash;
 use alloy_primitives::{U256, hex};
 use alloy_rlp::{Encodable, Header, PayloadView, decode_exact, encode_list};
 use hash::tagged;
+use metis_protocol::l1::decode_authority;
 
 #[path = "support/signature.rs"]
 mod signing;
@@ -285,10 +286,11 @@ fn replay_history(steps: &[(&str, u8, u8, u64, u64)], source: bool, case: Networ
         include_str!("../../../spec/testvectors/genesis_state.json"),
     ))
     .unwrap();
-    let authority = metis_protocol::l1::Authority::from_json(&json(
-        "authority.json",
-        include_str!("../../../spec/genesis/authority.json"),
-    ))
+    let authority = if source || snapshot {
+        decode_authority(&read("authority.json"))
+    } else {
+        decode_authority(include_bytes!("../../../spec/genesis/authority.json"))
+    }
     .unwrap();
     let initial = metis_protocol::l1::authenticate(
         &authority,
@@ -868,10 +870,7 @@ fn publication_history() {
         true,
         NetworkCase::Fixture,
     );
-    let authority = metis_protocol::l1::Authority::from_json(
-        &serde_json::from_slice(&source_vector("authority.json")).unwrap(),
-    )
-    .unwrap();
+    let authority = decode_authority(&source_vector("authority.json")).unwrap();
     {
         let initial = metis_protocol::l1::authenticate(
             &authority,
@@ -900,7 +899,7 @@ fn publication_history() {
 #[test]
 fn replaceable_finality_evidence() {
     let json = |name: &str| serde_json::from_slice::<Value>(&source_vector(name)).unwrap();
-    let auth = metis_protocol::l1::Authority::from_json(&json("authority.json")).unwrap();
+    let auth = decode_authority(&source_vector("authority.json")).unwrap();
     let parent = metis_protocol::l1::authenticate(&auth, &json("evidence.json")).unwrap();
     let original = json("1.history.json");
     let other = json("1.alternate.history.json");

@@ -1,238 +1,406 @@
-//! The L1 authority of a network: the Ethereum whose finalized history its L1
-//! sources are. [`Authority::from_json`] reads it from `authority.json` and
-//! keeps only the fields this crate uses, so two files that differ elsewhere
-//! are the same authority. The file of a pinned network is compared whole
-//! with its profile before that. The types here read and write the kept
-//! fields only: they refuse a file that carries others.
-use alloy_primitives::hex;
-use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
-use serde_json::Value;
+//! Decode the trusted Ethereum network before checking any history. The Go
+//! archive keeps exported field names, while network files use camelCase.
+use super::{HOODI_GENESIS, HOODI_GLOAS_SLOT, MAINNET, MINIMAL, Preset, Root, fixed};
+use alloy_primitives::B256;
+use anyhow::{Context, Result, ensure};
+use serde::de::{Deserialize, Deserializer, Error, MapAccess, Visitor};
+use serde_json::{Map, Value};
+use std::{fmt, num::NonZeroU64};
 
-/// Bytes of a fixed length, in JSON as hex after one `0x`: written in
-/// lowercase, read in either case.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Hex<const N: usize>(pub [u8; N]);
+/// Decode an Authority file before passing its JSON to authentication or replay.
+/// Deserializing directly to Value would silently overwrite repeated names.
+pub fn decode_authority(raw: &[u8]) -> serde_json::Result<Value> {
+    Ok(serde_json::from_slice::<Field>(raw)?.0)
+}
 
-impl<const N: usize> Serialize for Hex<N> {
-    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        s.collect_str(&format_args!("0x{}", hex::encode(self.0)))
+// Authority files contain nested objects and scalar fields only. Let serde_json
+// decode the tokens and preserve integer precision for the profile checks.
+struct Field(Value);
+
+impl<'de> Deserialize<'de> for Field {
+    fn deserialize<D: Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
+        decoder.deserialize_any(FieldVisitor)
     }
 }
 
-impl<'de, const N: usize> Deserialize<'de> for Hex<N> {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let text = String::deserialize(d)?;
-        let digits = text
-            .strip_prefix("0x")
-            .ok_or_else(|| D::Error::custom("hex prefix"))?;
+struct FieldVisitor;
 
-        // The decoder would skip a prefix of its own, so a second `0x` is
-        // refused here with any other length.
-        if digits.len() != 2 * N {
-            return Err(D::Error::custom("wrong field length"));
+impl<'de> Visitor<'de> for FieldVisitor {
+    type Value = Field;
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("an Authority object or scalar")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut fields: A) -> Result<Field, A::Error> {
+        let mut object = Map::new();
+        while let Some(name) = fields.next_key::<String>()? {
+            if object.contains_key(&name) {
+                return Err(A::Error::custom(format!(
+                    "duplicate authority field {name}"
+                )));
+            }
+            object.insert(name, fields.next_value::<Field>()?.0);
         }
+        Ok(Field(Value::Object(object)))
+    }
 
-        let mut bytes = [0; N];
-        hex::decode_to_slice(digits, &mut bytes).map_err(D::Error::custom)?;
-
-        Ok(Self(bytes))
+    fn visit_bool<E>(self, v: bool) -> Result<Field, E> {
+        Ok(Field(v.into()))
+    }
+    fn visit_str<E>(self, v: &str) -> Result<Field, E> {
+        Ok(Field(v.into()))
+    }
+    fn visit_i64<E>(self, v: i64) -> Result<Field, E> {
+        Ok(Field(v.into()))
+    }
+    fn visit_u64<E>(self, v: u64) -> Result<Field, E> {
+        Ok(Field(v.into()))
+    }
+    fn visit_f64<E>(self, v: f64) -> Result<Field, E> {
+        Ok(Field(v.into()))
+    }
+    fn visit_unit<E>(self) -> Result<Field, E> {
+        Ok(Field(Value::Null))
     }
 }
 
-/// An integer the Beacon API writes as a decimal string.
-mod decimal {
-    use serde::{Deserialize, Deserializer, Serializer, de::Error};
-
-    pub fn serialize<S: Serializer>(v: &u64, s: S) -> Result<S::Ok, S::Error> {
-        s.collect_str(v)
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
-        String::deserialize(d)?.parse().map_err(D::Error::custom)
-    }
-}
-
-/// Beacon preset of the authority's L1. A file without one is mainnet.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum BeaconPreset {
-    #[default]
-    Mainnet,
-    Minimal,
-}
-
-/// The fields of `authority.json` this crate reads. It has no activation
-/// schedule: a file that carries one, or any other unknown field, is refused
-/// as the node refuses it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+/// An Ethereum network validated against the supported V1 profiles.
 pub struct Authority {
-    pub preset: BeaconPreset,
-    pub chain: Chain,
-    /// Hash of the execution Genesis block.
-    pub genesis: Hex<32>,
-    pub beacon_genesis: BeaconGenesis,
-    pub slot_seconds: u64,
-    pub light_client: LightClient,
+    network: Value,
+    pub(super) genesis: B256,
+    chain_id: u64,
+    pub(super) genesis_time: u64,
+    pub(super) validators: Root,
+    pub(super) duration: u64,
+    pub(super) fork: [u8; 4],
+    pub(super) checkpoint: Root,
+    pub(super) first_slot: u64,
+    pub(super) preset: &'static Preset,
+    pub(super) schedule: BlobSchedule,
 }
 
-/// Execution chain configuration: the chain ID and the fork times and blob
-/// schedules that decide a header's fork and blob base fee.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct Chain {
-    pub chain_id: u64,
-    pub cancun_time: Option<u64>,
-    pub prague_time: Option<u64>,
-    pub osaka_time: Option<u64>,
-    pub bpo1_time: Option<u64>,
-    pub bpo2_time: Option<u64>,
-    pub bpo3_time: Option<u64>,
-    pub bpo4_time: Option<u64>,
-    pub bpo5_time: Option<u64>,
-    pub amsterdam_time: Option<u64>,
-    #[serde(default)]
-    pub blob_schedule: BlobSchedules,
+fn field<'a>(auth: &'a Value, name: &str, exported: &str) -> Result<&'a Value> {
+    match (auth.get(name), auth.get(exported)) {
+        (Some(value), None) | (None, Some(value)) => Ok(value),
+        (Some(_), Some(_)) => anyhow::bail!("duplicate authority field {name}"),
+        _ => anyhow::bail!("missing or unknown field {name}"),
+    }
 }
 
-/// The blob schedule of each fork that has one, by the fork's name.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct BlobSchedules {
-    pub cancun: Option<BlobSchedule>,
-    pub prague: Option<BlobSchedule>,
-    pub bpo1: Option<BlobSchedule>,
-    pub bpo2: Option<BlobSchedule>,
-    pub bpo3: Option<BlobSchedule>,
-    pub bpo4: Option<BlobSchedule>,
-    pub bpo5: Option<BlobSchedule>,
+pub(super) fn genesis(auth: &Value) -> Result<B256> {
+    Ok(fixed::<32>(field(auth, "genesis", "Genesis")?)?.into())
 }
 
-/// Most blobs of a block and the blob base fee update fraction of one fork.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct BlobSchedule {
-    pub max: u64,
-    pub base_fee_update_fraction: u64,
+// A shard must bind every configured value, including fields that are not
+// needed to price the current Anchor. Only the five wire aliases are equivalent.
+fn normalize_fields(auth: &Value) -> Result<Value> {
+    let mut network = Map::new();
+    for (name, exported) in [
+        ("chain", "Chain"),
+        ("genesis", "Genesis"),
+        ("beaconGenesis", "BeaconGenesis"),
+        ("slotSeconds", "SlotSeconds"),
+        ("lightClient", "LightClient"),
+    ] {
+        network.insert(name.into(), field(auth, name, exported)?.clone());
+    }
+    if let Some(preset) = auth.get("preset") {
+        network.insert("preset".into(), preset.clone());
+    }
+    ensure!(
+        auth.as_object().context("authority")?.len() == network.len(),
+        "unknown field in authority"
+    );
+    Ok(Value::Object(network))
 }
 
-/// Number of forks that can carry a blob schedule.
-pub const BLOB_FORKS: usize = 7;
-
-/// Drop the fields of a JSON object that `kept` does not have.
-fn retain_fields(object: &mut Value, kept: &impl Serialize) -> serde_json::Result<()> {
-    let kept = serde_json::to_value(kept)?;
-
-    if let (Value::Object(fields), Value::Object(kept)) = (object, kept) {
-        fields.retain(|name, _| kept.contains_key(name));
+impl Authority {
+    /// Complete configuration with the network file spelling for shard continuity.
+    pub fn as_json(&self) -> &Value {
+        &self.network
     }
 
-    Ok(())
-}
+    pub fn genesis_hash(&self) -> B256 {
+        self.genesis
+    }
 
-/// Refuse a blob schedule the node refuses: an unknown fork or field name,
-/// a negative `max` or `target`, or a `baseFeeUpdateFraction` that is zero or
-/// not an unsigned integer. Only the fields projected to the fee calculation are
-/// kept; the others are checked before they are dropped.
-fn check_blob_schedules(schedules: &Value) -> serde_json::Result<()> {
-    let Some(forks) = schedules.as_object() else {
-        return Ok(());
-    };
+    pub fn chain_id(&self) -> u64 {
+        self.chain_id
+    }
 
-    // The names `BlobSchedules` and `BlobSchedule` read are the names the
-    // node accepts, so a fork added to either is accepted here too. `target`
-    // is the node's own blob count, which this crate does not read.
-    let forks_read = serde_json::to_value(BlobSchedules::default())?;
-    let fields_read = serde_json::to_value(BlobSchedule::default())?;
+    pub fn authenticate(&self, evidence: &Value) -> Result<super::Anchor> {
+        super::verify_anchor(self, evidence)
+    }
 
-    for (fork, schedule) in forks {
-        if forks_read.get(fork).is_none() {
-            return Err(<serde_json::Error as Error>::custom(format!(
-                "unknown blobSchedule field `{fork}`"
-            )));
-        }
+    /// Authenticate an UPDATE and require a strictly newer execution block.
+    pub fn successor(&self, parent: &super::Anchor, history: &Value) -> Result<super::Anchor> {
+        super::verify_observation(self, parent, history)?.context("non-advancing anchor")
+    }
 
-        let Some(fields) = schedule.as_object() else {
-            continue;
+    /// Check the active fork when reopening an independently approved Anchor.
+    /// Its full evidence and fee remain the responsibility of the approver.
+    pub fn check_published_schedule(&self, published: &super::Anchor) -> Result<()> {
+        self.schedule.fraction_at(published.time)?;
+        Ok(())
+    }
+
+    /// Validate a network file the way the node reads it, and return the file
+    /// for the functions that take it.
+    pub fn from_json(auth: &Value) -> Result<Value> {
+        Self::parse(auth)?;
+        Ok(auth.clone())
+    }
+
+    /// Validate a network file or an approved parent, including all configured forks.
+    pub fn parse(auth: &Value) -> Result<Self> {
+        let auth = normalize_fields(auth)?;
+        let preset = match auth.get("preset") {
+            None => &MAINNET,
+            Some(v) if v == "mainnet" => &MAINNET,
+            Some(v) if v == "minimal" => &MINIMAL,
+            _ => anyhow::bail!("unsupported Beacon preset"),
         };
-
-        for (name, value) in fields {
-            if fields_read.get(name).is_none() && name.as_str() != "target" {
-                return Err(<serde_json::Error as Error>::custom(format!(
-                    "unknown blobSchedule field `{fork}.{name}`"
-                )));
-            }
-
-            let valid = match name.as_str() {
-                "max" | "target" => non_negative(value),
-                "baseFeeUpdateFraction" => value.as_u64().is_some_and(|v| v != 0),
-                _ => false,
-            };
-
-            if !valid {
-                return Err(<serde_json::Error as Error>::custom(format!(
-                    "invalid blobSchedule field `{fork}.{name}`"
-                )));
-            }
-        }
+        let genesis = B256::from(fixed::<32>(&auth["genesis"])?);
+        let config = &auth["chain"];
+        let chain_id = config["chainId"]
+            .as_u64()
+            .context("missing Ethereum chain ID")?;
+        let beacon = &auth["beaconGenesis"];
+        let duration = auth["slotSeconds"].as_u64().context("slot duration")?;
+        let client = &auth["lightClient"];
+        let fork =
+            fixed::<4>(&client["ForkVersion"]).context("invalid hexadecimal fork version")?;
+        let checkpoint = fixed(&client["Checkpoint"])?;
+        let genesis_time = super::text(&beacon["genesis_time"])?;
+        ensure!(
+            genesis_time.bytes().all(|c| c.is_ascii_digit()),
+            "invalid genesis_time"
+        );
+        let genesis_time = genesis_time.parse()?;
+        let validators = fixed(&beacon["genesis_validators_root"])?;
+        // Every required field was read exactly once above. No other keys
+        // (in particular, no caller-selected Beacon schedule) are supported.
+        ensure!(
+            client.as_object().context("light client")?.len() == 2
+                && beacon.as_object().context("Beacon genesis")?.len() == 2,
+            "unknown field in authority"
+        );
+        let first_slot = if genesis == HOODI_GENESIS {
+            let network: Value =
+                serde_json::from_str(include_str!("../../../../spec/protocol/hoodi.json"))?;
+            ensure!(
+                config == &network["chain"]
+                    && beacon == &network["beaconGenesis"]
+                    && auth["preset"] == network["preset"]
+                    && duration == network["slotSeconds"]
+                    && fork == fixed::<4>(&network["forkVersion"])?,
+                "wrong Hoodi network profile"
+            );
+            HOODI_GLOAS_SLOT
+        } else {
+            ensure!(
+                chain_id == 754157 && !genesis.is_zero() && validators != [0; 32],
+                "unsupported authority profile"
+            );
+            check_chain(config)?;
+            ensure!(
+                config["londonBlock"] == 0
+                    && config["osakaTime"] == 0
+                    && config["amsterdamTime"] == 0,
+                "Amsterdam genesis required"
+            );
+            ensure!(matches!(duration, 2 | 3), "slot duration");
+            ensure!(fork == [7, 11, 129, 237], "unsupported fork");
+            0
+        };
+        let schedule = BlobSchedule::parse(config)?;
+        Ok(Self {
+            network: auth,
+            genesis,
+            chain_id,
+            genesis_time,
+            validators,
+            duration,
+            fork,
+            checkpoint,
+            first_slot,
+            preset,
+            schedule,
+        })
     }
+}
 
+// geth CheckConfigForkOrder, in activation order. The boolean marks required
+// block forks. Time forks with no Blob entry inherit the previous parameters.
+const BLOCK_FORKS: &[(&str, bool)] = &[
+    ("homesteadBlock", true),
+    ("daoForkBlock", false),
+    ("eip150Block", true),
+    ("eip155Block", true),
+    ("eip158Block", true),
+    ("eip170Block", false),
+    ("byzantiumBlock", true),
+    ("constantinopleBlock", true),
+    ("petersburgBlock", true),
+    ("istanbulBlock", true),
+    ("muirGlacierBlock", false),
+    ("berlinBlock", true),
+    ("londonBlock", true),
+    ("arrowGlacierBlock", false),
+    ("grayGlacierBlock", false),
+    ("mergeNetsplitBlock", false),
+];
+const TIME_FORKS: &[(&str, Option<&str>)] = &[
+    ("shanghaiTime", None),
+    ("cancunTime", Some("cancun")),
+    ("pragueTime", Some("prague")),
+    ("osakaTime", None),
+    ("bpo1Time", Some("bpo1")),
+    ("bpo2Time", Some("bpo2")),
+    ("amsterdamTime", None),
+    ("bogotaTime", None),
+    ("bpo3Time", Some("bpo3")),
+    ("bpo4Time", Some("bpo4")),
+    ("bpo5Time", Some("bpo5")),
+];
+
+fn check_fields(value: &Value, allowed: &[&str]) -> Result<()> {
+    for key in value
+        .as_object()
+        .context("expected configuration object")?
+        .keys()
+    {
+        ensure!(allowed.contains(&key.as_str()), "unknown field {key}");
+    }
     Ok(())
 }
 
-fn non_negative(value: &Value) -> bool {
-    value.as_u64().is_some() || value.as_i64().is_some_and(|v| v >= 0)
+fn check_chain(config: &Value) -> Result<()> {
+    for (key, v) in config.as_object().context("chain configuration")? {
+        match key.as_str() {
+            "chainId" | "blobSchedule" => {}
+            "depositContractAddress" => {
+                fixed::<20>(v)?;
+            }
+            "daoForkSupport" => ensure!(v.is_null() || v.is_boolean(), "invalid {key}"),
+            "ethash" | "clique" if v.is_null() => {}
+            "ethash" => check_fields(v, &[])?,
+            "clique" => {
+                check_fields(v, &["epoch", "period"])?;
+                for field in ["epoch", "period"] {
+                    ensure!(
+                        v[field].is_null() || v[field].is_u64(),
+                        "invalid clique {field}"
+                    );
+                }
+            }
+            name if matches!(
+                name,
+                "eip170Time" | "binaryTrieTime" | "terminalTotalDifficulty"
+            ) || BLOCK_FORKS.iter().any(|&(k, _)| k == name)
+                || TIME_FORKS.iter().any(|&(k, _)| k == name) =>
+            {
+                ensure!(
+                    v.is_null() || v.is_u64(),
+                    "invalid unsigned execution parameter {key}"
+                );
+            }
+            _ => anyhow::bail!("unknown field {key}"),
+        }
+    }
+    ensure!(
+        config["eip170Block"].is_null() || config["eip170Time"].is_null(),
+        "eip170Block and eip170Time are mutually exclusive"
+    );
+    let mut previous = 0;
+    for &(name, required) in BLOCK_FORKS {
+        if let Some(block) = config[name].as_u64() {
+            ensure!(block >= previous, "unsupported fork ordering at {name}");
+            previous = block;
+        } else {
+            ensure!(!required, "missing fork {name}");
+        }
+    }
+    ensure!(config["shanghaiTime"].is_u64(), "missing fork shanghaiTime");
+    ensure!(
+        TIME_FORKS
+            .iter()
+            .filter_map(|&(name, _)| config[name].as_u64())
+            .is_sorted(),
+        "unsupported fork ordering"
+    );
+    Ok(())
 }
 
-impl Chain {
-    /// The kept fields of a complete execution chain configuration, which
-    /// carries many this crate does not read.
-    pub fn from_json(config: &Value) -> serde_json::Result<Self> {
-        let mut config = config.clone();
-        retain_fields(&mut config, &Self::default())?;
+struct BlobFork {
+    time: u64,
+    max: i64,
+    fraction: NonZeroU64,
+}
 
-        if let Some(schedules) = config.get_mut("blobSchedule") {
-            check_blob_schedules(schedules)?;
-            retain_fields(schedules, &BlobSchedules::default())?;
-            let forks = schedules.as_object_mut().into_iter().flatten();
+pub(super) struct BlobSchedule(Vec<BlobFork>);
 
-            for (_, schedule) in forks {
-                retain_fields(schedule, &BlobSchedule::default())?;
+impl BlobSchedule {
+    fn parse(config: &Value) -> Result<Self> {
+        let schedule = &config["blobSchedule"];
+        if !schedule.is_null() {
+            for key in schedule.as_object().context("blobSchedule object")?.keys() {
+                ensure!(
+                    TIME_FORKS.iter().any(|&(_, f)| f == Some(key.as_str())),
+                    "unknown field {key} in blobSchedule"
+                );
             }
         }
-
-        serde_json::from_value(config)
+        let mut active = Vec::new();
+        for &(time, name) in TIME_FORKS {
+            let Some(name) = name else { continue };
+            let start = config[time].as_u64();
+            let blob = &schedule[name];
+            if blob.is_null() {
+                ensure!(
+                    start.is_none(),
+                    "missing entry for fork {name:?} in blobSchedule"
+                );
+                continue;
+            }
+            check_fields(blob, &["target", "max", "baseFeeUpdateFraction"])?;
+            let count = |key: &str| -> Result<i64> {
+                if blob[key].is_null() {
+                    return Ok(0);
+                }
+                let n = blob[key]
+                    .as_i64()
+                    .with_context(|| format!("invalid {name} {key}"))?;
+                ensure!(n >= 0, "{name}: {key} < 0");
+                Ok(n)
+            };
+            count("target")?;
+            let max = count("max")?;
+            let fraction = blob["baseFeeUpdateFraction"]
+                .as_u64()
+                .and_then(NonZeroU64::new)
+                .with_context(|| {
+                    format!("{name}: invalid update fraction (baseFeeUpdateFraction)")
+                })?;
+            if let Some(start) = start {
+                active.push(BlobFork {
+                    time: start,
+                    max,
+                    fraction,
+                });
+            }
+        }
+        Ok(Self(active))
     }
 
-    /// The activation time and blob schedule of each fork that can carry
-    /// one, in activation order: Cancun, Prague, BPO1 to BPO5.
-    pub fn blob_forks(&self) -> [(Option<u64>, Option<BlobSchedule>); BLOB_FORKS] {
-        let s = &self.blob_schedule;
-        [
-            (self.cancun_time, s.cancun),
-            (self.prague_time, s.prague),
-            (self.bpo1_time, s.bpo1),
-            (self.bpo2_time, s.bpo2),
-            (self.bpo3_time, s.bpo3),
-            (self.bpo4_time, s.bpo4),
-            (self.bpo5_time, s.bpo5),
-        ]
+    pub fn fraction_at(&self, time: u64) -> Result<NonZeroU64> {
+        self.0
+            .iter()
+            .rev()
+            .find(|fork| fork.time <= time)
+            .filter(|fork| fork.max > 0)
+            .map(|fork| fork.fraction)
+            .context("missing historical blob schedule")
     }
-}
-
-/// The Beacon Genesis the light client's signing domain is derived from.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct BeaconGenesis {
-    #[serde(with = "decimal")]
-    pub genesis_time: u64,
-    pub genesis_validators_root: Hex<32>,
-}
-
-/// The light client's trusted checkpoint and the fork version it signs under.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "PascalCase", deny_unknown_fields)]
-pub struct LightClient {
-    pub checkpoint: Hex<32>,
-    pub fork_version: Hex<4>,
 }

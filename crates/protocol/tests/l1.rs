@@ -1,26 +1,12 @@
 use alloy_primitives::hex;
 use metis_protocol::l1::{
-    Authority, BeaconPreset, Finality, FinalityConflict, Hex, advancing_anchor, authenticate,
-    external,
+    Authority, FinalityConflict, advancing_anchor, authenticate, decode_authority,
 };
 use serde_json::Value;
-
-/// The authority of a JSON document, read as the node reads it.
-fn authority(v: &Value) -> anyhow::Result<Authority> {
-    Authority::from_json(v)
-}
-
-/// The authority of the development Genesis.
-fn genesis_authority() -> Authority {
-    let file = serde_json::from_str(include_str!("../../../spec/genesis/authority.json")).unwrap();
-    authority(&file).unwrap()
-}
-
 #[test]
 fn gloas_genesis() {
-    let document: Value =
+    let auth: Value =
         serde_json::from_str(include_str!("../../../spec/genesis/authority.json")).unwrap();
-    let auth = authority(&document).unwrap();
     let mut e: Value =
         serde_json::from_str(include_str!("../../../spec/genesis/evidence.json")).unwrap();
     assert_eq!(
@@ -33,12 +19,12 @@ fn gloas_genesis() {
         e["header"]["hash"].as_str().unwrap()[2..]
     );
     for key in ["gloasEpoch", "GloasEpoch"] {
-        let mut scheduled = document.clone();
+        let mut scheduled = auth.clone();
         scheduled[key] = "1".into();
-        assert!(authority(&scheduled).is_err());
+        assert!(authenticate(&scheduled, &e).is_err());
     }
     let mut delayed = auth.clone();
-    delayed.chain.amsterdam_time = Some(1);
+    delayed["chain"]["amsterdamTime"] = 1.into();
     assert!(authenticate(&delayed, &e).is_err());
     let mut legacy = e.clone();
     legacy["bootstrap"]["version"] = "fulu".into();
@@ -51,74 +37,12 @@ fn gloas_genesis() {
     assert!(authenticate(&auth, &e).is_err());
 }
 
-/// Without the light client an evidence still gives the same Anchor, bound to
-/// its execution header, but its finality is the caller's to show.
-#[test]
-fn external_finality() {
-    let auth = genesis_authority();
-    let e: Value =
-        serde_json::from_str(include_str!("../../../spec/genesis/evidence.json")).unwrap();
-    let anchor = authenticate(&auth, &e).unwrap();
-    assert_eq!(external(&auth, &e).unwrap(), anchor);
-    assert_eq!(Finality::External.anchor(&auth, &e).unwrap(), anchor);
-
-    // Only the finalized header and the execution header are read.
-    let mut bare = serde_json::json!({ "light": { "version": e["light"]["version"], "data": {
-        "finalized_header": e["light"]["data"]["finalized_header"],
-    } }, "header": e["header"] });
-    assert!(authenticate(&auth, &bare).is_err());
-    assert_eq!(external(&auth, &bare).unwrap(), anchor);
-
-    // The execution header is the one the finalized header's body proves, and
-    // every field of the Anchor comes from it.
-    for field in [
-        "baseFeePerGas",
-        "stateRoot",
-        "timestamp",
-        "number",
-        "excessBlobGas",
-    ] {
-        let mut changed = bare.clone();
-        changed["header"][field] = "0x11".into();
-        assert!(external(&auth, &changed).is_err(), "{field}");
-    }
-
-    // The finalized header's body proves the parent of its block, so the
-    // execution block is of an earlier slot than the finalized header.
-    let executed = e["header"]["slotNumber"].as_str().unwrap();
-    let executed = u64::from_str_radix(&executed[2..], 16).unwrap();
-    bare["light"]["data"]["finalized_header"]["beacon"]["slot"] = executed.to_string().into();
-    assert!(external(&auth, &bare).is_err(), "slot");
-
-    // A successor must advance in slot and in execution number.
-    let history = serde_json::json!({ "Evidence": e });
-    assert!(
-        Finality::External
-            .successor(&auth, &anchor, &history)
-            .is_err()
-    );
-    let mut older = anchor.clone();
-    older.slot -= 1;
-    assert!(
-        Finality::External
-            .successor(&auth, &older, &history)
-            .is_err()
-    );
-    older.number -= 1;
-    assert_eq!(
-        Finality::External
-            .successor(&auth, &older, &history)
-            .unwrap(),
-        anchor
-    );
-}
-
 #[test]
 fn committee_transition() {
-    let mut auth = genesis_authority();
-    auth.light_client.checkpoint = Hex(hex!(
-        "7ae5f5b237cfb77c0f61ac98b0c24b5fc762a2f7735e8a20897e7a991dccf2e3"
-    ));
+    let mut auth: Value =
+        serde_json::from_str(include_str!("../../../spec/genesis/authority.json")).unwrap();
+    auth["lightClient"]["Checkpoint"] =
+        "0x7ae5f5b237cfb77c0f61ac98b0c24b5fc762a2f7735e8a20897e7a991dccf2e3".into();
     let archive = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../spec/testvectors/committee-transition.json");
     let e: Value = serde_json::from_slice(&std::fs::read(archive).unwrap()).unwrap();
@@ -157,7 +81,8 @@ fn committee_transition() {
 
 #[test]
 fn normalized_state_branches_and_exact_payload_branches() {
-    let auth = genesis_authority();
+    let auth: Value =
+        serde_json::from_str(include_str!("../../../spec/genesis/authority.json")).unwrap();
     let evidence: Value =
         serde_json::from_str(include_str!("../../../spec/genesis/evidence.json")).unwrap();
     let expected = authenticate(&auth, &evidence).unwrap();
@@ -185,7 +110,7 @@ fn gloas_inherit_and_skipped_signature_slots() {
     let archive = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../spec/testvectors/gloas-inherit.json");
     let v: Value = serde_json::from_slice(&std::fs::read(archive).unwrap()).unwrap();
-    let a = &authority(&v["authority"]).unwrap();
+    let a = &v["authority"];
     let mut e = v.clone();
     e["light"] = v["parent"].clone();
     let parent = authenticate(a, &e).unwrap();
@@ -248,9 +173,8 @@ fn prysm_period_one_finality() {
         "../../../spec/testvectors/checkpoint-history/minimal/period-one.json"
     ))
     .unwrap();
-    let auth = authority(&sample["authority"]).unwrap();
-    assert_eq!(auth.preset, BeaconPreset::Minimal);
-    let anchor = authenticate(&auth, &sample["evidence"]).unwrap();
+    assert_eq!(sample["authority"]["preset"], "minimal");
+    let anchor = authenticate(&sample["authority"], &sample["evidence"]).unwrap();
     let reference = &sample["reference"];
     assert_eq!(anchor.slot, reference["beaconSlot"].as_u64().unwrap());
     assert_eq!(
@@ -275,128 +199,15 @@ fn prysm_period_one_finality() {
         let mut malformed = sample["evidence"].clone();
         malformed["light"]["data"]["sync_aggregate"]["sync_committee_bits"] = mask.into();
         assert_eq!(
-            authenticate(&auth, &malformed).unwrap_err().to_string(),
+            authenticate(&sample["authority"], &malformed)
+                .unwrap_err()
+                .to_string(),
             reason
         );
     }
-    let mut wrong = auth.clone();
-    wrong.preset = BeaconPreset::Mainnet;
+    let mut wrong = sample["authority"].clone();
+    wrong["preset"] = "mainnet".into();
     assert!(authenticate(&wrong, &sample["evidence"]).is_err());
-}
-
-/// The file is read as the Go node reads it (`TestAuthorityFile`): the same
-/// files are refused, and for the same field.
-#[test]
-fn authority_file() {
-    let file: Value =
-        serde_json::from_str(include_str!("../../../spec/genesis/authority.json")).unwrap();
-    let with = |path: &str, value: Value| {
-        let mut file = file.clone();
-        *file.pointer_mut(path).unwrap() = value;
-        file
-    };
-    let version = file["lightClient"]["ForkVersion"].as_str().unwrap();
-    let genesis = file["genesis"].as_str().unwrap();
-    assert_eq!(file["preset"], "minimal");
-
-    // One prefix, then the digits of the field and nothing else.
-    for text in [
-        format!("0x{version}"),
-        version[2..].to_string(),
-        format!("{version}00"),
-        version[..version.len() - 2].to_string(),
-        format!("{}0x", &version[..version.len() - 2]),
-    ] {
-        let bad = with("/lightClient/ForkVersion", text.clone().into());
-        assert!(authority(&bad).is_err(), "{text}");
-    }
-
-    // Digits are read in either case.
-    let upper = format!("0x{}", genesis[2..].to_uppercase());
-    assert_ne!(upper, genesis);
-    assert_eq!(
-        authority(&with("/genesis", upper.into())).unwrap(),
-        genesis_authority()
-    );
-
-    // The Beacon Genesis has no field the reader drops.
-    let mut extra = file.clone();
-    extra["beaconGenesis"]["genesis_fork_version"] = "0x10000910".into();
-    assert!(authority(&extra).is_err());
-
-    // A blob schedule the node refuses: the edits and the field each must
-    // name are shared with the Go node test.
-    let invalid: Value = serde_json::from_str(include_str!(
-        "../../../spec/testvectors/invalid-authority.json"
-    ))
-    .unwrap();
-    for edit in invalid["edits"].as_array().unwrap() {
-        let pointer = edit["pointer"].as_str().unwrap();
-        let field = edit["field"].as_str().unwrap();
-        let mut edited = file.clone();
-        let (parent, key) = pointer.rsplit_once('/').unwrap();
-        let object = edited.pointer_mut(parent).unwrap().as_object_mut().unwrap();
-        match edit["op"].as_str().unwrap() {
-            "set" => {
-                assert!(object.contains_key(key), "{pointer}");
-                object.insert(key.to_string(), edit["value"].clone());
-            }
-            "add" => {
-                assert!(
-                    object
-                        .insert(key.to_string(), edit["value"].clone())
-                        .is_none(),
-                    "{pointer}"
-                );
-            }
-            op => panic!("unknown edit {op}"),
-        }
-        let err = authority(&edited).unwrap_err().to_string();
-        assert!(err.contains(field), "{pointer}: {err}");
-        match edit["reason"].as_str().unwrap() {
-            "unknown" => assert!(err.contains("unknown"), "{pointer}: {err}"),
-            "negative" | "zero" => assert!(
-                err.contains("invalid blobSchedule field"),
-                "{pointer}: {err}"
-            ),
-            reason => panic!("unknown reason {reason}"),
-        }
-    }
-
-    // A file without a preset is mainnet. A preset that is there is named.
-    let mut unnamed = file.clone();
-    unnamed.as_object_mut().unwrap().remove("preset");
-    assert_eq!(authority(&unnamed).unwrap().preset, BeaconPreset::Mainnet);
-    assert!(authority(&with("/preset", Value::Null)).is_err());
-    assert!(authority(&with("/preset", "".into())).is_err());
-    assert!(authority(&with("/preset", "Mainnet".into())).is_err());
-
-    // The file spelling and the node's exported spelling of one field.
-    let mut twice = file.clone();
-    twice["Chain"] = file["chain"].clone();
-    assert!(authority(&twice).is_err());
-
-    // An unknown field is refused in either spelling.
-    let mut unknown = file.clone();
-    unknown["Foo"] = 1.into();
-    assert!(authority(&unknown).is_err());
-
-    // Every fork name the node schedules a blob count for is accepted.
-    let mut all = file.clone();
-    for fork in ["cancun", "prague", "bpo1", "bpo2", "bpo3", "bpo4", "bpo5"] {
-        all["chain"]["blobSchedule"][fork] = file["chain"]["blobSchedule"]["prague"].clone();
-    }
-    assert!(authority(&all).is_ok());
-
-    for (name, preset) in [
-        ("mainnet", BeaconPreset::Mainnet),
-        ("minimal", BeaconPreset::Minimal),
-    ] {
-        assert_eq!(
-            authority(&with("/preset", name.into())).unwrap().preset,
-            preset
-        );
-    }
 }
 
 #[test]
@@ -407,7 +218,7 @@ fn hoodi_checkpoint_boundary() {
     .unwrap();
     e["executionGenesis"] =
         serde_json::from_str(include_str!("../../../spec/testvectors/hoodi-genesis.json")).unwrap();
-    let auth = &authority(&e["authority"]).unwrap();
+    let auth = &e["authority"];
     let result = authenticate(auth, &e).unwrap();
     assert_eq!(result.time, 1_797_361_944);
     assert_eq!(result.fork_version, [0x80, 0, 9, 0x10]);
@@ -431,46 +242,8 @@ fn hoodi_checkpoint_boundary() {
     ] {
         let mut bad = e.clone();
         *bad.pointer_mut(path).unwrap() = replacement;
-        let accepted =
-            authority(&bad["authority"]).is_ok_and(|auth| authenticate(&auth, &bad).is_ok());
-        assert!(!accepted, "{path}");
+        assert!(authenticate(&bad["authority"], &bad).is_err(), "{path}");
     }
-
-    // A Beacon Genesis field the reader would drop is not compared with the
-    // profile, so the file is refused.
-    let mut extra = e["authority"].clone();
-    extra["beaconGenesis"]["genesis_fork_version"] = "0x10000910".into();
-    assert!(authority(&extra).is_err());
-
-    // The profile is pinned whole: an execution configuration that differs
-    // in a field replay does not read, and a preset left to its default, are
-    // not Hoodi's. The fields replay keeps would not show either.
-    let mut unnamed = e["authority"].clone();
-    unnamed.as_object_mut().unwrap().remove("preset");
-    let mut shanghai = e["authority"].clone();
-    shanghai["chain"]["shanghaiTime"] = 1.into();
-    let mut target = e["authority"].clone();
-    assert_eq!(target["chain"]["blobSchedule"]["bpo2"]["target"], 14);
-    target["chain"]["blobSchedule"]["bpo2"]["target"] = 13.into();
-
-    for (name, file) in [
-        ("preset", unnamed),
-        ("shanghaiTime", shanghai),
-        ("target", target),
-    ] {
-        assert_eq!(
-            authority(&file).unwrap_err().to_string(),
-            "wrong Hoodi network profile",
-            "{name}"
-        );
-        // The complete file is not the form of the kept fields either.
-        assert!(serde_json::from_value::<Authority>(file).is_err(), "{name}");
-    }
-
-    // What is kept of the file is read back as it was written.
-    let kept = serde_json::to_value(auth).unwrap();
-    assert_eq!(&serde_json::from_value::<Authority>(kept).unwrap(), auth);
-
     let mut early = e.clone();
     early["header"] = e["before"]["header"].clone();
     early["light"] = e["before"]["light"].clone();
@@ -480,13 +253,117 @@ fn hoodi_checkpoint_boundary() {
     );
 }
 
-// The authority as the node exports it, under Go's field names. The fixture
-// is the export of the development authority and is checked by the Go
-// test of the exporter.
 #[test]
-fn authority_export() {
-    let exported: Value =
-        serde_json::from_str(include_str!("../../../spec/genesis/authority.export.json")).unwrap();
-    assert!(exported.get("BeaconGenesis").is_some());
-    assert_eq!(authority(&exported).unwrap(), genesis_authority());
+fn authority_files() -> anyhow::Result<()> {
+    use alloy_primitives::{B256, U256};
+    use metis_protocol::ProtocolVersion;
+
+    let cases: Value = serde_json::from_str(include_str!(
+        "../../../spec/testvectors/l1-authority/cases.json"
+    ))?;
+    let dev: Value = serde_json::from_str(include_str!("../../../spec/genesis/authority.json"))?;
+    let evidence: Value =
+        serde_json::from_str(include_str!("../../../spec/genesis/evidence.json"))?;
+    let mut hoodi: Value = serde_json::from_str(include_str!(
+        "../../../spec/testvectors/hoodi-boundary.json"
+    ))?;
+    hoodi["executionGenesis"] =
+        serde_json::from_str(include_str!("../../../spec/testvectors/hoodi-genesis.json"))?;
+    let legacy: Value = serde_json::from_str(include_str!(
+        "../../../spec/testvectors/checkpoint-history/prysm-committee.json"
+    ))?;
+    let mut priced: Value =
+        serde_json::from_str(include_str!("../../../spec/testvectors/gloas-inherit.json"))?;
+    priced["light"] = priced["executionConflict"].take();
+    priced["header"] = priced["conflictingHeader"].take();
+
+    for (group, source, proof) in [
+        ("development", &dev, &evidence),
+        ("hoodi", &hoodi["authority"], &hoodi),
+        ("mainnetPreset", &legacy["authority"], &legacy["evidence"]),
+        ("nonzero", &priced["authority"], &priced),
+    ] {
+        let rows = cases[group].as_array().unwrap();
+        assert!(!rows.is_empty());
+        for row in rows {
+            let name = &row["name"];
+            let mut auth = source.clone();
+            if let Some(paths) = row["omit"].as_array() {
+                for path in paths {
+                    let (parent, key) = path.as_str().unwrap().rsplit_once('/').unwrap();
+                    auth.pointer_mut(parent)
+                        .unwrap()
+                        .as_object_mut()
+                        .unwrap()
+                        .remove(key)
+                        .unwrap();
+                }
+            }
+            if let Some(set) = row["set"].as_object() {
+                for (path, value) in set {
+                    let (parent, key) = path.rsplit_once('/').unwrap();
+                    auth.pointer_mut(parent).unwrap()[key] = value.clone();
+                }
+            }
+            let mut raw = serde_json::to_string(&auth)?;
+            // Preserve the exact number token or duplicate member on the wire.
+            if let Some(edit) = row["replace"].as_array() {
+                let before = edit[0].as_str().unwrap();
+                assert!(raw.contains(before), "{name}: missing {before}");
+                raw = raw.replacen(before, edit[1].as_str().unwrap(), 1);
+            }
+            let result = decode_authority(raw.as_bytes())
+                .map_err(anyhow::Error::from)
+                .and_then(|auth| authenticate(&auth, proof));
+            if let Some(reason) = row["reject"].as_str() {
+                let err = result
+                    .err()
+                    .unwrap_or_else(|| panic!("{name} accepted"))
+                    .to_string();
+                assert!(err.contains(reason), "{name}: expected {reason}, got {err}");
+            } else {
+                let anchor = result?;
+                assert_eq!(
+                    B256::from(anchor.execution),
+                    serde_json::from_value::<B256>(proof["header"]["hash"].clone())?,
+                    "{name}"
+                );
+                assert_eq!(
+                    anchor.blob_fee,
+                    U256::from(row["fee"].as_u64().unwrap()),
+                    "{name}"
+                );
+            }
+        }
+    }
+
+    let version = ProtocolVersion::V1.rules()?.auth_version.0;
+    let roots: Value = serde_json::from_str(include_str!(
+        "../../../spec/testvectors/l1-authority/roots.json"
+    ))?;
+    for (name, file, source, proof) in [
+        (
+            "development",
+            include_bytes!("../../../spec/testvectors/l1-authority/development.json").as_slice(),
+            &dev,
+            &evidence,
+        ),
+        (
+            "hoodi",
+            include_bytes!("../../../spec/testvectors/l1-authority/hoodi.json").as_slice(),
+            &hoodi["authority"],
+            &hoodi,
+        ),
+    ] {
+        let export = decode_authority(file)?;
+        let original = authenticate(source, proof)?;
+        let trusted = Authority::parse(&export)?;
+        assert_eq!(trusted.as_json(), source, "{name}");
+        let anchor = trusted.authenticate(proof)?;
+        assert_eq!(anchor, original);
+        let expected: B256 = serde_json::from_value(roots[name].clone())?;
+        assert_eq!(anchor.value_root(&export, version)?, expected.0);
+        assert_eq!(original.value_root(source, version)?, expected.0);
+    }
+    Ok(())
 }

@@ -1,5 +1,5 @@
 use super::*;
-use crate::l1::{MINIMAL, authenticate};
+use crate::l1::{Authority, MINIMAL, authenticate, authority::genesis as anchor_genesis};
 use serde_json::json;
 use std::{fs, path::Path};
 
@@ -142,10 +142,7 @@ fn gloas_checkpoint_uses_completed_parent_execution() -> Result<()> {
         "../../../../../spec/testvectors/gloas-inherit.json"
     ))?;
     source["light"] = source["child"].clone();
-    let anchor = authenticate(
-        &crate::l1::Authority::from_json(&source["authority"])?,
-        &source,
-    )?;
+    let anchor = authenticate(&source["authority"], &source)?;
     let fact = HistoryFact::from(&anchor);
     let finalized = &source["child"]["data"]["finalized_header"];
     let block = &finalized["beacon"];
@@ -153,7 +150,7 @@ fn gloas_checkpoint_uses_completed_parent_execution() -> Result<()> {
     // Synthetic registration of an independently authenticated finalized
     // Gloas block after skipped slots. No state branch is required for itself.
     let route = HistoryRoute {
-        genesis_hash: serde_json::from_value(source["authority"]["genesis"].clone())?,
+        genesis_hash: anchor_genesis(&source["authority"])?,
         history_instance: B256::repeat_byte(1),
     };
     // Independently authenticate the development H1 parent, whose exact
@@ -162,13 +159,10 @@ fn gloas_checkpoint_uses_completed_parent_execution() -> Result<()> {
         serde_json::from_str(include_str!("../../../../../spec/genesis/authority.json"))?;
     let evidence: Value =
         serde_json::from_str(include_str!("../../../../../spec/genesis/evidence.json"))?;
-    let initial = HistoryFact::from(&authenticate(
-        &crate::l1::Authority::from_json(&authority)?,
-        &evidence,
-    )?);
+    let initial = HistoryFact::from(&authenticate(&authority, &evidence)?);
     let parent = &source["parent"]["data"]["finalized_header"];
     let h1 = HistoryCheckpoint {
-        network: serde_json::from_value(authority["genesis"].clone())?,
+        network: anchor_genesis(&authority)?,
         instance: route.history_instance,
         epoch: 2,
         slot: initial.slot,
@@ -380,14 +374,15 @@ fn hoodi_history() -> Result<()> {
             Path::new(&dir).join(format!("{file}.json")),
         )?)?)
     };
-    let authority = read("authority")?;
+    let authority =
+        crate::l1::decode_authority(&fs::read(Path::new(&dir).join("authority.json"))?)?;
     let evidence = read("evidence")?;
-    let tip = authenticate(&crate::l1::Authority::from_json(&authority)?, &evidence)?;
+    let trusted = Authority::parse(&authority)?;
+    let tip = trusted.authenticate(&evidence)?;
     let request = read("request")?;
     ensure!(
-        fixed::<32>(&authority["genesis"])? == HOODI_GENESIS.0
-            && fixed::<32>(&request["checkpoint"])?
-                == fixed::<32>(&authority["lightClient"]["Checkpoint"])?,
+        trusted.genesis == HOODI_GENESIS
+            && fixed::<32>(&request["checkpoint"])? == trusted.checkpoint,
         "wrong Hoodi trust checkpoint"
     );
     let period_slots = MAINNET.slots_per_epoch * MAINNET.epochs_per_period;

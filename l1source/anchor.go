@@ -3,7 +3,10 @@ package l1source
 import (
 	"bytes"
 	"encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"errors"
+	"fmt"
 	"math/big"
 	"math/bits"
 	"reflect"
@@ -12,6 +15,7 @@ import (
 	beaconparams "github.com/ethereum/go-ethereum/beacon/params"
 	beacon "github.com/ethereum/go-ethereum/beacon/types"
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/consensus/misc/eip4844"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/params"
@@ -42,21 +46,90 @@ type Authority struct {
 	LightClient *LightClientAuthority `json:",omitempty"`
 }
 
-// The trusted network description must not silently discard an activation schedule.
+// Normalize only the five network-file names that differ from the archive.
+// Keep the original nested JSON for the pinned Hoodi profile check.
 func (a *Authority) UnmarshalJSON(raw []byte) error {
-	type authority Authority
-	d := json.NewDecoder(bytes.NewReader(raw))
-	d.DisallowUnknownFields()
-	if err := d.Decode((*authority)(a)); err != nil {
+	var wire map[string]jsontext.Value
+	if err := jsonv2.Unmarshal(raw, &wire); err != nil {
 		return err
 	}
-
-	// A fork version is four bytes. The Rust reader refuses another length
-	// here too, before any evidence is read.
-	if a.LightClient != nil && len(a.LightClient.ForkVersion) != 4 {
-		return errors.New("fork version is not four bytes")
+	for name, exported := range map[string]string{
+		"chain": "Chain", "genesis": "Genesis", "beaconGenesis": "BeaconGenesis",
+		"slotSeconds": "SlotSeconds", "lightClient": "LightClient",
+	} {
+		if value, ok := wire[name]; ok {
+			if _, duplicate := wire[exported]; duplicate {
+				return fmt.Errorf("duplicate authority field %q", name)
+			}
+			wire[exported] = value
+			delete(wire, name)
+		}
+	}
+	normalized, err := json.Marshal(wire)
+	if err != nil {
+		return err
+	}
+	type authority Authority
+	var decoded authority
+	if err := jsonv2.Unmarshal(normalized, &decoded, json.DefaultOptionsV1(),
+		jsonv2.MatchCaseInsensitiveNames(false), jsontext.AllowDuplicateNames(false),
+		jsonv2.RejectUnknownMembers(true), jsonv2.WithUnmarshalers(authorityValues)); err != nil {
+		return err
+	}
+	if decoded.LightClient != nil && len(decoded.LightClient.ForkVersion) != 4 {
+		return fmt.Errorf("light client fork version is %d bytes, want 4", len(decoded.LightClient.ForkVersion))
 	}
 
+	if decoded.Genesis == params.HoodiGenesisHash {
+		// The pinned Hoodi objects must also match on the wire. Typed
+		// decoding alone drops extra nulls and normalizes address and time strings.
+		if !matchesReencodedJSON(wire["Chain"], decoded.Chain) || !matchesReencodedJSON(wire["BeaconGenesis"], decoded.BeaconGenesis) {
+			return errors.New("wrong Hoodi network profile")
+		}
+	}
+	*a = Authority(decoded)
+	return nil
+}
+
+func matchesReencodedJSON[T any](wire jsontext.Value, decoded T) bool {
+	raw, err := json.Marshal(decoded)
+	canonical := jsontext.Value(raw)
+	return err == nil && wire.Canonicalize() == nil && canonical.Canonicalize() == nil && bytes.Equal(wire, canonical)
+}
+
+// geth stores heights and total difficulty in big.Int and Blob counts in
+// int. Both types lose the sign of -0, which is not an unsigned JSON integer.
+var authorityValues = jsonv2.JoinUnmarshalers(
+	jsonv2.UnmarshalFunc(decodeAuthorityValue),
+	jsonv2.UnmarshalFromFunc(func(d *jsontext.Decoder, count *int) error {
+		raw, err := d.ReadValue()
+		if err != nil {
+			return err
+		}
+		if bytes.Equal(raw, []byte("-0")) {
+			return fmt.Errorf("invalid %s: negative zero", d.StackPointer())
+		}
+		if err := json.Unmarshal(raw, count); err != nil {
+			return fmt.Errorf("%s: %w", d.StackPointer(), err)
+		}
+		return nil
+	}),
+)
+
+func decodeAuthorityValue(raw []byte, dst json.Unmarshaler) error {
+	if err := dst.UnmarshalJSON(raw); err != nil {
+		return err
+	}
+	switch v := dst.(type) {
+	case *big.Int:
+		if raw[0] == '-' || !v.IsUint64() {
+			return errors.New("invalid unsigned execution parameter")
+		}
+	case *common.Hash, *common.Address, *hexutil.Bytes:
+		if !bytes.HasPrefix(raw, []byte(`"0x`)) {
+			return errors.New("invalid hex prefix")
+		}
+	}
 	return nil
 }
 
@@ -147,6 +220,17 @@ func (a Authority) validate() error {
 	if !a.Preset.Valid() || a.Chain == nil || a.Chain.ChainID == nil || a.Chain.ChainID.Cmp(big.NewInt(L1ChainID)) != 0 || a.Genesis == (common.Hash{}) || a.BeaconGenesis.Validators == (common.Hash{}) ||
 		(a.SlotSeconds != developmentSlotSeconds && a.SlotSeconds != fastDevelopmentSlotSeconds) {
 		return errors.New("unsupported authority profile")
+	}
+	// geth compares adjacent forks before checking mutual exclusion. A
+	// timestamp here can hide an inversion between the surrounding blocks,
+	// and configuring both fields can dereference a nil timestamp.
+	if a.Chain.EIP170Time != nil {
+		if a.Chain.EIP170Block != nil {
+			return errors.New("eip170Block and eip170Time are mutually exclusive")
+		}
+		if prev, next := a.Chain.EIP158Block, a.Chain.ByzantiumBlock; prev != nil && next != nil && prev.Cmp(next) > 0 {
+			return errors.New("unsupported fork ordering: eip158Block after byzantiumBlock")
+		}
 	}
 	if err := a.Chain.CheckConfigForkOrder(); err != nil {
 		return err
