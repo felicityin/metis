@@ -9,7 +9,7 @@ use archive::Fixture;
 use metis_da_blob::settlement::SettlementRoute;
 use metis_execution_stf::{Public, normal, replay};
 use metis_protocol::l1::history::{HistoryFact, HistoryFacts};
-use metis_protocol::l1::{Anchor, Authority, Finality, authenticate, successor};
+use metis_protocol::l1::{Anchor, Authority, Finality, authenticate, decode_authority, successor};
 use metis_protocol::normal::{
     INVALID_EXECUTION_BLOCK_SIZE, INVALID_EXECUTION_HASH, Input, ReplayRecord,
 };
@@ -2363,6 +2363,63 @@ fn check_pending_index_and_count_openings(
     Ok(())
 }
 
+// The published root commits the Genesis hash, not the full fork config.
+// Reopening must check the active parameters even for an INHERIT-only Batch.
+fn check_cold_authority(
+    schedule: metis_protocol::ReplaySchedule<'_>,
+    shard: &replay::StateShard,
+    opening: impl Fn() -> Result<replay::ParentOpening>,
+) -> Result<()> {
+    // An approved parent holds a parsed Authority, so a schedule is refused
+    // either when it is parsed or when the parent is reopened with it.
+    let load = |network: &serde_json::Value| {
+        let mut post = shard.post.clone();
+        post.authority = Authority::parse(network)?;
+        replay::StateParent::from_approved(schedule, post, opening()?)
+    };
+    let reject = |network: &serde_json::Value, reason: &str| -> Result<()> {
+        let err = load(network)
+            .err()
+            .context("accepted unusable Ethereum schedule")?;
+        assert!(err.to_string().contains(reason), "{err}");
+        Ok(())
+    };
+    let network = shard.post.authority.as_json();
+    let mut missing = network.clone();
+    missing["chain"]["blobSchedule"]["cancun"] = serde_json::Value::Null;
+    reject(&missing, r#"missing entry for fork "cancun""#)?;
+
+    let mut inactive = network.clone();
+    let chain = inactive["chain"].as_object_mut().unwrap();
+    chain.remove("cancunTime").unwrap();
+    chain.remove("pragueTime").unwrap();
+    reject(&inactive, "missing historical blob schedule")?;
+
+    let mut disabled = network.clone();
+    disabled["chain"]["blobSchedule"]["prague"]["max"] = 0.into();
+    reject(&disabled, "missing historical blob schedule")?;
+
+    // A later fork can restore Blob support only at the published L1 time.
+    let published = opening()?.published.time;
+    assert!(published < shard.post.head.time);
+    let chain = &mut disabled["chain"];
+    chain["blobSchedule"]["bpo3"] = chain["blobSchedule"]["cancun"].clone();
+    chain["bpo3Time"] = (published + 1).into();
+    reject(&disabled, "missing historical blob schedule")?;
+    disabled["chain"]["bpo3Time"] = published.into();
+    load(&disabled)?;
+
+    // Even a valid change to an unused parameter must disconnect the shard.
+    let mut different = network.clone();
+    different["chain"]["blobSchedule"]["cancun"]["target"] = 4.into();
+    let err = load(&different)?
+        .resume(shard)
+        .err()
+        .context("changed network accepted")?;
+    assert_eq!(err.to_string(), "disconnected State shard");
+    Ok(())
+}
+
 // Re-sign both objects after substituting one H1 role. Signature has no
 // parent role registry, so this input must finish its journal before State.
 fn signed_h1_with_unassigned_key(
@@ -2451,8 +2508,9 @@ fn unsigned_state_replays_and_binds_historical_roles() -> Result<()> {
     let journal = SignaturePublicValues::decode(&alloy_primitives::hex::decode(
         fixture["journal"].as_str().unwrap(),
     )?)?;
-    let authority = Authority::from_json(&serde_json::from_str(include_str!(
-        "../../../spec/genesis/authority.json"
+    // Use the actual Go export for both Genesis replay and cold shard reopening.
+    let authority = Authority::parse(&decode_authority(include_bytes!(
+        "../../../spec/testvectors/l1-authority/development.json"
     ))?)?;
     let evidence = serde_json::from_str(include_str!("../../../spec/genesis/evidence.json"))?;
     let initial = authenticate(authority.as_json(), &evidence)?;
@@ -2468,17 +2526,18 @@ fn unsigned_state_replays_and_binds_historical_roles() -> Result<()> {
         serde_json::from_value(state["schedule"].clone())?,
         &plan,
     )?;
-    let start = |expected| {
+    let start_with = |expected, source| {
         replay::StateParent::from_witness_genesis(
             schedule,
             expected,
             genesis_head(&history["Genesis"], initial.time)?,
             identity,
             None,
-            authority.clone(),
+            source,
             &evidence,
         )
     };
+    let start = |expected| start_with(expected, authority.clone());
     let mut wrong_parent = journal.parent_block_id;
     wrong_parent[0] ^= 1;
     assert!(start(wrong_parent).is_err());
@@ -2621,6 +2680,28 @@ fn unsigned_state_replays_and_binds_historical_roles() -> Result<()> {
             let mut bad = shard.post.clone();
             bad.published[0] ^= 1;
             assert!(replay::StateParent::from_approved(schedule, bad, opening()?).is_err());
+            check_cold_authority(schedule, &shard, opening)?;
+
+            // Seal H1 independently from both file formats. Reopen each
+            // output with the other file, then carry the export through H6.
+            let network = Authority::parse(&decode_authority(include_bytes!(
+                "../../../spec/genesis/authority.json"
+            ))?)?;
+            let mut file = start_with(journal.parent_block_id, network.clone())?
+                .batch(journal.protocol_version, journal.end_height)?;
+            file.advance(r.replay_inputs(), &witness, &header, &requests, None)?;
+            let file = file.seal_shard()?;
+            assert_eq!(shard.cumulative, file.cumulative);
+            assert_eq!(shard.facts, file.facts);
+            assert_eq!(shard.post, file.post);
+            let mut from_file = file.post.clone();
+            from_file.authority = network;
+            replay::StateParent::from_approved(schedule, from_file, opening()?)?.resume(&shard)?;
+            let mut from_export = shard.post.clone();
+            from_export.authority = authority.clone();
+            range = replay::StateParent::from_approved(schedule, from_export, opening()?)?
+                .resume(&file)?;
+
             let mut bad = shard.post.clone();
             bad.applied = other_applied(bad.applied);
             assert!(
@@ -2631,7 +2712,7 @@ fn unsigned_state_replays_and_binds_historical_roles() -> Result<()> {
             shard.batch.schedule_commitment[0] ^= 1;
             assert!(reopen()?.resume(&shard).is_err());
             shard.batch.schedule_commitment[0] ^= 1;
-            range = reopen()?.resume(&shard)?;
+            reopen()?.resume(&shard)?;
             from_middle = Some(reopen()?.batch(journal.protocol_version, journal.end_height)?);
             assert!(
                 range

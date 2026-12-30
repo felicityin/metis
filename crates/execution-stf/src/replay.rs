@@ -560,6 +560,7 @@ impl RangeReplay {
                 && execution.hash_slow().0 == parent.head.execution_hash,
             "joint parent opening mismatch"
         );
+        parent.authority.check_published_schedule(&published)?;
         ensure!(
             parent.applied != Applied::Root([0; 32])
                 && published
