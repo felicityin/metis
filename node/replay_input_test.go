@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -127,6 +128,46 @@ func TestReplayParentBeforeStoredOpening(t *testing.T) {
 	var missing *execution.MissingHistory
 	if !errors.As(err, &missing) || missing.Kind != "replayed ledger" {
 		t.Fatalf("parent without a replayed ledger row: %v", err)
+	}
+
+	// The same holds when the ledger fallback needs the signature of a
+	// height: without it the parent is missing history, and the unsigned
+	// replay input stays available.
+	sidecar, err := n.cl.Get(storage.SignatureSidecarKey(2))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := n.cl.Delete(storage.SignatureSidecarKey(2)); err != nil {
+		t.Fatal(err)
+	}
+	_, err = n.InstalledView().ReplayParent(t.Context(), last-2)
+	unsigned, inputErr := n.InstalledView().ReplayInput(t.Context(), 2)
+	if err := n.cl.Put(storage.SignatureSidecarKey(2), sidecar); err != nil {
+		t.Fatal(err)
+	}
+	if !errors.As(err, &missing) || missing.Kind != "signed record" {
+		t.Fatalf("parent without a signature sidecar: %v", err)
+	}
+	if inputErr != nil || unsigned == nil {
+		t.Fatalf("unsigned replay input without a signature sidecar: %v", inputErr)
+	}
+}
+
+// Replaying history on a node with only its Genesis installed reports the
+// row it lacks as a missing row, which the snapshot export maps to missing
+// history.
+func TestReplayedNodeMissingGenesisRow(t *testing.T) {
+	t.Parallel()
+	dir := archivedSourceDirectory(t)
+	image := testgenesis.ApprovedFrom(t, dir)
+	n := installed(t, t.TempDir(), image)
+	defer func() { _ = n.Close() }()
+	_, err := n.History().replayedNode(t.Context(), 2)
+	if !errors.Is(err, storage.ErrMissingRow) {
+		t.Fatalf("replay without installed history: %v", err)
+	}
+	if !strings.HasPrefix(err.Error(), "restore height 1: ") {
+		t.Fatalf("replay failed at the wrong height: %v", err)
 	}
 }
 

@@ -320,7 +320,7 @@ impl BatchManifest {
     /// Guest still recomputes each Blob's commitment from all 4,096 field
     /// elements, and a valid Blob proof is accepted only at Host admission.
     /// [`bind_replay_with`](Self::bind_replay_with) authenticates the Blobs
-    /// itself and ends in [`checked_statement`](Self::checked_statement).
+    /// itself and ends in `checked_statement`.
     pub fn available(
         &self,
         expected_id: B256,

@@ -221,6 +221,22 @@ func TestReplayMissingRowCode(t *testing.T) {
 		t.Fatalf("height 1 without its canonical hash: %v", err)
 	}
 
+	// An installed block whose hash-to-number mapping is gone is missing
+	// history as well, for the installed head and for a past one.
+	for _, h := range []uint64{1, 5} {
+		head, err := n.InstalledView().InstalledHeadAt(h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rawdb.DeleteHeaderNumber(n.el, head.ExecutionHash)
+		_, err = input(h)
+		rawdb.WriteHeaderNumber(n.el, head.ExecutionHash, head.E)
+		coded, ok := errors.AsType[gethrpc.Error](err)
+		if !ok || coded.ErrorCode() != storage.HistoryUnavailableCode {
+			t.Fatalf("height %d without its block number: %v", h, err)
+		}
+	}
+
 	// A retired signature does not hide the unsigned replay.
 	sidecar, err := n.cl.Get(storage.SignatureSidecarKey(1))
 	if err != nil {

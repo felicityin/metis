@@ -229,6 +229,9 @@ func (n *View) ReplayParent(ctx context.Context, height uint64) (*ReplayParent, 
 		return nil, missingHistory(err, "header commit", height)
 	}
 	frontier, err := n.sourceFrontier(ctx, head, native)
+	if errors.Is(err, storage.ErrSignedRecordUnavailable) {
+		return nil, &execution.MissingHistory{Kind: "signed record", Unit: "H", Height: head.H}
+	}
 	if err != nil {
 		return nil, missingHistory(err, "replayed ledger", head.H)
 	}

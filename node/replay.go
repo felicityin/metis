@@ -374,6 +374,9 @@ func (n *History) openTransition(ctx context.Context, record *protocol.ReplayRec
 		if err != nil {
 			return out, err
 		}
+		if err := db.RequireReverseIndex(out.Head.ExecutionHash); err != nil {
+			return out, fmt.Errorf("requests: %w", err)
+		}
 		opening.Requests, err = db.Requests(out.Head.ExecutionHash, n.head.E)
 		if err != nil {
 			return out, fmt.Errorf("requests: %w", err)

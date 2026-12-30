@@ -417,3 +417,52 @@ fn authority_json_round_trips() {
         authority
     );
 }
+
+/// Each edit in the shared invalid-authority fixture is rejected by the
+/// Rust reader for the field the Go node test also names.
+#[test]
+fn invalid_authority_fixture() {
+    let file: Value =
+        serde_json::from_str(include_str!("../../../spec/genesis/authority.json")).unwrap();
+    let invalid: Value = serde_json::from_str(include_str!(
+        "../../../spec/testvectors/invalid-authority.json"
+    ))
+    .unwrap();
+    for edit in invalid["edits"].as_array().unwrap() {
+        let pointer = edit["pointer"].as_str().unwrap();
+        let field = edit["field"].as_str().unwrap();
+        let mut edited = file.clone();
+        let (parent, key) = pointer.rsplit_once('/').unwrap();
+        let object = edited.pointer_mut(parent).unwrap().as_object_mut().unwrap();
+        match edit["op"].as_str().unwrap() {
+            "set" => {
+                assert!(object.contains_key(key), "{pointer}");
+                object.insert(key.to_string(), edit["value"].clone());
+            }
+            "add" => {
+                assert!(
+                    object
+                        .insert(key.to_string(), edit["value"].clone())
+                        .is_none(),
+                    "{pointer}"
+                );
+            }
+            op => panic!("unknown edit {op}"),
+        }
+        let err = Authority::parse(&edited).unwrap_err().to_string();
+        assert!(err.contains(field), "{pointer}: {err}");
+        match edit["reason"].as_str().unwrap() {
+            "unknown" => assert!(err.contains("unknown"), "{pointer}: {err}"),
+            "negative" | "zero" => {
+                let want = match key {
+                    "target" => "target < 0",
+                    "max" => "max < 0",
+                    "baseFeeUpdateFraction" => "update fraction",
+                    key => panic!("no reason for {key}"),
+                };
+                assert!(err.contains(want), "{pointer}: {err}");
+            }
+            reason => panic!("unknown reason {reason}"),
+        }
+    }
+}

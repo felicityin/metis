@@ -195,10 +195,36 @@ func InstallBlock(db ethdb.KeyValueStore, b *types.Block, receipts types.Receipt
 // block.
 var ErrMissingCanonicalHash = fmt.Errorf("%w: canonical hash", ErrMissingRow)
 
+// ErrMissingReverseIndex reports an installed block whose hash-to-number
+// mapping is gone.
+var ErrMissingReverseIndex = fmt.Errorf("%w: block number", ErrMissingRow)
+
+// headerNumberKey is the key geth keeps the number of a block hash under: the
+// prefix "H" and the hash.
+func headerNumberKey(block common.Hash) []byte {
+	return append([]byte("H"), block.Bytes()...)
+}
+
 // canonicalHashKey is the key geth keeps the canonical hash of a number under:
 // the prefix "h", the number as eight big-endian bytes, and "n".
 func canonicalHashKey(number uint64) []byte {
 	return append(binary.BigEndian.AppendUint64([]byte("h"), number), 'n')
+}
+
+// RequireReverseIndex reports an installed block whose hash-to-number mapping
+// is gone as missing history. An unpublished block has no mapping either, so
+// only a caller that knows the block is installed may use this.
+func (s Execution) RequireReverseIndex(block common.Hash) error {
+	if _, ok := rawdb.ReadHeaderNumber(s.el, block); ok {
+		return nil
+	}
+	if _, err := ReadRequired(s.el, headerNumberKey(block)); err != nil {
+		if errors.Is(err, ErrMissingRow) {
+			return fmt.Errorf("%w of block %x", ErrMissingReverseIndex, block)
+		}
+		return fmt.Errorf("block number of %x: %w", block, err)
+	}
+	return fmt.Errorf("block number of %x unreadable", block)
 }
 
 func (s Execution) Requests(block common.Hash, published uint64) ([][]byte, error) {
