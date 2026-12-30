@@ -509,28 +509,43 @@ fn authority_words_follow_the_file() {
     assert_ne!(authority_hash(&other), authority_hash(&authority));
 }
 
-/// The words and their hash are not computed by this crate: `cast abi-encode`
-/// gave the words, and the external Prover pins the hash. The layout, the
-/// order of the forks and the zero words of absent values are fixed by them.
+/// The words and their hash come from the Prover's Solidity encoding
+/// (`l1AuthorityWords` and `l1AuthorityHash` of `MetisConfig.sol`), not from
+/// this crate. The layout, the order of the forks and the zero words of absent
+/// values are fixed by them.
 #[test]
 fn authority_words_match_independent_vector() {
     use alloy_sol_types::SolValue;
     use metis_protocol::l1::{authority_hash, authority_words};
 
-    let vector: Value = serde_json::from_str(include_str!(
+    let file: Value = serde_json::from_str(include_str!(
         "../../../spec/testvectors/l1-authority/authority-words.json"
     ))
     .unwrap();
-    let words: Vec<alloy_primitives::B256> =
-        serde_json::from_value(vector["words"].clone()).unwrap();
-    let hash: alloy_primitives::B256 = serde_json::from_value(vector["hash"].clone()).unwrap();
-    assert_eq!(words.len(), 48);
+    let vectors = file["vectors"].as_array().unwrap();
+    assert_eq!(vectors.len(), 2);
+    for vector in vectors {
+        let words: Vec<alloy_primitives::B256> =
+            serde_json::from_value(vector["words"].clone()).unwrap();
+        let hash: alloy_primitives::B256 = serde_json::from_value(vector["hash"].clone()).unwrap();
+        assert_eq!(words.len(), 48);
 
-    let authority = Authority::from_json(&vector["authority"]).unwrap();
-    let encoded = authority_words(&authority).abi_encode();
-    assert_eq!(encoded.len(), 48 * 32);
-    for (i, (word, expected)) in encoded.chunks(32).zip(&words).enumerate() {
-        assert_eq!(word, expected.as_slice(), "word {i}");
+        let authority = match vector["authority_file"].as_str() {
+            Some(name) => {
+                let path = format!(
+                    "{}/../../spec/testvectors/l1-authority/{name}",
+                    env!("CARGO_MANIFEST_DIR")
+                );
+                let network: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+                Authority::from_json(&network).unwrap()
+            }
+            None => Authority::from_json(&vector["authority"]).unwrap(),
+        };
+        let encoded = authority_words(&authority).abi_encode();
+        assert_eq!(encoded.len(), 48 * 32);
+        for (i, (word, expected)) in encoded.chunks(32).zip(&words).enumerate() {
+            assert_eq!(word, expected.as_slice(), "{} word {i}", vector["name"]);
+        }
+        assert_eq!(authority_hash(&authority), hash, "{}", vector["name"]);
     }
-    assert_eq!(authority_hash(&authority), hash);
 }
