@@ -13,10 +13,10 @@ use sha2::{Digest, Sha256};
 use std::{cmp::Ordering, fmt, num::NonZeroU64};
 
 mod authority;
+mod authority_abi;
 pub mod history;
 
 pub use authority::{Authority, blob_forks, decode_authority};
-mod authority_abi;
 pub use authority_abi::{
     AuthorityWords, BlobForkWords, L1_AUTHORITY_TAG, authority_hash, authority_words,
 };
@@ -599,6 +599,67 @@ impl Anchor {
     }
 }
 
+/// Who shows that an L1 source is finalized Ethereum history.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Finality {
+    /// The light client of the authority: sync-committee signatures from its
+    /// trusted checkpoint, and hash paths between successive sources.
+    LightClient,
+
+    /// The caller. Evidence is checked only for the association of its
+    /// finalized header with an execution header and that header's fields
+    /// ([`external`]): nothing here shows that the header is finalized, nor
+    /// that its Beacon root is canonical at its slot. The caller must show,
+    /// outside this crate, the whole of the History proof for every source it
+    /// used
+    /// ([proof.md §10.2](../../../docs/design/da-settlement/proof.md#102-history-facts-set)),
+    /// under one authenticated finalized Beacon checkpoint of the authority's
+    /// Ethereum, for example a registered history checkpoint:
+    ///
+    /// - that the Beacon block root of the source is canonical at its slot;
+    /// - that the block of that root is associated with the completed
+    ///   execution hash of the source;
+    /// - that the History Facts it proves this for are exactly those the
+    ///   replay collected: slot, Beacon block root and execution hash of
+    ///   every source, under the same commitment.
+    External,
+}
+
+impl Finality {
+    /// The first source, from its evidence.
+    pub fn anchor(self, auth: &Authority, evidence: &Value) -> Result<Anchor> {
+        match self {
+            Self::LightClient => auth.authenticate(evidence),
+            Self::External => external(auth, evidence),
+        }
+    }
+
+    /// A source after `parent`, from its History.
+    pub fn successor(self, auth: &Authority, parent: &Anchor, history: &Value) -> Result<Anchor> {
+        match self {
+            Self::LightClient => auth.successor(parent, history),
+            Self::External => {
+                let child = external(auth, &history["Evidence"])?;
+                ensure!(
+                    child.slot > parent.slot && child.number > parent.number,
+                    "non-advancing anchor"
+                );
+                Ok(child)
+            }
+        }
+    }
+}
+
+/// The Anchor an evidence describes, without authenticating its finality: no
+/// sync-committee signature, finality branch or trusted checkpoint is read.
+/// The finalized header's body must prove the execution header's hash, and
+/// the time and fee fields come from that execution header as in
+/// [`authenticate`]. See [`Finality::External`] for what the caller owes.
+pub fn external(auth: &Authority, e: &Value) -> Result<Anchor> {
+    ensure!(e["light"]["version"] == GLOAS, "finalized fork");
+    anchor_at(auth, e, &e["light"]["data"]["finalized_header"])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -725,65 +786,4 @@ mod tests {
             );
         }
     }
-}
-
-/// Who shows that an L1 source is finalized Ethereum history.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Finality {
-    /// The light client of the authority: sync-committee signatures from its
-    /// trusted checkpoint, and hash paths between successive sources.
-    LightClient,
-
-    /// The caller. Evidence is checked only for the association of its
-    /// finalized header with an execution header and that header's fields
-    /// ([`external`]): nothing here shows that the header is finalized, nor
-    /// that its Beacon root is canonical at its slot. The caller must show,
-    /// outside this crate, the whole of the History proof for every source it
-    /// used
-    /// ([proof.md §10.2](../../../docs/design/da-settlement/proof.md#102-history-facts-set)),
-    /// under one authenticated finalized Beacon checkpoint of the authority's
-    /// Ethereum, for example a registered history checkpoint:
-    ///
-    /// - that the Beacon block root of the source is canonical at its slot;
-    /// - that the block of that root is associated with the completed
-    ///   execution hash of the source;
-    /// - that the History Facts it proves this for are exactly those the
-    ///   replay collected: slot, Beacon block root and execution hash of
-    ///   every source, under the same commitment.
-    External,
-}
-
-impl Finality {
-    /// The first source, from its evidence.
-    pub fn anchor(self, auth: &Authority, evidence: &Value) -> Result<Anchor> {
-        match self {
-            Self::LightClient => auth.authenticate(evidence),
-            Self::External => external(auth, evidence),
-        }
-    }
-
-    /// A source after `parent`, from its History.
-    pub fn successor(self, auth: &Authority, parent: &Anchor, history: &Value) -> Result<Anchor> {
-        match self {
-            Self::LightClient => auth.successor(parent, history),
-            Self::External => {
-                let child = external(auth, &history["Evidence"])?;
-                ensure!(
-                    child.slot > parent.slot && child.number > parent.number,
-                    "non-advancing anchor"
-                );
-                Ok(child)
-            }
-        }
-    }
-}
-
-/// The Anchor an evidence describes, without authenticating its finality: no
-/// sync-committee signature, finality branch or trusted checkpoint is read.
-/// The finalized header's body must prove the execution header's hash, and
-/// the time and fee fields come from that execution header as in
-/// [`authenticate`]. See [`Finality::External`] for what the caller owes.
-pub fn external(auth: &Authority, e: &Value) -> Result<Anchor> {
-    ensure!(e["light"]["version"] == GLOAS, "finalized fork");
-    anchor_at(auth, e, &e["light"]["data"]["finalized_header"])
 }

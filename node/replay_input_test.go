@@ -14,6 +14,7 @@ import (
 	"github.com/ethereum/go-ethereum/rlp"
 
 	"github.com/metisl2/metis/consensus"
+	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/execution"
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/jsonfile"
@@ -150,6 +151,101 @@ func TestReplayParentBeforeStoredOpening(t *testing.T) {
 	}
 	if inputErr != nil || unsigned == nil {
 		t.Fatalf("unsigned replay input without a signature sidecar: %v", inputErr)
+	}
+
+	// The ledger fallback also reads the evidence a height installed from a
+	// proven range refers to, and the history of its source. The rows here
+	// name such evidence for height 1; the fallback checks that it covers the
+	// height, not the proof.
+	replay, err := n.InstalledView().ReplayInput(t.Context(), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest, err := protocol.ReplayRecordHash(1, replay.Replay)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	journal := protocol.SignaturePublicValues{
+		NetworkInstanceID: common.Hash(network), ProtocolVersion: 1, SignatureProofVersion: 1,
+		StartHeight: 1, EndHeight: last, ParentBlockID: common.Hash{1}, LastBlockID: common.Hash{2}, AuthListCommitment: common.Hash{3},
+	}
+	proof := protocol.ProofArtifact{Kind: protocol.SignatureRangeProof, ProgramID: common.Hash{1}, VerifyingKeyID: common.Hash{2}, FormatID: common.Hash{3}, PublicValues: journal.Bytes(), Proof: []byte{1}}
+	artifactID, err := proof.ID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	artifact, err := protocol.MarshalSSZ(&proof)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	manifests := da.SettledManifests{{
+		NetworkInstanceID: common.Hash(network), DACodecVersion: da.DevelopmentCodecVersion,
+		StartHeight: 1, EndHeight: last, StartExecutionTime: heads[1].Time, EndExecutionTime: n.Head().Time,
+	}}
+	finalized := finalizedRangeEvidence{Route: common.Hash{4}, Manifests: manifests}
+	finalized.Record.ID, finalized.Record.RegisteredID = common.Hash{5}, common.Hash{6}
+	if finalized.Record.BatchCommitment, err = manifests.ID(); err != nil {
+		t.Fatal(err)
+	}
+	evidence, err := json.Marshal(finalized)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sourceRow, err := n.cl.Get(storage.ArchiveSourceKey(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, c := range []struct {
+		name           string
+		reference      []byte
+		id             common.Hash
+		row, installed []byte
+	}{
+		{"signature range artifact", storage.SignatureReplayKey(1), artifactID, signatureArtifactKey(artifactID), artifact},
+		{"finalized range evidence", storage.FinalizedReplayKey(1), finalized.Record.ID, finalityEvidenceKey(finalized.Record.ID), evidence},
+		{"source history", nil, common.Hash{}, sourceRow, nil},
+	} {
+		if c.reference != nil {
+			if err := n.cl.Put(c.reference, append(c.id.Bytes(), digest[:]...)); err != nil {
+				t.Fatal(err)
+			}
+			if err := n.cl.Put(c.row, c.installed); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		if _, err := n.InstalledView().ReplayParent(t.Context(), last-2); err != nil {
+			t.Fatalf("parent with its %s: %v", c.name, err)
+		}
+		row, err := n.cl.Get(c.row)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := n.cl.Delete(c.row); err != nil {
+			t.Fatal(err)
+		}
+
+		_, err = n.InstalledView().ReplayParent(t.Context(), last-2)
+		var missing *execution.MissingHistory
+		if !errors.As(err, &missing) || missing.Kind != "replayed ledger" || missing.ErrorCode() != storage.HistoryUnavailableCode {
+			t.Fatalf("parent without its %s: %v", c.name, err)
+		}
+
+		if err := n.cl.Put(c.row, row); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := n.InstalledView().ReplayParent(t.Context(), last-2); err != nil {
+			t.Fatalf("parent with its %s restored: %v", c.name, err)
+		}
+		if c.reference != nil {
+			if err := n.cl.Delete(c.reference); err != nil {
+				t.Fatal(err)
+			}
+		}
 	}
 }
 

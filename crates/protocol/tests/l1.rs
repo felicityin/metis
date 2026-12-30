@@ -508,3 +508,29 @@ fn authority_words_follow_the_file() {
     assert_ne!(authority_words(&other).checkpoint, words.checkpoint);
     assert_ne!(authority_hash(&other), authority_hash(&authority));
 }
+
+/// The words and their hash are not computed by this crate: `cast abi-encode`
+/// gave the words, and the external Prover pins the hash. The layout, the
+/// order of the forks and the zero words of absent values are fixed by them.
+#[test]
+fn authority_words_match_independent_vector() {
+    use alloy_sol_types::SolValue;
+    use metis_protocol::l1::{authority_hash, authority_words};
+
+    let vector: Value = serde_json::from_str(include_str!(
+        "../../../spec/testvectors/l1-authority/authority-words.json"
+    ))
+    .unwrap();
+    let words: Vec<alloy_primitives::B256> =
+        serde_json::from_value(vector["words"].clone()).unwrap();
+    let hash: alloy_primitives::B256 = serde_json::from_value(vector["hash"].clone()).unwrap();
+    assert_eq!(words.len(), 48);
+
+    let authority = Authority::from_json(&vector["authority"]).unwrap();
+    let encoded = authority_words(&authority).abi_encode();
+    assert_eq!(encoded.len(), 48 * 32);
+    for (i, (word, expected)) in encoded.chunks(32).zip(&words).enumerate() {
+        assert_eq!(word, expected.as_slice(), "word {i}");
+    }
+    assert_eq!(authority_hash(&authority), hash);
+}

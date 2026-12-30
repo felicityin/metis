@@ -221,22 +221,6 @@ func TestReplayMissingRowCode(t *testing.T) {
 		t.Fatalf("height 1 without its canonical hash: %v", err)
 	}
 
-	// An installed block whose hash-to-number mapping is gone is missing
-	// history as well, for the installed head and for a past one.
-	for _, h := range []uint64{1, 5} {
-		head, err := n.InstalledView().InstalledHeadAt(h)
-		if err != nil {
-			t.Fatal(err)
-		}
-		rawdb.DeleteHeaderNumber(n.el, head.ExecutionHash)
-		_, err = input(h)
-		rawdb.WriteHeaderNumber(n.el, head.ExecutionHash, head.E)
-		coded, ok := errors.AsType[gethrpc.Error](err)
-		if !ok || coded.ErrorCode() != storage.HistoryUnavailableCode {
-			t.Fatalf("height %d without its block number: %v", h, err)
-		}
-	}
-
 	// A retired signature does not hide the unsigned replay.
 	sidecar, err := n.cl.Get(storage.SignatureSidecarKey(1))
 	if err != nil {
@@ -367,5 +351,45 @@ func checkLargeReplayInput(t *testing.T, n *Node, height uint64) {
 	}
 	if raised, err := call(socketURL, gethrpc.WithWebsocketMessageSizeLimit(2*defaultLimit)); err != nil || raised != size {
 		t.Fatalf("replay input of %d bytes over a raised WebSocket limit: %v", raised, err)
+	}
+}
+
+// An installed NORMAL whose hash-to-number mapping is gone is missing
+// history, both as the installed head and as a past height.
+func TestReplayInputMissingReverseIndex(t *testing.T) {
+	t.Parallel()
+	for _, last := range []uint64{1, 5} {
+		n := replayedSource(t, last)
+		server, err := metisrpc.NewServer(n.InstalledView, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(server.Stop)
+		client := gethrpc.DialInProc(server)
+		t.Cleanup(client.Close)
+		input := func() (in metisrpc.ReplayInput, err error) {
+			return in, client.CallContext(t.Context(), &in, "metis_getReplayInput", hexutil.Uint64(1))
+		}
+
+		in, err := input()
+		if err != nil || in.Header == nil {
+			t.Fatalf("height 1 of %d is no NORMAL: %v", last, err)
+		}
+		head, err := n.InstalledView().InstalledHeadAt(1)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		rawdb.DeleteHeaderNumber(n.el, head.ExecutionHash)
+		_, err = input()
+		coded, ok := errors.AsType[gethrpc.Error](err)
+		if !ok || coded.ErrorCode() != storage.HistoryUnavailableCode {
+			t.Fatalf("height 1 of %d without its block number: %v", last, err)
+		}
+
+		rawdb.WriteHeaderNumber(n.el, head.ExecutionHash, head.E)
+		if _, err := input(); err != nil {
+			t.Fatalf("height 1 of %d with its block number restored: %v", last, err)
+		}
 	}
 }
