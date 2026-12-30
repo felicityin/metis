@@ -62,7 +62,11 @@ pub fn authority_words(a: &Authority) -> AuthorityWords {
     let beacon = &v["beaconGenesis"];
     AuthorityWords {
         tag: keccak256(L1_AUTHORITY_TAG),
-        preset: if v.get("preset").and_then(Value::as_str) == Some("minimal") { 1 } else { 0 },
+        preset: if v.get("preset").and_then(Value::as_str) == Some("minimal") {
+            1
+        } else {
+            0
+        },
         chainId: json_u64(&chain["chainId"]),
         executionGenesis: json_b256(&v["genesis"]),
         genesisTime: json_u64(&beacon["genesis_time"]),

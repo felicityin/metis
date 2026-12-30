@@ -7,11 +7,14 @@ use alloy_sol_types::SolValue;
 use anyhow::{Result, anyhow, ensure};
 use metis_protocol::{
     DACodecVersion, Hash, HeaderRoot, ProtocolVersion, ReplaySchedule, derive_block_id,
-    normal::{ReplayInputs, ReplayRecord, RevealKeys},
+    normal::{
+        MAX_CANDIDATE_BYTES, MIN_CANDIDATE_BYTES, NORMAL, ReconstructedReplay, ReplayInputs,
+        ReplayRecord,
+    },
     proof_artifact::{append_replay_height, initial_replay_commitment},
     signature_batch::{append_auth_height, initial_auth_list_commitment},
 };
-use ssz::{Decode, Encode};
+use ssz::Encode;
 use std::collections::{BTreeMap, BTreeSet};
 use tree_hash::TreeHash;
 
@@ -22,6 +25,26 @@ const MAX_BATCH_BLOBS: usize = 256;
 const MAX_SEGMENT_BYTES: usize = 16 << 20;
 const DICTIONARY_COUNT_BYTES: usize = 4;
 const DICTIONARY_ENTRY_HEADER_BYTES: usize = 2 + 32 + 4;
+
+/// The framing and dictionary are charged against both Q and R.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BatchBudgetError {
+    Framing,
+    Compact,
+    Expanded,
+}
+
+impl std::fmt::Display for BatchBudgetError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Framing => "batch framing exceeds both byte budgets",
+            Self::Compact => "batch compact byte budget exceeded (Q)",
+            Self::Expanded => "batch expanded byte budget exceeded (R)",
+        })
+    }
+}
+
+impl std::error::Error for BatchBudgetError {}
 
 /// Batch-local canonical public keys indexed by their network-scoped KeyIDs.
 pub type PublicKeyDictionary<'a> = BTreeMap<[u8; 32], (u16, &'a [u8])>;
@@ -301,7 +324,15 @@ impl BatchManifest {
         visit_stream(
             stream,
             max_raw_bytes,
-            |inputs, encoded| replay.push_inputs(inputs, encoded).map(Some),
+            Some(schedule),
+            |row| {
+                replay.push_inputs(
+                    row.inputs(),
+                    &row.inputs().as_ssz_bytes(),
+                    || Ok(row.auth_roots()),
+                    row.block_id().into(),
+                )
+            },
             visit,
         )?;
 
@@ -374,7 +405,7 @@ impl ReplayedStream {
 }
 
 /// Frame encoded segments with their exact NORMAL reveal openings. Validate
-/// both byte budgets and the relation between the records and supplied keys.
+/// all three byte budgets and the relation between the records and supplied keys.
 pub fn encode_proven_stream(segments: &[u8], keys: &PublicKeyDictionary<'_>) -> Result<Vec<u8>> {
     let mut size = STREAM_EXTENT_BYTES + DICTIONARY_COUNT_BYTES;
     ensure!(
@@ -414,22 +445,18 @@ pub fn visit_proven_stream(
     max_expanded_bytes: usize,
     visit: impl FnMut(ReplayInputs) -> Result<()>,
 ) -> Result<PublicKeyDictionary<'_>> {
-    visit_stream(
-        stream,
-        max_expanded_bytes,
-        |inputs, _| inputs.verify_execution_time().map(|_| None),
-        visit,
-    )
+    visit_stream(stream, max_expanded_bytes, None, |_| Ok(()), visit)
 }
 
 // Verify the Open under the client or Witness schedule before selecting
 // enrollment rules. Expose the record only after checking its dictionary.
-pub(super) fn visit_stream(
-    stream: &[u8],
+fn visit_stream<'s>(
+    stream: &'s [u8],
     max_expanded_bytes: usize,
-    mut verify_record: impl FnMut(&ReplayInputs, &[u8]) -> Result<Option<RevealKeys>>,
+    schedule: Option<ReplaySchedule<'_>>,
+    mut verify_record: impl FnMut(&ReconstructedReplay) -> Result<()>,
     mut visit: impl FnMut(ReplayInputs) -> Result<()>,
-) -> Result<PublicKeyDictionary<'_>> {
+) -> Result<PublicKeyDictionary<'s>> {
     ensure!(
         (STREAM_EXTENT_BYTES + 1..=MAX_BATCH_BYTES).contains(&stream.len()),
         "invalid Proven Replay stream extent"
@@ -442,10 +469,10 @@ pub(super) fn visit_stream(
         !segments.is_empty() && dictionary.len() >= DICTIONARY_COUNT_BYTES,
         "invalid dictionary extent"
     );
-    let budget = max_expanded_bytes
+    let segment_budget = max_expanded_bytes
         .min(MAX_BATCH_BYTES)
         .checked_sub(STREAM_EXTENT_BYTES + dictionary.len())
-        .ok_or_else(|| anyhow!("batch raw byte budget exceeded"))?;
+        .ok_or(BatchBudgetError::Framing)?;
     let count = u32::from_le_bytes(dictionary[..DICTIONARY_COUNT_BYTES].try_into()?) as usize;
     let mut rest = &dictionary[DICTIONARY_COUNT_BYTES..];
     ensure!(
@@ -476,7 +503,8 @@ pub(super) fn visit_stream(
     ensure!(rest.is_empty(), "trailing dictionary bytes");
     let mut seen = BTreeSet::new();
     let mut source = None;
-    visit_replay_segments(segments, budget, |inputs: ReplayInputs, encoded: &[u8]| {
+    visit_replay_segments(segments, segment_budget, schedule, |row| {
+        let inputs = row.inputs();
         let identity = (
             inputs.body.context.network_instance_id,
             inputs.body.context.protocol_version,
@@ -485,16 +513,11 @@ pub(super) fn visit_stream(
             source.get_or_insert(identity) == &identity,
             "mixed dictionary source network or version"
         );
-        let reveals = verify_record(&inputs, encoded)?;
-        if inputs.header.kind == 1 {
+        verify_record(&row)?;
+        if inputs.header.kind == NORMAL {
             let policy =
                 metis_protocol::SignaturePolicy::enrollment(inputs.body.context.protocol_version)?;
-            let reveals = match reveals {
-                Some(keys) => keys,
-                None => inputs.normal_reveal_keys()?.collect(),
-            };
-
-            for (expected_algorithm, id) in reveals {
+            for (expected_algorithm, id) in row.reveal_keys() {
                 let &(algorithm, key) = keys
                     .get(&id)
                     .ok_or_else(|| anyhow!("missing public key dictionary entry"))?;
@@ -516,7 +539,7 @@ pub(super) fn visit_stream(
                 }
             }
         }
-        visit(inputs)
+        visit(row.into_inputs())
     })?;
     ensure!(seen.len() == keys.len(), "unreferenced dictionary entry");
     Ok(keys)
@@ -524,9 +547,13 @@ pub(super) fn visit_stream(
 
 fn visit_replay_segments(
     mut segments: &[u8],
-    mut budget: usize,
-    mut visit: impl FnMut(ReplayInputs, &[u8]) -> Result<()>,
+    segment_budget: usize,
+    schedule: Option<ReplaySchedule<'_>>,
+    mut visit: impl FnMut(ReconstructedReplay) -> Result<()>,
 ) -> Result<()> {
+    let mut compact_remaining = segment_budget;
+    let mut expanded_remaining = segment_budget;
+    let mut link = None;
     while !segments.is_empty() {
         let header = segments
             .get(..22)
@@ -539,23 +566,18 @@ fn visit_replay_segments(
             .split_at_checked(size)
             .ok_or_else(|| anyhow!("short segment"))?;
         let declared = usize::try_from(u64::from_le_bytes(header[6..14].try_into()?))?;
-        ensure!(declared <= budget, "batch raw byte budget exceeded");
+        compact_remaining = compact_remaining
+            .checked_sub(declared)
+            .ok_or(BatchBudgetError::Compact)?;
         let raw = decode_segment(segment, MAX_SEGMENT_BYTES)?;
-        budget -= raw.len();
-        let mut records = raw.as_slice();
-        // decode_segment has already checked every record extent and the segment count.
-        while !records.is_empty() {
-            let len = u32::from_le_bytes(records[..4].try_into()?);
-            ensure!(
-                (len as usize) <= metis_protocol::normal::MAX_RECORD_BYTES,
-                "oversized replay record"
-            );
-            let (bytes, rest) = records[4..].split_at(len as usize);
-            let inputs = ReplayInputs::from_ssz_bytes(bytes)
-                .map_err(|e| anyhow!("invalid replay inputs: {e:?}"))?;
-            ensure!(inputs.as_ssz_bytes() == bytes, "noncanonical replay inputs");
-            visit(inputs, bytes)?;
-            records = rest;
+        let checked = super::compact::preflight(&raw, MAX_SEGMENT_BYTES)?;
+        expanded_remaining = expanded_remaining
+            .checked_sub(checked.expanded)
+            .ok_or(BatchBudgetError::Expanded)?;
+        for (i, (bytes, prefix)) in checked.records.into_iter().enumerate() {
+            let row = super::compact::restore(bytes, prefix, i == 0, link.as_ref(), schedule)?;
+            link = Some(super::compact::Link::next(&row)?);
+            visit(row)?;
         }
         segments = tail;
     }
@@ -630,16 +652,30 @@ impl<'a> ReplayAccumulator<'a> {
     /// Advance the structural commitments over an unsigned input. Historical
     /// role authorization and the STF are separate relations.
     pub fn push_replay(&mut self, inputs: &ReplayInputs) -> Result<B256> {
+        inputs.verify_scheduled_time(self.schedule)?;
+        ensure!(
+            (MIN_CANDIDATE_BYTES..=MAX_CANDIDATE_BYTES)
+                .contains(&inputs.body.context.max_candidate_bytes),
+            "candidate byte limit outside protocol bounds"
+        );
+        inputs.verify_body_commitments()?;
         let raw = inputs.as_ssz_bytes();
-        self.push_inputs(inputs, &raw)?;
+        let block = derive_block_id(HeaderRoot(Hash(inputs.header.tree_hash_root().0)))
+            .0
+            .0;
+        self.push_inputs(inputs, &raw, || inputs.auth_roots(), block.into())?;
         Ok(self.digest)
     }
 
-    /// `inputs` is the canonical encoding of `r`. Returns the keys of the key
-    /// reveals among the obligations folded, which a caller that opens them
-    /// would otherwise derive from the candidate a second time.
-    fn push_inputs(&mut self, r: &ReplayInputs, inputs: &[u8]) -> Result<RevealKeys> {
-        r.verify_body_commitments()?;
+    // Both the standalone input path and compact reconstruction have checked
+    // the Open against this accumulator's schedule before reaching the fold.
+    fn push_inputs(
+        &mut self,
+        r: &ReplayInputs,
+        inputs: &[u8],
+        roots: impl FnOnce() -> Result<Vec<[u8; 32]>>,
+        block: B256,
+    ) -> Result<()> {
         let h = &r.header;
         let height = self
             .manifest
@@ -653,7 +689,6 @@ impl<'a> ReplayAccumulator<'a> {
                 && h.parent_id == self.parent.0,
             "record outside manifest history"
         );
-        r.verify_scheduled_time(self.schedule)?;
         ensure!(
             self.version == r.body.context.protocol_version
                 && self
@@ -669,14 +704,13 @@ impl<'a> ReplayAccumulator<'a> {
             "record context differs from batch time, version or header"
         );
         let digest = append_replay_height(self.digest, height, inputs)?;
-        let (roots, reveals) = r.auth_obligations()?;
-        self.auth = append_auth_height(self.auth, height, &roots)?;
+        self.auth = append_auth_height(self.auth, height, &roots()?)?;
         self.digest = digest;
         self.parent_time = Some(h.time);
-        self.parent = B256::from(derive_block_id(HeaderRoot(Hash(h.tree_hash_root().0))).0.0);
+        self.parent = block;
         self.count += 1;
 
-        Ok(reveals)
+        Ok(())
     }
 
     pub fn finish(self) -> Result<B256> {

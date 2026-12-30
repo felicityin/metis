@@ -166,7 +166,22 @@
       "authentication": "check the BuildContext version against the schedule at executionTime and enforce its enrollment policy on every NORMAL reveal, including cached openings. Validate the canonical algorithm encoding and network-bound ConsensusKeyID",
       "maxKeyBytes": 8192
     },
-    "budget": "both encoded and expanded sizes include the segment extent and the complete uncompressed dictionary",
+    "budget": {
+      "d": "dictionary bytes including LE32(count)",
+      "L": "4 + sum(22 + encodedLength) + d <= maxEncodedBytes",
+      "Q": "4 + sum(q) + d <= min(maxExpandedBytes, callerLimit)",
+      "R": "4 + sum(r) + d <= min(maxExpandedBytes, callerLimit)",
+      "q": "sum(4 + compactBytes) per segment, 1..maxExpandedSegmentBytes",
+      "r": "sum(4 + replayBytes) per segment, 1..maxExpandedSegmentBytes",
+      "admission": "Reserve R and r including each new dictionary entry once per Batch in R. Close a full segment before selecting the next prefix. Reserve NONE for the active segment. Use actual lengths of sealed segments.",
+      "preflight": "Check L, extent, dictionary and remaining Q before decoding a segment. Walk exactly count bounded records with tag, preceding Kind and predicate. For predicate 3 require both locator bytes, index below 16 and stage 1–7. Check the actual reveal count during restoration. Require MaxCandidateBytes in 1–8 MiB and the delivered tail at most that declaration. Check prefix, tail extent, replayBytes, segment r, exact exhaustion and remaining R before any callback from that segment. Checked arithmetic throughout. Only install after final verification."
+    },
+    "segment": {
+      "header": ["codecID:LE16","count:LE32","q:LE64","encodedLength:LE64"],
+      "body": "count nonempty LE32(compactBytes) || CompactRecord pairs, count > 0",
+      "none": "encodedLength == q",
+      "zstd": "One complete frame, window <= 16777216, dictionary ID flag 0, reserved bit 0, no skippable, trailing or concatenated frame. Verify checksum and content size when present and exact output q."
+    },
     "segmentStreamLength": "uint32-le",
     "segmentCodecIDs": {"none": 0, "zstd": 1},
     "maxEncodedBytes": 33292288,
@@ -175,13 +190,42 @@
     "maxRecordBytes": 12582912,
     "maxBlobs": 256
   },
+  "compactRecord": {
+    "vector": "testvectors/da/compact.json",
+    "types": "b = uint8, B = bytes32, u = LE64, all times absolute seconds. tail consumes exactly the rest of this record.",
+    "tags": {"1":"Auction NORMAL","2":"Auction NO_REVEAL","3":"Auction INVALID_PAYLOAD","5":"Validator NORMAL"},
+    "order": ["tag:b","first","executionRoot","validatorKeyID:B","openTime:u","executionTime:u","publicationPlan:B","maxCandidateBytes:u","consensusRoot:B","production"],
+    "first": {"if":"record index within this segment == 0","order":["network:B","height:u","parentID:B","parentE:u","parentTime:u","parentConsensusRoot:B","parentExecutionHash:B"]},
+    "executionRoot": {"if":"first or previous NORMAL","order":["parentExecutionRoot:B"]},
+    "production": {
+      "auction": ["attempt:u","sequencerIndex:u","amountGwei:u","sequencerKeyID:B","bidExecutionHash:B","noReveal","signedTime:u","decisionWindowStart:u","resultTime:u","invalid","tail"],
+      "noReveal": {"if":"tag == 2","order":["committedLength:u","committedHash:B"]},
+      "invalid": {"if":"tag == 3","order":["predicate:b","fault"],"predicates":[1,2,3,4,5]},
+      "fault": {"if":"predicate == 3","order":["index:b","stage:b"],"index":"< min(16,reveals.length)","stage":[1,2,3,4,5,6,7]},
+      "validator": ["executionHash:B","resultTime:u","tail"]
+    },
+    "columns": ["first","afterNormal","afterConsensusOnly","sszInputOffset"],
+    "prefixBytes": {"1":[417,265,233,804],"2":[457,305,273,804],"3":[418,266,234,804],"3:3":[420,268,236,806],"5":[345,193,161,522]},
+    "replayBytes": "sszInputOffset + compactBytes - selectedPrefixBytes <= maxRecordBytes",
+    "parent": "Reset only on a Segment boundary. H >= 1. Copy H-1 and ParentID. After the first, inherit network, H=prior.H+1, ParentID=prior.BlockID, E=prior.parent.E+prior.NORMAL, Time/ConsensusRoot/ExecutionHash from prior header. Inherit prior.parent.ExecutionRoot only after CL-only. Verify these links across segments too.",
+    "context": "Copy network, H and executionTime. Select supported ProtocolVersion by approved schedule at executionTime. One network and version per Batch. V1 pacing=1; parentTime<=openTime<=executionTime<=openTime+1; executionTime>0; resultTime>parentTime and >=executionTime. MaxCandidateBytes in [1048576,8388608]. State checks real EL time, roots, roles and configuration.",
+    "auction": "Attempt >= 1, check openTime+8. BidDeadline=openTime+2, SelectionDeadline=openTime+3, SignedTime in closed interval. RevealWindow=2, RevealDeadline=SignedTime+2. Apply replayRecord.decisionWindow; resultTime >= start and for tag 2 >= deadline. Header execution hash is bidExecutionHash on NORMAL, otherwise parentExecutionHash. Retain original bid.",
+    "reconstruct": "Use original tail (canonical candidate except predicate 1), empty only for tag 2. Descriptor=(1,1,length,objectHash), length 1..MaxCandidateBytes, committed pair for tag 2. Derive Open/AuctionID or Validator context root, Payload, BidID, Selection, Evidence, BodyRoot, Header and BlockID by native rules. Derive replay.recordHash from canonical replayRecord SSZ and BE32(replayBytes), then both ordered folds. No reset at Blob, Segment or proof shard boundaries."
+  },
   "proverTask": {
+    "nativeFixtures": {
+      "indices": ["testvectors/da/proof-inputs-maximum.json","testvectors/da/proof-inputs-capacity.json"],
+      "archives": "testvectors/settlement-capacity/{Archive}; use {Range}.inputs.json, {Range}.accepted.json and {Range}.blobs from the same archive",
+      "scope": "AcceptedPublicValues and AcceptedID refer to the development verifier. NativePublicValues changes only word three to the synthetic proof configuration. Route and Inputs are SSZ. No real proofs or production keys.",
+      "membership": "Batches in receipt order, one Signature journal per Batch. FirstBlob is zero-based in the concatenated file. Children = repeat(State,DataAvailability,PublicSignatureRange) then History. Aggregate binds all ordered task IDs and routes."
+    },
     "kinds": ["reserved", "SignatureLeaf", "SignatureRecursive", "PublicSignatureRange", "State", "DataAvailability", "History", "SettlementAggregation"],
     "inputsSSZFields": [["network", "Bytes32"], ["settlement", "Bytes32"], ["protocolVersion", "uint32"], ["startHeight", "uint64"], ["endHeight", "uint64"], ["parentBlockID", "Bytes32"], ["lastBlockID", "Bytes32"], ["parentAnchor", "Bytes32"], ["batchRef", "Bytes32"], ["historyCheckpoint", "Bytes32"], ["statement", "Bytes32"], ["dependencies", "List[Dependency,1024]"]],
     "batchRef": "BatchID for per-Batch tasks. BatchCommitment for History and SettlementAggregation.",
     "settlementStatus": {"method":"GetSettlementStatus","inputs":["SettlementTarget","BatchCommitment"],"observed":["Network","BatchCommitment","ProofConfigHash","AcceptedID","StartHeight","EndHeight","L1BlockHash","Finalized","Evidence"],"authority":"Independently authenticate the record and L1 view."},
     "dependencySSZFields": ["taskID:Bytes32", "programID:Bytes32", "verifyingKeyID:Bytes32", "formatID:Bytes32"],
-    "preparedInput": {"kinds": {"replay": 1, "signature": 2, "signerKeys": 3}, "id": "keccak256(uint8(kind) || SSZ(object))", "pin": ["batchID", "height", "kind"]},
+    "preparedHandoff": "Match signer openings to the network-scoped role KeyIDs before durable collection. Require Sequencer then Validator for Auction and only Validator for a Validator build. After checking the installed cursor, both builders seal a displaced durable prefix locally before reading the next task. Reconcile the anchor even for a covered offline range. After rollback, traverse preceding tasks up to the pending parent. Single-Batch recovery stops at the first verified task and renews target custody before returning it. Seal before probing or repairing a task that spans the prefix. Preserve the existing selection until the source is checked. Retain custody of the sealed replacement. Sync the intent and originals. Compare the exact serialized intent online and read back the compression preference, all pins, the first full parent and the ordered replay fold before indexing or clearing the prefix. Compare Blob bytes online and verify ordered KZG hashes on writable restart. Keep the original task, PreparedAt and compression preference on reuse or repair. A failed freeze or repair readback blocks collection until writable reopen.",
+    "preparedInput": {"kinds": {"replay": 1, "signature": 2, "signerKeys": 3}, "id": "keccak256(uint8(kind) || SSZ(object))", "pin": ["batchID", "height", "kind"], "binding": "Replay height and canonical inputs from recovered Batch, sidecar RecordHash, role signature count and KeyReveal witness count from the replay obligations, signer KeyIDs in role order"},
     "taskStates": ["reserved", "waitingForInputs", "prepared", "running", "verified", "failed", "cancelled"],
     "statementEncoding": "K(K(UTF8(domain)) || SSZ(fields)). All fields are required and nonzero. Bare hash fields are Bytes32. K is Keccak256. Bind to the complete Inputs and approved ordered dependencies.",
     "historicalContext": "Authenticated parent CL consensus root of the entire signature range, supplied independently. Every SignatureLeaf and SignatureRecursive in the same tree binds this root. Verify the historical roles at each individual height.",
@@ -306,7 +350,7 @@
     "cursor": ["Through", "AcceptedID", "Archives", "RemovedSidecars", "ReleasedBytes"],
     "archiveReceiptPath": "GET /signature-coverage/<0x-prefixed BatchCommitment>",
     "archiveReceipt": ["BatchCommitment", "AcceptedID", "StartHeight", "EndHeight", "FailureDomains[2]"],
-    "preparedWitnessRelease": "target-scoped explicit closure, durable custodian pins, exact locally reclaimed finalized replay, fresh dual archive recovery and no outstanding object references",
+    "preparedWitnessRelease": "Target-scoped explicit closure requires exact locally reclaimed finalized replay, fresh dual archive recovery and no durable custodian pins. The last target permanently closes this BatchID in the archive. Other BatchIDs may independently pin identical bytes. Delete shared signing objects only after the final live reference closes.",
     "signingRetirementSSZ": ["NetworkInstanceID:Bytes32", "KeyID:Bytes32", "Through:uint64", "LastBlockID:Bytes32", "AcceptedID:Bytes32"],
     "retiredHeightRule": "reject consensus signing H <= Through before reservation and dispatch"
   },

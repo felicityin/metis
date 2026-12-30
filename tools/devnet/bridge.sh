@@ -65,26 +65,23 @@ esac
 mkdir -p "$work" "$work/site" "$work/window"
 if [[ ! -s "$work/compose-project" ]]; then printf '%s\n' "$project" > "$work/compose-project"; fi
 if [[ ! -f "$work/network/consensus/genesis.ssz" ]]; then
-  generator=${ETHGEN:-.local/bin/ethgen}
-  if [[ ! -x "$generator" && -z ${ETHGEN:-} ]]; then
-    mkdir -p .local/bin; GOBIN="$PWD/.local/bin" go install github.com/islishude/eth-genesis-generator/cmd/ethgen@v0.0.3
-  fi
+  source tools/l1/ethgen.sh
   deployer_prefund=$(node tools/bridge/accounts.mjs deployer-prefund)
   "$generator" init --preset-base minimal --out "$work" --chain-id 754157 --validator-count 64 --fork gloas --execution-contracts system,utils --consensus-param SLOT_DURATION_MS=3000 --prefund "$deployer_prefund"
   "$generator" generate --config "$work/genesis.yaml" --out "$work/network"
   (umask 077; openssl rand -hex 32 > "$work/jwt")
 fi
-if [[ ! -s "$work/validator-keys.json" ]] || ! docker inspect "$project-"{el0,el1,bn0,bn1,validator,validator-right}"-1" 2>/dev/null |
+if [[ ! -s "$work/validator-keys.json" ]] || ! docker inspect "$project-"{el0,el1,bn0,bn1,prysm-validator,lighthouse-validator}"-1" 2>/dev/null |
   jq -e 'length == 6 and all(.[]; .State.Running)' >/dev/null; then
   if [[ -s "$work/validator-keys.json" ]]; then
-    docker compose -p "$project" -f tools/l1/compose.yaml stop validator validator-right
+    docker compose -p "$project" -f tools/l1/compose.yaml stop prysm-validator lighthouse-validator
   fi
   bash tools/l1/up.sh
 fi
 # A revalidated pre-shutdown tip alone does not show that validators resumed
 # proposing. Both execution clients must have installed a new block.
 if [[ -s "$work/beacon-revalidated.json" ]]; then
-  trap 'docker compose -p "$project" -f tools/l1/compose.yaml stop validator validator-right' EXIT
+  trap 'docker compose -p "$project" -f tools/l1/compose.yaml stop prysm-validator lighthouse-validator' EXIT
   previous=$(jq -er '.envelope.signed_execution_payload_envelope.message.payload.block_number | tonumber' "$work/beacon-revalidated.json")
   deadline=$((SECONDS+120))
   for pair in el0 el1; do

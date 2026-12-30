@@ -319,6 +319,28 @@ Rebuild the checkpoint ID and the protocol and history version combinations with
 
 ### DA packing and settlement fixtures
 
+Codec 1 projects the installed signed record to [compact bytes](design/da-settlement/publication.md#34-compactrecord-da-codec-1) within each Segment. Compare the recovered canonical SSZ to the signed source before comparing identities. Preserve the native history, signature vectors, fee inputs and protocol commitments for fixed endpoints. Use a separate checkout and output directory for candidates. Review the seven production JSON files for changes outside `Batch`, check `reentry.blob.gz` against that same source, and inspect the output paths in [refresh-da.sh](../tools/genesis/refresh-da.sh) before running it. Regenerate derived physical identities only after verifying the input history. Keep the live `accepted-range.json` independent of the local `current-range.json`.
+
+Start with `make contracts-build` and `mkdir -p build`. Generate the reference bytes with `node spec/testvectors/scripts/compact.mjs > build/compact.json`. The generator uses native SSZ offsets, typed tree roots and the signed schedule history. It checks all 15 prefix lengths, 768 and 942 bytes for the two NONE layouts and the three scheduled streams. Check `da/compact.json` before updating `segment/`, `pair/`, `proven-stream.json`, the current and backlog ranges and `scheduled.json`. In `proven-stream.json`, `encodedBytes`, `compactExpandedBytes` and `expandedBytes` are L, Q and R respectively.
+
+#### Scheduled replay in both builds
+
+Generate a candidate with `METIS_COMPACT_EXPORT="$PWD/build" go test -count=1 ./node -run '^TestScheduledHubBacklog$'`. Compare `build/scheduled.json` with the three independent streams in `build/compact.json` and check the Manifests, BatchIDs, versioned hashes and prefixes. After review, run the ordinary Go test without the export variable. Run each Rust filter once per build. Require one executed test each time. The default build verifies V1 and observes rejection of unsupported V2. Only the isolated debug build can process all five heights with the synthetic V2/V3 rules.
+
+```sh
+go test -count=1 ./node -run '^TestScheduledHubBacklog$'
+cargo test --locked -p metis-execution-stf --test normal scheduled_hub_backlog -- --exact
+cargo test --locked -p metis-da-blob --test segment scheduled_compact_replay -- --exact
+(
+  export RUSTFLAGS='--cfg metis_test_versions' CARGO_TARGET_DIR="$PWD/build/test-versions"
+  cargo test --locked -p metis-execution-stf --test normal scheduled_hub_backlog -- --exact
+  cargo test --locked -p metis-da-blob --test segment scheduled_compact_replay -- --exact
+  cargo test --locked -p metis-da-blob --test aggregation
+)
+```
+
+#### Packing and commitments
+
 Check [V1 packing](design/da-settlement/publication.md#41-254-bit-blob-packing) against the [shared group](../spec/testvectors/da/blob-packing.json). In a separate checkout of [OP Stack v1.13.2](https://github.com/ethereum-optimism/optimism/blob/v1.13.2/op-service/eth/blob.go), call `eth.Blob.FromData` with 123 zero bytes followed by the 127 decoded `input` bytes. OP adds four header bytes. Compare raw bytes `[128,256)` to `packed` and to the first 128 bytes of Metis `da.Pack(input)`. For a full-Blob differential check, repeat the input and truncate to N bytes. Compare OP's encoding with Metis packing of `0x00 || BE24(N) || data` for N = 1, 27, 28, 59, 60, 91, 92, 123, 124, 126, 127, 128, 130043 and 130044. Only this comparison adds the OP header.
 
 The [State shard generator](../spec/testvectors/scripts/state-shards.mjs) pins the ordered root of the six-record recovery history. When the carrier changes, rebuild the stream from the generator's unsigned records, with one NONE Segment per record and an empty dictionary. To obtain each headerless 130,048-byte payload's encoding independently, zero-extend the last payload and split it after 1,023 groups. Encode each part with OP after 123 zero bytes. Discard the first raw group from both results. Join the next 1,023 groups from the first result and the next group from the second. Compute each full KZG versioned hash and pass the ordered hashes to `blobHashRoot` in [blob-coverage.mjs](../tools/da/blob-coverage.mjs). Update the pinned root, regenerate `state-shards.json` with `node spec/testvectors/scripts/state-shards.mjs` and check it against the signed history with `go test -count=1 ./prover -run '^TestStateShardConnection$'`.
@@ -329,12 +351,28 @@ Generate a candidate with `node spec/testvectors/scripts/statements.mjs > build/
 
 ```sh
 node --test tools/da/*.test.mjs
-for name in merkle-group manifest-abi settlement-ranges statements state-shards; do
+for name in compact merkle-group manifest-abi settlement-ranges state-shards statements; do
   node "spec/testvectors/scripts/$name.mjs" | cmp - "spec/testvectors/da/$name.json" || exit 1
 done
 ```
 
 The `merkle-group` generator independently counts omitted siblings for every legal group in the base and candidate trees. It checks the distribution of proof lengths, per-group changes and the aggregate reduction for every Batch above six Blobs.
+
+Check the publication workload in a new directory. The test builds each signed history, freezes it, checks the intended height span and Blob count, then recovers and compares every record. With no destination it skips. Require all 24 cases, the ordered hashes in each JSON file and the complete Blob sizes.
+
+```sh
+(
+  set -eu
+  inputs=$(mktemp -d "$PWD/build/publication.XXXXXX")
+  METIS_PUBLICATION_INPUTS="$inputs" go test -count=1 -v -timeout=45m ./node -run '^TestPublicationGasInputs$'
+  for n in 1 2 5 6 7 8 11 12 13 18 19 24 25 65 78 79 128 129 133 193 248 249 255 256; do
+    test -s "$inputs/$n.json"
+    test "$(wc -c < "$inputs/$n.blobs")" -eq "$((n * 131072))"
+  done
+)
+```
+
+#### Development deployments
 
 Run `make contracts-build` and start each live gate with a fresh local deployment. Set `RUN` to its `build/settlement.*` directory. Verify the successful receipts, ordered Blob counts, independent `CommonHead` including both roots, `VerifiedThrough`, final `TargetAcceptedID` and empty `Gap` before copying any output. Each deployment has its own identity and checkpoint. Keep private deployment files out of the shared archives.
 
@@ -345,6 +383,10 @@ Run `make contracts-build` and start each live gate with a fresh local deploymen
 | `bash tools/da/settlement-live.sh capacity-range` | 70 | `capacity-range-history.tar.gz` for 256 + 1 | `settlement-capacity/history-256.tar.gz` |
 | `bash tools/da/settlement-live.sh capacity` | 70 | Separate 256 and 1 Blob acceptances | Local cost and replay evidence only |
 | `bash tools/da/settlement-live.sh maximum-recovery` | 6 | `maximum-recovery-history.tar.gz` with nine final Blobs | `settlement-capacity/maximum-recovery-history.tar.gz` |
+| `bash tools/da/settlement-live.sh snapshot` | 5 | H2 finalized while publication reaches H5 on cold start and restart; signed and unsigned snapshots agree | Local only |
+| `bash tools/da/settlement-live.sh bridge` | 18 | Enabled Outbox, two messages, H18/E17 recovery and Rust `bridge_ranges` | Local only |
+
+For each exported pair run `cargo run --locked --quiet -p metis-da-blob --bin verify-da -- "$RUN/$NAME.inputs.json" "$RUN/$NAME.blobs"` with the matching prefix, for example `first`, `next`, `maximum` or `capacity`. Compare the output network, ordered IDs, height and execution-time interval, three commitments and total Blob count to that run's Prepared list and acceptance. Exercise publication and branch replacement separately with `bash tools/da/live-check.sh`, `bash tools/da/indexed-live.sh` and `bash tools/da/settlement-reorg.sh`.
 
 For each Safe and maximum-recovery run, execute `node tools/da/check-publication-export.mjs "$RUN" safe` or `node tools/da/check-publication-export.mjs "$RUN" maximum-recovery` respectively. The check reorders the log selection in a private copy, then changes one input per case. Both exports must reject the old registration wrapper, two-word events, a different group, missing first publication, incorrect ordering and a changed registration, publication or acceptance log index. Keep the original receipts and blocks for independent verification.
 
@@ -361,6 +403,115 @@ For a new development proof under a second approved program, supply `--proof-con
 Use the scenario-specific producers when refreshing the live archives for the wallet, five-process network, operating funds and L1 settlement. [Wallet](plans/m0.md#m05-wallet-transaction-interval-vector) · [Five-process network](plans/m4.md#development-of-the-five-process-core-network) · [Operating funds](plans/m4.md#cost-reconciliation-and-operating-funds) · [L1 capacity settlement](plans/m5.md#single-transaction-settlement-and-resource-bounds) · [L1 maximum recovery settlement](plans/m5.md#independent-publication-and-settlement-of-a-maximum-recovery-round-penalty-block)
 
 Use the [development plan](plans.md) to find milestone acceptance evidence for a height, network identity, or protocol behavior. To set up a devnet for ongoing use, see the [devnet guide](guides/devnet.md).
+
+#### Rebuild native proof inputs
+
+Use the two [fixture indices and archives](design/da-settlement/proof.md#native-delivery-fixtures) from one checkout. Install the locked JS and contract dependencies, then run the following from the root. The tests read only the bundled inputs. Check both Go subtests, both JS inventory cases, the Rust delivery test and all three archive replays. A clean run needs neither a running node nor prover credentials.
+
+```sh
+make contracts-build
+unset METIS_REPLAY_PROOF_INPUTS METIS_CAPACITY_RUN METIS_RECOVERY_SETTLEMENT
+go test -count=1 -v ./prover -run '^Test(ReplayProofInputs|StateShardConnection)$'
+node --test tools/da/manifest.test.mjs
+cargo test --locked -p metis-execution-stf --test delivery --test normal -- archived_proof_inputs capacity_batch maximum_recovery_settlement
+cargo test --locked -p metis-da-blob --test aggregation --test settlement --test segment
+cargo test --locked -p metis-protocol --test signature_batch --test state_shards
+```
+
+To refresh after a reviewed archive change, set `METIS_REPLAY_PROOF_INPUTS` to a new empty directory for `go test -count=1 ./prover -run '^TestReplayProofInputs$'`. Inspect both `proof-inputs-*.json` against the corresponding archive. Check each ordered member, the H39 intermediate state, facts, journals, dependencies and the distinction between accepted and synthetic public values. Copy only reviewed indices into `spec/testvectors/da/`, clear the variable and repeat the checks above. A production run additionally requires the [complete delivery and external checks](guides/da-settlement.md#checking-a-proof-delivery).
+
+#### Measure Codec 1
+
+Use Python 3.10 or later with assertions enabled, `/usr/bin/time`, identical toolchains and each checkout’s locked dependencies. The [driver](../tools/da/benchcodec/run.py) compiles temporary tests in each tree and removes their sources after compilation. Use clean trees, a fresh output directory and the same baseline signed histories for both implementations. Reserve both trees for the measurement. Run one implementation at a time and keep unrelated work off the measurement host for timing comparisons.
+
+Run the driver from this checkout. It was added after the two measured revisions. To reproduce the historical comparison, leave both commits below pinned. To measure the latest implementation, change only `candidate_rev` to `working-tree` below. Use a fresh run directory and record any local changes. Keep each result with its own pair of revisions.
+
+The historical candidate predates a rebase. A fresh clone may lack that object. The commands fetch missing commits by full ID from `origin`. If the remote no longer serves a commit, set `codec_remote` to a mirror retaining the original objects. Stop the historical comparison if either revision is unavailable.
+
+```sh
+set -eu
+mkdir -p build
+pair=$(mktemp -d "$PWD/build/codec.XXXXXXXX")
+baseline_rev=65d4c4a6271bba454c93b4739f009c6b7a4b5548
+candidate_rev=89c5c4af0b657c54fbd0ebf39fb397b3be793b66
+codec_remote=$(git remote get-url origin)
+checkout_codec_revision() {
+  git clone --local --no-hardlinks --no-checkout . "$1"
+  if ! git -C "$1" cat-file -e "$2^{commit}" 2>/dev/null; then
+    git -C "$1" fetch --no-tags "$codec_remote" "$2"
+  fi
+  git -C "$1" checkout --detach "$2"
+}
+baseline="$pair/codec-old"
+checkout_codec_revision "$baseline" "$baseline_rev"
+if [ "$candidate_rev" = working-tree ]; then
+  candidate=$PWD
+  git status --short
+else
+  candidate="$pair/codec-historical"
+  checkout_codec_revision "$candidate" "$candidate_rev"
+fi
+for tree in "$baseline" "$candidate"; do
+  git -C "$tree" rev-parse HEAD
+  make -C "$tree" bootstrap-contracts contracts-build
+done
+python3 tools/da/benchcodec/run.py "$baseline" "$candidate" "$pair/run"
+python3 tools/da/benchcodec/report.py "$pair/run" > "$pair/codec.csv"
+python3 tools/da/benchcodec/check_report.py "$pair/run"
+for tree in "$baseline" "$candidate"; do
+  (
+    cd "$tree"
+    go test -run '^$' -bench '^(BenchmarkReplayDictionary|BenchmarkPreparedHistory)$' -benchmem -count=5 ./da
+    bash tools/da/indexed-backlog.sh
+  )
+done
+```
+
+Read [the measurements](plans/m5.md#compact-record-measurements) and [per-Batch CSV](plans/m5-codec.csv) alongside the fresh output. The driver runs Go, Rust release and separate instrumented tests in baseline and candidate order. Each `*.semantic` includes signed bytes, canonical SSZ, RecordHash, BlockID, statements and ordered roots. For each range the opposite Go binary exports `*.signed` and computes `*.source` with fresh initial commitments for that range. The Rust `check_source_folds` test decodes the signed inputs, compares canonical SSZ and checks all three intermediate values at every height outside the timed loops. The report checks every Replay, Auth and BlockID step against `*.fold` and compares dictionaries for common layouts. The negative checks change intermediate steps while keeping the terminal Manifest intact. They must fail at H1 even for a changed NONE partition. Check `heights.csv` for delivered, wire and canonical lengths per height.
+
+In the CSV, `segments` lists `count:codec:q:e` in order. `tx` counts six-position sends rounded up per Batch. `groups` counts occupied 127-byte groups and `tail` sums unused payload bytes. Times are in nanoseconds. Go `bytes` and `allocs` include archive reads for the Builder. `heapInUse` samples the heap after construction and reads. Check `go.log` and `rust.log` for peak process resident memory. Inspect `calls.out` against the corresponding checkout’s source lines. Both `idle.out` and `retries.out` require five appends and one seal. The first reads the durable H4 cursor ten times in one H5 load. The second drives the Builder's HTTP retry loop. The local server receives one request per height through H4, returns ten consecutive HTTP 503 responses for H5 and succeeds on request eleven. Each test compares the entire Blob to uninterrupted collection.
+
+For the [three-way recovery control](plans/m5.md#go-recovery-control), use a checkout containing all three commits below. The first two build the original SSZ and compact carriers. The third supplies the test driver and the two optimized readers. The compact carrier revision predates `checkCompactContext`, which the optimized SSZ reader needs.
+
+```sh
+set -eu
+mkdir -p build
+control=$(mktemp -d "$PWD/build/recovery.XXXXXXXX")
+baseline="$control/ssz"
+candidate="$control/compact"
+reader="$control/reader"
+mkdir "$baseline" "$candidate" "$reader" "$control/old" "$control/new"
+git archive 06b5270d64fc17aa8db2979ed951f532c64080ba | tar -xf - -C "$baseline"
+git archive 4176ac7959d51d7331bbc8678fa272698f21bbec | tar -xf - -C "$candidate"
+git archive 8bcc3ed4d2a38f9aeb1f2ea86b1ccf45b11af0f9 | tar -xf - -C "$reader"
+for tree in "$baseline" "$candidate"; do
+  cp "$reader/tools/da/benchcodec/measurement_test.go.in" "$tree/da/measurement_test.go"
+done
+measure_codec_inputs() {
+  VECTORS="$baseline/spec/testvectors" OUTPUT="$control/$2" \
+    go -C "$1" test -count=1 ./da -run "^$3$"
+}
+measure_codec_inputs "$baseline" old TestMeasureCodec
+measure_codec_inputs "$candidate" new TestMeasureCodec
+measure_codec_inputs "$baseline" new TestSourceFolds
+measure_codec_inputs "$candidate" old TestSourceFolds
+python3 "$reader/tools/da/benchcodec/recovery.py" "$baseline" "$reader" "$control"
+```
+
+Each build exports the signed source for the other build's batch boundaries. The Go overlays in `recovery.py` verify canonical SSZ against those signed inputs before timing. Compare the medians of five single-pass samples for wall time, process CPU time, allocated bytes, encoded bytes and Blob counts. The optimized SSZ reader is only compiled for this control.
+
+Compare grouped, interleaved and concurrent requests for the three witness parts with the same benchmark on the original and updated archive. Copy only the test driver into the original source tree. Each iteration reopens the archive before timing. `replay-pins/op` counts logical references read from the store. The OS file cache can remain warm.
+
+```sh
+set -eu
+mkdir -p build
+base=$(mktemp -d "$PWD/build/prepared.XXXXXXXX")
+git archive 4176ac7959d51d7331bbc8678fa272698f21bbec | tar -xf - -C "$base"
+cp da/prepared_read_test.go "$base/da/"
+for tree in "$base" .; do
+  go -C "$tree" test -count=1 ./da -run '^$' -bench '^BenchmarkPreparedInputReads$' -benchtime=15x -benchmem
+done
+```
 
 ### Publication gas comparison
 

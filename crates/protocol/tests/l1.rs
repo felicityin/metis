@@ -483,15 +483,25 @@ fn authority_words_follow_the_file() {
     assert_eq!(words.tag, alloy_primitives::keccak256(L1_AUTHORITY_TAG));
     assert_eq!(words.chainId, file["chain"]["chainId"].as_u64().unwrap());
     assert_eq!(words.blobForks.len(), 7);
-    assert_eq!(words.hasAmsterdam, !file["chain"]["amsterdamTime"].is_null());
+    assert_eq!(
+        words.hasAmsterdam,
+        !file["chain"]["amsterdamTime"].is_null()
+    );
     assert_eq!(
         authority_hash(&authority),
         alloy_primitives::keccak256(words.abi_encode())
     );
 
     let mut other = file.clone();
-    let checkpoint = other["lightClient"]["Checkpoint"].as_str().unwrap().to_owned();
-    let last = if checkpoint.ends_with("00") { "01" } else { "00" };
+    let checkpoint = other["lightClient"]["Checkpoint"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let last = if checkpoint.ends_with("00") {
+        "01"
+    } else {
+        "00"
+    };
     other["lightClient"]["Checkpoint"] =
         serde_json::json!(format!("{}{}", &checkpoint[..checkpoint.len() - 2], last));
     let other = Authority::from_json(&other).unwrap();

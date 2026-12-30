@@ -27,3 +27,9 @@ kzg = ["alloy-eips/kzg"]
 name = "verify-da"
 path = "src/bin/verify-da.rs"
 required-features = ["kzg"]
+
+[dev-dependencies]
+flate2.workspace = true
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(metis_test_versions)"] }

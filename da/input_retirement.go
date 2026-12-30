@@ -19,6 +19,17 @@ const releasedInputPrefix byte = 'x'
 
 var ErrPreparedInputReleased = errors.New("prepared signing witness retired")
 
+func (a *Archive) checkWitnessOpen(id common.Hash) error {
+	closed, err := a.db.Has(objectKey(releasedInputPrefix, id))
+	if err != nil {
+		return err
+	}
+	if closed {
+		return ErrPreparedInputReleased
+	}
+	return nil
+}
+
 func (a *Archive) inputOwners(p Prepared) (map[string]bool, error) {
 	owners := make(map[string]bool)
 	prefix := objectKey(inputOwnerPrefix, p.ID)
@@ -64,7 +75,10 @@ func (a *Archive) selectPreparedTask(p Prepared, target SettlementTarget, select
 	}
 	tx := a.db.NewBatch()
 	defer tx.Close()
-	if err := a.retainTask(tx, p, target, true); err != nil {
+	if err := a.retainInputs(tx, p, target, true); err != nil {
+		return err
+	}
+	if err := tx.Put(taskSlot(p.Manifest.StartHeight, target), p.ID[:]); err != nil {
 		return err
 	}
 	if a.handoffErr = tx.Write(); a.handoffErr != nil {
@@ -74,7 +88,7 @@ func (a *Archive) selectPreparedTask(p Prepared, target SettlementTarget, select
 	return a.handoffErr
 }
 
-func (a *Archive) retainTask(tx ethdb.Batch, p Prepared, target SettlementTarget, existing bool) error {
+func (a *Archive) retainInputs(tx ethdb.Batch, p Prepared, target SettlementTarget, existing bool) error {
 	prefix := objectKey(inputOwnerPrefix, p.ID)
 	if existing {
 		owners, err := a.inputOwners(p)
@@ -92,10 +106,7 @@ func (a *Archive) retainTask(tx ethdb.Batch, p Prepared, target SettlementTarget
 	if err := tx.Put(append(prefix, target.Key()...), nil); err != nil {
 		return err
 	}
-	if err := tx.Delete(objectKey(releasedInputPrefix, p.ID)); err != nil {
-		return err
-	}
-	return tx.Put(taskSlot(p.Manifest.StartHeight, target), p.ID[:])
+	return a.checkWitnessOpen(p.ID)
 }
 
 // ReleasePreparedSignatures closes the caller's task on the supplied finalized
@@ -183,6 +194,7 @@ func (a *Archive) compactInputObjects() error { return a.db.Compact([]byte{'o'},
 
 func (a *Archive) matchedWitnessObjects(ctx context.Context, p Prepared, installed func(uint64) (protocol.ReplayRecord, error)) (map[common.Hash]bool, error) {
 	candidates := make(map[common.Hash]bool)
+	sum := p.Manifest.InitialReplayCommitment()
 	for h := p.Manifest.StartHeight; ; h++ {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -207,10 +219,24 @@ func (a *Archive) matchedWitnessObjects(ctx context.Context, p Prepared, install
 		if err != nil || len(ref) != common.HashLength {
 			return nil, errors.Join(err, errUnusableArtifact)
 		}
-		candidates[common.Hash(ref)] = true
+		// Only reclaim a signing object bound to this exact finalized replay.
+		id := common.Hash(ref)
+		sidecar, err := a.readInputObject(SignatureInput, id)
+		if err != nil {
+			return nil, err
+		}
+		hash, err := protocol.ReplayRecordHash(h, raw)
+		if err != nil || !matchesSidecar(sidecar, hash, &r) {
+			return nil, errUnusableArtifact
+		}
+		sum = appendReplayHash(sum, hash)
+		candidates[id] = true
 		if h == p.Manifest.EndHeight {
 			break
 		}
+	}
+	if sum != p.Manifest.ReplayCommitment {
+		return nil, errUnusableArtifact
 	}
 	return candidates, nil
 }
@@ -277,24 +303,11 @@ func (a *Archive) SetPreparedWitnessPin(id, owner common.Hash, hold bool) error 
 		return err
 	}
 	if hold {
-		closed, err := a.db.Has(objectKey(releasedInputPrefix, id))
-		if err != nil {
+		if err := a.checkWitnessOpen(id); err != nil {
 			return err
 		}
-		if closed {
-			return ErrPreparedInputReleased
-		}
-		for h := p.Manifest.StartHeight; ; h++ {
-			ref, err := a.readInputKey(proverInputRef(id, h, SignatureInput))
-			if err != nil || len(ref) != common.HashLength {
-				return errors.Join(err, errUnusableArtifact)
-			}
-			if _, err := a.readInputObject(SignatureInput, common.Hash(ref)); err != nil {
-				return err
-			}
-			if h == p.Manifest.EndHeight {
-				break
-			}
+		if err := a.checkPinnedInputs(p, nil); err != nil {
+			return err
 		}
 		if err := a.db.Put(key, nil); err != nil {
 			return err

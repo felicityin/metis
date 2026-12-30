@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"math/big"
 	"os"
 	"path/filepath"
@@ -20,10 +21,11 @@ import (
 func TestProvenReplayStream(t *testing.T) {
 	const vectors = "../spec/testvectors/da"
 	vector, err := jsonfile.Read[struct {
-		Source          string
-		StreamKeccak256 common.Hash
-		EncodedBytes    int
-		RecordCount     int
+		Source                              string
+		StreamKeccak256                     common.Hash
+		EncodedBytes                        int
+		ExpandedBytes, CompactExpandedBytes int
+		RecordCount                         int
 	}](filepath.Join(vectors, "proven-stream.json"))
 	if err != nil {
 		t.Fatal(err)
@@ -51,15 +53,22 @@ func TestProvenReplayStream(t *testing.T) {
 	if err := m.VerifyReplayCommitments(replay, v1Schedule); err != nil {
 		t.Fatal(err)
 	}
-	// The two V1 Opens agree with each other. Only the second conflicts
-	// with this schedule, even when V2 permits exactly the same algorithms.
+	expanded := 8
+	for i := range replay {
+		expanded += 4 + replay[i].SizeSSZ()
+	}
+	if vector.ExpandedBytes != expanded || vector.CompactExpandedBytes != 8+int(binary.LittleEndian.Uint64(stream[10:])) {
+		t.Fatal("expanded budgets")
+	}
+	// Compact inputs derive their versions from the schedule. Identical
+	// algorithms do not allow a Batch to span the activation.
 	changed, err := protocol.NewSchedule(1, 0, []protocol.ProtocolUpgrade{{Timestamp: m.EndExecutionTime, Version: 2}},
 		protocol.RuleTransition{From: 1, To: 2, Rules: protocol.V1Rules()})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := DecodeProvenReplay(stream, changed); err == nil {
-		t.Fatal("decoded a V1 Open at the V2 boundary")
+	if _, err := DecodeProvenReplay(stream, changed); !errors.Is(err, errMixedReplayVersions) {
+		t.Fatalf("expected a mixed-version Batch at the V2 boundary, got %v", err)
 	}
 	wrong := m
 	wrong.AuthListCommitment[0] ^= 1
@@ -99,6 +108,8 @@ func TestCurrentReplayRange(t *testing.T) {
 		t.Fatal(err)
 	}
 	var encoder segmentEncoder
+	var previous protocol.CommitResult
+	expanded := emptyCarrierOverhead
 	for _, wire := range wires {
 		record, err := protocol.DecodeRecord(wire)
 		if err != nil {
@@ -108,10 +119,9 @@ func TestCurrentReplayRange(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		raw, err := protocol.MarshalSSZ(&replay)
-		if err != nil {
-			t.Fatal(err)
-		}
+		raw := appendCompact(nil, &replay, previous)
+		previous = protocol.CommitResult(replay.Header.Kind)
+		expanded += segmentRecordExtentBytes + replay.SizeSSZ()
 		if err = encoder.append(raw, true); err != nil {
 			t.Fatal(err)
 		}
@@ -173,9 +183,10 @@ func TestCurrentReplayRange(t *testing.T) {
 		Source   string      `json:"source"`
 		Encoded  int         `json:"encodedBytes"`
 		Expanded int         `json:"expandedBytes"`
+		Compact  int         `json:"compactExpandedBytes"`
 		Count    int         `json:"recordCount"`
 		Digest   common.Hash `json:"streamKeccak256"`
-	}{source, len(stream), encoder.raw.Len() + emptyCarrierOverhead, len(wires), crypto.Keccak256Hash(stream)}
+	}{source, len(stream), expanded, encoder.raw.Len() + emptyCarrierOverhead, len(wires), crypto.Keccak256Hash(stream)}
 	compareRangeVector(t, source, rangeVector)
 	compareRangeVector(t, "proven-stream.json", streamVector)
 }

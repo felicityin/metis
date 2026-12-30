@@ -12,9 +12,9 @@ The shutdown procedure waits for both Beacon nodes to authenticate the committee
 
 The initial Beacon configuration request times out after three seconds. If the committee check or tip capture fails, `make bridge-devnet-down` still stops the Compose project and returns an error. Check the Beacon logs and keep both databases. Without a saved tip, the next start waits for both clients to report the same canonical, fully executed head from their retained data. It cannot rebroadcast a missing envelope or reconstruct blob sidecars. If the heads cannot be reconciled, both validators stay offline.
 
-Run `make bridge-devnet-up` with the same directory. Prysm can replay the unfinalized suffix from Lighthouse. Both pairs must confirm the saved Beacon root and execution hash before either validator resumes. Before starting the validators, the launcher renames `beacon-resume.json` to `beacon-revalidated.json`. Both pairs must then advance and authenticate finality beyond that execution block. Success moves the record to `beacon-restored.json`. If this check fails, the launcher stops both validators. If the network stops during the check, run the same start command again. It rediscovers the common executed head, which may have advanced since the planned stop.
+Restart with the same directory. Prysm can replay the unfinalized suffix from Lighthouse. Both pairs must confirm the saved Beacon root and execution hash before either validator resumes. Before starting the validators, the launcher renames `beacon-resume.json` to `beacon-revalidated.json`. Both pairs must then advance and authenticate finality beyond that execution block. Success moves the record to `beacon-restored.json`. If this check fails, the launcher stops both validators. If the network stops during the check, run the same start command again. It rediscovers the common executed head, which may have advanced since the planned stop.
 
-For a planned restart, keep both validators running during compilation. The browser acceptance test uses the following sequence to keep the pause short. Leave the checkout unchanged between these commands. The final command runs the same startup and verification steps as `make bridge-devnet-up` with the artifacts built before shutdown.
+For a [client upgrade](genesis-and-l1.md#upgrade-an-existing-dual-client-l1), build the target revision before stopping the old services. For a planned restart on the same revision, use the browser acceptance sequence below. Keep both validators running during compilation and leave the checkout unchanged between these commands. The final command runs the same startup and verification steps as `make bridge-devnet-up` with the artifacts built before shutdown.
 
 ```sh
 make bridge-devnet-build
@@ -23,6 +23,8 @@ bash tools/devnet/bridge.sh up
 ```
 
 Inspect `shutdown.committee.log` and `restored.committee.log` in the work directory for each period’s participation and finalized root. A committee check can take up to two 64-slot periods with three-second slots. A brief pause may cross a boundary. The signed header, its finalized checkpoint and the strictly later signature must all belong to the same period. If only the last slot of the next period remains or the whole period has passed, startup identifies the missing period and leaves both validators stopped. An earlier restart can still fail if the committee never finalized a checkpoint from that period. Preserve the data and the original checkpoint. Restart cannot replace the missing proof. If authenticated recovery is unavailable, use a fresh directory and project for a new development chain.
+
+If setup stops after signing an Ethereum transaction, keep the saved `*.tx` files. On restart, the bridge checks the submitting client first and rebroadcasts the saved bytes only if both clients report the transaction missing. If a lookup fails, restore RPC connectivity and retry with the same directory.
 
 Keep ports 25110 and 25111 available for the site and proof store. Member ports start at 25200 by default. Allow the setup to finish before connecting a wallet. The signing nodes collect L1 finality in process. Route activation waits for both Sequencers to report the required applied L1 origin. For a fresh acceptance deployment alongside existing data, set `METIS_BRIDGE_WORK` to a new repository-relative directory and `COMPOSE_PROJECT_NAME` to a fresh lowercase Docker Compose project name. Keep using that directory. The first start saves the Docker project in `compose-project` so later starts reconnect to the same L1 volumes. A conflicting explicit project stops the command before it touches the services.
 
@@ -278,6 +280,18 @@ Use `metis-da settlement verify-registration --work DEPLOYMENT --checkpoint-id C
 ### Rehearse a compatible upgrade locally
 
 Run `make contracts-build` and `bash tools/da/settlement-live.sh bridge` with the [local L1 dependencies](l1-deployment.md). Use the printed `build/settlement.*` directory. This isolated test uses development keys and the development verifier.
+
+The local bridge steps, receiver activation, compatible upgrades, origin eviction and static wallet deliveries submit on `el0` and read independently from `el1`. Before a dependent transaction, the scripts wait up to 180 seconds for both clients to report success for the submitted hash in the same block. They then read both receipts again in parallel to catch a reorg during the wait.
+
+If a receipt disappears, execution fails or the clients disagree, the script stops and reports the transaction hash and the affected client or conflicting blocks. Compare `eth_getTransactionReceipt` on the two endpoints in `sources.json` and check their sync status before retrying. Settlement and finality still require their own proofs.
+
+If activation stopped after inclusion, leave the original network running and set `WORK` to its retained `build/settlement.*` directory. Check that `sources.json` still points to that network and keep `first.accepted.json` unchanged. From the repository root, rerun only the activation step.
+
+```sh
+node tools/bridge/enable-l1-receive.mjs "$WORK" first
+```
+
+The command finds the mined `GenericPrepared` event on `el0`, checks both receipts against its transaction and block, and verifies the signer and calldata before saving `l1-receive.json`. A lagging `el1` alone never triggers another activation transaction. Running `settlement-live.sh bridge` again creates a new network.
 
 1. Compare `settlement-deployment/addresses.json` and `bridge-deployment/addresses.json` with `source/manifest.json`. The deployment records include implementation and ProxyAdmin details. Genesis binds the proxy addresses and runtime hashes.
 2. Review `upgrade-HistoryRegistry.json`, `upgrade-Settlement.json`, `upgrade-Dispatcher.json` and `upgrade-Hub.json`. Each upgrade replays the approved initialization code at a fresh implementation address. The business owner’s simulation must fail. The governance transaction must preserve the proxy code hash and the recorded business state.

@@ -18,6 +18,23 @@ wait_beacon() {
   echo "Beacon genesis unavailable at $1" >&2
   return 1
 }
+wait_geth_enode() {
+  # Beacon genesis can be ready while Geth is still initializing its datadir.
+  local enode remaining limit deadline=$((SECONDS + 120))
+  while (( (remaining = deadline - SECONDS) > 0 )); do
+    limit=$((remaining < 5 ? remaining : 5))
+    if enode=$("${compose[@]}" exec -T el0 timeout "$limit" geth attach --exec admin.nodeInfo.enode /geth/geth.ipc 2>/dev/null |
+        jq -er 'select(startswith("enode://") and contains("@"))' 2>/dev/null); then
+      (( SECONDS < deadline )) || break
+      echo "$enode"
+      return
+    fi
+    (( SECONDS < deadline )) || break
+    sleep 1
+  done
+  echo "Geth enode unavailable on el0 at /geth/geth.ipc after 120s" >&2
+  return 1
+}
 config="$work/network/consensus/config.yaml"
 grep -q '^PRESET_BASE: "minimal"$' "$config" && grep -q '^GLOAS_FORK_EPOCH: 0$' "$config" &&
   jq -e '.config.osakaTime == 0 and .config.amsterdamTime == 0' "$work/network/execution/genesis.json" >/dev/null ||
@@ -43,7 +60,7 @@ elif [[ -d "$work/wallet" ]] || docker volume inspect "${project}_lighthouse-val
 fi
 printf '%s\n' "$project" > "$work/compose-project"
 # ethgen also writes parameters for the inactive Heze fork which
-# Prysm v7.4.1-rc.0 does not recognize. Keep the common Gloas config.
+# Prysm v7.5.0 does not recognize. Keep the common Gloas config.
 if [[ ! -s "$work/validator-keys.json" ]]; then
   awk '!/^(VIEW_FREEZE_CUTOFF_BPS|INCLUSION_LIST_SUBMISSION_DUE_BPS|PROPOSER_INCLUSION_LIST_CUTOFF_BPS|EPOCHS_PER_SHUFFLING_PHASE|PROPOSER_SELECTION_GAP|MAX_REQUEST_INCLUSION_LIST|MAX_BYTES_PER_INCLUSION_LIST):/' "$config" > "$config.tmp"
   mv "$config.tmp" "$config"
@@ -68,11 +85,11 @@ if [[ ! -s "$work/validator-keys.json" ]]; then
   mkdir "$work/prysm-keys" "$work/lighthouse-keys"
   cp "${files[@]:0:left}" "$work/prysm-keys/"
   cp "${files[@]:left}" "$work/lighthouse-keys/"
-  "${compose[@]}" run --rm --no-deps validator accounts import --accept-terms-of-use \
+  "${compose[@]}" run --rm --no-deps prysm-validator accounts import --accept-terms-of-use \
     --wallet-dir=/work/wallet --wallet-password-file=/work/wallet-password.txt \
     --keys-dir=/work/prysm-keys --account-password-file=/work/network/validators/keystores/password.txt >"$work/prysm-import.log" 2>&1 ||
     { echo "Prysm import failed. See $work/prysm-import.log" >&2; exit 1; }
-  "${compose[@]}" run --rm --no-deps validator-right account validator import \
+  "${compose[@]}" run --rm --no-deps lighthouse-validator account validator import \
     --datadir=/validator-data --directory=/work/lighthouse-keys \
     --password-file=/work/network/validators/keystores/password.txt --reuse-password >"$work/lighthouse-import.log" 2>&1 ||
     { echo "Lighthouse import failed. See $work/lighthouse-import.log" >&2; exit 1; }
@@ -86,13 +103,20 @@ export PRYSM_PEER BOOTNODE EL_PEER L1_FEE_RECIPIENT
 PRYSM_PEER=$(docker logs "$("${compose[@]}" ps -q bn0)" 2>&1 | sed -nE 's/.*Running node with peer id of ([[:alnum:]]+).*/\1/p' | tail -1)
 [[ -n $PRYSM_PEER ]]
 BOOTNODE="/ip4/$(peer_ip bn0)/tcp/13000/p2p/$PRYSM_PEER"
-enode=$("${compose[@]}" exec -T el0 geth attach --exec admin.nodeInfo.enode /geth/geth.ipc | jq -er .)
+enode=$(wait_geth_enode) || exit 1
 EL_PEER="${enode%@*}@$(peer_ip el0):30303"
 "${compose[@]}" up -d el1 bn1
 bn1=$(endpoint bn1 5052)
 wait_beacon "$bn1"
+# Older ethgen files omit these Gloas limits. A client can then fall back
+# to mainnet churn even when it reports the minimal preset.
 for bn in "$bn0" "$bn1"; do
-  curl -fsS --max-time 3 "$bn/eth/v1/config/spec" | jq -e '.data | .PRESET_BASE == "minimal" and (.GLOAS_FORK_EPOCH|tonumber) == 0' >/dev/null
+  curl -fsS --max-time 3 "$bn/eth/v1/config/spec" | jq -e '.data |
+    .PRESET_BASE == "minimal" and .GLOAS_FORK_EPOCH == "0" and
+    .CHURN_LIMIT_QUOTIENT_GLOAS == "16" and
+    .CONSOLIDATION_CHURN_LIMIT_QUOTIENT == "32" and
+    .MAX_PER_EPOCH_ACTIVATION_CHURN_LIMIT_GLOAS == "128000000000"' >/dev/null ||
+    { echo "Expected minimal Gloas configuration at $bn/eth/v1/config/spec. Check $config before signing." >&2; exit 1; }
 done
 # Check the exact registry before either validator can sign. The two
 # clients import disjoint directories from this same set.
@@ -126,6 +150,6 @@ if [[ -s "$work/beacon-resume.json" ]]; then
   # A subsequent unclean restart must rediscover the current common head.
   mv "$work/beacon-resume.json" "$work/beacon-revalidated.json"
 fi
-"${compose[@]}" up -d validator validator-right
+"${compose[@]}" up -d prysm-validator lighthouse-validator
 jq -n --arg bn0 "$bn0" --arg bn1 "$bn1" --arg el0 "$el0" --arg el1 "$el1" \
   '$ARGS.named' > "$work/sources.json"

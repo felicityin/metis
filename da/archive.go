@@ -12,20 +12,24 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/lru"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/crypto/kzg4844"
 	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/ethereum/go-ethereum/ethdb/pebble"
+	"golang.org/x/sync/singleflight"
 
 	"github.com/metisl2/metis/protocol"
 )
 
 // Archive owns a single Metis network. Pebble locks out concurrent writers.
 type Archive struct {
-	db         ethdb.KeyValueStore
-	writer     sync.Mutex
-	handoff    sync.RWMutex
-	handoffErr error
+	db           ethdb.KeyValueStore
+	writer       sync.Mutex
+	handoff      sync.RWMutex
+	handoffErr   error
+	replayChecks singleflight.Group
+	replayHashes *lru.SizeConstrainedCache[common.Hash, []byte]
 }
 
 // SettlementTarget identifies a publication destination. Approved changes to
@@ -43,7 +47,9 @@ func (t SettlementTarget) Key() string {
 
 type pendingFreeze struct {
 	Prepared
-	Target SettlementTarget
+	Target        SettlementTarget
+	KeepSelection bool
+	Compress      bool
 }
 
 type Prepared struct {
@@ -62,7 +68,15 @@ func OpenArchive(dir string, readonly bool) (*Archive, error) {
 	if err != nil {
 		return nil, err
 	}
-	a := &Archive{db: db}
+	// Budget for eight full batches, including their IDs. Shorter batches
+	// share that space. Only authenticated RecordHashes are cached.
+	budget := 8 * (maxBatchHeights + 1) * common.HashLength
+	a := &Archive{
+		db: db,
+		replayHashes: lru.NewSizeConstrainedCacheWithKeySize[common.Hash, []byte](budget, func(common.Hash) uint64 {
+			return common.HashLength
+		}),
+	}
 	if !readonly {
 		found, err := db.Has([]byte(sealingKey))
 		if err == nil && found {
@@ -84,7 +98,7 @@ func (a *Archive) resumeFreeze() error {
 	if err := json.Unmarshal(data, &p); err != nil {
 		return err
 	}
-	_, err = a.publishPrepared(p.Prepared, p.Target)
+	_, err = a.publishPrepared(p, nil)
 	return err
 }
 
@@ -111,20 +125,149 @@ func (a *Archive) PreparedInput(batch common.Hash, height uint64, kind ProverInp
 	if a.handoffErr != nil {
 		return nil, a.handoffErr
 	}
-	if exists, err := a.db.Has(objectKey('m', batch)); err != nil {
+	p, err := a.prepared(batch)
+	if err != nil {
 		return nil, err
-	} else if !exists {
+	}
+	if height < p.Manifest.StartHeight || height > p.Manifest.EndHeight || kind < ReplayInput || kind > SignerKeysInput {
 		return nil, ErrPreparedInputNotFound
 	}
-	ref, err := a.readInputKey(proverInputRef(batch, height, kind))
-	if errors.Is(err, ErrPreparedInputNotFound) && kind >= ReplayInput && kind <= SignerKeysInput {
-		p, manifestErr := a.prepared(batch)
-		if manifestErr != nil {
-			return nil, manifestErr
+	r, err := a.pinnedReplay(batch, height)
+	if err != nil {
+		return nil, err
+	}
+	if err := a.checkReplayHash(p, r); err != nil {
+		return nil, err
+	}
+	if kind == ReplayInput {
+		return r.raw, nil
+	}
+	return a.pinnedWitness(batch, kind, r)
+}
+
+// Authenticate the ordered pins against the Manifest once per cached Batch.
+// A read always checks the current object's hash, including after a repair.
+func (a *Archive) checkReplayHash(p Prepared, r *preparedReplay) error {
+	hashes, ok := a.replayHashes.Get(p.ID)
+	if !ok {
+		// Collapse only identical cold reads. Never hold the cache lock over I/O.
+		value, err, _ := a.replayChecks.Do(string(p.ID[:]), func() (any, error) {
+			if cached, ok := a.replayHashes.Get(p.ID); ok {
+				return cached, nil
+			}
+			return a.loadReplayHashes(p, r)
+		})
+		if err != nil {
+			return err
 		}
-		if height >= p.Manifest.StartHeight && height <= p.Manifest.EndHeight {
+		hashes = value.([]byte)
+	}
+	// Even a caller joining a successful scan must match its own pin.
+	offset := (r.Header.Height - p.Manifest.StartHeight) * common.HashLength
+	if !bytes.Equal(hashes[offset:offset+common.HashLength], r.hash[:]) {
+		return errUnusableArtifact
+	}
+	return nil
+}
+
+func (a *Archive) loadReplayHashes(p Prepared, r *preparedReplay) ([]byte, error) {
+	m := p.Manifest
+	count := m.EndHeight - m.StartHeight + 1
+	hashes := make([]byte, 0, count*common.HashLength)
+	sum := m.InitialReplayCommitment()
+	for i := range count {
+		h := m.StartHeight + i
+		hash := r.hash
+		if h != r.Header.Height {
+			raw, err := a.pinnedInput(p.ID, h, ReplayInput)
+			if err != nil {
+				return nil, err
+			}
+			hash, err = protocol.ReplayRecordHash(h, raw)
+			if err != nil {
+				return nil, errUnusableArtifact
+			}
+		}
+		hashes = append(hashes, hash[:]...)
+		sum = appendReplayHash(sum, hash)
+	}
+	if sum != m.ReplayCommitment {
+		return nil, errUnusableArtifact
+	}
+	a.replayHashes.Add(p.ID, hashes)
+	return hashes, nil
+}
+
+type preparedReplay struct {
+	protocol.ReplayRecord
+	raw  []byte
+	hash common.Hash
+}
+
+// The caller holds the handoff lock across the replay and its detached inputs.
+func (a *Archive) pinnedReplay(batch common.Hash, height uint64) (*preparedReplay, error) {
+	raw, err := a.pinnedInput(batch, height, ReplayInput)
+	if err != nil {
+		return nil, err
+	}
+	hash, err := protocol.ReplayRecordHash(height, raw)
+	r := &preparedReplay{raw: raw, hash: hash}
+	if err != nil || r.UnmarshalSSZ(raw) != nil || r.Header.Height != height {
+		return nil, errUnusableArtifact
+	}
+	return r, nil
+}
+
+func (a *Archive) pinnedWitness(batch common.Hash, kind ProverInputKind, r *preparedReplay) ([]byte, error) {
+	data, err := a.pinnedInput(batch, r.Header.Height, kind)
+	if err != nil {
+		return nil, err
+	}
+	switch kind {
+	case SignatureInput:
+		if !matchesSidecar(data, r.hash, &r.ReplayRecord) {
 			return nil, errUnusableArtifact
 		}
+	case SignerKeysInput:
+		var keys []protocol.SigningKey
+		if protocol.UnmarshalSSZ(&keys, data) != nil || !matchesSignerKeys(&r.ReplayRecord, keys) {
+			return nil, errUnusableArtifact
+		}
+	default:
+		return nil, ErrPreparedInputNotFound
+	}
+	return data, nil
+}
+
+// Check role openings both before accepting a source record and on archive
+// readback. Historical authorization and signatures are verified separately.
+func matchesSignerKeys(r *protocol.ReplayRecord, keys []protocol.SigningKey) bool {
+	if len(keys) != r.SignatureCount() {
+		return false
+	}
+	c := r.BuildContext()
+	network := protocol.NetworkInstanceID(c.NetworkInstanceID)
+	if keys[len(keys)-1].ID(network) != c.ValidatorKeyID {
+		return false
+	}
+	auction, ok := r.Auction()
+	return !ok || keys[0].ID(network) == auction.Winner.Bid.SequencerKeyID
+}
+
+func matchesSidecar(data []byte, hash common.Hash, r *protocol.ReplayRecord) bool {
+	var s protocol.SignatureSidecar
+	if protocol.UnmarshalSSZ(&s, data) != nil || s.RecordHash != hash || len(s.Signatures) != r.SignatureCount() {
+		return false
+	}
+	// Authentication is the verifier's job. Custody requires every witness.
+	_, err := r.CheckKeyRevealWitnessCount(len(s.KeyRevealWitnesses))
+	return err == nil
+}
+
+func (a *Archive) pinnedInput(batch common.Hash, height uint64, kind ProverInputKind) ([]byte, error) {
+	ref, err := a.readInputKey(proverInputRef(batch, height, kind))
+	if errors.Is(err, ErrPreparedInputNotFound) {
+		return nil, errUnusableArtifact
 	}
 	if err != nil {
 		return nil, err
@@ -133,12 +276,8 @@ func (a *Archive) PreparedInput(batch common.Hash, height uint64, kind ProverInp
 		return nil, errUnusableArtifact
 	}
 	if kind == SignatureInput {
-		closed, err := a.db.Has(objectKey(releasedInputPrefix, batch))
-		if err != nil {
+		if err := a.checkWitnessOpen(batch); err != nil {
 			return nil, err
-		}
-		if closed {
-			return nil, ErrPreparedInputReleased
 		}
 	}
 	return a.readInputObject(kind, common.Hash(ref))
@@ -192,20 +331,21 @@ func (a *Archive) stageProverInputs(tx ethdb.Batch, batch common.Hash, height ui
 	if err != nil {
 		return err
 	}
+	source := preparedReplay{ReplayRecord: replay, raw: raw, hash: hash}
 	for _, input := range []struct {
 		kind ProverInputKind
 		data []byte
 	}{{ReplayInput, raw}, {SignatureInput, sidecar}, {SignerKeysInput, keys}} {
-		if err := a.pinInput(tx, proverInputRef(batch, height, input.kind), input.kind, input.data, previouslyFrozen); err != nil {
+		if err := a.pinInput(tx, proverInputRef(batch, height, input.kind), &source, input.kind, input.data, previouslyFrozen); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// A complete existing pin always wins, including an equivalent native signature
-// from an earlier freeze. A missing object can only be restored at its pinned ID.
-func (a *Archive) pinInput(tx ethdb.Batch, pin []byte, kind ProverInputKind, data []byte, previouslyFrozen bool) error {
+// Preserve a prior signature for the same record even if the source signed
+// it again. Missing objects still require the exact original preimage.
+func (a *Archive) pinInput(tx ethdb.Batch, pin []byte, source *preparedReplay, kind ProverInputKind, data []byte, previouslyFrozen bool) error {
 	id := crypto.Keccak256Hash([]byte{byte(kind)}, data)
 	ref, err := a.readInputKey(pin)
 	switch {
@@ -214,8 +354,15 @@ func (a *Archive) pinInput(tx ethdb.Batch, pin []byte, kind ProverInputKind, dat
 			return errUnusableArtifact
 		}
 		pinned := common.Hash(ref)
-		if _, err = a.readInputObject(kind, pinned); err == nil {
-			return nil
+		original, err := a.readInputObject(kind, pinned)
+		if err == nil {
+			if pinned == id {
+				return nil
+			}
+			if kind == SignatureInput && matchesSidecar(original, source.hash, &source.ReplayRecord) {
+				return nil
+			}
+			return errUnusableArtifact
 		}
 		if !errors.Is(err, errUnusableArtifact) {
 			return err
@@ -310,18 +457,26 @@ func (a *Archive) Get(id common.Hash) (Prepared, error) {
 
 func (a *Archive) prepared(id common.Hash) (Prepared, error) {
 	var p Prepared
-	b, err := a.db.Get(objectKey('m', id))
+	b, err := a.readInputKey(objectKey('m', id))
 	if err != nil {
 		return p, err
 	}
 	if err = json.Unmarshal(b, &p); err != nil {
-		return p, err
+		return p, errors.Join(errUnusableArtifact, err)
 	}
+	if p.ID != id || p.PreparedAt.IsZero() {
+		return p, fmt.Errorf("%w: invalid prepared metadata", errUnusableArtifact)
+	}
+	return p, p.checkCarrier()
+}
+
+func (p Prepared) checkCarrier() error {
 	got, err := p.Manifest.ID()
-	if err != nil || got != id || p.ID != id || p.Manifest.VerifyBlobHashes(p.BlobVersionedHashes) != nil || p.Parent.H == math.MaxUint64 || p.Parent.H+1 != p.Manifest.StartHeight || p.Parent.BlockID != p.Manifest.ParentBlockID {
-		return p, errors.New("invalid archived manifest or parent")
+	if err != nil || got != p.ID || (SettledManifests{p.Manifest}).Check() != nil ||
+		p.Manifest.VerifyBlobHashes(p.BlobVersionedHashes) != nil || p.Parent.H == math.MaxUint64 || p.Parent.H+1 != p.Manifest.StartHeight || p.Parent.BlockID != p.Manifest.ParentBlockID {
+		return fmt.Errorf("%w: invalid prepared metadata", errUnusableArtifact)
 	}
-	return p, nil
+	return nil
 }
 
 var errUnusableArtifact = errors.New("prepared artifact unavailable or invalid")
@@ -340,6 +495,12 @@ func (a *Archive) Blob(id common.Hash, index uint32) (kzg4844.Blob, error) {
 	if !found {
 		return blob, errUnusableArtifact
 	}
+	return a.readBlob(id, index)
+}
+
+// readBlob also serves the pre-publication check under the handoff lock.
+func (a *Archive) readBlob(id common.Hash, index uint32) (kzg4844.Blob, error) {
+	var blob kzg4844.Blob
 	key := binary.BigEndian.AppendUint32(objectKey('b', id), index)
 	b, err := a.db.Get(key)
 	if err != nil {
@@ -355,6 +516,56 @@ func (a *Archive) Blob(id common.Hash, index uint32) (kzg4844.Blob, error) {
 	return blob, nil
 }
 
+func stageBlobs(tx ethdb.Batch, id common.Hash, blobs []kzg4844.Blob) error {
+	for i := range blobs {
+		key := binary.BigEndian.AppendUint32(objectKey('b', id), uint32(i))
+		if err := tx.Put(key, blobs[i][:]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Validate an existing freeze before persisting a new sealing intent. The
+// compression setting survives loss of the metadata and its original PreparedAt.
+func (a *Archive) checkFreeze(id common.Hash, parent protocol.Head) (previouslyFrozen bool, err error) {
+	if err := a.checkWitnessOpen(id); err != nil {
+		return false, err
+	}
+	if prior, err := a.Get(id); !errors.Is(err, ErrPreparedInputNotFound) {
+		if err == nil && prior.Parent != parent {
+			return false, errUnusableArtifact
+		}
+		return err == nil, err
+	}
+	found, err := a.db.Has(objectKey('c', id))
+	if err != nil {
+		return false, err
+	}
+	if found {
+		return false, fmt.Errorf("%w: missing prepared metadata", errUnusableArtifact)
+	}
+	return false, nil
+}
+
+func (a *Archive) stageCollectionInputs(tx ethdb.Batch, p Prepared, previouslyFrozen bool) error {
+	for h := p.Manifest.StartHeight; ; h++ {
+		witness, err := a.db.Get(recordKey(h))
+		if err != nil {
+			return fmt.Errorf("signature witness H%d: %w", h, err)
+		}
+		if err := a.stageProverInputs(tx, p.ID, h, witness, previouslyFrozen); err != nil {
+			if previouslyFrozen && errors.Is(err, errUnusableArtifact) {
+				return a.rejectDuplicate(p, err)
+			}
+			return err
+		}
+		if h == p.Manifest.EndHeight {
+			return nil
+		}
+	}
+}
+
 func (a *Archive) freeze(ctx context.Context, active collection, finalizing time.Time, m BatchManifest, blobs []kzg4844.Blob, hashes []common.Hash, schedule protocol.Schedule) (Prepared, error) {
 	id, err := m.ID()
 	if err != nil {
@@ -365,38 +576,47 @@ func (a *Archive) freeze(ctx context.Context, active collection, finalizing time
 	if parent.H == math.MaxUint64 || m.StartHeight != parent.H+1 || m.ParentBlockID != parent.BlockID {
 		return Prepared{}, errors.New("batch does not extend selected parent")
 	}
-	if _, err = RecoverBatch(m, blobs, schedule); err != nil {
+	records, err := RecoverIndexedBatch(m, blobs, hashes, schedule)
+	if err != nil {
 		return Prepared{}, err
 	}
-	b, err := json.Marshal(pendingFreeze{p, active.Target})
+	if records[0].BuildContext().Parent != parent {
+		return Prepared{}, errUnusableArtifact
+	}
+	intent := pendingFreeze{Prepared: p, Target: active.Target, KeepSelection: active.keepSelection, Compress: active.Compress}
+	previouslyFrozen, err := a.checkFreeze(id, parent)
+	if err == nil && previouslyFrozen {
+		// Equal bytes can result from different preferences when NONE wins.
+		intent.Compress, err = a.repairCompression(id)
+	}
+	if err != nil {
+		if errors.Is(err, ErrPreparedInputReleased) || errors.Is(err, errUnusableArtifact) {
+			return Prepared{}, a.rejectDuplicate(p, err)
+		}
+		return Prepared{}, err
+	}
+	b, err := json.Marshal(intent)
 	if err != nil {
 		return Prepared{}, err
 	}
 	tx := a.db.NewBatch()
 	defer tx.Close()
-	for i := range blobs {
-		key := binary.BigEndian.AppendUint32(objectKey('b', id), uint32(i))
-		if err = tx.Put(key, blobs[i][:]); err != nil {
+	if !previouslyFrozen {
+		mode := byte(codecNone)
+		if active.Compress {
+			mode = byte(codecZstd)
+		}
+		if err := tx.Put(objectKey('c', id), []byte{mode}); err != nil {
 			return Prepared{}, err
 		}
 	}
-	previouslyFrozen, err := a.db.Has(objectKey('m', id))
-	if err != nil {
+	if err := a.stageCollectionInputs(tx, p, previouslyFrozen); err != nil {
 		return Prepared{}, err
 	}
-	for h := m.StartHeight; ; h++ {
-		witness, err := a.db.Get(recordKey(h))
-		if err != nil {
-			return Prepared{}, fmt.Errorf("signature witness H%d: %w", h, err)
-		}
-		if err := a.stageProverInputs(tx, id, h, witness, previouslyFrozen); err != nil {
-			return Prepared{}, err
-		}
-		if h == m.EndHeight {
-			break
-		}
-	}
 	// Freeze bytes and the recovery intent before making the task discoverable.
+	if err = stageBlobs(tx, id, blobs); err != nil {
+		return Prepared{}, err
+	}
 	if err = tx.Put([]byte(sealingKey), b); err != nil {
 		return Prepared{}, err
 	}
@@ -411,12 +631,57 @@ func (a *Archive) freeze(ctx context.Context, active collection, finalizing time
 	if a.handoffErr = a.db.SyncKeyValue(); a.handoffErr != nil {
 		return Prepared{}, a.handoffErr
 	}
-	return a.publishPrepared(p, active.Target)
+	stored, err := a.db.Get([]byte(sealingKey))
+	if err != nil {
+		a.handoffErr = fmt.Errorf("read back sealing intent: %w", err)
+	} else if !bytes.Equal(stored, b) {
+		a.handoffErr = fmt.Errorf("%w: sealing intent differs from staged bytes", errUnusableArtifact)
+	}
+	if a.handoffErr != nil {
+		return Prepared{}, a.handoffErr
+	}
+	return a.publishPrepared(intent, blobs)
+}
+
+// Verify what actually survived the sync. The live writer already authenticated
+// the packed bytes. After restart only the Manifest's ordered KZG hashes remain.
+func (a *Archive) checkStoredFreeze(p Prepared, original []kzg4844.Blob, compress bool) error {
+	if err := p.checkCarrier(); err != nil {
+		return err
+	}
+	stored, err := a.repairCompression(p.ID)
+	if err != nil {
+		return fmt.Errorf("prepared compression preference: %w", err)
+	}
+	if stored != compress {
+		return fmt.Errorf("%w: changed compression preference", errUnusableArtifact)
+	}
+	for i, expected := range p.BlobVersionedHashes {
+		blob, err := a.readBlob(p.ID, uint32(i))
+		if err != nil {
+			return fmt.Errorf("prepared Blob %d: %w", i, err)
+		}
+		if original != nil {
+			if blob != original[i] {
+				return fmt.Errorf("%w: stored Blob %d differs from frozen bytes", errUnusableArtifact, i)
+			}
+		} else if hash, err := versionedHash(&blob); err != nil || hash != expected {
+			return fmt.Errorf("%w: stored Blob %d differs from Manifest", errUnusableArtifact, i)
+		}
+	}
+	return a.checkPinnedInputs(p, nil)
 }
 
 // publishPrepared completes a durable freeze, including one interrupted by restart.
 // The caller owns the handoff lock or has exclusive access during OpenArchive.
-func (a *Archive) publishPrepared(p Prepared, target SettlementTarget) (Prepared, error) {
+func (a *Archive) publishPrepared(intent pendingFreeze, original []kzg4844.Blob) (prepared Prepared, err error) {
+	// Once the sealing intent is durable only a successful publication or
+	// a writable reopen may let another collection consume its prefix.
+	defer func() { a.handoffErr = err }()
+	p := intent.Prepared
+	if err := a.checkStoredFreeze(p, original, intent.Compress); err != nil {
+		return Prepared{}, err
+	}
 	key := objectKey('m', p.ID)
 	found, err := a.db.Has(key)
 	if err != nil {
@@ -425,10 +690,14 @@ func (a *Archive) publishPrepared(p Prepared, target SettlementTarget) (Prepared
 	tx := a.db.NewBatch()
 	defer tx.Close()
 	if found {
-		p, err = a.prepared(p.ID)
+		prior, err := a.prepared(p.ID)
 		if err != nil {
 			return Prepared{}, err
 		}
+		if prior.Parent != p.Parent {
+			return Prepared{}, errUnusableArtifact
+		}
+		p = prior
 	} else {
 		p.PreparedAt = time.Now().UTC()
 		p.FinalizationDuration = p.PreparedAt.Sub(p.FinalizationStartedAt)
@@ -449,30 +718,99 @@ func (a *Archive) publishPrepared(p Prepared, target SettlementTarget) (Prepared
 	if err = tx.Put(slotKey(p.Manifest.StartHeight), p.ID[:]); err != nil {
 		return Prepared{}, err
 	}
-	if err = a.retainTask(tx, p, target, found); err != nil {
+	if err = a.retainInputs(tx, p, intent.Target, found); err != nil {
 		return Prepared{}, err
 	}
-	if err = tx.DeleteRange([]byte{'r'}, []byte{'s'}); err != nil {
-		return Prepared{}, err
+	if !intent.KeepSelection {
+		if err = tx.Put(taskSlot(p.Manifest.StartHeight, intent.Target), p.ID[:]); err != nil {
+			return Prepared{}, err
+		}
 	}
-	if err = tx.Delete([]byte(activeKey)); err != nil {
+	if err = clearCollection(tx); err != nil {
 		return Prepared{}, err
 	}
 	if err = tx.Write(); err != nil {
 		return Prepared{}, err
 	}
-	a.handoffErr = a.db.SyncKeyValue()
-	return p, a.handoffErr
+	return p, a.db.SyncKeyValue()
+}
+
+func clearCollection(tx ethdb.Batch) error {
+	if err := tx.DeleteRange([]byte{'r'}, []byte{'s'}); err != nil {
+		return err
+	}
+	return tx.Delete([]byte(activeKey))
+}
+
+// This collection reproduced a frozen ID whose originals cannot be reused.
+// Drop just the duplicate so its deadline cannot force the same failed freeze
+// on every restart. Never commit any staged changes to the frozen batch.
+func (a *Archive) rejectDuplicate(p Prepared, reason error) error {
+	tx := a.db.NewBatch()
+	defer tx.Close()
+	if err := clearCollection(tx); err != nil {
+		return err
+	}
+	if err := tx.Write(); err != nil {
+		return err
+	}
+	if err := a.db.SyncKeyValue(); err != nil {
+		return err
+	}
+	return fmt.Errorf("collection reproduced batch %s H%d-H%d: %w. Replan offline with builder build using a different --through boundary or compression mode (--none) to obtain a new BatchID",
+		p.ID, p.Manifest.StartHeight, p.Manifest.EndHeight, reason)
+}
+
+type coveredWalk struct {
+	through uint64
+	visit   func(Prepared, protocol.Head)
+	first   *Prepared // If set, reclaim and return just the first selected task.
 }
 
 // CoveredHead walks only the selected contiguous frozen tasks. The caller supplies
 // the authenticated settlement anchor and local jointly installed source heads.
 func (a *Archive) CoveredHead(anchor protocol.Head, target SettlementTarget, schedule protocol.Schedule, installed func(uint64) (protocol.Head, error)) (protocol.Head, error) {
-	return a.WalkCovered(anchor, target, schedule, installed, nil)
+	return a.walkCovered(context.Background(), anchor, target, schedule, installed, collection{}, coveredWalk{through: math.MaxUint64})
 }
 
-// WalkCovered reports complete, verified extensions of an installed cursor.
-func (a *Archive) WalkCovered(anchor protocol.Head, target SettlementTarget, schedule protocol.Schedule, installed func(uint64) (protocol.Head, error), visit func(Prepared, protocol.Head)) (protocol.Head, error) {
+// ResumeCovered advances a builder cursor, sealing displaced durable input
+// locally before any blocking tail probe. CoveredHead remains read-only.
+func (a *Archive) ResumeCovered(ctx context.Context, anchor protocol.Head, target SettlementTarget, schedule protocol.Schedule, installed func(uint64) (protocol.Head, error), visit func(Prepared, protocol.Head)) (protocol.Head, error) {
+	return a.resumeCovered(ctx, anchor, target, schedule, installed, coveredWalk{through: math.MaxUint64, visit: visit})
+}
+
+// ResumeRange restores an offline build cursor. In next mode return the
+// first verified task for publication instead of walking past it. If no
+// task covers the cursor, the caller collects from the returned parent.
+func (a *Archive) ResumeRange(ctx context.Context, anchor protocol.Head, target SettlementTarget, schedule protocol.Schedule, installed func(uint64) (protocol.Head, error), policy CollectionPolicy, next bool) (protocol.Head, *Prepared, error) {
+	walk := coveredWalk{through: policy.Through}
+	if next && anchor.H < policy.Through {
+		if err := policy.validate(anchor); err != nil {
+			return anchor, nil, err
+		}
+		walk.first = new(Prepared)
+	}
+	parent, err := a.resumeCovered(ctx, anchor, target, schedule, installed, walk)
+	if err != nil || parent == anchor {
+		return parent, nil, err
+	}
+	return parent, walk.first, nil
+}
+
+func (a *Archive) resumeCovered(ctx context.Context, anchor protocol.Head, target SettlementTarget, schedule protocol.Schedule, installed func(uint64) (protocol.Head, error), walk coveredWalk) (protocol.Head, error) {
+	a.writer.Lock()
+	defer a.writer.Unlock()
+	if a.handoffErr != nil {
+		return anchor, a.handoffErr
+	}
+	pending, err := a.pendingCollection()
+	if err != nil {
+		return anchor, err
+	}
+	return a.walkCovered(ctx, anchor, target, schedule, installed, pending, walk)
+}
+
+func (a *Archive) walkCovered(ctx context.Context, anchor protocol.Head, target SettlementTarget, schedule protocol.Schedule, installed func(uint64) (protocol.Head, error), pending collection, walk coveredWalk) (protocol.Head, error) {
 	local, err := installed(anchor.H)
 	if err != nil {
 		return anchor, err
@@ -480,33 +818,80 @@ func (a *Archive) WalkCovered(anchor protocol.Head, target SettlementTarget, sch
 	if local != anchor {
 		return anchor, fmt.Errorf("settlement anchor differs from installed history at %d", anchor.H)
 	}
+	seal := func() error {
+		err := a.sealPending(ctx, pending, schedule)
+		pending = collection{}
+		return err
+	}
 	for anchor.H != math.MaxUint64 {
+		// Once the authenticated cursor displaces the parent, even missing
+		// metadata for the next task must not prevent local sealing.
+		if !pending.First.IsZero() && anchor.H >= pending.Parent.H && anchor != pending.Parent {
+			if err := seal(); err != nil {
+				return anchor, err
+			}
+		}
+		// A fully covered request still reconciles the authenticated anchor.
+		if anchor.H >= walk.through {
+			return anchor, nil
+		}
 		p, ok, err := a.selected(anchor, taskSlot(anchor.H+1, target))
 		if err != nil || !ok {
 			return anchor, err
 		}
-		next, err := installed(p.Manifest.EndHeight)
-		if err != nil {
-			return anchor, err
-		}
-		if next.BlockID != p.Manifest.LastBlockID {
-			return anchor, nil
-		}
-		if err = a.verifyFrozen(p, schedule); err != nil {
-			if errors.Is(err, errUnusableArtifact) {
-				return anchor, nil
+		// After an Accepted rollback the walk may lead back to the pending
+		// parent. Seal only if the next task spans the collection itself.
+		if !pending.First.IsZero() && p.Manifest.EndHeight > pending.Parent.H {
+			if err := seal(); err != nil {
+				return anchor, err
 			}
+		}
+		next, ok, err := a.coveredTail(p, schedule, installed)
+		if err != nil || !ok {
 			return anchor, err
 		}
-		if visit != nil {
-			visit(p, next)
+		if walk.first != nil {
+			*walk.first, err = a.reuseSelected(p, target, walk.through)
+			if err != nil {
+				return anchor, err
+			}
+			// Reconcile the verified tail with the pending parent, but
+			// never look up a second task for a single-batch request.
+			walk.through = next.H
+		}
+		if walk.visit != nil {
+			walk.visit(p, next)
 		}
 		anchor = next
 	}
 	return anchor, errors.New("height exhausted")
 }
 
+// A changed tail or a repairable artifact ends coverage at the current
+// cursor. Propagate source errors and permanent witness retirement.
+func (a *Archive) coveredTail(p Prepared, schedule protocol.Schedule, installed func(uint64) (protocol.Head, error)) (protocol.Head, bool, error) {
+	next, err := installed(p.Manifest.EndHeight)
+	if err != nil || next.H != p.Manifest.EndHeight || next.BlockID != p.Manifest.LastBlockID {
+		return protocol.Head{}, false, err
+	}
+	if err := a.verifyFrozen(p, schedule); err != nil {
+		if errors.Is(err, errUnusableArtifact) {
+			return protocol.Head{}, false, nil
+		}
+		return protocol.Head{}, false, err
+	}
+	return next, true, nil
+}
+
+// Permanent retirement cannot be repaired by fetching the source again.
 func (a *Archive) verifyFrozen(p Prepared, schedule protocol.Schedule) error {
+	if err := a.checkWitnessOpen(p.ID); err != nil {
+		if errors.Is(err, ErrPreparedInputReleased) {
+			return fmt.Errorf("selected batch %s H%d-H%d: %w. Check the settlement target and Accepted anchor before retrying",
+				p.ID, p.Manifest.StartHeight, p.Manifest.EndHeight, err)
+		}
+		return err
+	}
 	if p.Manifest.VerifyBlobHashes(p.BlobVersionedHashes) != nil {
 		return fmt.Errorf("%w: invalid archived blob count", errUnusableArtifact)
 	}
@@ -518,24 +903,136 @@ func (a *Archive) verifyFrozen(p Prepared, schedule protocol.Schedule) error {
 			return err
 		}
 	}
-	if _, err = RecoverBatch(p.Manifest, blobs, schedule); err != nil {
+	records, err := RecoverIndexedBatch(p.Manifest, blobs, p.BlobVersionedHashes, schedule)
+	if err != nil {
 		return errors.Join(errUnusableArtifact, err)
 	}
-	for h := p.Manifest.StartHeight; ; h++ {
-		for _, kind := range [...]ProverInputKind{ReplayInput, SignatureInput, SignerKeysInput} {
-			_, err := a.PreparedInput(p.ID, h, kind)
+	a.handoff.RLock()
+	defer a.handoff.RUnlock()
+	if a.handoffErr != nil {
+		return a.handoffErr
+	}
+	return a.checkPinnedInputs(p, records)
+}
+
+// The caller holds the handoff lock or is completing restart. Without decoded
+// carrier records, bind every persisted replay directly to the Manifest fold.
+func (a *Archive) checkPinnedInputs(p Prepared, records []protocol.ReplayRecord) error {
+	m := p.Manifest
+	sum := m.InitialReplayCommitment()
+	for h := m.StartHeight; ; h++ {
+		r, err := a.pinnedReplay(p.ID, h)
+		if err != nil {
+			return fmt.Errorf("prepared replay H%d: %w", h, err)
+		}
+		if h == m.StartHeight && (r.BuildContext().Parent != p.Parent || r.Header.NetworkInstanceID != m.NetworkInstanceID) {
+			return errUnusableArtifact
+		}
+		if records == nil {
+			sum = appendReplayHash(sum, r.hash)
+		} else if !records[h-m.StartHeight].EqualInputs(&r.ReplayRecord) {
+			return errUnusableArtifact
+		}
+		for _, kind := range [...]ProverInputKind{SignatureInput, SignerKeysInput} {
+			_, err := a.pinnedWitness(p.ID, kind, r)
 			if errors.Is(err, ErrPreparedInputNotFound) || errors.Is(err, ErrPreparedInputReleased) {
 				return errUnusableArtifact
 			}
 			if err != nil {
-				return err
+				return fmt.Errorf("prepared witness H%d kind %d: %w", h, kind, err)
 			}
+		}
+		if h == m.EndHeight {
+			break
+		}
+	}
+	if records == nil && sum != m.ReplayCommitment {
+		return errUnusableArtifact
+	}
+	return nil
+}
+
+func (a *Archive) repairCompression(id common.Hash) (bool, error) {
+	if err := a.checkWitnessOpen(id); err != nil {
+		return false, err
+	}
+	mode, err := a.readInputKey(objectKey('c', id))
+	if err != nil && !errors.Is(err, ErrPreparedInputNotFound) {
+		return false, err
+	}
+	if len(mode) != 1 || mode[0] > byte(codecZstd) {
+		return false, errUnusableArtifact
+	}
+	return mode[0] == byte(codecZstd), nil
+}
+
+// Repair in isolation: a different collection deadline, compression preference
+// or target must never change a frozen task or displace a durable collection.
+func (a *Archive) repair(ctx context.Context, p Prepared, schedule protocol.Schedule, load func(context.Context, uint64) ([]byte, error)) error {
+	compress, err := a.repairCompression(p.ID)
+	if err != nil {
+		return err
+	}
+	tx := a.db.NewBatch()
+	defer tx.Close()
+	batch := batchStream{previous: replayLink{parent: p.Parent}}
+	for h := p.Manifest.StartHeight; ; h++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		wire, err := load(ctx, h)
+		if err != nil {
+			return err
+		}
+		if wire == nil {
+			return errUnusableArtifact
+		}
+		in, err := batch.admit(h, wire, schedule, true)
+		if err != nil {
+			return err
+		}
+		if in == nil {
+			return errUnusableArtifact
+		}
+		if _, err = batch.commit(in, compress); err != nil {
+			return err
+		}
+		if err = a.stageProverInputs(tx, p.ID, h, wire, true); err != nil {
+			return err
 		}
 		if h == p.Manifest.EndHeight {
 			break
 		}
 	}
-	return nil
+	m, err := batch.finish(p.Parent, p.Manifest.EndHeight)
+	if err != nil {
+		return err
+	}
+	m, blobs, hashes, err := packManifest(m, batch.stream, batch.keys)
+	if err != nil {
+		return err
+	}
+	if m != p.Manifest || m.VerifyBlobHashes(hashes) != nil {
+		return errUnusableArtifact
+	}
+	if _, err = RecoverIndexedBatch(m, blobs, p.BlobVersionedHashes, schedule); err != nil {
+		return err
+	}
+	if err := stageBlobs(tx, p.ID, blobs); err != nil {
+		return err
+	}
+	a.handoff.Lock()
+	defer a.handoff.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if a.handoffErr = tx.Write(); a.handoffErr == nil {
+		a.handoffErr = a.db.SyncKeyValue()
+	}
+	if a.handoffErr == nil {
+		a.handoffErr = a.checkStoredFreeze(p, blobs, compress)
+	}
+	return a.handoffErr
 }
 
 const deploymentKey = "deployment"
@@ -581,5 +1078,13 @@ func (a *Archive) selected(parent protocol.Head, key []byte) (Prepared, bool, er
 		return Prepared{}, false, err
 	}
 	p, err := a.Get(common.BytesToHash(id))
+	if errors.Is(err, ErrPreparedInputNotFound) {
+		return Prepared{}, false, errUnusableArtifact
+	}
+	// A genuinely different chain may replace the selection. The same
+	// parent BlockID must still describe the entire installed Head.
+	if err == nil && p.Parent.BlockID == parent.BlockID && p.Parent != parent {
+		return Prepared{}, false, errUnusableArtifact
+	}
 	return p, err == nil && p.Parent == parent, err
 }
