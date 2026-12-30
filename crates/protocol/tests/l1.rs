@@ -466,3 +466,35 @@ fn invalid_authority_fixture() {
         }
     }
 }
+
+/// `authority_words` reads the fields of the dev authority file that the
+/// prover hashes, and `authority_hash` is the keccak of their ABI encoding.
+/// Changing a field the replay reads changes the hash.
+#[test]
+fn authority_words_follow_the_file() {
+    use alloy_sol_types::SolValue;
+    use metis_protocol::l1::{L1_AUTHORITY_TAG, authority_hash, authority_words};
+
+    let file: Value =
+        serde_json::from_str(include_str!("../../../spec/genesis/authority.json")).unwrap();
+    let authority = Authority::from_json(&file).unwrap();
+    let words = authority_words(&authority);
+
+    assert_eq!(words.tag, alloy_primitives::keccak256(L1_AUTHORITY_TAG));
+    assert_eq!(words.chainId, file["chain"]["chainId"].as_u64().unwrap());
+    assert_eq!(words.blobForks.len(), 7);
+    assert_eq!(words.hasAmsterdam, !file["chain"]["amsterdamTime"].is_null());
+    assert_eq!(
+        authority_hash(&authority),
+        alloy_primitives::keccak256(words.abi_encode())
+    );
+
+    let mut other = file.clone();
+    let checkpoint = other["lightClient"]["Checkpoint"].as_str().unwrap().to_owned();
+    let last = if checkpoint.ends_with("00") { "01" } else { "00" };
+    other["lightClient"]["Checkpoint"] =
+        serde_json::json!(format!("{}{}", &checkpoint[..checkpoint.len() - 2], last));
+    let other = Authority::from_json(&other).unwrap();
+    assert_ne!(authority_words(&other).checkpoint, words.checkpoint);
+    assert_ne!(authority_hash(&other), authority_hash(&authority));
+}
