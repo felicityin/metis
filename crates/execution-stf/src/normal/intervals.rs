@@ -2,7 +2,7 @@
 //! archive. The test-only V2 retains Amsterdam and changes enrollment only.
 use super::*;
 use crate::{Interval, IntervalAnchor, execute_interval, execute_prefix};
-use metis_protocol::l1::{Authority, authenticate};
+use metis_protocol::l1::{Authority, authenticate, decode_authority};
 use metis_protocol::{
     Hash, NetworkInstanceID, ProtocolRules, ProtocolUpgrade, ProtocolVersion,
     native::NativeParent,
@@ -174,7 +174,7 @@ fn installed_schedule_history() -> Result<()> {
     let release = fixture::load()?;
     let identity: GenesisIdentity =
         serde_json::from_str(include_str!("../../../../spec/genesis/manifest.json"))?;
-    let authority = Authority::from_json(&serde_json::from_str(include_str!(
+    let authority = Authority::from_json(&decode_authority(include_bytes!(
         "../../../../spec/genesis/authority.json"
     ))?)?;
     let evidence = serde_json::from_str(include_str!("../../../../spec/genesis/evidence.json"))?;
@@ -371,7 +371,7 @@ fn predeploy_fork_history() -> Result<()> {
     let (release, code) = fixture::predeploy_fork()?;
     let identity: GenesisIdentity =
         serde_json::from_str(include_str!("../../../../spec/genesis/manifest.json"))?;
-    let authority = Authority::from_json(&serde_json::from_str(include_str!(
+    let authority = Authority::from_json(&decode_authority(include_bytes!(
         "../../../../spec/genesis/authority.json"
     ))?)?;
     let evidence = serde_json::from_str(include_str!("../../../../spec/genesis/evidence.json"))?;

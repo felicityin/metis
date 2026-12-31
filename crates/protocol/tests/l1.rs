@@ -371,7 +371,7 @@ fn authority_files() -> anyhow::Result<()> {
 #[test]
 fn external_finality() {
     let auth: Value =
-        serde_json::from_str(include_str!("../../../spec/genesis/authority.json")).unwrap();
+        decode_authority(include_bytes!("../../../spec/genesis/authority.json")).unwrap();
     let e: Value =
         serde_json::from_str(include_str!("../../../spec/genesis/evidence.json")).unwrap();
     let trusted = Authority::parse(&auth).unwrap();
@@ -409,7 +409,7 @@ fn external_finality() {
 #[test]
 fn authority_json_round_trips() {
     let file: Value =
-        serde_json::from_str(include_str!("../../../spec/genesis/authority.json")).unwrap();
+        decode_authority(include_bytes!("../../../spec/genesis/authority.json")).unwrap();
     let authority = Authority::from_json(&file).unwrap();
     assert_eq!(authority.as_json(), &file);
     assert_eq!(
@@ -423,7 +423,7 @@ fn authority_json_round_trips() {
 #[test]
 fn invalid_authority_fixture() {
     let file: Value =
-        serde_json::from_str(include_str!("../../../spec/genesis/authority.json")).unwrap();
+        decode_authority(include_bytes!("../../../spec/genesis/authority.json")).unwrap();
     let invalid: Value = serde_json::from_str(include_str!(
         "../../../spec/testvectors/invalid-authority.json"
     ))
@@ -476,7 +476,7 @@ fn authority_words_follow_the_file() {
     use metis_protocol::l1::{L1_AUTHORITY_TAG, authority_hash, authority_words};
 
     let file: Value =
-        serde_json::from_str(include_str!("../../../spec/genesis/authority.json")).unwrap();
+        decode_authority(include_bytes!("../../../spec/genesis/authority.json")).unwrap();
     let authority = Authority::from_json(&file).unwrap();
     let words = authority_words(&authority);
 

@@ -5,8 +5,10 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -14,10 +16,15 @@ import (
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	elstate "github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/rlp"
 	gethrpc "github.com/ethereum/go-ethereum/rpc"
+	"github.com/ethereum/go-ethereum/trie"
+	"github.com/ethereum/go-ethereum/triedb/database"
 
+	"github.com/metisl2/metis/chainview"
 	"github.com/metisl2/metis/execution"
+	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/testgenesis"
 	metisrpc "github.com/metisl2/metis/rpc"
 	"github.com/metisl2/metis/storage"
@@ -473,5 +480,87 @@ func TestReplayExecutionHeaderFaults(t *testing.T) {
 				t.Fatalf("%s of height 1 of %d with its header restored: %v", name, last, err)
 			}
 		}
+	}
+}
+
+// originFault is a state database whose tries are whole except the storage
+// trie of L1Origin, which reads its nodes from originNodes.
+type originFault struct {
+	elstate.Database
+	read error
+}
+
+func (d originFault) OpenStorageTrie(root common.Hash, addr common.Address, slots common.Hash, account elstate.Trie) (elstate.Trie, error) {
+	if addr != genesis.OriginAddress() {
+		return d.Database.OpenStorageTrie(root, addr, slots, account)
+	}
+
+	return trie.NewStateTrie(trie.StorageTrieID(root, crypto.Keccak256Hash(addr[:]), slots), originNodes{d.read})
+}
+
+// originNodes is a trie node store that answers every read with no node and
+// one error.
+type originNodes struct{ read error }
+
+func (s originNodes) NodeReader(common.Hash) (database.NodeReader, error) { return s, nil }
+
+func (s originNodes) Node(common.Hash, []byte, common.Hash) ([]byte, error) { return nil, s.read }
+
+// geth reports an absent trie node and a failed read of one with the same
+// error type. Through ReplayParent and its RPC, only the absent node of the
+// L1Origin storage is missing history: a failed read keeps its cause and is no
+// -32001, so that a client does not take a storage fault for pruning.
+func TestReplayParentOriginStorageFault(t *testing.T) {
+	t.Parallel()
+	n := replayedSource(t, 1)
+	h := n.History()
+	var fault atomic.Pointer[originFault]
+	view := func() *chainview.View {
+		v := n.InstalledView()
+		if f := fault.Load(); f != nil {
+			open := func(_ context.Context, root common.Hash) (*elstate.StateDB, error) { return elstate.New(root, *f) }
+			v.Chain = execution.NewChain(h, storage.NewExecution(h.el, h.cl), open, h.image.Execution.Number, h.image.Schedule)
+		}
+
+		return v
+	}
+	server, err := metisrpc.NewServer(view, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(server.Stop)
+	client := gethrpc.DialInProc(server)
+	t.Cleanup(client.Close)
+	call := func() error {
+		return client.CallContext(t.Context(), new(metisrpc.ReplayParent), "metis_getReplayParent", hexutil.Uint64(1))
+	}
+
+	if _, err := view().ReplayParent(t.Context(), 1); err != nil {
+		t.Fatalf("intact state: %v", err)
+	}
+	if err := call(); err != nil {
+		t.Fatalf("intact state over RPC: %v", err)
+	}
+
+	// The whole state database behind the wrapper still serves the parent.
+	fault.Store(&originFault{Database: h.db})
+	_, err = view().ReplayParent(t.Context(), 1)
+	if missing, ok := errors.AsType[*execution.MissingHistory](err); !ok || missing.Kind != "execution state" || missing.Height != 1 {
+		t.Fatalf("absent node: %v", err)
+	}
+	err = call()
+	if coded, ok := errors.AsType[gethrpc.Error](err); !ok || coded.ErrorCode() != storage.HistoryUnavailableCode {
+		t.Fatalf("absent node over RPC: %v", err)
+	}
+
+	fault.Store(&originFault{Database: h.db, read: io.ErrUnexpectedEOF})
+	_, err = view().ReplayParent(t.Context(), 1)
+	if _, ok := errors.AsType[*execution.MissingHistory](err); ok || !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("failed read: %v", err)
+	}
+	err = call()
+	coded, ok := errors.AsType[gethrpc.Error](err)
+	if err == nil || (ok && coded.ErrorCode() == storage.HistoryUnavailableCode) || !strings.Contains(err.Error(), io.ErrUnexpectedEOF.Error()) {
+		t.Fatalf("failed read over RPC: %v", err)
 	}
 }
