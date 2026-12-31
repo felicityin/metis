@@ -16,6 +16,13 @@ use metis_protocol::normal::{
 use ssz::Decode;
 use std::path::Path;
 
+/// Reads an Authority file of an archive, a snapshot or a run as the node
+/// does: a file that repeats a name is rejected, where a plain JSON value
+/// would keep the last one.
+fn authority_file(raw: &[u8]) -> Result<Authority> {
+    Authority::from_json(&decode_authority(raw)?)
+}
+
 fn rlp_list(mut raw: &[u8]) -> Result<Vec<&[u8]>> {
     let PayloadView::List(items) = Header::decode_raw(&mut raw)? else {
         anyhow::bail!("expected RLP list");
@@ -75,7 +82,7 @@ fn exported_snapshot_batches() -> Result<()> {
     let read = |file: &str| -> Result<serde_json::Value> {
         Ok(serde_json::from_slice(&std::fs::read(run.join(file))?)?)
     };
-    let authority = Authority::from_json(&read("authority.json")?)?;
+    let authority = authority_file(&std::fs::read(run.join("authority.json"))?)?;
     let evidence = read("evidence.json")?;
     let initial = authenticate(authority.as_json(), &evidence)?;
     let identity: replay::GenesisIdentity = serde_json::from_value(read("manifest.json")?)?;
@@ -235,9 +242,7 @@ fn scheduled_hub_backlog() -> Result<()> {
     use metis_protocol::{ProtocolVersion, ReplaySchedule, Schedule, normal::ReplayInputs};
     let v = execution_vector("scheduled-backlog.json.gz")?;
     let rows = &v["Rows"];
-    let authority = Authority::from_json(&serde_json::from_str(include_str!(
-        "../../../spec/genesis/authority.json"
-    ))?)?;
+    let authority = authority_file(include_bytes!("../../../spec/genesis/authority.json"))?;
     let evidence = serde_json::from_str(include_str!("../../../spec/genesis/evidence.json"))?;
     let identity: replay::GenesisIdentity =
         serde_json::from_str(include_str!("../../../spec/genesis/manifest.json"))?;
@@ -411,8 +416,7 @@ fn resume_before_first_normal() -> Result<()> {
         Path::new("../../spec/testvectors/source-history.tar.gz").to_path_buf(),
         None,
     )?;
-    let authority =
-        Authority::from_json(&serde_json::from_slice(&archive.read("authority.json")?)?)?;
+    let authority = authority_file(&archive.read("authority.json")?)?;
     let evidence: serde_json::Value = serde_json::from_slice(&archive.read("evidence.json")?)?;
     let version = ProtocolVersion::V1;
     let cases = execution_vector("parent-before-normal.json.gz")?;
@@ -539,7 +543,7 @@ fn external_successor_not_kept_for_light_client() -> Result<()> {
     let read = |entry: &str| history.read(entry);
     let json =
         |entry: &str| -> Result<serde_json::Value> { Ok(serde_json::from_slice(&read(entry)?)?) };
-    let authority = Authority::from_json(&json("authority.json")?)?;
+    let authority = authority_file(&read("authority.json")?)?;
     let evidence = json("evidence.json")?;
     let initial = authenticate(authority.as_json(), &evidence)?;
     let identity: replay::GenesisIdentity = serde_json::from_value(json("manifest.json")?)?;
@@ -631,8 +635,7 @@ fn exported_penalty_shards() -> Result<()> {
         Path::new("../../spec/testvectors/source-history.tar.gz").to_path_buf(),
         None,
     )?;
-    let authority =
-        Authority::from_json(&serde_json::from_slice(&archive.read("authority.json")?)?)?;
+    let authority = authority_file(&archive.read("authority.json")?)?;
     let evidence = serde_json::from_slice(&archive.read("evidence.json")?)?;
     let genesis = || authenticate(authority.as_json(), &evidence);
     let field = |object: &serde_json::Value, field: &str| {
@@ -963,7 +966,7 @@ fn check(sample: &str, height: u64, public: &str) -> Result<()> {
         metis_protocol::Hash(parent.header.consensus_root),
         &witness,
     )?;
-    let authority = Authority::from_json(&serde_json::from_slice(&read("authority.json")?)?)?;
+    let authority = authority_file(&read("authority.json")?)?;
     let evidence = serde_json::from_slice(&read("evidence.json")?)?;
     let mut anchor = authenticate(authority.as_json(), &evidence)?;
     if sample == "wallet-interval" {
@@ -1452,9 +1455,7 @@ fn request_histories() -> Result<()> {
     let directory = std::env::var_os("METIS_REQUEST_HISTORY_DIR").map(Into::into);
     for (name, path) in history::cases(directory)? {
         let history = history::read(&path)?;
-        let authority = Authority::from_json(&serde_json::from_str(include_str!(
-            "../../../spec/genesis/authority.json"
-        ))?)?;
+        let authority = authority_file(include_bytes!("../../../spec/genesis/authority.json"))?;
         let evidence: serde_json::Value =
             serde_json::from_str(include_str!("../../../spec/genesis/evidence.json"))?;
         let manifest: serde_json::Value =
@@ -3159,6 +3160,32 @@ fn check_accepted_range(
     Ok(published)
 }
 
+/// The archive reader rejects an Authority file that repeats a name, next to
+/// the archive's own file, which it reads.
+#[test]
+fn archive_authority_rejects_a_repeated_name() -> Result<()> {
+    let archive = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../spec/testvectors/settlement-capacity/maximum-recovery-history.tar.gz");
+    let raw = String::from_utf8(Fixture::open(archive, None)?.read("source/authority.json")?)?;
+    authority_file(raw.as_bytes())?;
+
+    // The duplicate activation case of spec/testvectors/l1-authority/cases.json.
+    let repeated = raw.replacen("\"pragueTime\":", "\"pragueTime\":null,\"pragueTime\":", 1);
+    ensure!(repeated != raw, "the archive's Authority has no pragueTime");
+    ensure!(
+        serde_json::from_str::<serde_json::Value>(&repeated).is_ok(),
+        "a plain JSON value rejects the repeated name"
+    );
+    match authority_file(repeated.as_bytes()) {
+        Ok(_) => anyhow::bail!("an Authority file that repeats pragueTime was read"),
+        Err(e) => ensure!(
+            e.to_string().contains("duplicate"),
+            "rejected for another reason: {e}"
+        ),
+    }
+    Ok(())
+}
+
 /// Recover unsigned carriers and compare them to the exact signed records from each accepted L1 range.
 #[test]
 fn maximum_recovery_settlement() -> Result<()> {
@@ -3175,7 +3202,7 @@ fn maximum_recovery_settlement() -> Result<()> {
         Ok(serde_json::from_slice(&fixture.read(path)?)?)
     };
     let history = json("maximum.json")?;
-    let authority = Authority::from_json(&json("source/authority.json")?)?;
+    let authority = authority_file(&fixture.read("source/authority.json")?)?;
     let evidence = json("source/evidence.json")?;
     let initial = authenticate(authority.as_json(), &evidence)?;
     let identity: replay::GenesisIdentity = serde_json::from_value(json("source/manifest.json")?)?;
@@ -3337,7 +3364,7 @@ fn check_capacity(history: Fixture, ranges: &[(&str, &[usize])]) -> Result<()> {
     let json =
         |path: &str| -> Result<serde_json::Value> { Ok(serde_json::from_slice(&read(path)?)?) };
     let identity: replay::GenesisIdentity = serde_json::from_value(json("source/manifest.json")?)?;
-    let authority = Authority::from_json(&json("source/authority.json")?)?;
+    let authority = authority_file(&read("source/authority.json")?)?;
     let evidence = json("source/evidence.json")?;
     let initial = authenticate(authority.as_json(), &evidence)?;
     let (route, chain_id) =
@@ -3474,7 +3501,7 @@ fn source_replay(sample: &str, fees: Option<&serde_json::Value>) -> Result<()> {
     let json =
         |entry: &str| -> Result<serde_json::Value> { Ok(serde_json::from_slice(&read(entry)?)?) };
     let manifest = json("manifest.json")?;
-    let authority = Authority::from_json(&json("authority.json")?)?;
+    let authority = authority_file(&read("authority.json")?)?;
     let evidence = json("evidence.json")?;
     let initial = authenticate(authority.as_json(), &evidence)?;
     let commitments = json("commitments.json")?;
@@ -3705,7 +3732,7 @@ fn isolated_networks() -> Result<()> {
         let read = |name: &str| std::fs::read(path.join(name));
         let json =
             |name: &str| -> Result<serde_json::Value> { Ok(serde_json::from_slice(&read(name)?)?) };
-        let authority = Authority::from_json(&json("authority.json")?)?;
+        let authority = authority_file(&read("authority.json")?)?;
         let evidence = json("evidence.json")?;
         let initial = authenticate(authority.as_json(), &evidence)?;
         let mut range = replay::RangeReplay::from_genesis(
@@ -3774,7 +3801,7 @@ fn bridge_ranges() -> Result<()> {
     let json = |p: &str| -> Result<serde_json::Value> {
         Ok(serde_json::from_slice(&std::fs::read(dir.join(p))?)?)
     };
-    let auth = Authority::from_json(&json("source/authority.json")?)?;
+    let auth = authority_file(&std::fs::read(dir.join("source/authority.json"))?)?;
     let proof = json("source/evidence.json")?;
     let initial = authenticate(auth.as_json(), &proof)?;
     let m = json("source/manifest.json")?;
@@ -3995,7 +4022,7 @@ fn source_resume() -> Result<()> {
             Ok(serde_json::from_slice(&read(entry)?)?)
         };
         let manifest = json("manifest.json")?;
-        let authority = Authority::from_json(&json("authority.json")?)?;
+        let authority = authority_file(&read("authority.json")?)?;
         let evidence = json("evidence.json")?;
         let initial = authenticate(authority.as_json(), &evidence)?;
         let commitments = json("commitments.json")?;

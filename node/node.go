@@ -957,6 +957,13 @@ func (n *workingState) replayTo(ctx context.Context, height uint64, observe func
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+
+		// Every transition opens on the execution header of its parent. The
+		// chain reader gives no reason for a header it does not return, so a
+		// header row that is gone is told apart here from a failed replay.
+		if _, err := storage.RequireExecutionHeader(n.el, n.head.ExecutionHash, n.head.E); err != nil {
+			return fmt.Errorf("restore height %d: %w", n.head.H+1, err)
+		}
 		next, r, err := n.verifyStoredTransition(ctx, n.head.H+1)
 		if err != nil {
 			return fmt.Errorf("restore height %d: %w", n.head.H+1, err)

@@ -2,6 +2,7 @@ package chainview
 
 import (
 	"errors"
+	"io"
 	"math/big"
 	"testing"
 
@@ -9,8 +10,11 @@ import (
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	elstate "github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/params"
+	"github.com/ethereum/go-ethereum/trie"
 	"github.com/ethereum/go-ethereum/triedb"
+	"github.com/ethereum/go-ethereum/triedb/database"
 	"github.com/holiman/uint256"
 
 	"github.com/metisl2/metis/execution"
@@ -70,5 +74,52 @@ func TestOriginNodesPrunedStorageIsMissingHistory(t *testing.T) {
 	other := errors.New("decode failed")
 	if got := originMissing(other, 3); !errors.Is(got, other) || errors.As(got, &missing) {
 		t.Fatalf("other error: %v", got)
+	}
+}
+
+// nodeStore is a trie node store that answers every read with one result.
+type nodeStore struct {
+	open error
+	read error
+}
+
+func (s nodeStore) NodeReader(common.Hash) (database.NodeReader, error) { return s, s.open }
+
+func (s nodeStore) Node(common.Hash, []byte, common.Hash) ([]byte, error) { return nil, s.read }
+
+// geth's trie reader reports an absent node and a failed read of one with the
+// same error type. Only the absent node is missing history: a storage fault
+// keeps its cause, so that a client does not take it for pruning.
+func TestOriginMissingKeepsStorageFaults(t *testing.T) {
+	t.Parallel()
+	origin := genesis.OriginAddress()
+	open := func(store nodeStore) error {
+		id := trie.StorageTrieID(common.Hash{1}, crypto.Keccak256Hash(origin[:]), common.Hash{2})
+		_, err := trie.NewStateTrie(id, store)
+		if _, ok := errors.AsType[*trie.MissingNodeError](err); !ok {
+			t.Fatalf("the storage trie opened with %v", err)
+		}
+
+		return err
+	}
+
+	for name, store := range map[string]nodeStore{
+		"absent node":       {},
+		"unavailable state": {open: database.ErrStateUnavailable},
+	} {
+		var missing *execution.MissingHistory
+		if got := originMissing(open(store), 3); !errors.As(got, &missing) || missing.Kind != "execution state" || missing.Height != 3 {
+			t.Fatalf("%s: %v", name, got)
+		}
+	}
+
+	for name, store := range map[string]nodeStore{
+		"failed read": {read: io.ErrUnexpectedEOF},
+		"failed open": {open: io.ErrUnexpectedEOF},
+	} {
+		var missing *execution.MissingHistory
+		if got := originMissing(open(store), 3); !errors.Is(got, io.ErrUnexpectedEOF) || errors.As(got, &missing) {
+			t.Fatalf("%s: %v", name, got)
+		}
 	}
 }

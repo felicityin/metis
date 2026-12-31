@@ -60,6 +60,41 @@ func ReadExecutionHeader(db ethdb.Reader, hash common.Hash, height uint64) *type
 	return h
 }
 
+// ErrMissingExecutionHeader reports an installed block whose header row is
+// gone. It is missing history, unlike a header that does not hash to the block
+// it is stored under.
+var ErrMissingExecutionHeader = fmt.Errorf("%w: execution header", ErrMissingRow)
+
+// headerKey is the key geth keeps a header under: the prefix "h", the number
+// as eight big-endian bytes, and the hash.
+func headerKey(number uint64, block common.Hash) []byte {
+	return append(binary.BigEndian.AppendUint64([]byte("h"), number), block.Bytes()...)
+}
+
+// RequireExecutionHeader reads the header of an installed block. A header
+// whose row is gone is missing history; a stored header that is not the
+// block's, and a failing database, are their own errors. Only a caller that
+// knows the block is installed may use this.
+func RequireExecutionHeader(db ethdb.Reader, block common.Hash, number uint64) (*types.Header, error) {
+	if h := ReadExecutionHeader(db, block, number); h != nil {
+		return h, nil
+	}
+	if len(rawdb.ReadHeaderRLP(db, block, number)) != 0 {
+		return nil, fmt.Errorf("execution header of block %d is not the header of %x", number, block)
+	}
+
+	// ReadHeaderRLP folds a failed read into an empty header too, so the row
+	// is read again: a failing database is returned as is.
+	if _, err := ReadRequired(db, headerKey(number, block)); err != nil {
+		if errors.Is(err, ErrMissingRow) {
+			return nil, fmt.Errorf("%w of block %d", ErrMissingExecutionHeader, number)
+		}
+		return nil, fmt.Errorf("execution header of block %d: %w", number, err)
+	}
+
+	return nil, fmt.Errorf("execution header of block %d unreadable", number)
+}
+
 func (s Execution) CanonicalHeaderByHash(hash common.Hash, published uint64) (*types.Header, error) {
 	height, ok := rawdb.ReadHeaderNumber(s.el, hash)
 	if !ok || height > published || rawdb.ReadCanonicalHash(s.el, height) != hash {

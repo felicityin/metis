@@ -327,12 +327,20 @@ const (
 )
 
 // originMissing reports a trie node the L1Origin proof of height needs and the
-// execution state no longer holds as missing history. Any other error is its own.
+// execution state no longer holds as missing history. geth reports an absent
+// node and a failed read of one with the same error: the node is absent when
+// the error has no cause, or when its cause is a state that is not available.
+// A failed read, like any other error, is its own.
 func originMissing(err error, height uint64) error {
-	if _, ok := errors.AsType[*trie.MissingNodeError](err); ok {
-		return &execution.MissingHistory{Kind: "execution state", Unit: "H", Height: height}
+	node, ok := errors.AsType[*trie.MissingNodeError](err)
+	if !ok {
+		return err
 	}
-	return err
+	if cause := node.Unwrap(); cause != nil && !errors.Is(cause, database.ErrStateUnavailable) {
+		return err
+	}
+
+	return &execution.MissingHistory{Kind: "execution state", Unit: "H", Height: height}
 }
 
 // originNodes proves the L1Origin account, its header slot, its network

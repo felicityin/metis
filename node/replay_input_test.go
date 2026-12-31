@@ -2,6 +2,7 @@ package node
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"os"
@@ -11,6 +12,8 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
+	"github.com/ethereum/go-ethereum/core/rawdb"
+	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/rlp"
 
 	"github.com/metisl2/metis/consensus"
@@ -129,6 +132,41 @@ func TestReplayParentBeforeStoredOpening(t *testing.T) {
 	var missing *execution.MissingHistory
 	if !errors.As(err, &missing) || missing.Kind != "replayed ledger" {
 		t.Fatalf("parent without a replayed ledger row: %v", err)
+	}
+
+	// So is the execution header a replayed height opens on. The ledger
+	// fallback starts from Genesis, whose header no other read of this call
+	// needs. A stored header that is not the block's stays a generic failure.
+	e0 := image.Execution.Number
+	block := rawdb.ReadCanonicalHash(n.el, e0)
+	header := rawdb.ReadHeader(n.el, block, e0)
+	if header == nil {
+		t.Fatal("no Genesis execution header")
+	}
+	rawdb.DeleteHeader(n.el, block, e0)
+	rawdb.WriteHeaderNumber(n.el, block, e0)
+	_, err = n.InstalledView().ReplayParent(t.Context(), last-2)
+	if !errors.As(err, &missing) || missing.Kind != "replayed ledger" || missing.Height != last-2 {
+		t.Fatalf("parent without the Genesis execution header: %v", err)
+	}
+
+	other := types.CopyHeader(header)
+	other.Extra = append(other.Extra, 1)
+	raw, err := rlp.EncodeToBytes(other)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := n.el.Put(append(binary.BigEndian.AppendUint64([]byte("h"), e0), block.Bytes()...), raw); err != nil {
+		t.Fatal(err)
+	}
+	_, err = n.InstalledView().ReplayParent(t.Context(), last-2)
+	if err == nil || errors.As(err, new(*execution.MissingHistory)) {
+		t.Fatalf("parent with another Genesis execution header: %v", err)
+	}
+
+	rawdb.WriteHeader(n.el, header)
+	if _, err := n.InstalledView().ReplayParent(t.Context(), last-2); err != nil {
+		t.Fatalf("parent with the Genesis execution header again: %v", err)
 	}
 
 	// The same holds when the ledger fallback needs the signature of a
