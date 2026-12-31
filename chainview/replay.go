@@ -241,6 +241,11 @@ func (n *View) ReplayParent(ctx context.Context, height uint64) (*ReplayParent, 
 		// height is the one whose replay is incomplete.
 		return nil, &execution.MissingHistory{Kind: "signed record", Unit: "H", Height: height}
 	}
+	if errors.Is(err, database.ErrStateUnavailable) {
+		// The ledger replay executes earlier heights on their execution
+		// states, and the error does not name the one that is gone.
+		return nil, &execution.MissingHistory{Kind: "execution state", Unit: "H", Height: height}
+	}
 	if err != nil {
 		return nil, missingHistory(err, "replayed ledger", head.H)
 	}
@@ -340,8 +345,9 @@ const (
 // missingState reports a trie node the L1Origin proof of height needs and the
 // execution state no longer holds as missing history. geth reports an absent
 // node and a failed read of one with the same error: the node is absent when
-// the error has no cause, or when its cause is a state that is not available.
-// A failed read, like any other error, is its own.
+// the error has no cause, or when its cause is a state that is not available,
+// which is also how the state reader reports a node whose row is gone. A
+// failed read, like any other error, is its own.
 func missingState(err error, height uint64) error {
 	node, ok := errors.AsType[*trie.MissingNodeError](err)
 	if !ok {

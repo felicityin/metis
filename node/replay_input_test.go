@@ -15,6 +15,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/rlp"
+	gethrpc "github.com/ethereum/go-ethereum/rpc"
 
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/da"
@@ -24,6 +25,7 @@ import (
 	"github.com/metisl2/metis/internal/testgenesis"
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/protocol"
+	metisrpc "github.com/metisl2/metis/rpc"
 	"github.com/metisl2/metis/state"
 	"github.com/metisl2/metis/storage"
 )
@@ -51,6 +53,7 @@ func TestReplayParentBeforeStoredOpening(t *testing.T) {
 	// member table and configuration only.
 	view := n.InstalledView()
 	heads := map[uint64]protocol.Head{}
+	var stored, legacy, storedKey []byte
 
 	for h := uint64(1); h < last; h++ {
 		head, err := view.InstalledHeadAt(h)
@@ -77,7 +80,14 @@ func TestReplayParentBeforeStoredOpening(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := n.stateDB.Put(storage.NativeSnapshotKey(common.Hash(native.Tree.Root())), data); err != nil {
+		key := storage.NativeSnapshotKey(common.Hash(native.Tree.Root()))
+		if h == last-2 {
+			if stored, err = n.stateDB.Get(key); err != nil {
+				t.Fatal(err)
+			}
+			legacy, storedKey = data, key
+		}
+		if err := n.stateDB.Put(key, data); err != nil {
 			t.Fatal(err)
 		}
 		old, err := n.History().NativeAtHead(head)
@@ -167,6 +177,60 @@ func TestReplayParentBeforeStoredOpening(t *testing.T) {
 	rawdb.WriteHeader(n.el, header)
 	if _, err := n.InstalledView().ReplayParent(t.Context(), last-2); err != nil {
 		t.Fatalf("parent with the Genesis execution header again: %v", err)
+	}
+
+	// The ledger fallback executes the heights from Genesis on their
+	// execution states. A state the path database no longer maps to its
+	// history is missing history of the requested height, with every execution
+	// header in place. The state of the height as the node stores it now, with
+	// its source opening, needs no fallback and so no earlier state.
+	id := append([]byte("L"), n.Records().GenesisHead().ExecutionRoot.Bytes()...)
+	mapping, err := n.stateDB.Get(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := n.stateDB.Delete(id); err != nil {
+		t.Fatal(err)
+	}
+	server, err := metisrpc.NewServer(n.InstalledView, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Stop()
+	client := gethrpc.DialInProc(server)
+	defer client.Close()
+	call := func() error {
+		return client.CallContext(t.Context(), new(metisrpc.ReplayParent), "metis_getReplayParent", hexutil.Uint64(last-2))
+	}
+
+	_, err = n.InstalledView().ReplayParent(t.Context(), last-2)
+	if !errors.As(err, &missing) || missing.Kind != "execution state" || missing.Height != last-2 {
+		t.Fatalf("parent without the Genesis execution state: %v", err)
+	}
+	err = call()
+	if coded, ok := errors.AsType[gethrpc.Error](err); !ok || coded.ErrorCode() != storage.HistoryUnavailableCode {
+		t.Fatalf("parent without the Genesis execution state over RPC: %v", err)
+	}
+	if err := n.stateDB.Put(storedKey, stored); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := n.InstalledView().ReplayParent(t.Context(), last-2); err != nil {
+		t.Fatalf("parent with its stored opening, without the Genesis execution state: %v", err)
+	}
+	if err := call(); err != nil {
+		t.Fatalf("parent with its stored opening, without the Genesis execution state, over RPC: %v", err)
+	}
+	if err := n.stateDB.Put(storedKey, legacy); err != nil {
+		t.Fatal(err)
+	}
+	if err := n.stateDB.Put(id, mapping); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := n.InstalledView().ReplayParent(t.Context(), last-2); err != nil {
+		t.Fatalf("parent with the Genesis execution state again: %v", err)
+	}
+	if err := call(); err != nil {
+		t.Fatalf("parent with the Genesis execution state again, over RPC: %v", err)
 	}
 
 	// The same holds when the ledger fallback needs the signature of a

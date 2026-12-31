@@ -17,6 +17,7 @@ import (
 	elstate "github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/ethereum/go-ethereum/rlp"
 	gethrpc "github.com/ethereum/go-ethereum/rpc"
 	"github.com/ethereum/go-ethereum/trie"
@@ -562,5 +563,105 @@ func TestReplayParentOriginStorageFault(t *testing.T) {
 	coded, ok := errors.AsType[gethrpc.Error](err)
 	if err == nil || (ok && coded.ErrorCode() == storage.HistoryUnavailableCode) || !strings.Contains(err.Error(), io.ErrUnexpectedEOF.Error()) {
 		t.Fatalf("failed read over RPC: %v", err)
+	}
+}
+
+// A real path database reports a node whose row is gone as a node of another
+// hash, which is an error with a cause, as a failed read is. Through
+// ReplayParent and its RPC the root of the L1Origin storage trie whose row is
+// gone is missing history, and a row that holds other bytes is a fault.
+//
+// The state is read from the path database of a second node of the same
+// history, closed so that its nodes are rows, and opened again for each case
+// so that no cache answers for a row.
+func TestReplayParentOriginStorageRootRow(t *testing.T) {
+	t.Parallel()
+	n := replayedSource(t, 1)
+	h := n.History()
+	other := replayedSource(t, 1)
+	stateDir := other.stateDir
+	if err := other.Close(); err != nil {
+		t.Fatal(err)
+	}
+	owner := crypto.Keccak256Hash(genesis.OriginAddress().Bytes())
+
+	var state atomic.Pointer[elstate.Database]
+	view := func() *chainview.View {
+		v := n.InstalledView()
+		open := func(ctx context.Context, root common.Hash) (*elstate.StateDB, error) {
+			return execution.OpenState(ctx, root, *state.Load(), h.code)
+		}
+		v.Chain = execution.NewChain(h, storage.NewExecution(h.el, h.cl), open, h.image.Execution.Number, h.image.Schedule)
+
+		return v
+	}
+	server, err := metisrpc.NewServer(view, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(server.Stop)
+	client := gethrpc.DialInProc(server)
+	t.Cleanup(client.Close)
+
+	// parent serves the parent of height 1 from the stored state after edit.
+	parent := func(edit func(db ethdb.Database)) (direct, called error) {
+		db, nodes, err := storage.OpenPathState(stateDir, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if err := storage.ClosePathState(db, nodes); err != nil {
+				t.Fatal(err)
+			}
+		}()
+		if edit != nil {
+			edit(db)
+		}
+		opened := elstate.NewDatabase(nodes, h.code)
+		state.Store(&opened)
+		_, direct = view().ReplayParent(t.Context(), 1)
+		called = client.CallContext(t.Context(), new(metisrpc.ReplayParent), "metis_getReplayParent", hexutil.Uint64(1))
+
+		return direct, called
+	}
+	code := func(err error) int {
+		if coded, ok := errors.AsType[gethrpc.Error](err); ok {
+			return coded.ErrorCode()
+		}
+
+		return 0
+	}
+
+	if direct, called := parent(nil); direct != nil || called != nil {
+		t.Fatalf("intact state: %v, %v", direct, called)
+	}
+
+	var root []byte
+	direct, called := parent(func(db ethdb.Database) {
+		if root = rawdb.ReadStorageTrieNode(db, owner, nil); len(root) == 0 {
+			t.Fatal("the L1Origin storage root is no row of the path database")
+		}
+		rawdb.DeleteStorageTrieNode(db, owner, nil)
+	})
+	if missing, ok := errors.AsType[*execution.MissingHistory](direct); !ok || missing.Kind != "execution state" || missing.Height != 1 {
+		t.Fatalf("no row: %v", direct)
+	}
+	if code(called) != storage.HistoryUnavailableCode {
+		t.Fatalf("no row over RPC: %v", called)
+	}
+
+	direct, called = parent(func(db ethdb.Database) {
+		rawdb.WriteStorageTrieNode(db, owner, nil, append([]byte{1}, root...))
+	})
+	if _, ok := errors.AsType[*execution.MissingHistory](direct); ok || direct == nil {
+		t.Fatalf("a row of other bytes: %v", direct)
+	}
+	if called == nil || code(called) == storage.HistoryUnavailableCode {
+		t.Fatalf("a row of other bytes over RPC: %v", called)
+	}
+
+	direct, called = parent(func(db ethdb.Database) { rawdb.WriteStorageTrieNode(db, owner, nil, root) })
+	if direct != nil || called != nil {
+		t.Fatalf("the row again: %v, %v", direct, called)
 	}
 }
