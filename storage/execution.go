@@ -71,28 +71,37 @@ func headerKey(number uint64, block common.Hash) []byte {
 	return append(binary.BigEndian.AppendUint64([]byte("h"), number), block.Bytes()...)
 }
 
-// RequireExecutionHeader reads the header of an installed block. A header
-// whose row is gone is missing history; a stored header that is not the
-// block's, and a failing database, are their own errors. Only a caller that
-// knows the block is installed may use this.
-func RequireExecutionHeader(db ethdb.Reader, block common.Hash, number uint64) (*types.Header, error) {
-	if h := ReadExecutionHeader(db, block, number); h != nil {
-		return h, nil
-	}
-	if len(rawdb.ReadHeaderRLP(db, block, number)) != 0 {
-		return nil, fmt.Errorf("execution header of block %d is not the header of %x", number, block)
-	}
-
-	// ReadHeaderRLP folds a failed read into an empty header too, so the row
-	// is read again: a failing database is returned as is.
-	if _, err := ReadRequired(db, headerKey(number, block)); err != nil {
-		if errors.Is(err, ErrMissingRow) {
-			return nil, fmt.Errorf("%w of block %d", ErrMissingExecutionHeader, number)
+// RequireExecutionHeader reads the header of an installed block and the RLP
+// it is stored as, in one read. A header whose row is gone is missing history;
+// a stored header that is not the block's, and a failing database, are their
+// own errors. Only a caller that knows the block is installed may use this.
+func RequireExecutionHeader(db ethdb.Reader, block common.Hash, number uint64) (*types.Header, []byte, error) {
+	raw := rawdb.ReadHeaderRLP(db, block, number)
+	if len(raw) == 0 {
+		// ReadHeaderRLP folds a failed read into an empty header too, so the
+		// row is read again: a failing database is returned as is.
+		if _, err := ReadRequired(db, headerKey(number, block)); err != nil {
+			if errors.Is(err, ErrMissingRow) {
+				return nil, nil, fmt.Errorf("%w of block %d", ErrMissingExecutionHeader, number)
+			}
+			return nil, nil, fmt.Errorf("execution header of block %d: %w", number, err)
 		}
-		return nil, fmt.Errorf("execution header of block %d: %w", number, err)
+
+		return nil, nil, fmt.Errorf("execution header of block %d unreadable", number)
 	}
 
-	return nil, fmt.Errorf("execution header of block %d unreadable", number)
+	h := new(types.Header)
+	if err := rlp.DecodeBytes(raw, h); err != nil {
+		return nil, nil, fmt.Errorf("execution header of block %d: %w", number, err)
+	}
+	if h.Hash() != block {
+		return nil, nil, fmt.Errorf("execution header of block %d is not the header of %x", number, block)
+	}
+	if h.MixDigest != (common.Hash{}) {
+		return nil, nil, fmt.Errorf("execution header of block %d has a mix digest", number)
+	}
+
+	return h, raw, nil
 }
 
 func (s Execution) CanonicalHeaderByHash(hash common.Hash, published uint64) (*types.Header, error) {

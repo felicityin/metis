@@ -536,7 +536,7 @@ fn authority_words_match_independent_vector() {
                     "{}/../../spec/testvectors/l1-authority/{name}",
                     env!("CARGO_MANIFEST_DIR")
                 );
-                let network: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+                let network = decode_authority(&std::fs::read(path).unwrap()).unwrap();
                 Authority::from_json(&network).unwrap()
             }
             None => Authority::from_json(&vector["authority"]).unwrap(),

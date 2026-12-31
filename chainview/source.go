@@ -9,7 +9,6 @@ import (
 
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/protocol"
-	"github.com/metisl2/metis/storage"
 )
 
 // PublishedAnchorAt matches an independently authenticated execution hash against
@@ -43,9 +42,9 @@ func (n *View) installedSource(height uint64) (*protocol.SourcePublication, []by
 
 // sourceAt is installedSource for a caller that holds the head of the height.
 func (n *View) sourceAt(head protocol.Head) (*protocol.SourcePublication, []byte, error) {
-	block := n.GetHeader(head.ExecutionHash, head.E)
-	if block == nil {
-		return nil, nil, storage.ErrInstalledHeaderUnavailable
+	block, _, err := n.installedExecutionHeader(head)
+	if err != nil {
+		return nil, nil, err
 	}
 	source, raw, err := n.OpenExecutionPublication(block)
 	if err != nil {

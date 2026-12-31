@@ -2,6 +2,7 @@ package node
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"net/http/httptest"
@@ -12,6 +13,8 @@ import (
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	elstate "github.com/ethereum/go-ethereum/core/state"
+	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/rlp"
 	gethrpc "github.com/ethereum/go-ethereum/rpc"
 
 	"github.com/metisl2/metis/execution"
@@ -390,6 +393,85 @@ func TestReplayInputMissingReverseIndex(t *testing.T) {
 		rawdb.WriteHeaderNumber(n.el, head.ExecutionHash, head.E)
 		if _, err := input(); err != nil {
 			t.Fatalf("height 1 of %d with its block number restored: %v", last, err)
+		}
+	}
+}
+
+// An installed execution header whose row is gone is unavailable history of
+// the replay input and of the replay parent. A stored header that is not the
+// block's is a fault of the store, which a client must not take for pruning.
+func TestReplayExecutionHeaderFaults(t *testing.T) {
+	t.Parallel()
+	for _, last := range []uint64{1, 5} {
+		n := replayedSource(t, last)
+		server, err := metisrpc.NewServer(n.InstalledView, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(server.Stop)
+		client := gethrpc.DialInProc(server)
+		t.Cleanup(client.Close)
+		calls := map[string]func() error{
+			"metis_getReplayInput": func() error {
+				var in metisrpc.ReplayInput
+				return client.CallContext(t.Context(), &in, "metis_getReplayInput", hexutil.Uint64(1))
+			},
+			"metis_getReplayParent": func() error {
+				var in metisrpc.ReplayParent
+				return client.CallContext(t.Context(), &in, "metis_getReplayParent", hexutil.Uint64(1))
+			},
+		}
+		code := func(err error) int {
+			coded, ok := errors.AsType[gethrpc.Error](err)
+			if !ok {
+				t.Fatalf("no coded error: %v", err)
+			}
+
+			return coded.ErrorCode()
+		}
+		head, err := n.InstalledView().InstalledHeadAt(1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		header := rawdb.ReadHeader(n.el, head.ExecutionHash, head.E)
+		if header == nil {
+			t.Fatal("no execution header of height 1")
+		}
+
+		rawdb.DeleteHeader(n.el, head.ExecutionHash, head.E)
+		rawdb.WriteHeaderNumber(n.el, head.ExecutionHash, head.E)
+		for name, call := range calls {
+			if err := call(); code(err) != storage.HistoryUnavailableCode {
+				t.Fatalf("%s of height 1 of %d without its header: %v", name, last, err)
+			}
+		}
+
+		// The head of a past height is read back through its header before
+		// these calls read it, and that read reports any header it cannot use
+		// as unavailable. Only the installed head reaches them unread.
+		if last == 1 {
+			other := types.CopyHeader(header)
+			other.Extra = append(other.Extra, 1)
+			raw, err := rlp.EncodeToBytes(other)
+			if err != nil {
+				t.Fatal(err)
+			}
+			key := append(binary.BigEndian.AppendUint64([]byte("h"), head.E), head.ExecutionHash.Bytes()...)
+			if err := n.el.Put(key, raw); err != nil {
+				t.Fatal(err)
+			}
+			for name, call := range calls {
+				if err := call(); code(err) == storage.HistoryUnavailableCode {
+					t.Fatalf("%s with another header stored: %v", name, err)
+				}
+			}
+		}
+
+		rawdb.WriteHeader(n.el, header)
+		for name, call := range calls {
+			if err := call(); err != nil {
+				t.Fatalf("%s of height 1 of %d with its header restored: %v", name, last, err)
+			}
 		}
 	}
 }

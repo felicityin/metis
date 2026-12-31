@@ -7,8 +7,8 @@ import (
 	"math/big"
 
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/core/rawdb"
 	elstate "github.com/ethereum/go-ethereum/core/state"
+	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/ethereum/go-ethereum/rlp"
@@ -113,9 +113,8 @@ func (n *View) ReplayInput(ctx context.Context, height uint64) (*ReplayInput, er
 	in := &ReplayInput{Head: head, Record: raw, Replay: replay, Witness: witness}
 
 	if protocol.CommitResult(r.Header.Kind) == protocol.Normal {
-		in.Header = rawdb.ReadHeaderRLP(n.el, head.ExecutionHash, head.E)
-		if len(in.Header) == 0 {
-			return nil, storage.ErrInstalledHeaderUnavailable
+		if _, in.Header, err = n.installedExecutionHeader(head); err != nil {
+			return nil, err
 		}
 		// The installed block must keep its hash-to-number row. Without it the
 		// requests cannot be located, which is missing history.
@@ -252,16 +251,14 @@ func (n *View) ReplayParent(ctx context.Context, height uint64) (*ReplayParent, 
 	if out.Header, err = protocol.MarshalSSZ(&record.Header); err != nil {
 		return nil, err
 	}
-	block := n.GetHeader(head.ExecutionHash, head.E)
-	if block == nil {
-		return nil, storage.ErrInstalledHeaderUnavailable
+	block, raw, err := n.installedExecutionHeader(head)
+	if err != nil {
+		return nil, err
 	}
 	if block.Root != head.ExecutionRoot {
 		return nil, errors.New("installed execution header differs from the head")
 	}
-	if out.ExecutionHeader = rawdb.ReadHeaderRLP(n.el, head.ExecutionHash, head.E); len(out.ExecutionHeader) == 0 {
-		return nil, storage.ErrInstalledHeaderUnavailable
-	}
+	out.ExecutionHeader = raw
 	db, err := n.StateAtContext(ctx, block.Root, block.Number)
 	if err != nil {
 		// A pruned execution state fails to open with no typed error.
@@ -270,10 +267,24 @@ func (n *View) ReplayParent(ctx context.Context, height uint64) (*ReplayParent, 
 		}
 		return nil, err
 	}
-	if out.OriginNodes, err = originNodes(ctx, db, block.Root); err != nil {
-		return nil, originMissing(err, height)
+	if out.OriginNodes, err = originNodesAt(ctx, db, block.Root, height); err != nil {
+		return nil, err
 	}
-	return out, db.Error()
+
+	return out, nil
+}
+
+// installedExecutionHeader reads the execution header a published head names
+// and the RLP it is stored as. A header whose row is gone is unavailable
+// history. A stored header that is not the block's and a failing database are
+// their own errors, so that a client does not take a storage fault for pruning.
+func (n *View) installedExecutionHeader(head protocol.Head) (*types.Header, []byte, error) {
+	h, raw, err := storage.RequireExecutionHeader(n.el, head.ExecutionHash, head.E)
+	if errors.Is(err, storage.ErrMissingRow) {
+		return nil, nil, storage.ErrInstalledHeaderUnavailable
+	}
+
+	return h, raw, err
 }
 
 // sourceFrontier opens the published L1 source leaf under the height's
@@ -326,12 +337,12 @@ const (
 	originRecordSlots  = 4
 )
 
-// originMissing reports a trie node the L1Origin proof of height needs and the
+// missingState reports a trie node the L1Origin proof of height needs and the
 // execution state no longer holds as missing history. geth reports an absent
 // node and a failed read of one with the same error: the node is absent when
 // the error has no cause, or when its cause is a state that is not available.
 // A failed read, like any other error, is its own.
-func originMissing(err error, height uint64) error {
+func missingState(err error, height uint64) error {
 	node, ok := errors.AsType[*trie.MissingNodeError](err)
 	if !ok {
 		return err
@@ -341,6 +352,21 @@ func originMissing(err error, height uint64) error {
 	}
 
 	return &execution.MissingHistory{Kind: "execution state", Unit: "H", Height: height}
+}
+
+// originNodesAt is originNodes for the state of a height. The state keeps a
+// failed read to itself and answers with an empty value, so its error is read
+// too. A node the state no longer holds is missing history either way.
+func originNodesAt(ctx context.Context, db *elstate.StateDB, root common.Hash, height uint64) ([][]byte, error) {
+	nodes, err := originNodes(ctx, db, root)
+	if err == nil {
+		err = db.Error()
+	}
+	if err != nil {
+		return nil, missingState(err, height)
+	}
+
+	return nodes, nil
 }
 
 // originNodes proves the L1Origin account, its header slot, its network
